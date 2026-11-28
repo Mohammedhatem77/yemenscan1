@@ -318,6 +318,25 @@ class EnvironmentCapabilities:
     headless_server_verified: bool = False
     headless_blocking_reasons: List[str] = field(default_factory=list)
     dast_input_context: Optional[Any] = None
+    auth_vars_context: Optional[Any] = None
+    owner_id: Optional[str] = None
+    allow_intrusive: bool = False
+
+    def __repr__(self) -> str:
+        # Never leak raw `variables_provided` values into logs/exceptions; keys only.
+        return (
+            f"EnvironmentCapabilities(headless_available={self.headless_available!r}, "
+            f"interactsh_available={self.interactsh_available!r}, "
+            f"auth_credentials_provided={self.auth_credentials_provided!r}, "
+            f"variable_names={sorted((self.variables_provided or {}).keys())!r}, "
+            f"dast_inputs_available={self.dast_inputs_available!r}, "
+            f"authorized_scopes={self.authorized_scopes!r}, "
+            f"owner_id={self.owner_id!r}, "
+            f"allow_intrusive={self.allow_intrusive!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
 
     @classmethod
     def from_server_and_user_input(
@@ -330,11 +349,14 @@ class EnvironmentCapabilities:
         interactsh_available: bool = False,
         dast_inputs_available: bool = False,
         dast_input_context: Optional[Any] = None,
+        auth_vars_context: Optional[Any] = None,
+        owner_id: Optional[str] = None,
+        allow_intrusive: bool = False,
     ) -> "EnvironmentCapabilities":
         """
-        Construct EnvironmentCapabilities trusting ONLY server verification
-        for `headless_available` (user input may opt-out via `allow_headless=False`,
-        but CANNOT force `headless_available=True` when server check fails).
+        Construct EnvironmentCapabilities trusting ONLY server verification for
+        `headless_available`, `dast_inputs_available`, and `auth_credentials_provided`
+        (client-supplied readiness booleans in `user_payload` are ignored).
         """
         payload = user_payload if isinstance(user_payload, dict) else {}
         server_ready = bool(getattr(headless_report, "ready", False))
@@ -345,16 +367,30 @@ class EnvironmentCapabilities:
             if dast_input_context is not None
             else bool(dast_inputs_available)
         )
+        # Never trust unverified auth/vars booleans inside user_payload; derive strictly from validated AuthVarsContext
+        if auth_vars_context is not None:
+            effective_auth_flag = bool(
+                auth_vars_context.has_any_credentials and auth_vars_context.is_binding_valid
+            )
+            effective_vars = {}
+            effective_owner = getattr(auth_vars_context, "owner_id", None) or owner_id
+        else:
+            effective_auth_flag = bool(auth_credentials_provided)
+            effective_vars = dict(variables_provided or {})
+            effective_owner = owner_id
         return cls(
             headless_available=server_ready and user_allows_headless,
             interactsh_available=interactsh_available,
-            auth_credentials_provided=auth_credentials_provided,
-            variables_provided=dict(variables_provided or {}),
+            auth_credentials_provided=effective_auth_flag,
+            variables_provided=effective_vars,
             dast_inputs_available=effective_dast_flag,
             authorized_scopes=list(authorized_scopes or []),
             headless_server_verified=True,
             headless_blocking_reasons=list(getattr(headless_report, "blocking_reasons", []) or []),
             dast_input_context=dast_input_context,
+            auth_vars_context=auth_vars_context,
+            owner_id=effective_owner,
+            allow_intrusive=allow_intrusive,
         )
 
 
@@ -389,6 +425,8 @@ class TargetReadinessEvaluation:
     headless_blocking_reasons: List[str] = field(default_factory=list)
     dast_input_summary: Optional[Dict[str, Any]] = None
     dast_detailed_breakdown: Dict[str, int] = field(default_factory=dict)
+    auth_vars_summary: Optional[Dict[str, Any]] = None
+    auth_vars_detailed_breakdown: Dict[str, int] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +445,7 @@ class TemplateSelectionService:
         self,
         session: Optional[Session] = None,
         headless_readiness_service: Optional[Any] = None,
+        auth_vars_readiness_service: Optional[Any] = None,
     ):
         """
         Args:
@@ -414,9 +453,22 @@ class TemplateSelectionService:
                      If None, each method creates and closes its own session.
             headless_readiness_service: Optional HeadlessReadinessService used to
                      enforce real server-side Headless browser verification.
+            auth_vars_readiness_service: Optional shared AuthVarsReadinessService
+                     providing cached YAML auth/variable inspection.
         """
         self._ext_session = session
         self._headless_readiness_service = headless_readiness_service
+        self._auth_vars_readiness_service = auth_vars_readiness_service
+
+    def _get_auth_vars_service(self, snap_dir: Optional[str]) -> Any:
+        from core.auth_vars_readiness import AuthVarsReadinessService
+        svc = self._auth_vars_readiness_service
+        if svc is not None and getattr(svc, "snapshot_dir", None) == snap_dir:
+            return svc
+        if svc is None:
+            self._auth_vars_readiness_service = AuthVarsReadinessService(snapshot_dir=snap_dir)
+            return self._auth_vars_readiness_service
+        return AuthVarsReadinessService(snapshot_dir=snap_dir)
 
     def get_headless_readiness(self, force_refresh: bool = False) -> Any:
         """Query server-side Headless browser readiness (never trusts caller booleans)."""
@@ -448,7 +500,14 @@ class TemplateSelectionService:
         return EnvironmentCapabilities(
             headless_available=server_ready and bool(base_caps.headless_available),
             interactsh_available=base_caps.interactsh_available,
-            auth_credentials_provided=base_caps.auth_credentials_provided,
+            auth_credentials_provided=(
+                bool(
+                    base_caps.auth_vars_context.has_any_credentials
+                    and base_caps.auth_vars_context.is_binding_valid
+                )
+                if getattr(base_caps, "auth_vars_context", None) is not None
+                else base_caps.auth_credentials_provided
+            ),
             variables_provided=dict(base_caps.variables_provided or {}),
             dast_inputs_available=(
                 bool(base_caps.dast_input_context.has_any_inputs)
@@ -459,6 +518,9 @@ class TemplateSelectionService:
             headless_server_verified=True,
             headless_blocking_reasons=reasons,
             dast_input_context=getattr(base_caps, "dast_input_context", None),
+            auth_vars_context=getattr(base_caps, "auth_vars_context", None),
+            owner_id=getattr(base_caps, "owner_id", None),
+            allow_intrusive=getattr(base_caps, "allow_intrusive", False),
         )
 
     def _get_session(self) -> Tuple[Session, bool]:
@@ -1346,14 +1408,21 @@ class TemplateSelectionService:
                 else None
             )
 
+            from core.auth_vars_readiness import evaluate_template_auth_and_vars
             from core.dast_readiness import (
                 DastReadinessService,
                 evaluate_dast_template_inputs,
                 resolve_missing_dast_input_reason,
             )
             dast_service = DastReadinessService(snapshot_dir=snap_dir)
+            auth_vars_service = self._get_auth_vars_service(snap_dir)
             dast_ctx = getattr(caps, "dast_input_context", None)
+            auth_vars_ctx = getattr(caps, "auth_vars_context", None)
+            req_owner_id = getattr(caps, "owner_id", None) or (
+                getattr(auth_vars_ctx, "owner_id", None) if auth_vars_ctx is not None else None
+            )
             dast_detailed_breakdown: Dict[str, int] = {}
+            auth_vars_detailed_breakdown: Dict[str, int] = {}
 
             safe_ids = [t for t in template_ids if re.match(r'^[a-zA-Z0-9_\-./]+$', str(t))]
             rows = []
@@ -1380,6 +1449,8 @@ class TemplateSelectionService:
                 "incompatible_protocol": 0,
                 "ineligible": 0,
                 "out_of_scope": 0,
+                "operational_policy_restricted": 0,
+                "unresolved_scope": 0,
             }
 
             for row in rows:
@@ -1411,7 +1482,6 @@ class TemplateSelectionService:
                 exec_ready = True
                 is_dast_template = t.relative_path.startswith("dast/") or "dast" in t.tags
                 dast_req = None
-                effective_required_vars = t.requires_variables
                 if is_dast_template and (dast_ctx is not None or snap_dir is not None):
                     dast_req = dast_service.inspect_template(
                         template_id=t.template_id,
@@ -1420,7 +1490,14 @@ class TemplateSelectionService:
                         tags=t.tags,
                         policy_details=row.policy_details,
                     )
-                    effective_required_vars = dast_req.external_required_variables
+
+                auth_req = auth_vars_service.inspect_template(
+                    template_id=t.template_id,
+                    relative_path=t.relative_path,
+                    protocols=t.protocols,
+                    tags=t.tags,
+                    policy_details=row.policy_details,
+                )
 
                 if t.requires_headless and not caps.headless_available:
                     exec_ready = False
@@ -1432,18 +1509,53 @@ class TemplateSelectionService:
                     blocking.append("interactsh_oast_unavailable")
                     breakdown["missing_oast"] += 1
 
-                if t.requires_authentication and not caps.auth_credentials_provided:
+                ok_av, av_reasons, av_meta = evaluate_template_auth_and_vars(
+                    req=auth_req,
+                    auth_vars_context=auth_vars_ctx,
+                    legacy_auth_credentials_provided=caps.auth_credentials_provided,
+                    legacy_variables_provided=caps.variables_provided,
+                    target=clean_target,
+                    request_owner_id=req_owner_id,
+                    authorized_scopes=caps.authorized_scopes,
+                    allow_intrusive=caps.allow_intrusive,
+                )
+                if not ok_av:
                     exec_ready = False
-                    blocking.append("auth_credentials_missing")
-                    breakdown["missing_auth"] += 1
-
-                # Only truly external (non-builtin, non-template-defined) required variables count
-                if effective_required_vars:
-                    missing_vars = [v for v in effective_required_vars if v not in caps.variables_provided]
-                    if missing_vars:
-                        exec_ready = False
-                        blocking.append(f"required_variables_missing:{missing_vars}")
+                    blocking.extend(av_reasons)
+                    has_auth_err = any(
+                        r in ("auth_credentials_missing", "auth_requirement_unresolved", "auth_context_scope_or_owner_invalid")
+                        for r in av_reasons
+                    )
+                    has_var_err = any(
+                        r.startswith("required_variables_missing:") or r.startswith("unresolved_variables:")
+                        for r in av_reasons
+                    )
+                    has_policy_restricted = any(
+                        r.startswith("operational_policy_restricted_tag:")
+                        for r in av_reasons
+                    )
+                    has_hardcoded_out_of_scope = any(
+                        r.startswith("target_out_of_scope_hardcoded_host:")
+                        for r in av_reasons
+                    )
+                    has_unresolved_scope = "target_scope_unresolved" in av_reasons
+                    if has_auth_err:
+                        breakdown["missing_auth"] += 1
+                    if has_var_err:
                         breakdown["missing_variables"] += 1
+                    if has_policy_restricted:
+                        breakdown["operational_policy_restricted"] += 1
+                    if has_unresolved_scope:
+                        breakdown["unresolved_scope"] += 1
+                    if has_hardcoded_out_of_scope and is_in_scope:
+                        is_in_scope = False
+                        breakdown["out_of_scope"] += 1
+                        out_of_scope_count += 1
+                    for avr in av_reasons:
+                        key_name = avr.split(":", 1)[0]
+                        auth_vars_detailed_breakdown[key_name] = (
+                            auth_vars_detailed_breakdown.get(key_name, 0) + 1
+                        )
 
                 # DAST input readiness check: separates bare origins from parameterized/path/body/request inputs
                 if is_dast_template:
@@ -1475,12 +1587,24 @@ class TemplateSelectionService:
                 elif is_eligible and is_in_scope and is_compat and not exec_ready:
                     compatible_not_ready += 1
 
+                if auth_vars_ctx is not None and blocking:
+                    blocking = [auth_vars_ctx.redact_text(b) for b in blocking]
+
                 req_exec_meta: Dict[str, Any] = {
                     "headless": t.requires_headless,
                     "interactsh": t.requires_interactsh,
-                    "authentication": t.requires_authentication,
-                    "required_variables": list(effective_required_vars),
+                    "authentication": auth_req.requires_external_auth,
+                    "auth_category": auth_req.auth_category,
+                    "is_self_contained_auth": auth_req.is_self_contained_auth,
+                    "required_auth_input_types": list(auth_req.required_auth_input_types),
+                    "required_var_input_types": list(auth_req.required_var_input_types),
+                    "required_variables": list(auth_req.external_required_vars),
+                    "unresolved_variables": list(auth_req.unresolved_ambiguous_vars),
+                    "restricted_policy_tags": list(auth_req.restricted_policy_tags),
+                    "hardcoded_destination_hosts": list(auth_req.hardcoded_destination_hosts),
+                    "unresolved_destination_scope": auth_req.unresolved_destination_scope,
                     "is_dast": is_dast_template,
+                    "auth_vars_requirements": av_meta,
                 }
                 if dast_req is not None:
                     req_exec_meta["dast_requirements"] = dast_req.to_dict()
@@ -1514,6 +1638,10 @@ class TemplateSelectionService:
                 headless_blocking_reasons=list(caps.headless_blocking_reasons or []),
                 dast_input_summary=dast_ctx.to_summary_dict() if dast_ctx is not None else None,
                 dast_detailed_breakdown=dast_detailed_breakdown,
+                auth_vars_summary=(
+                    auth_vars_ctx.to_safe_summary_dict() if auth_vars_ctx is not None else None
+                ),
+                auth_vars_detailed_breakdown=auth_vars_detailed_breakdown,
             )
         finally:
             if owns:
@@ -1559,6 +1687,63 @@ class TemplateSelectionService:
         return self.evaluate_target_and_readiness(
             repository_version_id=repository_version_id,
             template_ids=list(dast_rows),
+            target=target,
+            scan_mode=scan_mode,
+            environment_caps=caps,
+            verify_server_headless=verify_server,
+        )
+
+    def evaluate_full_catalog_auth_vars_readiness(
+        self,
+        repository_version_id: str,
+        target: str,
+        scan_mode: ScanMode = ScanMode.SEQUENTIAL,
+        auth_vars_context: Optional[Any] = None,
+        dast_input_context: Optional[Any] = None,
+        headless_available: Optional[bool] = None,
+        interactsh_available: bool = False,
+        authorized_scopes: Optional[List[str]] = None,
+        owner_id: Optional[str] = None,
+        allow_intrusive: bool = False,
+    ) -> TargetReadinessEvaluation:
+        """
+        Evaluate execution readiness across ALL mode-eligible templates in the
+        catalog (e.g., all 12,113 v10.5.1 templates) using exact YAML auth/variable
+        analysis without altering catalog eligibility or DB schema.
+        """
+        elig_col = (
+            NucleiTemplate.sequential_eligible
+            if scan_mode == ScanMode.SEQUENTIAL
+            else NucleiTemplate.independent_eligible
+        )
+        db, owns = self._get_session()
+        try:
+            all_ids = db.execute(
+                select(NucleiTemplate.template_id)
+                .where(
+                    NucleiTemplate.repository_version_id == repository_version_id,
+                    elig_col == True,
+                )
+                .order_by(NucleiTemplate.relative_path.asc())
+            ).scalars().all()
+        finally:
+            if owns:
+                db.close()
+
+        verify_server = headless_available is None
+        caps = EnvironmentCapabilities(
+            headless_available=True if headless_available is None else bool(headless_available),
+            interactsh_available=interactsh_available,
+            dast_inputs_available=bool(dast_input_context.has_any_inputs) if dast_input_context is not None else False,
+            authorized_scopes=list(authorized_scopes or []),
+            dast_input_context=dast_input_context,
+            auth_vars_context=auth_vars_context,
+            owner_id=owner_id,
+            allow_intrusive=allow_intrusive,
+        )
+        return self.evaluate_target_and_readiness(
+            repository_version_id=repository_version_id,
+            template_ids=list(all_ids),
             target=target,
             scan_mode=scan_mode,
             environment_caps=caps,
@@ -1928,4 +2113,36 @@ class TemplateSelectionService:
 #   "has_cve_templates": true,
 #   "total_eligible_sequential": 12113,
 #   "total_eligible_independent": 12113
+# }
+#
+# --- Phase 7.2.4 Shared Contract: Independent Scan Auth & Variables Input ---
+#
+# interface IndependentAuthInput {
+#   username?: string;              // Login flow / Basic auth username (masked in memory)
+#   password?: string;              // Login flow / Basic auth password (masked in memory)
+#   bearer_token?: string;          // Bearer token (populates Authorization + token/userkey vars)
+#   api_key?: string;               // API key secret value
+#   api_key_header?: string;        // Default "X-API-Key"
+#   headers?: Record<string, string>; // Scoped custom auth headers (enforces -dr redirect safety)
+#   cookies?: Record<string, string>; // Scoped session cookies (enforces -dr redirect safety)
+# }
+#
+# interface IndependentExecutionInputs {
+#   auth?: IndependentAuthInput;    // Optional; strictly bound to owner_id + authorized_scopes
+#   variables?: Record<string, string>; // Optional non-auth/custom external vars (e.g. user, wordlist)
+# }
+#
+# interface AuthVarsSafeSummary {
+#   scan_mode: "sequential" | "independent";
+#   owner_bound: boolean;
+#   bound_target_host: string;
+#   binding_valid: boolean;
+#   binding_errors: string[];
+#   auth_type: string;
+#   has_auth_context: boolean;      // Computed server-side only (client booleans ignored)
+#   has_session_headers: boolean;
+#   provided_variable_names: string[]; // Key names ONLY — secrets never serialized
+#   provided_auth_header_names: string[];
+#   provided_cookie_names: string[];
+#   disable_redirects_with_auth: boolean;
 # }
