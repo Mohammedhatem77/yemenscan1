@@ -1,0 +1,1670 @@
+"""
+YemScan — Phase 7.2.4: Shared Authentication & Variables Execution Readiness Service.
+
+Designed for shared reuse across Sequential and Independent scanning without adding
+new tools, altering the 17-column PostgreSQL catalog schema, changing Policy v1.2.0,
+or modifying scan runners (`stage3_vulnerabilities.py`, `nuclei_standalone.py`):
+
+1. Exact Template Variable & Auth Classification (verified against 12,113 v10.5.1 templates
+   & live `projectdiscovery/nuclei:v3.11.1` behavior):
+   - Distinguishes all 9 variable/auth categories:
+     1) Built-in Engine Variables (`BaseURL`, `Hostname`, `randstr`, `rand_int`, DSL builtins)
+     2) Platform-Provided Variables (target host/URL/domain parts populated by YemScan)
+     3) Template-Defined Static Variables (`variables:` with literal non-empty defaults)
+     4) Constants and Default Values (`constants:` + safe fallback defaults)
+     5) Payload-Defined Variables (`payloads:` keys)
+     6) Runtime-Generated Variables (dynamic expressions, DSL helpers, `<proto>_<idx>_<field>`,
+        headless `steps[].name`, JS `flow: set(...)` / iteration vars)
+     7) Extractor-Generated Variables (`extractors[].name`, regex named capture groups;
+        explicitly EXCLUDES `matchers[].name` because Nuclei v3.11.1 does NOT resolve
+        `{{name}}` across requests from matchers alone)
+     8) External Required Variables (un-defined `{{var}}`, self-referential `k: "{{k}}"`,
+        empty `k: ""` / `k: null` without internal extractor/`set`, or DSL argument vars
+        like `{{base64(username + ':' + password)}}`)
+     9) Unresolved / Ambiguous Upstream Cases (e.g. `skip-variables-check` placeholders or
+        matcher-only exports like `http/exposures/tokens/*`), NEVER assumed ready.
+   - Distinguishes Auth classes:
+     - `external_target_auth_required` (login credentials, bearer/API tokens, or session headers)
+     - `external_credential_stuffing` (`credential-stuffing` external `username`/`password`)
+     - `self_contained_default_login` (`default-login` hardcoded attempts, no external creds)
+     - `self_contained_auth_flow_or_hardcoded` (self-signup `CVE-2023-47115`, hardcoded backdoor/Basic)
+     - `auth_bypass_no_creds` (`auth-bypass` tests without valid credentials)
+     - `passive_authenticated_vuln_fingerprint` (`authenticated` + `passive` fingerprint checks)
+     - `auth_service_or_panel_detection` (`login` / `exposed-panels` discovery checks)
+     - `unresolved_auth` (broken/missing cookie hash or matcher-only auth header)
+     - `none_osint_user_input` (`http/osint` target handle var, not target portal auth)
+     - `none_third_party_token_spray` (`http/token-spray` external API key var, not target auth)
+
+2. Ephemeral Secret-Safe Credential Protection (`ProtectedSecret`, `AuthVarsContext`):
+   - NEVER stores plaintext secret strings in dataclasses or serializes secrets to reports/logs.
+   - XOR random-pad masking in `ProtectedSecret` is ephemeral in-memory obfuscation ONLY
+     (never cryptographic storage encryption); zero persistent credential storage exists.
+   - Binds credentials strictly to authorized `owner_id`, `bound_target`, and `authorized_scopes`.
+   - SSRF checks are isolated per `(owner_id, authorized_scopes, host)` with short TTL and
+     ALWAYS re-verified live (`fresh_ssrf_check=True`) at execution/config export time.
+   - Shreds and deletes ephemeral config files on success, failure, and cancellation.
+   - Enforces operational project policy tags (`dos,fuzz,bruteforce,intrusive,local`) and
+     destination host scope checks without modifying catalog eligibility or Policy v1.2.0.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
+
+import yaml
+try:
+    from yaml import CSafeLoader as _FastYAMLLoader
+except ImportError:
+    from yaml import SafeLoader as _FastYAMLLoader
+
+from core.target_validator import is_safe_host_or_ip
+
+logger = logging.getLogger("yemenscan.auth_vars_readiness")
+
+
+# ---------------------------------------------------------------------------
+# Nuclei v3.11.1 Empirical Built-in & Platform Variables
+# ---------------------------------------------------------------------------
+
+PLATFORM_PROVIDED_VARIABLES: frozenset[str] = frozenset({
+    "BaseURL", "RootURL", "Host", "Hostname", "Port", "Path", "File", "Scheme",
+    "DN", "SD", "RDN", "FQDN", "IP", "Target", "TemplateID",
+})
+
+NUCLEI_RUNTIME_HELPERS_AND_KEYWORDS: frozenset[str] = frozenset({
+    "interactsh-url", "oast",
+    "randstr", "ranstr",
+    "rand_int", "rand_char", "rand_hex", "rand_base", "rand_text_alpha",
+    "rand_text_numeric", "rand_text_alphanumeric", "rand_ip",
+    "unix_time", "date_time", "iso8601", "timestamp",
+    "body", "header", "headers", "all_headers", "status_code", "content_length",
+    "content_type", "duration", "response", "raw", "request",
+    "true", "false", "null",
+})
+
+NUCLEI_BUILTIN_VARIABLES: frozenset[str] = PLATFORM_PROVIDED_VARIABLES | NUCLEI_RUNTIME_HELPERS_AND_KEYWORDS
+
+GENUINE_CREDENTIAL_VAR_NAMES: frozenset[str] = frozenset({
+    "username", "password", "user", "token", "access_key_id",
+    "secret", "api_key", "apikey", "auth_token", "client_id",
+    "client_secret", "jwt", "session", "userkey", "auth_key",
+    "pass", "email",
+})
+
+GENUINE_NON_CRED_EXTERNAL_VAR_NAMES: frozenset[str] = frozenset({
+    "wordlist", "collection_wordlist", "bucket", "region", "company",
+})
+
+_GENUINE_EXPLICIT_EXTERNAL_NAMES = GENUINE_CREDENTIAL_VAR_NAMES | GENUINE_NON_CRED_EXTERNAL_VAR_NAMES
+
+# Regex patterns (balanced-brace expression extraction handles nested {{...}})
+_QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_FUNC_NAME_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_SIMPLE_VAR_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*$")
+_SIMPLE_DSL_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_NAMED_GROUP_RE = re.compile(r"\(\?P?<([A-Za-z_][A-Za-z0-9_]*)>")
+_DYNAMIC_EXPR_RE = re.compile(r"\{\{.*?\}\}")
+_FLOW_SET_RE = re.compile(r"""\bset\s*\(\s*["']([A-Za-z_][A-Za-z0-9_\-]*)["']""")
+_STEP_VAR_RE = re.compile(r"^(?:http|headless|dns|network|tcp|ssl|websocket|javascript|code)_(\d+)_(.+)$")
+_RANDSTR_RE = re.compile(r"^randstr(?:_\d+)?$")
+_TEMPLATE_ACCESS_RE = re.compile(r"""template\s*\[\s*["']([A-Za-z_][A-Za-z0-9_\-]*)["']\s*\]""")
+_FOR_OF_RE = re.compile(r"""for\s*\(\s*(?:let|var|const)\s+([A-Za-z_][A-Za-z0-9_]*)\s+of\b""")
+_NON_NUCLEI_EXPLOIT_LITERALS = re.compile(
+    r"^(?:var\s+this\.|global\.process|7\*7|__builtins__|eval\(|require\(|cat\$IFS|wget\s|curl\s|nslookup\s)",
+    re.IGNORECASE,
+)
+
+# Sensitive header / variable name heuristics for automatic redaction
+_SENSITIVE_KEY_RE = re.compile(
+    r"(pass|pwd|secret|token|auth|cookie|session|bearer|api[_\-]?key|jwt|credential|private|cert|key)",
+    re.IGNORECASE,
+)
+
+# Operational Nuclei safety exclusions matching NUCLEI_SAFE_FLAGS / build_standalone_nuclei_args
+OPERATIONAL_ALWAYS_RESTRICTED_TAGS: frozenset[str] = frozenset({"dos", "fuzz", "bruteforce", "local"})
+OPERATIONAL_INTRUSIVE_TAG: str = "intrusive"
+OPERATIONAL_RESTRICTED_TAGS: frozenset[str] = OPERATIONAL_ALWAYS_RESTRICTED_TAGS | {OPERATIONAL_INTRUSIVE_TAG}
+
+PLATFORM_TARGET_SCOPE_VARS: frozenset[str] = frozenset({
+    "BaseURL", "RootURL", "Host", "Hostname", "FQDN", "DN", "RDN", "SD", "Target", "IP",
+})
+
+_SSRF_CACHE_TTL_SECONDS: float = 10.0
+
+
+def _iter_top_level_template_exprs(text_val: str) -> List[str]:
+    """Scan balanced `{{ ... }}` blocks without breaking on nested `{{...}}`."""
+    exprs: List[str] = []
+    i = 0
+    n = len(text_val)
+    while i < n - 1:
+        if text_val[i] == "{" and text_val[i + 1] == "{":
+            depth = 1
+            j = i + 2
+            while j < n - 1 and depth > 0:
+                if text_val[j] == "{" and text_val[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                elif text_val[j] == "}" and text_val[j + 1] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        exprs.append(text_val[i + 2 : j])
+                        i = j + 2
+                        break
+                    j += 2
+                else:
+                    j += 1
+            else:
+                i += 2
+        else:
+            i += 1
+    return exprs
+
+
+def _extract_vars_from_text_exprs(text_val: str) -> Tuple[Set[str], bool]:
+    """
+    Extract Nuclei variable identifiers referenced in `{{...}}` blocks, supporting
+    direct references `{{var}}`, DSL expressions `{{base64(username + ':' + password)}}`,
+    and nested `{{...}}` inside outer expressions while ignoring quoted literals.
+    """
+    vars_found: Set[str] = set()
+    used_funcs = False
+
+    def _scan_expr(expr: str) -> None:
+        nonlocal used_funcs
+        trimmed = expr.strip()
+        if not trimmed or _NON_NUCLEI_EXPLOIT_LITERALS.search(trimmed):
+            return
+        m_simple = _SIMPLE_VAR_RE.match(trimmed)
+        if m_simple:
+            vars_found.add(m_simple.group(1))
+            return
+        # Recursively capture any nested {{inner}} blocks inside compound expressions
+        for inner in _iter_top_level_template_exprs(trimmed):
+            _scan_expr(inner)
+        # Strip quoted string literals (handling escaped quotes) before scanning DSL identifiers
+        cleaned = _QUOTED_STR_RE.sub(" ", trimmed)
+        if _FUNC_NAME_CALL_RE.search(cleaned):
+            used_funcs = True
+            if any(marker in cleaned for marker in ("generate_java_gadget", "mainModule", "__builtins__")):
+                return
+            cleaned_args = _FUNC_NAME_CALL_RE.sub(" ", cleaned)
+            for ident in _SIMPLE_DSL_IDENT_RE.findall(cleaned_args):
+                if not ident.isdigit() and ident not in ("http", "https"):
+                    vars_found.add(ident)
+
+    for top_expr in _iter_top_level_template_exprs(text_val):
+        _scan_expr(top_expr)
+
+    return vars_found, used_funcs
+
+
+def _walk_strings(obj: Any) -> Iterable[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _walk_strings(item)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk_strings(v)
+
+
+def is_self_referential_placeholder(key: str, val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str):
+        s = val.strip()
+        if s == "":
+            return True
+        if re.fullmatch(rf"\{{\{{\s*{re.escape(key)}\s*\}}\}}", s):
+            return True
+    return False
+
+
+def _host_matches_scope(host: str, authorized_scopes: Sequence[str]) -> bool:
+    clean_host = (host or "").strip().lower().rstrip(".")
+    if not clean_host:
+        return False
+    for raw_pat in authorized_scopes:
+        pat = (raw_pat or "").strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if "://" in pat:
+            pat = pat.split("://", 1)[1].split("/", 1)[0]
+        pat = pat.split(":", 1)[0]
+        if pat.startswith("*."):
+            base = pat[2:]
+            if clean_host == base or clean_host.endswith("." + base):
+                return True
+        elif clean_host == pat:
+            return True
+    return False
+
+
+def _extract_host(target_or_url: str) -> str:
+    s = (target_or_url or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        return (urlsplit(s).hostname or "").strip().lower().rstrip(".")
+    # bare domain:port or IP
+    return s.split("/", 1)[0].split(":", 1)[0].strip().lower().rstrip(".")
+
+
+def _hardcoded_dest_matches_scope(dest_host: str, authorized_scopes: Sequence[str]) -> bool:
+    """Match a concrete host or wildcard suffix pattern (`*.example.com`) against authorized scopes."""
+    clean = (dest_host or "").strip().lower().rstrip(".")
+    if not clean or not authorized_scopes:
+        return False
+    if clean.startswith("*."):
+        base = clean[2:]
+        return _host_matches_scope(base, authorized_scopes)
+    return _host_matches_scope(clean, authorized_scopes)
+
+
+def _secure_delete_file(path: Optional[str]) -> bool:
+    """Overwrite file bytes with zeros before unlinking; idempotent on missing paths."""
+    if not path:
+        return False
+    try:
+        if not os.path.isfile(path):
+            return False
+        size = os.path.getsize(path)
+        if size > 0:
+            try:
+                with open(path, "r+b") as fh:
+                    zero_chunk = b"\x00" * min(size, 65536)
+                    remaining = size
+                    while remaining > 0:
+                        to_write = zero_chunk if remaining >= len(zero_chunk) else (b"\x00" * remaining)
+                        fh.write(to_write)
+                        remaining -= len(to_write)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        try:
+            os.unlink(path)
+            return True
+        except Exception:
+            return False
+
+
+def _classify_destination_authority(
+    raw_dest: str,
+    static_vars: Dict[str, str],
+) -> Tuple[Optional[str], bool]:
+    """
+    Inspect a single destination string (URL, Host header value, network address)
+    after resolving template-defined static constants/variables.
+    Returns `(hardcoded_host_or_pattern, uses_target_placeholder)`.
+    """
+    val = (raw_dest or "").strip()
+    if not val or val.startswith("/"):
+        return None, False
+
+    if static_vars and "{{" in val:
+        for _ in range(2):
+            def _sub_fn(m: re.Match[str]) -> str:
+                k = m.group(1).strip()
+                return static_vars.get(k, m.group(0))
+            new_val = re.sub(r"\{\{\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*\}\}", _sub_fn, val)
+            if new_val == val:
+                break
+            val = new_val
+
+    toks, _ = _extract_vars_from_text_exprs(val)
+    if toks & PLATFORM_TARGET_SCOPE_VARS:
+        return None, True
+
+    # Relative path after variable expansion means target-bound
+    if val.startswith("/"):
+        return None, False
+
+    scheme_stripped = re.sub(r"^[A-Za-z][A-Za-z0-9+\-.]*://", "", val)
+    authority = scheme_stripped.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+    if "@" in authority and "{{" not in authority.split("@", 1)[0]:
+        authority = authority.rsplit("@", 1)[1]
+    # Strip trailing :port carefully (preserve IPv6 brackets if present)
+    if authority.startswith("["):
+        host_part = authority.split("]", 1)[0].lstrip("[").strip().lower().rstrip(".")
+    else:
+        host_part = authority.split(":", 1)[0].strip().lower().rstrip(".")
+
+    if not host_part:
+        return None, False
+
+    if "{{" in host_part or "}}" in host_part:
+        # Handle dynamic subdomain on concrete external suffix, e.g. `{{user}}.slack.com`
+        labels = [lb for lb in host_part.split(".") if lb]
+        while labels and ("{{" in labels[0] or "}}" in labels[0]):
+            labels.pop(0)
+        if len(labels) >= 2 and not any("{{" in lb or "}}" in lb for lb in labels):
+            return "*." + ".".join(labels), False
+        return None, False
+
+    return host_part, False
+
+
+def _extract_destination_hosts(
+    doc: Dict[str, Any],
+    raw_vars: Dict[str, Any],
+    raw_consts: Dict[str, Any],
+) -> Tuple[List[str], bool]:
+    """
+    Extract concrete/hardcoded destination hosts and target-placeholder usage ONLY
+    from protocol destination fields (HTTP URL paths, Request lines, Host/@Host headers,
+    Headless navigate URLs, DNS names, TCP/SSL/Network hosts, JS target args).
+    Ignores HTTP request bodies, matchers, extractors, and documentation URLs.
+    """
+    static_vars: Dict[str, str] = {}
+    for src in (raw_consts, raw_vars):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if isinstance(v, str) and v.strip() and "{{" not in v:
+                    static_vars[str(k)] = v.strip()
+
+    dest_candidates: List[str] = []
+
+    for sec in ("http", "requests"):
+        for entry in (doc.get(sec) or []):
+            if not isinstance(entry, dict):
+                continue
+            for p in (entry.get("path") or []):
+                if p:
+                    dest_candidates.append(str(p))
+            hdrs = entry.get("headers")
+            if isinstance(hdrs, dict):
+                for hk, hv in hdrs.items():
+                    if str(hk).lower() == "host" and hv:
+                        dest_candidates.append(str(hv))
+            for raw_req in (entry.get("raw") or []):
+                seen_req_line = False
+                in_body = False
+                for line in str(raw_req).splitlines():
+                    stripped = line.strip()
+                    low = stripped.lower()
+                    if stripped == "" and seen_req_line:
+                        in_body = True
+                        continue
+                    if low.startswith("@host:"):
+                        dest_candidates.append(stripped.split(":", 1)[1].strip())
+                        continue
+                    if in_body or stripped.startswith("@"):
+                        continue
+                    if not seen_req_line and stripped:
+                        seen_req_line = True
+                        parts = stripped.split()
+                        if len(parts) >= 2:
+                            dest_candidates.append(parts[1])
+                        continue
+                    if low.startswith("host:"):
+                        dest_candidates.append(stripped.split(":", 1)[1].strip())
+
+    for entry in (doc.get("headless") or []):
+        if isinstance(entry, dict):
+            for st in (entry.get("steps") or []):
+                if isinstance(st, dict) and isinstance(st.get("args"), dict):
+                    url_val = st["args"].get("url")
+                    if url_val:
+                        dest_candidates.append(str(url_val))
+
+    for entry in (doc.get("dns") or []):
+        if isinstance(entry, dict) and entry.get("name"):
+            dest_candidates.append(str(entry["name"]))
+
+    for sec in ("network", "tcp", "ssl", "websocket"):
+        for entry in (doc.get(sec) or []):
+            if isinstance(entry, dict):
+                hosts_val = entry.get("host") or entry.get("address") or []
+                if isinstance(hosts_val, list):
+                    for h in hosts_val:
+                        if h:
+                            dest_candidates.append(str(h))
+                elif hosts_val:
+                    dest_candidates.append(str(hosts_val))
+
+    for entry in (doc.get("javascript") or []):
+        if isinstance(entry, dict) and isinstance(entry.get("args"), dict):
+            for ak, av in entry["args"].items():
+                if str(ak).lower() in ("host", "target", "url") and av:
+                    dest_candidates.append(str(av))
+
+    hardcoded_hosts: Set[str] = set()
+    uses_target_placeholder = False
+    for cand in dest_candidates:
+        h, is_tgt = _classify_destination_authority(cand, static_vars)
+        if is_tgt:
+            uses_target_placeholder = True
+        if h:
+            hardcoded_hosts.add(h)
+
+    return sorted(hardcoded_hosts), uses_target_placeholder
+
+
+# ---------------------------------------------------------------------------
+# Secret-Safe In-Memory Value & Scoped Auth Context
+# ---------------------------------------------------------------------------
+
+class ProtectedSecret:
+    """
+    Ephemeral memory-masked secret holder that NEVER exposes plaintext credentials
+    in `__repr__`, `__str__`, logs, reports, JSON errors, or dataclass dicts.
+
+    Note: The random-pad XOR masking here is STRICTLY an in-memory obfuscation
+    measure to reduce accidental plaintext disclosure — it is NOT cryptographic
+    storage encryption. YemScan does NOT persist credentials to disk or DB.
+    """
+
+    __slots__ = ("_cipher", "_pad", "_cleared")
+
+    def __init__(self, raw_value: str) -> None:
+        raw_bytes = (raw_value or "").encode("utf-8")
+        pad = bytearray(os.urandom(len(raw_bytes)))
+        cipher = bytearray(b ^ p for b, p in zip(raw_bytes, pad))
+        self._pad: bytearray = pad
+        self._cipher: bytearray = cipher
+        self._cleared: bool = False
+
+    @property
+    def is_non_empty(self) -> bool:
+        return (not self._cleared) and len(self._cipher) > 0
+
+    def reveal(self) -> str:
+        """Unmask solely at the ephemeral execution boundary (config/header write)."""
+        if self._cleared:
+            raise ValueError("ProtectedSecret has already been wiped")
+        return bytes(c ^ p for c, p in zip(self._cipher, self._pad)).decode("utf-8")
+
+    def clear(self) -> None:
+        """Zero out XOR pad and cipher bytes in memory."""
+        for i in range(len(self._cipher)):
+            self._cipher[i] = 0
+        for i in range(len(self._pad)):
+            self._pad[i] = 0
+        self._cleared = True
+
+    def __bool__(self) -> bool:
+        return self.is_non_empty
+
+    def __repr__(self) -> str:
+        return "***REDACTED***"
+
+    def __str__(self) -> str:
+        return "***REDACTED***"
+
+    def __format__(self, format_spec: str) -> str:
+        return "***REDACTED***"
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        raise TypeError("ProtectedSecret cannot be pickled or serialized")
+
+    def __copy__(self) -> "ProtectedSecret":
+        raise TypeError("ProtectedSecret cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> "ProtectedSecret":
+        raise TypeError("ProtectedSecret cannot be deep-copied")
+
+    def __del__(self) -> None:
+        try:
+            self.clear()
+        except Exception:
+            pass
+
+
+def _sanitize_header_component(val: str) -> str:
+    return str(val or "").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+
+
+class AuthVarsContext:
+    """
+    Shared ephemeral Auth & Variables context for Sequential & Independent scanning:
+      - Bound to `owner_id`, `bound_target`, and `authorized_scopes`
+      - Stores credentials inside XOR-masked `ProtectedSecret` wrappers (zero cleartext repr/logs)
+      - Computes readiness purely server-side from actual non-empty values & valid bindings
+      - Enforces redirect-leakage protection (`disable_redirects_with_auth=True` -> `-dr`)
+    """
+
+    def __init__(
+        self,
+        scan_mode: str = "sequential",
+        owner_id: Optional[str] = None,
+        bound_target: Optional[str] = None,
+        authorized_scopes: Sequence[str] = (),
+        secret_variables: Optional[Dict[str, ProtectedSecret]] = None,
+        public_variables: Optional[Dict[str, str]] = None,
+        auth_headers: Optional[Dict[str, ProtectedSecret]] = None,
+        auth_cookies: Optional[Dict[str, ProtectedSecret]] = None,
+        auth_type: str = "none",
+        disable_redirects_with_auth: bool = True,
+        binding_errors: Optional[List[str]] = None,
+        allow_loopback_for_tests: bool = False,
+    ) -> None:
+        self.scan_mode = scan_mode
+        self.owner_id = str(owner_id).strip() if owner_id else None
+        self.bound_target = str(bound_target).strip() if bound_target else None
+        self.authorized_scopes = [str(s).strip() for s in authorized_scopes if str(s).strip()]
+        self.secret_variables: Dict[str, ProtectedSecret] = dict(secret_variables or {})
+        self.public_variables: Dict[str, str] = dict(public_variables or {})
+        self.auth_headers: Dict[str, ProtectedSecret] = dict(auth_headers or {})
+        self.auth_cookies: Dict[str, ProtectedSecret] = dict(auth_cookies or {})
+        self.auth_type = auth_type
+        self.disable_redirects_with_auth = disable_redirects_with_auth
+        self.binding_errors: List[str] = list(binding_errors or [])
+        self.allow_loopback_for_tests = allow_loopback_for_tests
+        self.server_verified = True
+        # Instance-local SSRF cache ONLY, keyed by `(owner_key, sorted_scopes, host)` + monotonic timestamp.
+        # Authorization decisions (owner, scope, target binding) are NEVER cached; execution enforces `fresh_ssrf_check=True`.
+        self._ssrf_host_cache: Dict[Tuple[str, Tuple[str, ...], str], Tuple[bool, Optional[str], float]] = {}
+        self._tracked_ephemeral_files: Set[str] = set()
+        self._tracked_ephemeral_dirs: Set[str] = set()
+
+    def __repr__(self) -> str:
+        return (
+            f"<AuthVarsContext mode={self.scan_mode!r} auth_type={self.auth_type!r} "
+            f"owner_bound={bool(self.owner_id)} vars={sorted(self.available_variable_names())}>"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def __del__(self) -> None:
+        try:
+            self.cleanup_ephemeral_files()
+        except Exception:
+            pass
+
+    @classmethod
+    def for_sequential_scan(
+        cls,
+        target: str,
+        authorized_scopes: Sequence[str] = (),
+        owner_id: Optional[str] = None,
+        allow_loopback_for_tests: bool = False,
+    ) -> "AuthVarsContext":
+        """
+        Sequential mode constructor: user supplies target only.
+        Never fabricates variables or guesses credentials; platform/builtin vars
+        resolve automatically via Nuclei, while external creds remain unset.
+        """
+        scopes = list(authorized_scopes) or ([_extract_host(target)] if _extract_host(target) else [])
+        ctx = cls(
+            scan_mode="sequential",
+            owner_id=owner_id,
+            bound_target=target,
+            authorized_scopes=scopes,
+            auth_type="none",
+            disable_redirects_with_auth=True,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+        )
+        ok_bind, err = ctx.validate_binding(request_owner_id=owner_id, target=target)
+        if not ok_bind and err:
+            ctx.binding_errors.append(err)
+        return ctx
+
+    @classmethod
+    def from_independent_payload(
+        cls,
+        payload: Optional[Dict[str, Any]],
+        owner_id: Optional[str],
+        target: str,
+        authorized_scopes: Sequence[str] = (),
+        allow_loopback_for_tests: bool = False,
+    ) -> "AuthVarsContext":
+        """
+        Shared Independent-scan data contract parser for UI/API callers.
+        Never trusts client-supplied readiness booleans (`auth_credentials_provided`,
+        `variables_ready`); validates owner + target scope + SSRF before enabling auth.
+        """
+        data = payload if isinstance(payload, dict) else {}
+        scopes = list(authorized_scopes) or ([_extract_host(target)] if _extract_host(target) else [])
+        errors: List[str] = []
+
+        # Ignore client-supplied boolean flags — extract only concrete structured values
+        raw_auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
+        raw_vars = data.get("variables") if isinstance(data.get("variables"), dict) else {}
+
+        secret_vars: Dict[str, ProtectedSecret] = {}
+        public_vars: Dict[str, str] = {}
+        auth_headers: Dict[str, ProtectedSecret] = {}
+        auth_cookies: Dict[str, ProtectedSecret] = {}
+        auth_modes_seen: List[str] = []
+
+        # Auth structured fields (optional)
+        u_val = str(raw_auth.get("username") or raw_auth.get("user") or "").strip()
+        p_val = str(raw_auth.get("password") or raw_auth.get("pass") or "")
+        if u_val:
+            secret_vars["username"] = ProtectedSecret(u_val)
+            secret_vars.setdefault("user", ProtectedSecret(u_val))
+        if p_val:
+            secret_vars["password"] = ProtectedSecret(p_val)
+            secret_vars.setdefault("pass", ProtectedSecret(p_val))
+        if u_val or p_val:
+            auth_modes_seen.append("login_credentials")
+
+        bearer = str(raw_auth.get("bearer_token") or raw_auth.get("token") or "").strip()
+        if bearer:
+            secret_vars["token"] = ProtectedSecret(bearer)
+            secret_vars.setdefault("userkey", ProtectedSecret(bearer))
+            auth_headers["Authorization"] = ProtectedSecret(f"Bearer {_sanitize_header_component(bearer)}")
+            auth_modes_seen.append("bearer_token")
+
+        api_key_val = str(raw_auth.get("api_key") or "").strip()
+        api_key_hdr = _sanitize_header_component(str(raw_auth.get("api_key_header") or "X-API-Key"))
+        if api_key_val:
+            secret_vars["api_key"] = ProtectedSecret(api_key_val)
+            secret_vars.setdefault("apikey", ProtectedSecret(api_key_val))
+            if api_key_hdr:
+                auth_headers[api_key_hdr] = ProtectedSecret(_sanitize_header_component(api_key_val))
+            auth_modes_seen.append("api_key")
+
+        if isinstance(raw_auth.get("headers"), dict):
+            for hk, hv in raw_auth["headers"].items():
+                clean_k = _sanitize_header_component(str(hk))
+                clean_v = _sanitize_header_component(str(hv))
+                if clean_k and clean_v:
+                    auth_headers[clean_k] = ProtectedSecret(clean_v)
+            if auth_headers and "session_headers" not in auth_modes_seen:
+                auth_modes_seen.append("session_headers")
+
+        if isinstance(raw_auth.get("cookies"), dict):
+            for ck, cv in raw_auth["cookies"].items():
+                clean_ck = _sanitize_header_component(str(ck)).rstrip("=")
+                clean_cv = _sanitize_header_component(str(cv))
+                if clean_ck and clean_cv:
+                    auth_cookies[clean_ck] = ProtectedSecret(clean_cv)
+            if auth_cookies and "session_headers" not in auth_modes_seen:
+                auth_modes_seen.append("session_headers")
+
+        # Variables (classify sensitive names into ProtectedSecret automatically!)
+        for vk, vv in raw_vars.items():
+            sk = _sanitize_header_component(str(vk))
+            if not sk or vv is None:
+                continue
+            sv = str(vv)
+            if sv == "":
+                continue
+            if _SENSITIVE_KEY_RE.search(sk):
+                secret_vars[sk] = ProtectedSecret(sv)
+            else:
+                public_vars[sk] = sv
+
+        has_any_creds = bool(auth_headers or auth_cookies or any(k in GENUINE_CREDENTIAL_VAR_NAMES for k in secret_vars))
+        if has_any_creds and not owner_id:
+            errors.append("auth_owner_id_required")
+
+        auth_type = auth_modes_seen[0] if auth_modes_seen else ("token_var" if secret_vars else "none")
+        ctx = cls(
+            scan_mode="independent",
+            owner_id=owner_id,
+            bound_target=target,
+            authorized_scopes=scopes,
+            secret_variables=secret_vars,
+            public_variables=public_vars,
+            auth_headers=auth_headers,
+            auth_cookies=auth_cookies,
+            auth_type=auth_type,
+            disable_redirects_with_auth=True,
+            binding_errors=errors,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+        )
+        ok_bind, bind_err = ctx.validate_binding(request_owner_id=owner_id, target=target)
+        if not ok_bind and bind_err and bind_err not in ctx.binding_errors:
+            ctx.binding_errors.append(bind_err)
+        # Never hold usable credentials if target/owner binding fails!
+        if ctx.binding_errors and has_any_creds:
+            ctx.clear_secrets()
+        return ctx
+
+    def validate_binding(
+        self,
+        request_owner_id: Optional[str],
+        target: Optional[str],
+        fresh_ssrf_check: bool = False,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Enforce owner isolation, authorized scope match, and SSRF protection.
+
+        Authorization decisions (owner, bound target, scopes) are NEVER cached.
+        SSRF DNS/IP checks are scoped per `(owner_id, authorized_scopes, host)` with short
+        TTL for bulk readiness preview, and MUST pass `fresh_ssrf_check=True` at
+        execution / credential config generation time to prevent DNS rebinding or stale cache use.
+        """
+        has_creds = self.has_any_credentials
+        if has_creds:
+            if not self.owner_id or not request_owner_id or str(request_owner_id).strip() != self.owner_id:
+                return False, "auth_owner_mismatch"
+
+        chk_target = (target or self.bound_target or "").strip()
+        host = _extract_host(chk_target)
+        if not host:
+            return False, "auth_target_invalid"
+
+        if self.bound_target:
+            bound_host = _extract_host(self.bound_target)
+            if bound_host and host != bound_host and not _host_matches_scope(host, self.authorized_scopes):
+                return False, "auth_target_mismatch"
+
+        if self.authorized_scopes and not _host_matches_scope(host, self.authorized_scopes):
+            return False, "auth_target_out_of_scope"
+
+        is_loopback = host in ("127.0.0.1", "localhost", "::1")
+        if not (self.allow_loopback_for_tests and is_loopback):
+            owner_key = self.owner_id or ""
+            scopes_key = tuple(sorted(s.lower().rstrip(".") for s in self.authorized_scopes))
+            cache_key = (owner_key, scopes_key, host)
+            now = time.monotonic()
+
+            cached_entry = None if fresh_ssrf_check else self._ssrf_host_cache.get(cache_key)
+            if cached_entry is not None and (now - cached_entry[2]) <= _SSRF_CACHE_TTL_SECONDS:
+                is_safe = cached_entry[0]
+            else:
+                safe, ssrf_msg = is_safe_host_or_ip(host)
+                is_safe = bool(safe)
+                if is_safe:
+                    self._ssrf_host_cache[cache_key] = (True, ssrf_msg, now)
+                else:
+                    self._ssrf_host_cache.pop(cache_key, None)
+
+            if not is_safe:
+                return False, "auth_target_unsafe_or_internal"
+
+        return True, None
+
+    def validate_destination_host_for_execution(
+        self,
+        destination_host: str,
+        request_owner_id: Optional[str],
+    ) -> Tuple[bool, Optional[str]]:
+        """Always perform a fresh live SSRF and scope/owner verification for an execution destination."""
+        return self.validate_binding(
+            request_owner_id=request_owner_id,
+            target=destination_host,
+            fresh_ssrf_check=True,
+        )
+
+    @property
+    def has_any_credentials(self) -> bool:
+        return bool(
+            any(v.is_non_empty for v in self.auth_headers.values())
+            or any(v.is_non_empty for v in self.auth_cookies.values())
+            or any(v.is_non_empty for k, v in self.secret_variables.items() if k in GENUINE_CREDENTIAL_VAR_NAMES)
+        )
+
+    @property
+    def has_session_headers_or_cookies(self) -> bool:
+        return bool(
+            any(v.is_non_empty for v in self.auth_headers.values())
+            or any(v.is_non_empty for v in self.auth_cookies.values())
+        )
+
+    @property
+    def is_binding_valid(self) -> bool:
+        if self.binding_errors:
+            return False
+        ok, _ = self.validate_binding(self.owner_id, self.bound_target)
+        return ok
+
+    def has_variable(self, name: str) -> bool:
+        if name in self.public_variables and str(self.public_variables[name]) != "":
+            return True
+        sec = self.secret_variables.get(name)
+        return bool(sec is not None and sec.is_non_empty)
+
+    def available_variable_names(self) -> Set[str]:
+        names = {k for k, v in self.public_variables.items() if str(v) != ""}
+        names.update(k for k, v in self.secret_variables.items() if v.is_non_empty)
+        return names
+
+    def redact_text(self, text_val: str) -> str:
+        """Mask any live protected secrets that might appear inside diagnostic strings."""
+        out = str(text_val or "")
+        for sec in list(self.secret_variables.values()) + list(self.auth_headers.values()) + list(self.auth_cookies.values()):
+            if sec.is_non_empty:
+                raw = sec.reveal()
+                if len(raw) >= 3:
+                    out = out.replace(raw, "***REDACTED***")
+        out = re.sub(r"(?i)(authorization:\s*(?:bearer|basic)\s+)[^\s\r\n|]+", r"\1***REDACTED***", out)
+        out = re.sub(r"(?i)(cookie:\s*)[^\r\n]+", r"\1***REDACTED***", out)
+        return out
+
+    def write_ephemeral_nuclei_auth_config(
+        self,
+        output_path: str,
+        target: str,
+        request_owner_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """
+        Write an ephemeral YAML `-config` file (`0o600`) for Nuclei `v3.11.1`
+        (`-config /in/ncfg.yaml -dr -rd ...`), keeping secrets off CLI `argv`.
+        Always re-verifies the target destination live (`fresh_ssrf_check=True`),
+        tracks the temp file for deterministic shredding, and cleans up immediately
+        on failure or cancellation. Never reveals secrets in return metadata.
+        """
+        ok, err = self.validate_binding(
+            request_owner_id=request_owner_id,
+            target=target,
+            fresh_ssrf_check=True,
+        )
+        if not ok or self.binding_errors:
+            raise PermissionError(f"Refusing auth/var export: {err or self.binding_errors}")
+
+        cfg: Dict[str, Any] = {}
+        var_entries: List[str] = []
+        for k, v in sorted(self.public_variables.items()):
+            if str(v) != "":
+                var_entries.append(f"{k}={v}")
+        for k, sec in sorted(self.secret_variables.items()):
+            if sec.is_non_empty:
+                var_entries.append(f"{k}={sec.reveal()}")
+        if var_entries:
+            cfg["var"] = var_entries
+
+        hdr_entries: List[str] = []
+        for hk, hsec in sorted(self.auth_headers.items()):
+            if hsec.is_non_empty:
+                hdr_entries.append(f"{_sanitize_header_component(hk)}: {_sanitize_header_component(hsec.reveal())}")
+        if self.auth_cookies:
+            pairs = [
+                f"{_sanitize_header_component(ck)}={_sanitize_header_component(cv.reveal())}"
+                for ck, cv in sorted(self.auth_cookies.items())
+                if cv.is_non_empty
+            ]
+            if pairs:
+                hdr_entries.append("Cookie: " + "; ".join(pairs))
+        if hdr_entries:
+            cfg["header"] = hdr_entries
+
+        abs_out = os.path.abspath(output_path)
+        self._tracked_ephemeral_files.add(abs_out)
+        try:
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            try:
+                fd = os.open(abs_out, open_flags, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    yaml.safe_dump(cfg, fh, allow_unicode=True, sort_keys=False)
+            except Exception:
+                with open(abs_out, "w", encoding="utf-8", newline="\n") as fh:
+                    yaml.safe_dump(cfg, fh, allow_unicode=True, sort_keys=False)
+            try:
+                os.chmod(abs_out, 0o600)
+            except Exception:
+                pass
+        except BaseException:
+            # Wipe any partially written credential file on exception OR cancellation
+            _secure_delete_file(abs_out)
+            self._tracked_ephemeral_files.discard(abs_out)
+            raise
+        finally:
+            cfg.clear()
+            var_entries_count = len(var_entries)
+            hdr_entries_count = len(hdr_entries)
+            var_entries.clear()
+            hdr_entries.clear()
+
+        return {
+            "config_written": True,
+            "var_count": var_entries_count,
+            "header_count": hdr_entries_count,
+            "redirects_disabled": self.disable_redirects_with_auth and bool(hdr_entries_count),
+        }
+
+    def cleanup_ephemeral_files(self) -> List[str]:
+        """Securely shred and delete all tracked ephemeral config files and temp directories."""
+        cleaned: List[str] = []
+        for fp in list(self._tracked_ephemeral_files):
+            if _secure_delete_file(fp):
+                cleaned.append(fp)
+            self._tracked_ephemeral_files.discard(fp)
+        for dp in list(self._tracked_ephemeral_dirs):
+            try:
+                if os.path.isdir(dp):
+                    shutil.rmtree(dp, ignore_errors=True)
+            except Exception:
+                pass
+            self._tracked_ephemeral_dirs.discard(dp)
+        return cleaned
+
+    @contextlib.contextmanager
+    def ephemeral_nuclei_config_context(
+        self,
+        target: str,
+        request_owner_id: Optional[str],
+        config_dir: Optional[str] = None,
+        filename: str = "ncfg.yaml",
+        wipe_secrets_on_exit: bool = False,
+    ) -> Iterator[Tuple[str, Dict[str, Any]]]:
+        """
+        Managed execution boundary for ephemeral Nuclei `-config` files.
+        Guarantees live destination re-verification before writing, and deterministically
+        shreds/deletes the temp config file + directory on success, failure, OR cancellation.
+        """
+        ok, err = self.validate_binding(
+            request_owner_id=request_owner_id,
+            target=target,
+            fresh_ssrf_check=True,
+        )
+        if not ok or self.binding_errors:
+            raise PermissionError(f"Refusing auth/var export: {err or self.binding_errors}")
+
+        safe_name = os.path.basename(filename) or "ncfg.yaml"
+        tmp_dir = tempfile.mkdtemp(prefix="yemenscan_ncfg_", dir=config_dir)
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except Exception:
+            pass
+        self._tracked_ephemeral_dirs.add(tmp_dir)
+        cfg_path = os.path.join(tmp_dir, safe_name)
+
+        try:
+            meta = self.write_ephemeral_nuclei_auth_config(
+                output_path=cfg_path,
+                target=target,
+                request_owner_id=request_owner_id,
+            )
+            yield cfg_path, meta
+        finally:
+            _secure_delete_file(cfg_path)
+            self._tracked_ephemeral_files.discard(os.path.abspath(cfg_path))
+            try:
+                if os.path.isdir(tmp_dir):
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            except Exception:
+                pass
+            self._tracked_ephemeral_dirs.discard(tmp_dir)
+            if wipe_secrets_on_exit:
+                self.clear_secrets()
+
+    def clear_secrets(self) -> None:
+        for sec in self.secret_variables.values():
+            sec.clear()
+        for sec in self.auth_headers.values():
+            sec.clear()
+        for sec in self.auth_cookies.values():
+            sec.clear()
+        self.cleanup_ephemeral_files()
+        self._ssrf_host_cache.clear()
+
+    def to_safe_summary_dict(self) -> Dict[str, Any]:
+        """Serialize ONLY metadata/key names — never cleartext secrets."""
+        return {
+            "scan_mode": self.scan_mode,
+            "owner_bound": bool(self.owner_id),
+            "bound_target_host": _extract_host(self.bound_target or ""),
+            "authorized_scopes_count": len(self.authorized_scopes),
+            "binding_valid": self.is_binding_valid,
+            "binding_errors": list(self.binding_errors),
+            "auth_type": self.auth_type,
+            "has_auth_context": self.has_any_credentials and self.is_binding_valid,
+            "has_session_headers": self.has_session_headers_or_cookies and self.is_binding_valid,
+            "provided_variable_names": sorted(self.available_variable_names()),
+            "provided_auth_header_names": sorted(self.auth_headers.keys()),
+            "provided_cookie_names": sorted(self.auth_cookies.keys()),
+            "disable_redirects_with_auth": self.disable_redirects_with_auth,
+        }
+
+
+def build_nuclei_auth_var_args(
+    config_file_path: Optional[str],
+    auth_context: Optional[AuthVarsContext] = None,
+) -> List[str]:
+    """
+    Construct verified Nuclei v3.11.1 flags for ephemeral auth/var execution:
+      - Uses `-config <path>` instead of raw `-var pass=...` on argv
+      - Enforces `-dr` (`-disable-redirects`) when auth headers/cookies exist so tokens
+        never forward to third-party 302 targets
+      - Adds `-rd` output redaction keys for sensitive parameters/headers
+      - Never adds `-ev` (host environment variable exposure) or `-svd` (variable dump)
+    """
+    args: List[str] = []
+    if config_file_path:
+        args.extend(["-config", config_file_path])
+    if auth_context is not None and auth_context.has_session_headers_or_cookies:
+        if auth_context.disable_redirects_with_auth:
+            args.append("-dr")
+    args.extend(["-rd", "authorization,cookie,password,pass,token,secret,api_key,apikey,userkey,auth_key"])
+    return args
+
+
+# ---------------------------------------------------------------------------
+# Template Auth & Variables Analyzer (All 12,113 Eligible Templates)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class TemplateAuthVarsRequirements:
+    """Comprehensive auth and variable classification extracted from a template YAML."""
+    template_id: str
+    relative_path: str
+    # 9 variable / auth categories
+    builtin_engine_vars: List[str] = field(default_factory=list)
+    platform_provided_vars: List[str] = field(default_factory=list)
+    template_defined_static_vars: List[str] = field(default_factory=list)
+    constants_and_default_vars: List[str] = field(default_factory=list)
+    payload_defined_vars: List[str] = field(default_factory=list)
+    runtime_generated_vars: List[str] = field(default_factory=list)
+    extractor_generated_vars: List[str] = field(default_factory=list)
+    external_required_vars: List[str] = field(default_factory=list)
+    optional_defaulted_vars: List[str] = field(default_factory=list)
+    unresolved_ambiguous_vars: List[str] = field(default_factory=list)
+    # Authentication details
+    auth_category: str = "none"
+    requires_external_auth: bool = False
+    is_self_contained_auth: bool = False
+    is_unresolved_auth: bool = False
+    accepts_optional_auth_context: bool = False
+    required_auth_input_types: List[str] = field(default_factory=list)
+    required_var_input_types: List[str] = field(default_factory=list)
+    has_skip_variables_check: bool = False
+    is_self_contained: bool = False
+    restricted_policy_tags: List[str] = field(default_factory=list)
+    hardcoded_destination_hosts: List[str] = field(default_factory=list)
+    uses_target_placeholder: bool = False
+    unresolved_destination_scope: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "template_id": self.template_id,
+            "relative_path": self.relative_path,
+            "auth_category": self.auth_category,
+            "requires_external_auth": self.requires_external_auth,
+            "is_self_contained_auth": self.is_self_contained_auth,
+            "is_unresolved_auth": self.is_unresolved_auth,
+            "required_auth_input_types": list(self.required_auth_input_types),
+            "required_var_input_types": list(self.required_var_input_types),
+            "external_required_vars": list(self.external_required_vars),
+            "optional_defaulted_vars": list(self.optional_defaulted_vars),
+            "unresolved_ambiguous_vars": list(self.unresolved_ambiguous_vars),
+            "template_defined_static_vars": list(self.template_defined_static_vars),
+            "constants_and_default_vars": list(self.constants_and_default_vars),
+            "payload_defined_vars": list(self.payload_defined_vars),
+            "runtime_generated_vars": list(self.runtime_generated_vars),
+            "extractor_generated_vars": list(self.extractor_generated_vars),
+            "builtin_engine_vars": list(self.builtin_engine_vars),
+            "platform_provided_vars": list(self.platform_provided_vars),
+            "is_self_contained": self.is_self_contained,
+            "restricted_policy_tags": list(self.restricted_policy_tags),
+            "hardcoded_destination_hosts": list(self.hardcoded_destination_hosts),
+            "uses_target_placeholder": self.uses_target_placeholder,
+            "unresolved_destination_scope": self.unresolved_destination_scope,
+        }
+
+
+def analyze_template_auth_and_vars(
+    doc: Dict[str, Any],
+    template_id: str,
+    relative_path: str,
+    protocols: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    policy_details: Optional[Dict[str, Any]] = None,
+) -> TemplateAuthVarsRequirements:
+    """
+    Analyze actual YAML structure + Nuclei v3.11.1 semantics for a single template.
+    Never treats mere presence of `variables:`, `payloads:`, `Authorization:`, `Cookie:`,
+    `default-login`, `auth-bypass`, `login` panel detection, or `passive` as proof of
+    external input or pre-existing auth session requirements.
+    """
+    pd = policy_details if isinstance(policy_details, dict) else {}
+    rel_norm = (relative_path or "").replace("\\", "/")
+    path_parts = rel_norm.split("/")
+    tags_set = {str(t).lower() for t in (tags or [])}
+    protos_set = {str(p).lower() for p in (protocols or [])}
+
+    is_self_contained = bool(doc.get("self-contained"))
+    raw_vars = doc.get("variables") if isinstance(doc.get("variables"), dict) else {}
+    raw_consts = doc.get("constants") if isinstance(doc.get("constants"), dict) else {}
+    flow_str = str(doc.get("flow") or "")
+
+    defined_defaults: Set[str] = set()
+    self_ref_or_empty: Set[str] = set()
+    static_defs: Set[str] = set()
+    runtime_var_defs: Set[str] = set()
+
+    for vk, vv in raw_vars.items():
+        svk = str(vk)
+        if is_self_referential_placeholder(svk, vv):
+            self_ref_or_empty.add(svk)
+        else:
+            defined_defaults.add(svk)
+            if isinstance(vv, str) and _DYNAMIC_EXPR_RE.search(vv):
+                runtime_var_defs.add(svk)
+            else:
+                static_defs.add(svk)
+
+    const_vars: Set[str] = set()
+    const_runtime: Set[str] = set()
+    for ck, cv in raw_consts.items():
+        sck = str(ck)
+        defined_defaults.add(sck)
+        if isinstance(cv, str) and _DYNAMIC_EXPR_RE.search(cv):
+            const_runtime.add(sck)
+        else:
+            const_vars.add(sck)
+
+    flow_set_vars = set(_FLOW_SET_RE.findall(flow_str)) | set(_FOR_OF_RE.findall(flow_str))
+    flow_read_vars = set(_TEMPLATE_ACCESS_RE.findall(flow_str))
+
+    payload_vars: Set[str] = set()
+    extractor_vars: Set[str] = set()
+    matcher_only_names: Set[str] = set()
+    step_vars: Set[str] = set()
+    exec_tokens: Set[str] = set()
+    has_func_calls = False
+    auth_headers: List[str] = []
+    cookie_headers: List[str] = []
+    has_skip_var_check = False
+
+    proto_sections = (
+        "http", "requests", "headless", "dns", "network", "tcp",
+        "ssl", "websocket", "javascript", "code", "whois", "workflows",
+    )
+    for sec in proto_sections:
+        entries = doc.get(sec)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("skip-variables-check"):
+                has_skip_var_check = True
+            if isinstance(entry.get("payloads"), dict):
+                payload_vars.update(str(pk) for pk in entry["payloads"].keys())
+
+            for ext in (entry.get("extractors") or []):
+                if isinstance(ext, dict):
+                    if ext.get("name"):
+                        extractor_vars.add(str(ext["name"]))
+                    for rx in (ext.get("regex") or []):
+                        for grp in _NAMED_GROUP_RE.findall(str(rx)):
+                            extractor_vars.add(grp)
+
+            for mat in (entry.get("matchers") or []):
+                if isinstance(mat, dict) and mat.get("name") and mat.get("internal"):
+                    matcher_only_names.add(str(mat["name"]))
+
+            for st in (entry.get("steps") or []):
+                if isinstance(st, dict) and st.get("name"):
+                    step_vars.add(str(st["name"]))
+
+            hdrs = entry.get("headers")
+            if isinstance(hdrs, dict):
+                for hk, hv in hdrs.items():
+                    hkl = str(hk).lower()
+                    if hkl == "authorization":
+                        auth_headers.append(f"{hk}: {hv}")
+                    elif hkl == "cookie":
+                        cookie_headers.append(f"{hk}: {hv}")
+
+            for raw_req in (entry.get("raw") or []):
+                for line in str(raw_req).splitlines():
+                    low = line.lower().strip()
+                    if low.startswith("authorization:"):
+                        auth_headers.append(line.strip())
+                    elif low.startswith("cookie:"):
+                        cookie_headers.append(line.strip())
+
+            for ek, ev in entry.items():
+                if ek in ("payloads", "extractors", "matchers", "fuzzing"):
+                    continue
+                if sec in ("javascript", "code") and ek == "code":
+                    continue
+                for s in _walk_strings(ev):
+                    toks, uf = _extract_vars_from_text_exprs(s)
+                    exec_tokens.update(toks)
+                    if uf:
+                        has_func_calls = True
+
+    step_derived = {f"{s}_message" for s in step_vars} | {f"{s}_url" for s in step_vars}
+    runtime_used: Set[str] = set(runtime_var_defs) | const_runtime | step_vars | flow_set_vars
+    builtin_used: Set[str] = set()
+    platform_used: Set[str] = set()
+    raw_unresolved: Set[str] = set()
+
+    for tok in exec_tokens:
+        if tok in PLATFORM_PROVIDED_VARIABLES:
+            platform_used.add(tok)
+            builtin_used.add(tok)
+        elif tok in NUCLEI_RUNTIME_HELPERS_AND_KEYWORDS or _RANDSTR_RE.match(tok):
+            builtin_used.add(tok)
+        elif (
+            _STEP_VAR_RE.match(tok)
+            or tok in flow_set_vars
+            or tok in step_derived
+            or tok.endswith("_body")
+            or tok.endswith("_status")
+            or tok.endswith("_headers")
+        ):
+            runtime_used.add(tok)
+        elif tok in defined_defaults or tok in payload_vars or tok in extractor_vars:
+            pass
+        else:
+            raw_unresolved.add(tok)
+
+    for sv in self_ref_or_empty:
+        if sv not in extractor_vars and sv not in flow_set_vars:
+            raw_unresolved.add(sv)
+
+    for fr in flow_read_vars:
+        if (
+            fr in GENUINE_CREDENTIAL_VAR_NAMES
+            and fr not in defined_defaults
+            and fr not in extractor_vars
+            and fr not in flow_set_vars
+        ):
+            raw_unresolved.add(fr)
+
+    if has_func_calls and not runtime_used:
+        runtime_used.add("<dsl_helper_expr>")
+
+    external_required: Set[str] = set()
+    unresolved_ambig: Set[str] = set()
+    for t in raw_unresolved:
+        if t in matcher_only_names and t not in self_ref_or_empty:
+            # Proven in Nuclei v3.11.1: matchers[].name does NOT populate request {{var}}
+            unresolved_ambig.add(t)
+        elif t in _GENUINE_EXPLICIT_EXTERNAL_NAMES:
+            external_required.add(t)
+        else:
+            unresolved_ambig.add(t)
+
+    # Check auth headers/cookies for external vs self-contained
+    all_self_vars = (
+        defined_defaults | payload_vars | extractor_vars | flow_set_vars | runtime_used | NUCLEI_BUILTIN_VARIABLES
+    )
+    uses_ext_auth_header = False
+    uses_self_or_static_auth_header = False
+    for hdr in auth_headers + cookie_headers:
+        htoks, _ = _extract_vars_from_text_exprs(hdr)
+        if any(ht not in all_self_vars and not _RANDSTR_RE.match(ht) and not _STEP_VAR_RE.match(ht) for ht in htoks):
+            uses_ext_auth_header = True
+        else:
+            uses_self_or_static_auth_header = True
+
+    is_osint = "osint" in path_parts or "osint" in tags_set
+    is_token_spray = "token-spray" in path_parts or "token-spray" in tags_set
+    is_creds_stuffing = "credential-stuffing" in path_parts or "creds-stuffing" in tags_set
+    is_default_login = "default-login" in tags_set or "default-logins" in path_parts
+    is_auth_bypass = "auth-bypass" in tags_set
+    is_authenticated_tag = "authenticated" in tags_set
+    is_passive_tag = "passive" in tags_set
+    cred_vars_used = external_required & GENUINE_CREDENTIAL_VAR_NAMES
+    prev_auth = bool(pd.get("authentication_requirements"))
+
+    if is_token_spray:
+        auth_category = "none_third_party_token_spray"
+    elif is_osint:
+        auth_category = "none_osint_user_input"
+    elif is_creds_stuffing:
+        auth_category = "external_credential_stuffing"
+    elif is_default_login:
+        auth_category = "external_target_auth_required" if cred_vars_used else "self_contained_default_login"
+    elif is_auth_bypass:
+        auth_category = (
+            "external_target_auth_required"
+            if (cred_vars_used - {"username", "user", "email"})
+            else "auth_bypass_no_creds"
+        )
+    elif is_authenticated_tag:
+        if cred_vars_used or uses_ext_auth_header:
+            auth_category = "external_target_auth_required"
+        elif is_passive_tag:
+            auth_category = "passive_authenticated_vuln_fingerprint"
+        else:
+            auth_category = "self_contained_auth_flow_or_hardcoded"
+    elif cred_vars_used:
+        auth_category = "external_target_auth_required"
+    elif uses_ext_auth_header:
+        auth_category = "unresolved_auth"
+    elif uses_self_or_static_auth_header:
+        auth_category = "self_contained_auth_flow_or_hardcoded"
+    elif prev_auth:
+        auth_category = "auth_service_or_panel_detection"
+    else:
+        auth_category = "none"
+
+    requires_external_auth = auth_category in (
+        "external_target_auth_required",
+        "external_credential_stuffing",
+    )
+    is_self_contained_auth = auth_category in (
+        "self_contained_default_login",
+        "self_contained_auth_flow_or_hardcoded",
+        "auth_bypass_no_creds",
+        "passive_authenticated_vuln_fingerprint",
+        "auth_service_or_panel_detection",
+    )
+    is_unresolved_auth = auth_category == "unresolved_auth"
+
+    req_auth_types: List[str] = []
+    if is_creds_stuffing:
+        req_auth_types.append("credential_stuffing_login_pair")
+    elif requires_external_auth:
+        if cred_vars_used & {"userkey", "token", "api_key", "apikey", "access_key_id", "auth_token"}:
+            req_auth_types.append("api_key_or_bearer_token")
+        elif {"username", "password"} <= cred_vars_used or {"user", "pass"} <= cred_vars_used or "username" in cred_vars_used:
+            req_auth_types.append("login_credentials_username_password")
+        else:
+            req_auth_types.append("session_header_or_cookie")
+
+    req_var_types: List[str] = []
+    if is_token_spray and external_required:
+        req_var_types.append("third_party_token_spray_var")
+    elif is_osint and external_required:
+        req_var_types.append("osint_username_var")
+    elif external_required & {"wordlist", "collection_wordlist"}:
+        req_var_types.append("external_wordlist_var")
+    elif external_required:
+        req_var_types.append("target_specific_var")
+    if unresolved_ambig:
+        req_var_types.append("unresolved_upstream_reference")
+
+    doc_tags = (doc.get("info") or {}).get("tags") if isinstance(doc.get("info"), dict) else None
+    if isinstance(doc_tags, str):
+        tags_set.update(t.strip().lower() for t in doc_tags.split(",") if t.strip())
+    elif isinstance(doc_tags, list):
+        tags_set.update(str(t).strip().lower() for t in doc_tags if str(t).strip())
+    restricted_policy_tags = sorted(t for t in tags_set if t in OPERATIONAL_RESTRICTED_TAGS)
+
+    hardcoded_destination_hosts, uses_target_placeholder = _extract_destination_hosts(
+        doc=doc,
+        raw_vars=raw_vars,
+        raw_consts=raw_consts,
+    )
+    unresolved_destination_scope = bool(
+        is_self_contained and not uses_target_placeholder and not hardcoded_destination_hosts
+    )
+
+    return TemplateAuthVarsRequirements(
+        template_id=template_id,
+        relative_path=rel_norm,
+        builtin_engine_vars=sorted(builtin_used),
+        platform_provided_vars=sorted(platform_used),
+        template_defined_static_vars=sorted(static_defs),
+        constants_and_default_vars=sorted(const_vars),
+        payload_defined_vars=sorted(payload_vars),
+        runtime_generated_vars=sorted(runtime_used),
+        extractor_generated_vars=sorted(extractor_vars),
+        external_required_vars=sorted(external_required),
+        optional_defaulted_vars=sorted(defined_defaults),
+        unresolved_ambiguous_vars=sorted(unresolved_ambig),
+        auth_category=auth_category,
+        requires_external_auth=requires_external_auth,
+        is_self_contained_auth=is_self_contained_auth,
+        is_unresolved_auth=is_unresolved_auth,
+        accepts_optional_auth_context=bool({"http", "headless"} & protos_set),
+        required_auth_input_types=req_auth_types,
+        required_var_input_types=req_var_types,
+        has_skip_variables_check=has_skip_var_check,
+        is_self_contained=is_self_contained,
+        restricted_policy_tags=restricted_policy_tags,
+        hardcoded_destination_hosts=hardcoded_destination_hosts,
+        uses_target_placeholder=uses_target_placeholder,
+        unresolved_destination_scope=unresolved_destination_scope,
+    )
+
+
+def load_template_auth_vars_requirements(
+    template_id: str,
+    relative_path: str,
+    snapshot_dir: Optional[str] = None,
+    protocols: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str]] = None,
+    policy_details: Optional[Dict[str, Any]] = None,
+    raw_yaml_doc: Optional[Dict[str, Any]] = None,
+) -> TemplateAuthVarsRequirements:
+    """
+    Load and analyze YAML from an immutable snapshot directory when available
+    (or `raw_yaml_doc`), falling back conservatively to `policy_details` ONLY
+    when snapshot files do not exist (e.g. unit-test DB rows).
+    """
+    if isinstance(raw_yaml_doc, dict):
+        return analyze_template_auth_and_vars(
+            doc=raw_yaml_doc,
+            template_id=template_id,
+            relative_path=relative_path,
+            protocols=protocols,
+            tags=tags,
+            policy_details=policy_details,
+        )
+
+    if snapshot_dir:
+        full_path = os.path.normpath(os.path.join(snapshot_dir, relative_path))
+        snap_norm = os.path.normpath(snapshot_dir)
+        if full_path.startswith(snap_norm + os.sep) and os.path.isfile(full_path):
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
+                    doc = yaml.load(fh.read(), Loader=_FastYAMLLoader)
+                if isinstance(doc, dict):
+                    return analyze_template_auth_and_vars(
+                        doc=doc,
+                        template_id=template_id,
+                        relative_path=relative_path,
+                        protocols=protocols,
+                        tags=tags,
+                        policy_details=policy_details,
+                    )
+            except Exception as exc:
+                logger.warning("Failed parsing template %s for auth/vars: %s", relative_path, exc)
+
+    # Conservative metadata-only fallback (synthetic/unit test fixtures without YAML on disk)
+    pd = policy_details if isinstance(policy_details, dict) else {}
+    exec_reqs = pd.get("execution_requirements") if isinstance(pd.get("execution_requirements"), dict) else {}
+    raw_vars = [
+        str(v)
+        for v in (pd.get("required_variables") or exec_reqs.get("required_variables") or [])
+        if str(v) and str(v) not in NUCLEI_BUILTIN_VARIABLES
+    ]
+    req_auth = bool(pd.get("authentication_requirements") or exec_reqs.get("authentication"))
+    protos_set = {str(p).lower() for p in (protocols or [])}
+    tags_set = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+    restricted_tags = sorted(t for t in tags_set if t in OPERATIONAL_RESTRICTED_TAGS)
+    return TemplateAuthVarsRequirements(
+        template_id=template_id,
+        relative_path=(relative_path or "").replace("\\", "/"),
+        external_required_vars=sorted(set(raw_vars)),
+        auth_category="external_target_auth_required" if req_auth else "none",
+        requires_external_auth=req_auth,
+        accepts_optional_auth_context=bool({"http", "headless"} & protos_set),
+        required_auth_input_types=["login_credentials_username_password"] if req_auth else [],
+        required_var_input_types=["target_specific_var"] if raw_vars else [],
+        restricted_policy_tags=restricted_tags,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared Auth & Variables Readiness Evaluator
+# ---------------------------------------------------------------------------
+
+def evaluate_template_auth_and_vars(
+    req: TemplateAuthVarsRequirements,
+    auth_vars_context: Optional[AuthVarsContext] = None,
+    legacy_auth_credentials_provided: bool = False,
+    legacy_variables_provided: Optional[Dict[str, str]] = None,
+    target: Optional[str] = None,
+    request_owner_id: Optional[str] = None,
+    authorized_scopes: Sequence[str] = (),
+    allow_intrusive: bool = False,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """
+    Evaluate auth + variable readiness + operational policy/scope gates for a single template.
+    Never modifies Policy v1.2.0 catalog eligibility; records precise non-secret blocking reasons.
+
+    Returns `(ready, blocking_reasons, meta)`.
+    """
+    reasons: List[str] = []
+
+    # Operational policy safety gate (matches NUCLEI_SAFE_FLAGS / build_standalone_nuclei_args)
+    restricted_tags = [
+        t for t in req.restricted_policy_tags
+        if t in OPERATIONAL_ALWAYS_RESTRICTED_TAGS or (t == OPERATIONAL_INTRUSIVE_TAG and not allow_intrusive)
+    ]
+    for rtag in restricted_tags:
+        reasons.append(f"operational_policy_restricted_tag:{rtag}")
+
+    # Destination host authorization scope gate (prevents third-party / out-of-scope traffic)
+    effective_scopes: List[str] = [str(s).strip() for s in (authorized_scopes or []) if str(s).strip()]
+    if not effective_scopes and auth_vars_context is not None and auth_vars_context.authorized_scopes:
+        effective_scopes = list(auth_vars_context.authorized_scopes)
+    if not effective_scopes and target:
+        tgt_host = _extract_host(target)
+        if tgt_host:
+            effective_scopes = [tgt_host]
+
+    if req.hardcoded_destination_hosts:
+        disallowed_hosts = [
+            h for h in req.hardcoded_destination_hosts
+            if not effective_scopes or not _hardcoded_dest_matches_scope(h, effective_scopes)
+        ]
+        if disallowed_hosts:
+            reasons.append(f"target_out_of_scope_hardcoded_host:{disallowed_hosts}")
+    if req.unresolved_destination_scope:
+        reasons.append("target_scope_unresolved")
+
+    if auth_vars_context is not None:
+        # Reject any spoofed or out-of-scope auth context cleanly
+        if req.requires_external_auth:
+            has_usable_auth = auth_vars_context.has_any_credentials and auth_vars_context.is_binding_valid
+            if not has_usable_auth:
+                reasons.append("auth_credentials_missing")
+                if auth_vars_context.binding_errors and auth_vars_context.scan_mode == "independent":
+                    reasons.append("auth_context_scope_or_owner_invalid")
+            else:
+                cred_ext_vars = [v for v in req.external_required_vars if v in GENUINE_CREDENTIAL_VAR_NAMES]
+                if cred_ext_vars:
+                    missing_cred_vars = [v for v in cred_ext_vars if not auth_vars_context.has_variable(v)]
+                    if missing_cred_vars and not (
+                        set(req.required_auth_input_types) == {"session_header_or_cookie"}
+                        and auth_vars_context.has_session_headers_or_cookies
+                    ):
+                        reasons.append("auth_credentials_missing")
+        elif req.is_unresolved_auth:
+            # Explicit unresolved case — never assume ready unless all unresolved vars explicitly supplied
+            if not (req.unresolved_ambiguous_vars and all(auth_vars_context.has_variable(v) for v in req.unresolved_ambiguous_vars)):
+                reasons.append("auth_requirement_unresolved")
+
+        missing_all_vars = [v for v in req.external_required_vars if not auth_vars_context.has_variable(v)]
+        if missing_all_vars:
+            reasons.append(f"required_variables_missing:{missing_all_vars}")
+
+        # Ambiguous / unresolved upstream variables (e.g. skip-variables-check / broken matcher-only token)
+        missing_ambig = [v for v in req.unresolved_ambiguous_vars if not auth_vars_context.has_variable(v)]
+        if missing_ambig:
+            reasons.append(f"unresolved_variables:{missing_ambig}")
+    else:
+        # Legacy path (when EnvironmentCapabilities passes booleans/dicts directly in existing callers/tests)
+        provided_vars = legacy_variables_provided or {}
+        if req.requires_external_auth and not legacy_auth_credentials_provided:
+            reasons.append("auth_credentials_missing")
+        elif req.is_unresolved_auth:
+            reasons.append("auth_requirement_unresolved")
+
+        missing_vars = [
+            v for v in req.external_required_vars
+            if v not in provided_vars or str(provided_vars.get(v, "")) == ""
+        ]
+        if missing_vars:
+            reasons.append(f"required_variables_missing:{missing_vars}")
+
+        missing_ambig = [
+            v for v in req.unresolved_ambiguous_vars
+            if v not in provided_vars or str(provided_vars.get(v, "")) == ""
+        ]
+        if missing_ambig:
+            reasons.append(f"unresolved_variables:{missing_ambig}")
+
+    # Deduplicate reasons deterministically (and apply secret redaction as defense-in-depth)
+    unique_reasons: List[str] = []
+    for r in reasons:
+        clean_r = auth_vars_context.redact_text(r) if auth_vars_context is not None else r
+        if clean_r not in unique_reasons:
+            unique_reasons.append(clean_r)
+
+    meta = {
+        "auth_category": req.auth_category,
+        "requires_external_auth": req.requires_external_auth,
+        "is_self_contained_auth": req.is_self_contained_auth,
+        "is_unresolved_auth": req.is_unresolved_auth,
+        "required_auth_input_types": list(req.required_auth_input_types),
+        "required_var_input_types": list(req.required_var_input_types),
+        "external_required_vars": list(req.external_required_vars),
+        "optional_defaulted_vars": list(req.optional_defaulted_vars),
+        "unresolved_ambiguous_vars": list(req.unresolved_ambiguous_vars),
+        "restricted_policy_tags": list(req.restricted_policy_tags),
+        "hardcoded_destination_hosts": list(req.hardcoded_destination_hosts),
+        "unresolved_destination_scope": req.unresolved_destination_scope,
+    }
+    return (len(unique_reasons) == 0), unique_reasons, meta
+
+
+class AuthVarsReadinessService:
+    """Shared service evaluating authentication & variable readiness across all templates."""
+
+    def __init__(self, snapshot_dir: Optional[str] = None) -> None:
+        self.snapshot_dir = snapshot_dir
+        self._cache: Dict[Tuple[Optional[str], str], TemplateAuthVarsRequirements] = {}
+
+    def inspect_template(
+        self,
+        template_id: str,
+        relative_path: str,
+        protocols: Optional[Sequence[str]] = None,
+        tags: Optional[Sequence[str]] = None,
+        policy_details: Optional[Dict[str, Any]] = None,
+        raw_yaml_doc: Optional[Dict[str, Any]] = None,
+    ) -> TemplateAuthVarsRequirements:
+        if raw_yaml_doc is None:
+            ck = (self.snapshot_dir, (relative_path or "").replace("\\", "/"))
+            cached = self._cache.get(ck)
+            if cached is not None and cached.template_id == template_id:
+                return cached
+        res = load_template_auth_vars_requirements(
+            template_id=template_id,
+            relative_path=relative_path,
+            snapshot_dir=self.snapshot_dir,
+            protocols=protocols,
+            tags=tags,
+            policy_details=policy_details,
+            raw_yaml_doc=raw_yaml_doc,
+        )
+        if raw_yaml_doc is None:
+            self._cache[(self.snapshot_dir, (relative_path or "").replace("\\", "/"))] = res
+        return res
+
+    def evaluate_template_readiness(
+        self,
+        req: TemplateAuthVarsRequirements,
+        auth_vars_context: Optional[AuthVarsContext] = None,
+        legacy_auth_credentials_provided: bool = False,
+        legacy_variables_provided: Optional[Dict[str, str]] = None,
+        target: Optional[str] = None,
+        request_owner_id: Optional[str] = None,
+        authorized_scopes: Sequence[str] = (),
+        allow_intrusive: bool = False,
+    ) -> Tuple[bool, List[str], Dict[str, Any]]:
+        return evaluate_template_auth_and_vars(
+            req=req,
+            auth_vars_context=auth_vars_context,
+            legacy_auth_credentials_provided=legacy_auth_credentials_provided,
+            legacy_variables_provided=legacy_variables_provided,
+            target=target,
+            request_owner_id=request_owner_id,
+            authorized_scopes=authorized_scopes,
+            allow_intrusive=allow_intrusive,
+        )
