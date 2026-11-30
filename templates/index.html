@@ -1111,6 +1111,286 @@
             background: #0f172a;
             border-bottom: 1px solid var(--border-color);
         }
+
+        /* Independent Nuclei Catalog & Readiness Workspace */
+        .badge-unknown { background-color: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid #64748b; }
+        .nuc-workspace {
+            background: rgba(15, 23, 42, 0.78);
+            border: 1px solid rgba(56, 189, 248, 0.25);
+            border-radius: 14px;
+            padding: 16px;
+            margin-bottom: 1.5rem;
+        }
+        .nuc-banner-warning {
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(245, 158, 11, 0.5);
+            color: #fde68a;
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin-bottom: 12px;
+            font-size: 0.85rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .nuc-kpi-strip {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+        .nuc-kpi-card {
+            background: #0b1120;
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+        .nuc-kpi-label { font-size: 0.74rem; color: var(--text-muted); margin-bottom: 3px; }
+        .nuc-kpi-value { font-size: 1.15rem; font-weight: 800; color: #38bdf8; }
+        .nuc-filter-panel {
+            background: #0b1120;
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 14px;
+            margin-bottom: 14px;
+        }
+        .nuc-filter-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .nuc-field-label {
+            display: block;
+            font-size: 0.76rem;
+            color: #94a3b8;
+            margin-bottom: 4px;
+            font-weight: 600;
+        }
+        .nuc-chip-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .nuc-chip {
+            background: #111827;
+            border: 1px solid var(--border-color);
+            color: #cbd5e1;
+            border-radius: 999px;
+            padding: 4px 10px;
+            font-size: 0.76rem;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            user-select: none;
+        }
+        .nuc-chip:hover { border-color: #38bdf8; color: #f8fafc; }
+        .nuc-chip.active {
+            background: rgba(56, 189, 248, 0.2);
+            border-color: #38bdf8;
+            color: #7dd3fc;
+            font-weight: 700;
+        }
+        .nuc-req-pill {
+            display: inline-block;
+            padding: 2px 6px;
+            border-radius: 5px;
+            font-size: 0.7rem;
+            margin: 1px 2px;
+            background: rgba(245, 158, 11, 0.14);
+            color: #fbbf24;
+            border: 1px solid rgba(245, 158, 11, 0.35);
+        }
+        .nuc-req-pill.ok {
+            background: rgba(16, 185, 129, 0.14);
+            color: #34d399;
+            border-color: rgba(16, 185, 129, 0.35);
+        }
+        .nuc-tag-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 7px;
+            border-radius: 5px;
+            font-size: 0.72rem;
+            background: rgba(99, 102, 241, 0.14);
+            color: #a5b4fc;
+            border: 1px solid rgba(99, 102, 241, 0.3);
+            margin: 1px 2px;
+        }
+        .nuc-dim-badge {
+            display: inline-block;
+            padding: 2px 7px;
+            border-radius: 5px;
+            font-size: 0.71rem;
+            font-weight: 700;
+        }
+        .nuc-dim-pass { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+        .nuc-dim-fail { background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+        .nuc-dim-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+        .nuc-modal-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 99990;
+            background: rgba(2, 6, 23, 0.8);
+            backdrop-filter: blur(4px);
+            align-items: center;
+            justify-content: center;
+            padding: 1rem;
+        }
+        .nuc-modal-box {
+            width: 100%;
+            max-width: 760px;
+            max-height: 85vh;
+            overflow-y: auto;
+            background: #0f172a;
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            border-radius: 14px;
+            padding: 18px;
+            color: var(--text-main);
+            box-shadow: 0 20px 50px rgba(0,0,0,0.65);
+        }
+
+        /* Circular Info Exclamation Tooltip Badges */
+        .nuc-label-row {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .nuc-info-tip {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 17px;
+            height: 17px;
+            border-radius: 50%;
+            border: 1px solid rgba(56, 189, 248, 0.6);
+            background: rgba(56, 189, 248, 0.12);
+            color: #7dd3fc;
+            font-size: 0.72rem;
+            font-weight: 900;
+            line-height: 1;
+            cursor: help;
+            outline: none;
+            transition: all 0.16s ease;
+            flex-shrink: 0;
+        }
+        .nuc-info-tip:hover,
+        .nuc-info-tip:focus {
+            background: rgba(56, 189, 248, 0.28);
+            border-color: #38bdf8;
+            color: #ffffff;
+            box-shadow: 0 0 8px rgba(56, 189, 248, 0.45);
+        }
+        .nuc-tip-card {
+            position: absolute;
+            bottom: calc(100% + 9px);
+            right: 0;
+            width: max-content;
+            max-width: min(290px, 82vw);
+            background: #0f172a;
+            border: 1px solid rgba(56, 189, 248, 0.65);
+            border-radius: 10px;
+            padding: 10px 12px;
+            color: #e2e8f0;
+            font-size: 0.77rem;
+            font-weight: 400;
+            line-height: 1.55;
+            text-align: right;
+            white-space: normal;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
+            z-index: 9999;
+            opacity: 0;
+            visibility: hidden;
+            pointer-events: none;
+            transform: translateY(4px);
+            transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s ease;
+        }
+        .nuc-tip-card strong {
+            display: block;
+            color: #38bdf8;
+            font-size: 0.8rem;
+            margin-bottom: 4px;
+        }
+        .nuc-tip-card code {
+            background: rgba(30, 41, 59, 0.9);
+            color: #7dd3fc;
+            padding: 1px 4px;
+            border-radius: 4px;
+            font-size: 0.73rem;
+        }
+        .nuc-info-tip.tip-center .nuc-tip-card {
+            right: auto;
+            left: 50%;
+            transform: translate(-50%, 4px);
+        }
+        .nuc-info-tip.tip-left .nuc-tip-card {
+            right: auto;
+            left: 0;
+        }
+        .nuc-info-tip:hover .nuc-tip-card,
+        .nuc-info-tip:focus .nuc-tip-card {
+            opacity: 1;
+            visibility: visible;
+            transform: translateY(0);
+        }
+        .nuc-info-tip.tip-center:hover .nuc-tip-card,
+        .nuc-info-tip.tip-center:focus .nuc-tip-card {
+            transform: translate(-50%, 0);
+        }
+
+        /* Unified Secondary & Danger Button Styling (Dark Cyber Theme) */
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            font-family: inherit;
+            font-weight: 700;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+            text-decoration: none;
+            line-height: 1.3;
+            user-select: none;
+        }
+        .btn:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+            transform: none !important;
+            box-shadow: none !important;
+        }
+        .btn-secondary {
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border: 1px solid rgba(148, 163, 184, 0.35);
+            color: #e2e8f0;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+        }
+        .btn-secondary:hover:not(:disabled) {
+            background: linear-gradient(135deg, #273549 0%, #1e293b 100%);
+            border-color: rgba(56, 189, 248, 0.65);
+            box-shadow: 0 4px 14px rgba(56, 189, 248, 0.2);
+            transform: translateY(-1px);
+        }
+        .btn-secondary:active:not(:disabled) {
+            transform: translateY(0);
+            box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+        }
+        .btn-danger {
+            background: linear-gradient(135deg, rgba(220, 38, 38, 0.25) 0%, rgba(153, 27, 27, 0.35) 100%);
+            border: 1px solid rgba(239, 68, 68, 0.6);
+            color: #fca5a5;
+            box-shadow: 0 2px 10px rgba(239, 68, 68, 0.18);
+        }
+        .btn-danger:hover:not(:disabled) {
+            background: linear-gradient(135deg, rgba(239, 68, 68, 0.38) 0%, rgba(185, 28, 28, 0.45) 100%);
+            border-color: #f87171;
+            box-shadow: 0 4px 16px rgba(239, 68, 68, 0.35);
+            transform: translateY(-1px);
+        }
+        .btn-danger:active:not(:disabled) {
+            transform: translateY(0);
+        }
     </style>
 
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
@@ -1486,10 +1766,11 @@
                         </p>
                     </div>
                     <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                        <div id="templatesLifecycleBar" style="font-size: 0.82rem; background: rgba(30, 41, 59, 0.7); padding: 5px 12px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.3); color: #cbd5e1; display: flex; align-items: center; gap: 8px;">
-                            <span>📚 القوالب: <strong id="tplStatusCount" style="color:#38bdf8;">10,972</strong></span>
+                        <div id="templatesLifecycleBar" style="font-size: 0.82rem; background: rgba(30, 41, 59, 0.7); padding: 5px 12px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.3); color: #cbd5e1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <span>📚 القوالب المؤهلة: <strong id="tplStatusCount" style="color:#38bdf8;">...</strong></span>
                             <span style="color:#64748b;">|</span>
-                            <span>الإصدار: <span id="tplStatusVer" style="color:#a78bfa;">v10.5.1</span></span>
+                            <span>الإصدار: <span id="tplStatusVer" style="color:#a78bfa;">جاري التحميل...</span></span>
+                            <span id="tplStatusBadge" class="badge badge-info" style="font-size:0.7rem; padding:2px 6px;">-</span>
                             <button type="button" id="btnUpdateTemplates" onclick="triggerTemplateUpdate()" class="btn btn-secondary" style="padding: 2px 8px; font-size: 0.75rem; margin-right: 4px; display: inline-flex; align-items: center; gap: 4px;">
                                 <span id="tplUpdateIcon">🔄</span> <span id="tplUpdateLabel">تحديث القوالب</span>
                             </button>
@@ -1504,7 +1785,7 @@
                 <div class="tools-selector-grid">
                     <button type="button" class="tool-card-btn active" id="toolBtn_nuclei" onclick="selectStandaloneTool('nuclei')">
                         <div class="tool-card-title">🔬 Nuclei</div>
-                        <div class="tool-card-subtitle">فحص الثغرات و CVEs</div>
+                        <div class="tool-card-subtitle">فحص الثغرات والكتالوج الرسمي</div>
                     </button>
                     <button type="button" class="tool-card-btn" id="toolBtn_origin" onclick="selectStandaloneTool('origin')">
                         <div class="tool-card-title">🛡️ Origin Recon</div>
@@ -1536,42 +1817,27 @@
                 <div id="standaloneFormContainer" style="background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border-color); border-radius: 10px; padding: 14px;">
                     <!-- Tool Brief Description -->
                     <div id="toolDescriptionBanner" style="font-size: 0.88rem; color: #94a3b8; margin-bottom: 12px; padding: 8px 12px; background: rgba(56, 189, 248, 0.08); border-right: 3px solid #38bdf8; border-radius: 4px;">
-                        فحص الثغرات الأمنية وسوء الإعدادات وفق معايير OWASP و CVE باستخدام قوالب YAML الرسمية.
+                        فحص الثغرات الأمنية عبر الكتالوج المركزي لقوالب Nuclei بشكل مستقل تماماً دون اشتراط تشغيل أدوات الاستطلاع المسبقة.
                     </div>
 
                     <!-- Dynamic Fields -->
-                    <div class="scan-form" id="standaloneDynamicForm" style="display: flex; gap: 10px; flex-wrap: wrap;">
+                    <div class="scan-form" id="standaloneDynamicForm" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
                         <!-- Primary Target Input -->
-                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" placeholder="أدخل رابط الهدف (مثال: http://example.com أو http://127.0.0.1:8000)">
+                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" placeholder="أدخل الهدف (URL أو Domain أو IP عام، مثال: https://example.com)">
 
-                        <!-- Field for Nuclei Categories -->
-                        <div id="wrapperCategorySelect" style="display: block;">
-                            <select id="standaloneCategorySelect" class="scan-input" style="min-width: 210px;">
-                                <option value="">جميع القوالب المتاحة (All Templates)</option>
-                                <option value="cves">ثغرات الـ CVEs الرسمية (Official CVEs)</option>
-                                <option value="exposed-panels">لوحات التحكم المكشوفة (Exposed Panels)</option>
-                                <option value="misconfiguration">أخطاء الإعدادات والتكوين (Misconfigurations)</option>
-                                <option value="exposures">تسريبات التكوين والبيانات (.env / Git / Logs)</option>
-                                <option value="vulnerabilities">ثغرات الويب العامة (OWASP Top 10 / Injection)</option>
-                                <option value="technologies">استكشاف التقنيات وبصمات الخدمات (Technologies)</option>
-                                <option value="wordpress">أنظمة ووردبريس (WordPress CMS)</option>
-                                <option value="php">بيئات بي إتش بي ولارافيل (PHP / Laravel)</option>
-                                <option value="apache">خوادم أباتشي وتومكات (Apache / Tomcat)</option>
-                                <option value="nginx">خوادم إنجن إكس (Nginx)</option>
-                                <option value="iis">خوادم مايكروسوفت (IIS / ASP.NET)</option>
-                                <option value="api">واجهات البرمجة (OWASP API / Swagger / GraphQL)</option>
-                            </select>
-                        </div>
-
-                        <!-- Field for Nuclei Severity -->
-                        <div id="wrapperSeveritySelect" style="display: block;">
-                            <select id="standaloneSeveritySelect" class="scan-input" style="min-width: 170px;">
-                                <option value="medium,high,critical">درجة الخطورة: العالية والحرجة</option>
-                                <option value="critical">الحرجة فقط (Critical)</option>
-                                <option value="high">العالية فقط (High)</option>
-                                <option value="medium">المتوسطة فقط (Medium)</option>
-                                <option value="low,medium,high,critical">كافة الدرجات (شامل المنخفضة)</option>
-                            </select>
+                        <!-- Nuclei Rate Limit & Concurrency Controls -->
+                        <div id="wrapperNucleiQuickControls" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                            <div title="الحد الأقصى للطلبات في الثانية (1-300)" style="display:flex; align-items:center; gap:5px; background:#0b1120; border:1px solid var(--border-color); border-radius:8px; padding:4px 8px;">
+                                <span style="font-size:0.75rem; color:#94a3b8;">Rate:</span>
+                                <input type="number" id="nucRateLimitInput" value="150" min="1" max="300" style="width:58px; background:transparent; border:none; color:#e2e8f0; font-size:0.85rem; text-align:center;">
+                            </div>
+                            <div title="التوازي المسموح (1-50)" style="display:flex; align-items:center; gap:5px; background:#0b1120; border:1px solid var(--border-color); border-radius:8px; padding:4px 8px;">
+                                <span style="font-size:0.75rem; color:#94a3b8;">Concurrency:</span>
+                                <input type="number" id="nucConcurrencyInput" value="25" min="1" max="50" style="width:48px; background:transparent; border:none; color:#e2e8f0; font-size:0.85rem; text-align:center;">
+                            </div>
+                            <button type="button" id="nucQuickPreviewBtn" class="btn btn-secondary" onclick="runNucleiPreviewAndEvaluate(1)" style="padding: 9px 12px; font-size: 0.85rem; border:1px solid rgba(56,189,248,0.4); color:#7dd3fc;">
+                                🧪 معاينة وتقييم الجاهزية
+                            </button>
                         </div>
 
                         <!-- Field for Naabu Ports -->
@@ -1590,18 +1856,333 @@
                             </select>
                         </div>
 
-                        <!-- Action Submit Button -->
+                        <!-- Action Submit & Stop Buttons -->
                         <button id="runStandaloneBtn" class="scan-btn" onclick="executeStandaloneScan()">
-                            <span id="runStandaloneBtnText">⚡ تشغيل الفحص الفوري</span>
+                            <span id="runStandaloneBtnText">⚡ تشغيل فحص Nuclei المستقل</span>
+                        </button>
+                        <button type="button" id="stopNucleiBtn" class="btn btn-danger" onclick="stopStandaloneNucleiScan()" style="display: none; padding: 10px 14px; font-size: 0.88rem; background: rgba(239,68,68,0.2); border:1px solid #ef4444; color:#fca5a5;">
+                            🛑 إيقاف الفحص
                         </button>
                     </div>
 
-                    <!-- Loading State -->
+                    <!-- Loading State & 7-State Nuclei Lifecycle -->
                     <div id="standaloneLoading" style="display: none; margin-top: 14px; padding: 12px; background: rgba(245, 158, 11, 0.1); border: 1px solid #f59e0b; border-radius: 8px; color: #f59e0b; font-size: 0.9rem;">
                         <div style="display: flex; align-items: center; gap: 10px;">
                             <div class="ai-spinner" style="width: 20px; height: 20px; border-width: 2.5px;"></div>
                             <span id="standaloneLoadingText">⏳ جاري تنفيذ الفحص وتحليل الاستجابات... يرجى الانتظار</span>
                         </div>
+                        <div id="nucLiveLifecycleBar" style="display: none; margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(245, 158, 11, 0.35); flex-wrap: wrap; gap: 8px; font-size: 0.78rem; color: #e2e8f0;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Independent Nuclei Catalog, 6 Filters, Server Selection & Readiness Workspace -->
+            <div id="nucleiCatalogWorkspace" class="nuc-workspace" style="display: block;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <h3 style="color: #818cf8; font-size: 1.05rem; margin: 0;">🧭 كتالوج قوالب Nuclei المستقل وإدارة الاختيارات</h3>
+                        <span id="nucVersionStatusPill" class="badge badge-info">-</span>
+                        <span id="nucPolicyBadge" style="font-size: 0.78rem; color: #94a3b8; background: #0b1120; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border-color);">السياسة: --</span>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <label for="nucVersionSelect" style="font-size: 0.8rem; color: #94a3b8;">إصدار المستودع:</label>
+                        <select id="nucVersionSelect" class="scan-input" style="min-width: 250px; padding: 6px 10px; font-size: 0.84rem;" onchange="onNucleiVersionChange()">
+                            <option value="">جاري تحميل الإصدارات...</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Staging Restriction Notice -->
+                <div id="nucStagingBanner" class="nuc-banner-warning" style="display: none;">
+                    <div>
+                        <strong>⚠️ تنبيه إصدار المستودع (staging):</strong>
+                        هذا الإصدار قيد التحضير والاختبار؛ يمكنك تصفح الكتالوج والفلترة واختيار القوالب ومعاينة التوافق والجاهزية بحرية، لكن <strong>بدء الفحص الفعلي محظور</strong> حتى يتم اعتماد إصدار رسمي (<code style="color:#34d399;">active</code>).
+                    </div>
+                </div>
+
+                <!-- KPI Strip -->
+                <div class="nuc-kpi-strip">
+                    <div class="nuc-kpi-card">
+                        <div class="nuc-kpi-label">إجمالي القوالب المؤهلة</div>
+                        <div class="nuc-kpi-value" id="nucStatEligible">0</div>
+                    </div>
+                    <div class="nuc-kpi-card">
+                        <div class="nuc-kpi-label">المطابق للفلاتر الحالية</div>
+                        <div class="nuc-kpi-value" id="nucStatMatching" style="color:#a78bfa;">0</div>
+                    </div>
+                    <div class="nuc-kpi-card">
+                        <div class="nuc-kpi-label">المختار على الخادم</div>
+                        <div class="nuc-kpi-value" id="nucStatSelected" style="color:#34d399;">0</div>
+                    </div>
+                    <div class="nuc-kpi-card">
+                        <div class="nuc-kpi-label">إجمالي الوسوم المتاحة</div>
+                        <div class="nuc-kpi-value" id="nucStatTagsTotal" style="color:#fbbf24;">0</div>
+                    </div>
+                </div>
+
+                <!-- 6-Filter Search Panel (OR within filter, AND across filters) -->
+                <div class="nuc-filter-panel">
+                    <div class="nuc-filter-grid">
+                        <div style="min-width:0;">
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <label class="nuc-field-label" style="margin:0;" for="nucFilterTemplateIds">1. معرف القالب (Template ID - قيم متعددة بفاصلة)</label>
+                                <span class="nuc-info-tip" tabindex="0" aria-label="شرح معرف القالب" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>معرف القالب (Template ID)</strong>
+                                        ابحث مباشرة بالمعرف التقني الدقيق للقالب كما هو مسجل في ملفات YAML (مثال: <code>CVE-2021-44228</code> أو <code>apache-detect</code>). يمكنك كتابة أكثر من معرف مفصولة بفاصلة أو مسافة ليجلب الخادم القوالب المطابقة لأيٍّ منها (<code>OR</code>) مقترنةً ببقية الفلاتر (<code>AND</code>).
+                                    </span>
+                                </span>
+                            </div>
+                            <input type="text" id="nucFilterTemplateIds" class="scan-input" style="width:100%; min-width:0; box-sizing:border-box; font-size:0.84rem;" placeholder="مثال: CVE-2021-44228, apache-detect" onkeydown="if(event.key==='Enter') applyNucleiFilters()">
+                        </div>
+                        <div style="min-width:0;">
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <label class="nuc-field-label" style="margin:0;" for="nucFilterName">2. اسم القالب (Template Name)</label>
+                                <span class="nuc-info-tip tip-center" tabindex="0" aria-label="شرح اسم القالب" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>اسم القالب (Template Name)</strong>
+                                        ابحث بكلمة أو عدة كلمات مفتاحية داخل الاسم الوصفي للقالب (مثال: <code>wordpress</code> أو <code>admin panel</code>). يفيدك عندما تبحث عن تقنية أو نوع ثغرة دون أن تحفظ المعرف الدقيق للقالب.
+                                    </span>
+                                </span>
+                            </div>
+                            <input type="text" id="nucFilterName" class="scan-input" style="width:100%; min-width:0; box-sizing:border-box; font-size:0.84rem;" placeholder="بحث بالاسم أو الكلمات المفتاحية..." onkeydown="if(event.key==='Enter') applyNucleiFilters()">
+                        </div>
+                        <div style="min-width:0;">
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <label class="nuc-field-label" style="margin:0;" for="nucFilterCve">3. معرف الثغرة (CVE ID - قيم متعددة)</label>
+                                <span class="nuc-info-tip tip-left" tabindex="0" aria-label="شرح معرف الثغرة CVE" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>معرف الثغرة (CVE ID)</strong>
+                                        ابحث برقم الثغرة القياسي لعرض كل القوالب المرتبطة بها (مثال: <code>CVE-2023-22515, CVE-2024-3094</code>). يدعم إدخال عدة أرقام في وقت واحد لاستخراج جميع القوالب المؤهلة التي تفحص هذه الثغرات.
+                                    </span>
+                                </span>
+                            </div>
+                            <input type="text" id="nucFilterCve" class="scan-input" style="width:100%; min-width:0; box-sizing:border-box; font-size:0.84rem;" placeholder="مثال: CVE-2023-22515, CVE-2024-3094" onkeydown="if(event.key==='Enter') applyNucleiFilters()">
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom: 10px; display:flex; gap:14px; flex-wrap:wrap; align-items:flex-end;">
+                        <div style="flex:0 1 260px; min-width:0;">
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <label class="nuc-field-label" style="margin:0;" for="nucSortBy">ترتيب النتائج</label>
+                                <span class="nuc-info-tip" tabindex="0" aria-label="شرح ترتيب النتائج" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>ترتيب عرض النتائج</strong>
+                                        يحدد كيفية ترتيب القوالب داخل الجدول: <code>الأعلى خطورة (Severity)</code> لعرض الحرجة فالعالية أولاً، أو <code>المعرف (Template ID)</code> أبجدياً، أو <code>المسار (Path)</code> حسب مجلدات مستودع Nuclei.
+                                    </span>
+                                </span>
+                            </div>
+                            <select id="nucSortBy" class="scan-input" style="width:100%; min-width:0; font-size:0.82rem; padding:9px 12px;" onchange="applyNucleiFilters()">
+                                <option value="severity">الأعلى خطورة (Severity)</option>
+                                <option value="template_id">المعرف (Template ID)</option>
+                                <option value="relative_path">المسار (Path)</option>
+                            </select>
+                        </div>
+                        <div style="flex:0 0 auto; min-width:0;">
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <label class="nuc-field-label" style="margin:0;" for="nucPageSize">عرض القوالب بالصفحة</label>
+                                <span class="nuc-info-tip tip-center" tabindex="0" aria-label="شرح حجم الصفحة" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>حجم الصفحة (عدد القوالب المعروضة)</strong>
+                                        يتحكم في عدد القوالب التي تُجلب وتُعرض في كل صفحة من الخادم (<code>25</code>، <code>50</code>، <code>100</code>، أو <code>200</code>). يحافظ الترقيم الصفحي على سرعة المتصفح دون تحميل آلاف السجلات دفعة واحدة، بينما يبقى خيار <strong>تحديد كل المطابقين</strong> يشمل كل الصفحات.
+                                    </span>
+                                </span>
+                            </div>
+                            <select id="nucPageSize" class="scan-input" style="min-width:0; width:96px; font-size:0.82rem; padding:9px 12px;" onchange="applyNucleiFilters()">
+                                <option value="25" selected>25</option>
+                                <option value="50">50</option>
+                                <option value="100">100</option>
+                                <option value="200">200</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; margin-bottom:10px;">
+                        <div>
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <span class="nuc-field-label" style="margin:0;">4. مستويات الخطورة (Severity - اختيار متعدد OR)</span>
+                                <span class="nuc-info-tip" tabindex="0" aria-label="شرح مستويات الخطورة" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>مستويات الخطورة (Severity)</strong>
+                                        صنّف القوالب حسب شدة خطورتها (<code>CRITICAL</code>, <code>HIGH</code>, <code>MEDIUM</code>, <code>LOW</code>, <code>INFO</code>, <code>UNKNOWN</code>). عند اختيار أكثر من مستوى يتم عرض كل قالب ينتمي لأي مستوى منها (<code>OR</code>) مع تطبيق بقية الفلاتر الأخرى (<code>AND</code>).
+                                    </span>
+                                </span>
+                            </div>
+                            <div id="nucFilterSeverityChips" class="nuc-chip-group"></div>
+                        </div>
+                        <div>
+                            <div class="nuc-label-row" style="margin-bottom:4px;">
+                                <span class="nuc-field-label" style="margin:0;">5. البروتوكولات (Protocol - اختيار متعدد OR)</span>
+                                <span class="nuc-info-tip tip-left" tabindex="0" aria-label="شرح البروتوكولات" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>البروتوكولات (Protocol)</strong>
+                                        حدد نوع البروتوكول الذي يعمل به القالب (<code>http</code>, <code>dns</code>, <code>ssl</code>, <code>network</code>, <code>headless</code>, <code>javascript</code>). يمكنك تحديد عدة بروتوكولات معاً (<code>OR</code>)، وسيتحقق نظام المعاينة تلقائياً من توافق كل بروتوكول مع نوع هدفك (رابط، نطاق، أو IP).
+                                    </span>
+                                </span>
+                            </div>
+                            <div id="nucFilterProtocolChips" class="nuc-chip-group"></div>
+                        </div>
+                    </div>
+
+                    <!-- Filter 6: Tags Multi-select & Paginated Tag Explorer -->
+                    <div style="margin-bottom: 10px; padding-top:8px; border-top:1px solid rgba(148,163,184,0.12);">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+                            <div class="nuc-label-row">
+                                <span class="nuc-field-label" style="margin:0;">6. الوسوم (Tags - يدعم البحث والترقيم عبر كافة الوسوم)</span>
+                                <span class="nuc-info-tip" tabindex="0" aria-label="شرح الوسوم" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>الوسوم (Tags)</strong>
+                                        صنّف القوالب حسب موضوعها أو التقنية المستهدفة (مثل: <code>cve</code>, <code>wordpress</code>, <code>rce</code>, <code>ssrf</code>). افتح مستعرض الوسوم المرقّم للبحث واختيار أي وسم من كافة وسوم الكتالوج (وليس أول 50 وسماً فقط) بمنطق <code>OR</code> بين الوسوم و<code>AND</code> مع بقية الفلاتر.
+                                    </span>
+                                </span>
+                            </div>
+                            <button type="button" id="nucBtnOpenTagsModal" class="btn btn-secondary" onclick="openNucleiTagsModal()" style="padding:4px 10px; font-size:0.78rem; border:1px solid rgba(129,140,248,0.45); color:#a5b4fc;">
+                                🏷️ بحث وتصفح جميع الوسوم (مرقّم)
+                            </button>
+                        </div>
+                        <div id="nucSelectedTagsBar" class="nuc-chip-group" style="min-height: 26px;">
+                            <span style="font-size:0.78rem; color:#64748b;">لم يتم تحديد وسوم بعد (يعرض الكل أو اختر من مستعرض الوسوم).</span>
+                        </div>
+                    </div>
+
+                    <!-- Exclusion Toggles & Action Buttons -->
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; padding-top:8px; border-top:1px solid rgba(148,163,184,0.12);">
+                        <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:0.78rem; color:#cbd5e1;">
+                            <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+                                <input type="checkbox" id="nucExcludeHeadless" onchange="applyNucleiFilters()"> استبعاد Headless
+                            </label>
+                            <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+                                <input type="checkbox" id="nucExcludeInteractsh" onchange="applyNucleiFilters()"> استبعاد OAST/Interactsh
+                            </label>
+                            <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+                                <input type="checkbox" id="nucExcludeAuth" onchange="applyNucleiFilters()"> استبعاد Auth
+                            </label>
+                            <label style="display:flex; align-items:center; gap:4px; cursor:pointer;">
+                                <input type="checkbox" id="nucExcludeVars" onchange="applyNucleiFilters()"> استبعاد المتغيرات المطلوبة
+                            </label>
+                        </div>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                            <div style="display:inline-flex; align-items:center; gap:5px;">
+                                <button type="button" id="nucApplyFiltersBtn" class="scan-btn" style="padding:7px 14px; font-size:0.83rem;" onclick="applyNucleiFilters()">🔍 تطبيق الفلاتر</button>
+                                <span class="nuc-info-tip tip-left" tabindex="0" aria-label="شرح تطبيق الفلاتر" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>تطبيق الفلاتر</strong>
+                                        يجمع جميع المعايير التي أدخلتها في الفلاتر الستة (معرف القالب، الاسم، CVE، الخطورة، البروتوكول، والوسوم) مع مربعات الاستبعاد الأربعة ويرسلها للخادم، ثم يجلب الصفحة الأولى من القوالب المطابقة ويحدّث عداد <strong>المطابق للفلاتر الحالية</strong>.
+                                    </span>
+                                </span>
+                            </div>
+                            <div style="display:inline-flex; align-items:center; gap:5px;">
+                                <button type="button" id="nucResetFiltersBtn" class="btn btn-secondary" style="padding:7px 12px; font-size:0.83rem;" onclick="resetNucleiFilters()">♻️ مسح الفلاتر</button>
+                                <span class="nuc-info-tip tip-left" tabindex="0" aria-label="شرح مسح الفلاتر" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>مسح الفلاتر</strong>
+                                        يصفر جميع حقول البحث والخطورة والبروتوكولات والوسوم ومربعات الاستبعاد ليعرض كامل القوالب المؤهلة من جديد، <strong>مع الحفاظ التام على القوالب التي اخترتها على الخادم دون حذفها</strong> لتتمكن من بدء بحث آخر وجمع اختيارات إضافية.
+                                    </span>
+                                </span>
+                            </div>
+                            <div style="display:inline-flex; align-items:center; gap:5px;">
+                                <button type="button" id="nucStatsBtn" class="btn btn-secondary" style="padding:7px 12px; font-size:0.83rem;" onclick="toggleNucleiMatchStats()">📊 إحصائيات التطابق</button>
+                                <span class="nuc-info-tip tip-left" tabindex="0" aria-label="شرح إحصائيات التطابق" onclick="event.preventDefault(); event.stopPropagation();">!
+                                    <span class="nuc-tip-card">
+                                        <strong>إحصائيات التطابق</strong>
+                                        يطلب من الخادم ملخصاً إحصائياً سريعاً للقوالب المطابقة لفلاترك الحالية دون جلب كل السجلات، فيعرض توزيعها حسب <strong>الخطورة</strong> و<strong>البروتوكولات</strong> وعدد القوالب التي تتطلب اعتماديات خاصة (<code>Headless</code>, <code>OAST</code>, <code>Auth</code>, <code>Variables</code>) لتقييمها قبل التحديد الجماعي.
+                                    </span>
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="nucMatchStatsBox" style="display:none; margin-top:10px; padding:10px; background:#0f172a; border:1px solid rgba(56,189,248,0.25); border-radius:8px; font-size:0.8rem;"></div>
+                </div>
+
+                <!-- Server-Side Selection Toolbar -->
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px; background:#0b1120; padding:10px 12px; border-radius:10px; border:1px solid var(--border-color);">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.82rem; color:#e2e8f0; cursor:pointer;">
+                            <input type="checkbox" id="nucSelectPageCheckbox" onchange="toggleSelectCurrentPage(this.checked)">
+                            <span>تحديد الصفحة الحالية</span>
+                        </label>
+                        <button type="button" id="nucSelectAllMatchingBtn" class="btn btn-secondary" onclick="selectAllMatchingCatalog()" style="padding:5px 10px; font-size:0.8rem; border:1px solid rgba(16,185,129,0.45); color:#6ee7b7;">
+                            ☑️ تحديد كل المطابقين في الكتالوج (<span id="nucMatchingCountInline">0</span>)
+                        </button>
+                        <button type="button" id="nucViewSelectedBtn" class="btn btn-secondary" onclick="openSelectedTemplatesModal(1)" style="padding:5px 10px; font-size:0.8rem; border:1px solid rgba(56,189,248,0.4); color:#7dd3fc;">
+                            👁️ استعراض المختارين (<span id="nucSelBtnCount">0</span>)
+                        </button>
+                        <button type="button" id="nucClearSelectionBtn" class="btn btn-secondary" onclick="clearAllNucleiSelections()" style="padding:5px 10px; font-size:0.8rem; color:#fca5a5;">
+                            🗑️ مسح الاختيار
+                        </button>
+                    </div>
+                    <div>
+                        <button type="button" id="nucBtnPreviewAction" class="scan-btn" onclick="runNucleiPreviewAndEvaluate(1)" style="padding:7px 14px; font-size:0.83rem; background:linear-gradient(135deg,#0284c7,#4f46e5);">
+                            🧪 معاينة المختارين وتقييم الجاهزية
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Paginated Catalog Table -->
+                <div style="overflow-x:auto; border:1px solid var(--border-color); border-radius:10px; background:#0b1120;">
+                    <table style="width:100%; border-collapse:collapse;">
+                        <thead>
+                            <tr>
+                                <th style="width:42px; text-align:center;">اختيار</th>
+                                <th>معرف القالب والاسم</th>
+                                <th style="width:92px;">الخطورة</th>
+                                <th style="width:125px;">البروتوكول والوسوم</th>
+                                <th style="width:135px;">CVE / CWE / CVSS</th>
+                                <th>الوصف</th>
+                                <th style="width:165px;">متطلبات التشغيل والتحقق</th>
+                                <th style="width:72px;">تفاصيل</th>
+                            </tr>
+                        </thead>
+                        <tbody id="nucCatalogTableBody">
+                            <tr><td colspan="8" class="empty-state">⏳ جاري تحميل كتالوج القوالب المؤهلة من الخادم...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- Server Pagination Controls -->
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:10px;">
+                    <span id="nucCatalogPageInfo" style="font-size:0.82rem; color:#94a3b8;">صفحة 1 من 1</span>
+                    <div style="display:flex; gap:8px;">
+                        <button type="button" id="nucCatalogPrevBtn" class="btn btn-secondary" onclick="goNucleiCatalogPage(nucleiState.page - 1)" style="padding:5px 12px; font-size:0.82rem;" disabled>◀ السابق</button>
+                        <button type="button" id="nucCatalogNextBtn" class="btn btn-secondary" onclick="goNucleiCatalogPage(nucleiState.page + 1)" style="padding:5px 12px; font-size:0.82rem;" disabled>التالي ▶</button>
+                    </div>
+                </div>
+
+                <!-- Scan Preview & 5-Dimension Readiness Evaluation Panel -->
+                <div id="nucPreviewSection" style="display:none; margin-top:16px; background:#0b1120; border:1px solid rgba(56,189,248,0.4); border-radius:12px; padding:14px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                        <h4 style="margin:0; color:#38bdf8; font-size:0.98rem;">🔬 معاينة الفحص وتقييم التوافق والجاهزية (المفاهيم الخمسة)</h4>
+                        <button type="button" class="btn btn-secondary" onclick="document.getElementById('nucPreviewSection').style.display='none'" style="padding:3px 9px; font-size:0.75rem;">✖ إغلاق</button>
+                    </div>
+                    <div id="nucPreviewSummaryBox" style="margin-bottom:12px;"></div>
+                    <div id="nucPreviewWarningsBox" style="margin-bottom:10px;"></div>
+                    <div style="overflow-x:auto; border:1px solid var(--border-color); border-radius:8px;">
+                        <table style="width:100%; border-collapse:collapse;">
+                            <thead>
+                                <tr>
+                                    <th>القالب</th>
+                                    <th>أهلية السياسة</th>
+                                    <th>تحقق المحرك</th>
+                                    <th>توافق الهدف</th>
+                                    <th>تفويض النطاق</th>
+                                    <th>جاهزية التنفيذ وأسباب الحجب</th>
+                                </tr>
+                            </thead>
+                            <tbody id="nucPreviewTableBody"></tbody>
+                        </table>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px;">
+                        <span id="nucPreviewPageInfo" style="font-size:0.8rem; color:#94a3b8;">صفحة 1 من 1</span>
+                        <div style="display:flex; gap:6px;">
+                            <button type="button" id="nucPreviewPrevBtn" class="btn btn-secondary" onclick="runNucleiPreviewAndEvaluate(nucleiState.previewPage - 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>◀ السابق</button>
+                            <button type="button" id="nucPreviewNextBtn" class="btn btn-secondary" onclick="runNucleiPreviewAndEvaluate(nucleiState.previewPage + 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>التالي ▶</button>
+                        </div>
+                    </div>
+                    <div id="nucPartialConfirmBox" style="display:none; margin-top:10px; padding:10px 12px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); border-radius:8px; font-size:0.84rem; color:#fde68a;">
+                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                            <input type="checkbox" id="nucAllowPartialCheckbox">
+                            <span id="nucPartialConfirmText">تأكيد تشغيل القوالب الجاهزة المتوافقة فقط وتجاوز القوالب غير المتوافقة/غير الجاهزة حالياً.</span>
+                        </label>
                     </div>
                 </div>
             </div>
@@ -1609,9 +2190,10 @@
             <!-- Standalone Findings & Results Card -->
             <div class="card-table" style="margin-bottom: 1.5rem;">
                 <div class="tools-action-bar">
-                    <div style="display: flex; align-items: center; gap: 10px;">
-                        <span id="standaloneResultsTitle" style="font-weight: 700; color: #38bdf8; font-size: 1rem;">نتائج فحص Nuclei</span>
+                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <span id="standaloneResultsTitle" style="font-weight: 700; color: #38bdf8; font-size: 1rem;">نتائج فحص Nuclei المستقل</span>
                         <span id="standaloneResultsCount" class="badge badge-info">0 نتيجة</span>
+                        <span id="standaloneResultsMetaBadge" style="font-size:0.78rem; color:#94a3b8;"></span>
                     </div>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
                         <button class="export-btn" onclick="copyStandaloneResults()" style="background: #1e293b; border: 1px solid var(--border-color);" title="نسخ النتائج كنص">
@@ -1634,28 +2216,67 @@
                                 <th style="width: 100px;">الخطورة</th>
                                 <th style="width: 110px; text-align: center;">درجة CVSS</th>
                                 <th>القالب / الثغرة</th>
-                                <th>التصنيف</th>
-                                <th>الرابط المتأثر</th>
-                                <th>التوصية الأمنية</th>
+                                <th>الوسوم والمعرفات (CVE/CWE)</th>
+                                <th>الأصل المتأثر والدليل</th>
+                                <th>التوصية وحالة الاكتشاف</th>
                             </tr>
                         </thead>
                         <tbody id="standaloneTableBody">
-                            <tr><td colspan="6" class="empty-state">لم يتم تشغيل فحص مستقل بعد. اختر الأداة وأدخل الهدف ثم اضغط "تشغيل الفحص الفوري".</td></tr>
+                            <tr><td colspan="6" class="empty-state">لم يتم تشغيل فحص مستقل بعد. اختر القوالب وأدخل الهدف ثم عاين أو اضغط "تشغيل الفحص".</td></tr>
                         </tbody>
                     </table>
                 </div>
             </div>
 
-            <!-- Nuclei Installed Templates Library Section (Collapsible) -->
-            <div class="card-table" style="padding: 1rem;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; cursor: pointer;" onclick="toggleTemplatesLibrary()">
-                    <h3 style="color: #818cf8; font-size: 1rem; margin: 0; display: flex; align-items: center; gap: 6px;">
-                        📚 مكتبة قوالب Nuclei المدمجة (<span id="tplCount">0</span> قالب)
-                    </h3>
-                    <span id="tplToggleIcon" style="color: #818cf8; font-size: 0.85rem; background: rgba(129, 140, 248, 0.12); padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(129, 140, 248, 0.3);">🔽 إظهار / إخفاء</span>
+            <!-- Modal 1: Full-Catalog Paginated Tag Explorer -->
+            <div id="nucTagsModal" class="nuc-modal-backdrop" onclick="if(event.target===this) closeNucleiModal('nucTagsModal')">
+                <div class="nuc-modal-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                        <h4 style="margin:0; color:#a5b4fc;">🏷️ مستعرض كافة الوسوم (البحث والترقيم في الكتالوج)</h4>
+                        <button type="button" class="btn btn-secondary" onclick="closeNucleiModal('nucTagsModal')" style="padding:4px 10px;">✖</button>
+                    </div>
+                    <div style="display:flex; gap:8px; margin-bottom:10px;">
+                        <input type="text" id="nucTagsSearchInput" class="scan-input" style="flex:1; font-size:0.86rem;" placeholder="ابحث عن أي وسم (مثل: wordpress, ssrf, cve-2024...)" oninput="debouncedSearchNucleiTags()">
+                        <button type="button" class="scan-btn" style="padding:7px 14px; font-size:0.83rem;" onclick="fetchNucleiTagsPage(1)">بحث</button>
+                    </div>
+                    <div id="nucTagsModalBody" style="min-height:140px; display:flex; flex-wrap:wrap; gap:6px; align-content:flex-start; padding:8px; background:#0b1120; border-radius:8px; border:1px solid var(--border-color);"></div>
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px;">
+                        <span id="nucTagsPageInfo" style="font-size:0.8rem; color:#94a3b8;"></span>
+                        <div style="display:flex; gap:6px;">
+                            <button type="button" id="nucTagsPrevBtn" class="btn btn-secondary" onclick="fetchNucleiTagsPage(nucleiState.tagsPage - 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>◀ السابق</button>
+                            <button type="button" id="nucTagsNextBtn" class="btn btn-secondary" onclick="fetchNucleiTagsPage(nucleiState.tagsPage + 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>التالي ▶</button>
+                            <button type="button" class="scan-btn" style="padding:5px 14px; font-size:0.82rem;" onclick="closeNucleiModal('nucTagsModal'); applyNucleiFilters();">تطبيق</button>
+                        </div>
+                    </div>
                 </div>
-                <div id="templatesListGrid" style="display: none; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; font-size: 0.85rem; margin-top: 10px;">
-                    <!-- Filled by JavaScript -->
+            </div>
+
+            <!-- Modal 2: Selected Templates Inspector -->
+            <div id="nucSelectedModal" class="nuc-modal-backdrop" onclick="if(event.target===this) closeNucleiModal('nucSelectedModal')">
+                <div class="nuc-modal-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                        <h4 style="margin:0; color:#34d399;">👁️ القوالب المختارة المحفوظة على الخادم</h4>
+                        <button type="button" class="btn btn-secondary" onclick="closeNucleiModal('nucSelectedModal')" style="padding:4px 10px;">✖</button>
+                    </div>
+                    <div id="nucSelectedModalBody" style="min-height:120px; background:#0b1120; border-radius:8px; border:1px solid var(--border-color); padding:10px;"></div>
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px;">
+                        <span id="nucSelectedPageInfo" style="font-size:0.8rem; color:#94a3b8;"></span>
+                        <div style="display:flex; gap:6px;">
+                            <button type="button" id="nucSelectedPrevBtn" class="btn btn-secondary" onclick="openSelectedTemplatesModal(nucleiState.selModalPage - 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>◀ السابق</button>
+                            <button type="button" id="nucSelectedNextBtn" class="btn btn-secondary" onclick="openSelectedTemplatesModal(nucleiState.selModalPage + 1)" style="padding:4px 10px; font-size:0.8rem;" disabled>التالي ▶</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Modal 3: Single Template Details -->
+            <div id="nucTemplateDetailModal" class="nuc-modal-backdrop" onclick="if(event.target===this) closeNucleiModal('nucTemplateDetailModal')">
+                <div class="nuc-modal-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                        <h4 id="nucDetailTitle" style="margin:0; color:#38bdf8;">📄 تفاصيل القالب</h4>
+                        <button type="button" class="btn btn-secondary" onclick="closeNucleiModal('nucTemplateDetailModal')" style="padding:4px 10px;">✖</button>
+                    </div>
+                    <div id="nucDetailBody" style="font-size:0.86rem; line-height:1.6;"></div>
                 </div>
             </div>
         </div>
@@ -1745,6 +2366,9 @@
             document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
             btn.classList.add('active');
+            if (tabId === 'tab-nuclei' && currentStandaloneTool === 'nuclei' && typeof initStandaloneNucleiWorkspace === 'function') {
+                initStandaloneNucleiWorkspace(false);
+            }
         }
 
         async function loadScansHistory() {
@@ -2351,45 +2975,844 @@
             } catch (e) {}
         }
 
-        // Direct Nuclei Functions
-        async function loadNucleiInfo() {
-            try {
-                const res = await fetch(`${API_BASE}/api/nuclei/info`);
-                const data = await res.json();
-                if (data.status === 'success') {
-                    const badge = document.getElementById('nucleiBadgeInfo');
-                    if (badge) {
-                        const dockerText = data.docker_available ? 'Docker: نشط 🐳' : 'Native: مباشر 🐍';
-                        badge.innerHTML = `المحرك: <strong>${data.engine}</strong> | ${dockerText} | القوالب: <strong>${data.total_templates}</strong>`;
-                    }
-                    const tplCountEl = document.getElementById('tplCount');
-                    if (tplCountEl && data.total_templates !== undefined) {
-                        tplCountEl.textContent = Number(data.total_templates).toLocaleString();
-                    }
+        // =========================================================
+        // Security HTML Escaping & API Error Extraction Helpers
+        // =========================================================
+        function escapeHtml(val) {
+            if (val === null || val === undefined) return '';
+            return String(val)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
 
-                    const grid = document.getElementById('templatesListGrid');
-                    if (data.templates) {
-                        grid.innerHTML = data.templates.map(t => {
-                            const sevClass = 'badge-' + (t.severity ? t.severity.toLowerCase() : 'info');
-                            return `
-                                <div style="background: #0b1120; border: 1px solid var(--border-color); border-radius: 8px; padding: 10px;">
-                                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                                        <strong style="color:#e2e8f0; font-size:0.85rem;">${t.name}</strong>
-                                        <span class="badge ${sevClass}">${t.severity}</span>
-                                    </div>
-                                    <div style="color:var(--text-muted); font-size:0.75rem; margin-bottom: 6px;">${t.description.substring(0, 80)}...</div>
-                                    <div style="display: flex; justify-content: space-between; font-size:0.75rem; color:#818cf8;">
-                                        <span>📁 ${t.category}</span>
-                                        <span>🏷️ ${t.id}</span>
-                                    </div>
-                                </div>
-                            `;
+        function extractApiError(data, fallbackMsg) {
+            if (!data) return fallbackMsg || 'حدث خطأ غير متوقع.';
+            const d = data.detail !== undefined ? data.detail : data.message;
+            if (typeof d === 'string' && d.trim()) return d;
+            if (Array.isArray(d)) {
+                return d.map(item => (item && (item.msg || item.message)) ? `${(item.loc || []).join('.')}: ${item.msg || item.message}` : JSON.stringify(item)).join(' | ');
+            }
+            if (d && typeof d === 'object') {
+                const parts = [d.message || d.detail || ''];
+                if (Array.isArray(d.rejected_ineligible) && d.rejected_ineligible.length) {
+                    parts.push('قوالب غير مؤهلة: ' + d.rejected_ineligible.join(', '));
+                }
+                if (Array.isArray(d.rejected_nonexistent) && d.rejected_nonexistent.length) {
+                    parts.push('قوالب غير موجودة: ' + d.rejected_nonexistent.join(', '));
+                }
+                return parts.filter(Boolean).join(' — ') || JSON.stringify(d);
+            }
+            return fallbackMsg || 'حدث خطأ في الخادم.';
+        }
+
+        // =========================================================
+        // Independent Nuclei Catalog, 6-Filter, Selection & Readiness State
+        // =========================================================
+        const nucleiState = {
+            initialized: false,
+            versions: [],
+            versionId: null,
+            activeVersionInfo: null,
+            availableFilters: null,
+            selectedSeverities: [],
+            selectedProtocols: [],
+            selectedTags: [],
+            selectionId: null,
+            totalSelected: 0,
+            page: 1,
+            pageSize: 25,
+            totalPages: 1,
+            totalMatching: 0,
+            currentPageTemplates: [],
+            tagsPage: 1,
+            tagsTotalPages: 1,
+            tagsDebounceTimer: null,
+            selModalPage: 1,
+            selModalTotalPages: 1,
+            previewPage: 1,
+            previewTotalPages: 1,
+            lastEvaluationSummary: null,
+            activeScanId: null,
+            activePollTimer: null
+        };
+
+        const NUCLEI_LIFECYCLE_LABELS = [
+            { key: 'selected', label: 'مختارة', color: '#38bdf8' },
+            { key: 'compatible', label: 'متوافقة', color: '#818cf8' },
+            { key: 'ready', label: 'جاهزة', color: '#34d399' },
+            { key: 'dispatched', label: 'مرسلة للمحرك', color: '#fbbf24' },
+            { key: 'executed', label: 'ثبت تنفيذها', color: '#10b981' },
+            { key: 'failed', label: 'تعذر تنفيذها', color: '#f87171' },
+            { key: 'with_findings', label: 'أنتجت نتائج', color: '#f472b6' }
+        ];
+
+        function parseTokenList(raw) {
+            if (!raw) return [];
+            return String(raw).split(/[\s,،]+/).map(s => s.trim()).filter(Boolean);
+        }
+
+        function buildNucleiFilterPayload() {
+            const payload = { version_id: nucleiState.versionId };
+            const tids = parseTokenList(document.getElementById('nucFilterTemplateIds')?.value);
+            const names = parseTokenList(document.getElementById('nucFilterName')?.value);
+            const cves = parseTokenList(document.getElementById('nucFilterCve')?.value);
+            if (tids.length) payload.template_ids = tids;
+            if (names.length) payload.name_search = names;
+            if (cves.length) payload.cve_ids = cves;
+            if (nucleiState.selectedTags.length) payload.tags = [...nucleiState.selectedTags];
+            if (nucleiState.selectedSeverities.length) payload.severities = [...nucleiState.selectedSeverities];
+            if (nucleiState.selectedProtocols.length) payload.protocols = [...nucleiState.selectedProtocols];
+            payload.exclude_requires_headless = Boolean(document.getElementById('nucExcludeHeadless')?.checked);
+            payload.exclude_requires_interactsh = Boolean(document.getElementById('nucExcludeInteractsh')?.checked);
+            payload.exclude_requires_authentication = Boolean(document.getElementById('nucExcludeAuth')?.checked);
+            payload.exclude_requires_variables = Boolean(document.getElementById('nucExcludeVars')?.checked);
+            return payload;
+        }
+
+        function syncNucleiScanButtonState() {
+            const btn = document.getElementById('runStandaloneBtn');
+            const btnText = document.getElementById('runStandaloneBtnText');
+            if (!btn || currentStandaloneTool !== 'nuclei') return;
+
+            const vInfo = nucleiState.activeVersionInfo;
+            const isStaging = vInfo && vInfo.status !== 'active';
+            if (nucleiState.activeScanId && nucleiState.activePollTimer) {
+                btn.disabled = true;
+                if (btnText) btnText.textContent = '⏳ جاري تنفيذ فحص Nuclei...';
+                return;
+            }
+            if (isStaging) {
+                btn.disabled = true;
+                btn.title = 'لا يمكن بدء فحص فعلي على إصدار staging (مسموح فقط لإصدارات active)';
+                if (btnText) btnText.textContent = `🔒 التشغيل محظور (${vInfo.status})`;
+            } else {
+                btn.disabled = false;
+                btn.title = '';
+                if (btnText) btnText.textContent = '⚡ تشغيل فحص Nuclei المستقل';
+            }
+        }
+
+        async function initStandaloneNucleiWorkspace(forceReload = false) {
+            if (nucleiState.initialized && !forceReload) return;
+            if (!getAuthToken()) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/versions`);
+                if (!res.ok) return;
+                const data = await res.json();
+                nucleiState.versions = data.versions || [];
+
+                const selEl = document.getElementById('nucVersionSelect');
+                if (selEl) {
+                    if (!nucleiState.versions.length) {
+                        selEl.innerHTML = '<option value="">لا توجد إصدارات مفهرسة</option>';
+                    } else {
+                        selEl.innerHTML = nucleiState.versions.map(v => {
+                            const tag = v.status === 'active' ? 'معتمد ACTIVE' : v.status.toUpperCase();
+                            return `<option value="${escapeHtml(v.version_id)}">${escapeHtml(v.upstream_version)} [${tag}] — السياسة ${escapeHtml(v.policy_version || '-')}</option>`;
                         }).join('');
                     }
                 }
+
+                const chosenId = nucleiState.versionId && nucleiState.versions.some(v => v.version_id === nucleiState.versionId)
+                    ? nucleiState.versionId
+                    : (data.default_version_id || (nucleiState.versions[0] && nucleiState.versions[0].version_id) || null);
+
+                nucleiState.versionId = chosenId;
+                if (selEl && chosenId) selEl.value = chosenId;
+                nucleiState.initialized = true;
+
+                await loadNucleiVersionContext();
             } catch (e) {
-                console.error('Failed to load Nuclei info:', e);
+                console.error('Failed to initialize Nuclei workspace:', e);
             }
+        }
+
+        async function loadNucleiVersionContext() {
+            if (!nucleiState.versionId) return;
+            nucleiState.activeVersionInfo = nucleiState.versions.find(v => v.version_id === nucleiState.versionId) || null;
+            const vInfo = nucleiState.activeVersionInfo;
+
+            // Update header & lifecycle bars dynamically (no hardcoded counts/versions)
+            const statusEl = document.getElementById('tplStatusVer');
+            const statusBadgeEl = document.getElementById('tplStatusBadge');
+            const pillEl = document.getElementById('nucVersionStatusPill');
+            const policyEl = document.getElementById('nucPolicyBadge');
+            const stagingBanner = document.getElementById('nucStagingBanner');
+
+            if (vInfo) {
+                const isActive = vInfo.status === 'active';
+                if (statusEl) statusEl.textContent = vInfo.upstream_version;
+                [statusBadgeEl, pillEl].forEach(el => {
+                    if (!el) return;
+                    el.textContent = vInfo.status.toUpperCase();
+                    el.className = 'badge ' + (isActive ? 'badge-low' : 'badge-medium');
+                });
+                if (policyEl) policyEl.textContent = `السياسة: ${vInfo.policy_version || '-'}`;
+                if (stagingBanner) stagingBanner.style.display = isActive ? 'none' : 'flex';
+            }
+
+            syncNucleiScanButtonState();
+
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/filters?version_id=${encodeURIComponent(nucleiState.versionId)}`);
+                if (res.ok) {
+                    const flt = await res.json();
+                    nucleiState.availableFilters = flt;
+                    const eligText = Number(flt.total_eligible_independent || 0).toLocaleString();
+                    const topCountEl = document.getElementById('tplStatusCount');
+                    const kpiElig = document.getElementById('nucStatEligible');
+                    const kpiTags = document.getElementById('nucStatTagsTotal');
+                    if (topCountEl) topCountEl.textContent = eligText;
+                    if (kpiElig) kpiElig.textContent = eligText;
+                    if (kpiTags) kpiTags.textContent = Number(flt.total_tags_count || 0).toLocaleString();
+                    renderNucleiFilterChips(flt);
+                }
+            } catch (e) {
+                console.error('Failed to load available filters:', e);
+            }
+
+            await queryNucleiCatalogPage(1);
+        }
+
+        function onNucleiVersionChange() {
+            const selEl = document.getElementById('nucVersionSelect');
+            const nextVid = selEl ? selEl.value : null;
+            if (!nextVid || nextVid === nucleiState.versionId) return;
+
+            // Enforce strict version boundary: reset previous version selection cleanly
+            nucleiState.versionId = nextVid;
+            nucleiState.selectionId = null;
+            nucleiState.totalSelected = 0;
+            nucleiState.page = 1;
+            nucleiState.lastEvaluationSummary = null;
+            updateSelectionCountersUI();
+            const prevSec = document.getElementById('nucPreviewSection');
+            if (prevSec) prevSec.style.display = 'none';
+            loadNucleiVersionContext();
+        }
+
+        function renderNucleiFilterChips(flt) {
+            const sevContainer = document.getElementById('nucFilterSeverityChips');
+            const protoContainer = document.getElementById('nucFilterProtocolChips');
+            const sevs = (flt && flt.severities && flt.severities.length) ? flt.severities : ['critical', 'high', 'medium', 'low', 'info', 'unknown'];
+            const protos = (flt && flt.protocols) ? flt.protocols : [];
+
+            if (sevContainer) {
+                sevContainer.innerHTML = sevs.map(s => {
+                    const active = nucleiState.selectedSeverities.includes(s) ? 'active' : '';
+                    return `<button type="button" class="nuc-chip ${active}" data-sev="${escapeHtml(s)}" onclick="toggleNucleiFilterChip('severity', '${escapeHtml(s)}')">${escapeHtml(s.toUpperCase())}</button>`;
+                }).join('');
+            }
+            if (protoContainer) {
+                protoContainer.innerHTML = protos.map(p => {
+                    const active = nucleiState.selectedProtocols.includes(p) ? 'active' : '';
+                    return `<button type="button" class="nuc-chip ${active}" data-proto="${escapeHtml(p)}" onclick="toggleNucleiFilterChip('protocol', '${escapeHtml(p)}')">${escapeHtml(p)}</button>`;
+                }).join('') || '<span style="font-size:0.78rem; color:#64748b;">لا توجد بروتوكولات متاحة</span>';
+            }
+        }
+
+        function toggleNucleiFilterChip(kind, value) {
+            const list = kind === 'severity' ? nucleiState.selectedSeverities : nucleiState.selectedProtocols;
+            const idx = list.indexOf(value);
+            if (idx >= 0) list.splice(idx, 1);
+            else list.push(value);
+            if (nucleiState.availableFilters) renderNucleiFilterChips(nucleiState.availableFilters);
+            applyNucleiFilters();
+        }
+
+        function renderSelectedTagsBar() {
+            const bar = document.getElementById('nucSelectedTagsBar');
+            if (!bar) return;
+            if (!nucleiState.selectedTags.length) {
+                bar.innerHTML = '<span style="font-size:0.78rem; color:#64748b;">لم يتم تحديد وسوم بعد (يعرض الكل أو اختر من مستعرض الوسوم).</span>';
+                return;
+            }
+            bar.innerHTML = nucleiState.selectedTags.map(t => `
+                <span class="nuc-tag-pill">
+                    <span>#${escapeHtml(t)}</span>
+                    <button type="button" onclick="toggleNucleiTag('${escapeHtml(t)}', true)" style="background:none; border:none; color:#f87171; cursor:pointer; font-weight:bold; padding:0 2px;">×</button>
+                </span>
+            `).join('');
+        }
+
+        function toggleNucleiTag(tag, autoRequery = false) {
+            const idx = nucleiState.selectedTags.indexOf(tag);
+            if (idx >= 0) nucleiState.selectedTags.splice(idx, 1);
+            else nucleiState.selectedTags.push(tag);
+            renderSelectedTagsBar();
+            if (document.getElementById('nucTagsModal')?.style.display === 'flex') {
+                highlightTagsModalSelection();
+            }
+            if (autoRequery) applyNucleiFilters();
+        }
+
+        function applyNucleiFilters() {
+            nucleiState.pageSize = parseInt(document.getElementById('nucPageSize')?.value || '25', 10) || 25;
+            queryNucleiCatalogPage(1);
+        }
+
+        function resetNucleiFilters() {
+            const ids = ['nucFilterTemplateIds', 'nucFilterName', 'nucFilterCve'];
+            ids.forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+            ['nucExcludeHeadless', 'nucExcludeInteractsh', 'nucExcludeAuth', 'nucExcludeVars'].forEach(id => {
+                const el = document.getElementById(id); if (el) el.checked = false;
+            });
+            nucleiState.selectedSeverities = [];
+            nucleiState.selectedProtocols = [];
+            nucleiState.selectedTags = [];
+            renderSelectedTagsBar();
+            if (nucleiState.availableFilters) renderNucleiFilterChips(nucleiState.availableFilters);
+            queryNucleiCatalogPage(1);
+        }
+
+        function goNucleiCatalogPage(targetPage) {
+            if (targetPage < 1 || targetPage > nucleiState.totalPages) return;
+            queryNucleiCatalogPage(targetPage);
+        }
+
+        async function queryNucleiCatalogPage(page = 1) {
+            if (!nucleiState.versionId) return;
+            const tbody = document.getElementById('nucCatalogTableBody');
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:1.6rem; color:#38bdf8;">⏳ جاري تحميل القوالب المؤهلة (الصفحة ${page})...</td></tr>`;
+            }
+            nucleiState.page = page;
+            const payload = buildNucleiFilterPayload();
+            payload.selection_id = nucleiState.selectionId;
+            payload.page = page;
+            payload.page_size = nucleiState.pageSize;
+            payload.sort_by = document.getElementById('nucSortBy')?.value || 'severity';
+
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/templates/query`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    const msg = extractApiError(data, 'فشل جلب القوالب.');
+                    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="empty-state" style="color:#f87171;">❌ ${escapeHtml(msg)}</td></tr>`;
+                    return;
+                }
+
+                nucleiState.totalMatching = data.total_count || 0;
+                nucleiState.totalPages = data.total_pages || 1;
+                nucleiState.currentPageTemplates = data.templates || [];
+                if (typeof data.selected_count === 'number') {
+                    nucleiState.totalSelected = data.selected_count;
+                }
+
+                const matchEl = document.getElementById('nucStatMatching');
+                const inlineMatchEl = document.getElementById('nucMatchingCountInline');
+                if (matchEl) matchEl.textContent = Number(nucleiState.totalMatching).toLocaleString();
+                if (inlineMatchEl) inlineMatchEl.textContent = Number(nucleiState.totalMatching).toLocaleString();
+                updateSelectionCountersUI();
+                renderNucleiCatalogRows();
+            } catch (e) {
+                if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="empty-state" style="color:#f87171;">❌ خطأ في الاتصال: ${escapeHtml(e.message)}</td></tr>`;
+            }
+        }
+
+        function renderNucleiCatalogRows() {
+            const tbody = document.getElementById('nucCatalogTableBody');
+            const pageInfo = document.getElementById('nucCatalogPageInfo');
+            const prevBtn = document.getElementById('nucCatalogPrevBtn');
+            const nextBtn = document.getElementById('nucCatalogNextBtn');
+            const pageChk = document.getElementById('nucSelectPageCheckbox');
+
+            if (pageInfo) pageInfo.textContent = `صفحة ${nucleiState.page} من ${nucleiState.totalPages} (إجمالي المطابق: ${Number(nucleiState.totalMatching).toLocaleString()})`;
+            if (prevBtn) prevBtn.disabled = nucleiState.page <= 1;
+            if (nextBtn) nextBtn.disabled = nucleiState.page >= nucleiState.totalPages;
+
+            if (!tbody) return;
+            const list = nucleiState.currentPageTemplates;
+            if (!list.length) {
+                if (pageChk) pageChk.checked = false;
+                tbody.innerHTML = `
+                    <tr><td colspan="8" class="empty-state" style="color:#fbbf24;">
+                        ⚠️ لا توجد قوالب مطابقة لمعايير البحث الحالية.
+                        <button type="button" class="btn btn-secondary" onclick="resetNucleiFilters()" style="margin-right:8px; padding:3px 10px; font-size:0.78rem;">♻️ إعادة ضبط الفلاتر</button>
+                    </td></tr>`;
+                return;
+            }
+
+            const allPageSelected = list.every(t => Boolean(t.selected));
+            if (pageChk) pageChk.checked = allPageSelected;
+
+            tbody.innerHTML = list.map(t => {
+                const sev = (t.severity || 'unknown').toLowerCase();
+                const sevBadge = `<span class="badge badge-${escapeHtml(sev)}">${escapeHtml(sev)}</span>`;
+                const protos = (t.protocols || []).map(p => `<span class="nuc-tag-pill" style="color:#7dd3fc; border-color:rgba(56,189,248,0.3);">${escapeHtml(p)}</span>`).join('');
+                const tagsShown = (t.tags || []).slice(0, 4).map(tg => `<span class="nuc-tag-pill">${escapeHtml(tg)}</span>`).join('');
+                const moreTags = (t.tags || []).length > 4 ? `<small style="color:#64748b;">+${t.tags.length - 4}</small>` : '';
+                const cves = (t.cve_ids || []).map(c => `<div style="color:#fca5a5; font-family:monospace; font-size:0.75rem;">${escapeHtml(c)}</div>`).join('');
+                const cwes = (t.cwe_ids || []).slice(0, 2).map(c => `<div style="color:#94a3b8; font-family:monospace; font-size:0.72rem;">${escapeHtml(c)}</div>`).join('');
+                const cvss = renderCvssBadge(t.cvss_score, t.cvss_vector);
+                const reqs = t.execution_requirements || {};
+                const labels = reqs.labels || [];
+                const reqHtml = labels.length
+                    ? labels.map(l => `<span class="nuc-req-pill">${escapeHtml(l)}</span>`).join('')
+                    : `<span class="nuc-req-pill ok">Standard / Ready</span>`;
+                const engStat = t.engine_validation_status || 'pending';
+                const engColor = engStat === 'validated' ? '#34d399' : (engStat === 'rejected' ? '#f87171' : '#94a3b8');
+
+                return `
+                    <tr>
+                        <td style="text-align:center;">
+                            <input type="checkbox" class="nuc-row-chk" ${t.selected ? 'checked' : ''} onchange="toggleSingleTemplate('${escapeHtml(t.template_id)}', this.checked)">
+                        </td>
+                        <td>
+                            <div style="font-family:monospace; font-weight:700; color:#e2e8f0; font-size:0.82rem;">${escapeHtml(t.template_id)}</div>
+                            <div style="font-size:0.8rem; color:#94a3b8; margin-top:2px;">${escapeHtml(t.name || t.template_id)}</div>
+                        </td>
+                        <td>${sevBadge}</td>
+                        <td><div>${protos}</div><div style="margin-top:3px;">${tagsShown} ${moreTags}</div></td>
+                        <td>${cves}${cwes}<div style="margin-top:3px;">${cvss}</div></td>
+                        <td style="max-width:250px; font-size:0.78rem; color:#cbd5e1;">${escapeHtml((t.description || '—').slice(0, 130))}${(t.description || '').length > 130 ? '...' : ''}</td>
+                        <td>
+                            <div>${reqHtml}</div>
+                            <div style="font-size:0.7rem; color:${engColor}; margin-top:4px;">المحرك: ${escapeHtml(engStat)}</div>
+                        </td>
+                        <td style="text-align:center;">
+                            <button type="button" class="btn btn-secondary" onclick="openTemplateDetailModal('${escapeHtml(t.template_id)}')" style="padding:3px 8px; font-size:0.74rem;">🔍</button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        async function toggleNucleiMatchStats() {
+            const box = document.getElementById('nucMatchStatsBox');
+            if (!box || !nucleiState.versionId) return;
+            if (box.style.display === 'block') {
+                box.style.display = 'none';
+                return;
+            }
+            box.style.display = 'block';
+            box.innerHTML = '⏳ جاري حساب إحصائيات الكتالوج...';
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/stats`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(buildNucleiFilterPayload())
+                });
+                const s = await res.json();
+                if (!res.ok) {
+                    box.innerHTML = `❌ ${escapeHtml(extractApiError(s, 'تعذر جلب الإحصائيات'))}`;
+                    return;
+                }
+                const sevEntries = Object.entries(s.by_severity || {}).map(([k, v]) => `<span class="badge badge-${escapeHtml(k)}">${escapeHtml(k)}: ${v}</span>`).join(' ');
+                const protoEntries = Object.entries(s.by_protocol || {}).map(([k, v]) => `<span class="nuc-tag-pill">${escapeHtml(k)}: ${v}</span>`).join(' ');
+                box.innerHTML = `
+                    <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:6px;">
+                        <strong style="color:#38bdf8;">المطابق: ${Number(s.total_matching || 0).toLocaleString()}</strong>
+                        <span>| Headless: <strong>${s.requires_headless_count}</strong></span>
+                        <span>| OAST: <strong>${s.requires_interactsh_count}</strong></span>
+                        <span>| Auth: <strong>${s.requires_authentication_count}</strong></span>
+                        <span>| Variables: <strong>${s.requires_variables_count}</strong></span>
+                    </div>
+                    <div style="margin-bottom:4px;">الخطورة: ${sevEntries || '—'}</div>
+                    <div>البروتوكولات: ${protoEntries || '—'}</div>
+                `;
+            } catch (e) {
+                box.innerHTML = `❌ ${escapeHtml(e.message)}`;
+            }
+        }
+
+        // Full-Catalog Paginated Tag Explorer
+        function openNucleiTagsModal() {
+            const m = document.getElementById('nucTagsModal');
+            if (m) m.style.display = 'flex';
+            fetchNucleiTagsPage(1);
+        }
+
+        function closeNucleiModal(id) {
+            const m = document.getElementById(id);
+            if (m) m.style.display = 'none';
+        }
+
+        function debouncedSearchNucleiTags() {
+            clearTimeout(nucleiState.tagsDebounceTimer);
+            nucleiState.tagsDebounceTimer = setTimeout(() => fetchNucleiTagsPage(1), 280);
+        }
+
+        async function fetchNucleiTagsPage(page = 1) {
+            if (!nucleiState.versionId) return;
+            nucleiState.tagsPage = page;
+            const search = document.getElementById('nucTagsSearchInput')?.value?.trim() || '';
+            const body = document.getElementById('nucTagsModalBody');
+            if (body) body.innerHTML = '<span style="color:#38bdf8;">⏳ جاري البحث في جميع الوسوم...</span>';
+
+            const qs = new URLSearchParams({
+                version_id: nucleiState.versionId,
+                page: String(page),
+                page_size: '80'
+            });
+            if (search) qs.set('search', search);
+
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/tags?${qs.toString()}`);
+                const data = await res.json();
+                if (!res.ok) {
+                    if (body) body.innerHTML = `<span style="color:#f87171;">❌ ${escapeHtml(extractApiError(data, 'فشل جلب الوسوم'))}</span>`;
+                    return;
+                }
+                nucleiState.tagsTotalPages = data.total_pages || 1;
+                document.getElementById('nucTagsPrevBtn').disabled = page <= 1;
+                document.getElementById('nucTagsNextBtn').disabled = page >= nucleiState.tagsTotalPages;
+                const pInfo = document.getElementById('nucTagsPageInfo');
+                if (pInfo) pInfo.textContent = `صفحة ${data.page} من ${data.total_pages} (إجمالي المطابق: ${Number(data.total_tags || 0).toLocaleString()})`;
+
+                if (body) {
+                    const tags = data.tags || [];
+                    body.innerHTML = tags.length
+                        ? tags.map(item => {
+                            const active = nucleiState.selectedTags.includes(item.tag) ? 'active' : '';
+                            return `<button type="button" class="nuc-chip ${active}" data-tag="${escapeHtml(item.tag)}" onclick="toggleNucleiTag('${escapeHtml(item.tag)}', false)">#${escapeHtml(item.tag)} <small style="opacity:0.75;">(${item.count})</small></button>`;
+                        }).join('')
+                        : '<span style="color:#fbbf24;">لا توجد وسوم مطابقة.</span>';
+                }
+            } catch (e) {
+                if (body) body.innerHTML = `<span style="color:#f87171;">❌ ${escapeHtml(e.message)}</span>`;
+            }
+        }
+
+        function highlightTagsModalSelection() {
+            document.querySelectorAll('#nucTagsModalBody .nuc-chip').forEach(btn => {
+                const tg = btn.getAttribute('data-tag');
+                btn.classList.toggle('active', nucleiState.selectedTags.includes(tg));
+            });
+        }
+
+        async function openTemplateDetailModal(templateId) {
+            const modal = document.getElementById('nucTemplateDetailModal');
+            const title = document.getElementById('nucDetailTitle');
+            const body = document.getElementById('nucDetailBody');
+            if (!modal || !nucleiState.versionId) return;
+            modal.style.display = 'flex';
+            if (title) title.textContent = `📄 تفاصيل القالب: ${templateId}`;
+            if (body) body.innerHTML = '⏳ جاري تحميل التفاصيل...';
+
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/templates/${encodeURIComponent(templateId)}?version_id=${encodeURIComponent(nucleiState.versionId)}`);
+                const data = await res.json();
+                if (!res.ok) {
+                    body.innerHTML = `<div style="color:#f87171;">❌ ${escapeHtml(extractApiError(data, 'تعذر تحميل القالب'))}</div>`;
+                    return;
+                }
+                const t = data.template;
+                const refs = (t.references || []).map(r => `<li><a href="${escapeHtml(r)}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">${escapeHtml(r)}</a></li>`).join('');
+                body.innerHTML = `
+                    <div style="margin-bottom:8px;"><strong>الاسم:</strong> ${escapeHtml(t.name)}</div>
+                    <div style="margin-bottom:8px;"><strong>الخطورة:</strong> <span class="badge badge-${escapeHtml((t.severity || 'unknown').toLowerCase())}">${escapeHtml(t.severity)}</span> | <strong>CVSS:</strong> ${renderCvssBadge(t.cvss_score, t.cvss_vector)} | <strong>المؤلف:</strong> ${escapeHtml(t.author || 'غير محدد')}</div>
+                    <div style="margin-bottom:8px;"><strong>المسار في المستودع:</strong> <code>${escapeHtml(t.relative_path)}</code></div>
+                    <div style="margin-bottom:8px;"><strong>الوصف:</strong><div style="color:#cbd5e1; margin-top:4px; background:#0b1120; padding:8px; border-radius:6px;">${escapeHtml(t.description || 'لا يوجد وصف متاح.')}</div></div>
+                    <div style="margin-bottom:8px;"><strong>المتطلبات:</strong> <code>${escapeHtml((t.execution_requirements?.labels || []).join(', ') || 'Standard / No extra deps')}</code></div>
+                    <div style="margin-bottom:8px;"><strong>التوصية:</strong><div class="remediation-box" style="margin-top:4px;">${escapeHtml(t.remediation || 'راجع المراجع الرسمية.')}</div></div>
+                    ${refs ? `<div><strong>المراجع:</strong><ul style="padding-right:18px; margin-top:4px;">${refs}</ul></div>` : ''}
+                `;
+            } catch (e) {
+                body.innerHTML = `<div style="color:#f87171;">❌ ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        // =========================================================
+        // Server-Side Selection Management (No Duplicates, Cross-Page)
+        // =========================================================
+        function updateSelectionCountersUI() {
+            const c1 = document.getElementById('nucStatSelected');
+            const c2 = document.getElementById('nucSelBtnCount');
+            const formatted = Number(nucleiState.totalSelected || 0).toLocaleString();
+            if (c1) c1.textContent = formatted;
+            if (c2) c2.textContent = formatted;
+        }
+
+        async function callManageSelection(bodyPayload) {
+            if (!nucleiState.versionId) return null;
+            const req = {
+                version_id: nucleiState.versionId,
+                selection_id: nucleiState.selectionId,
+                ...bodyPayload
+            };
+            const res = await fetch(`${API_BASE}/api/tools/nuclei/selections/manage`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(req)
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                alert('❌ ' + extractApiError(data, 'تعذر تحديث قائمة القوالب المختارة.'));
+                return null;
+            }
+            nucleiState.selectionId = data.selection_id;
+            nucleiState.totalSelected = data.total_selected || 0;
+            updateSelectionCountersUI();
+            return data;
+        }
+
+        async function toggleSingleTemplate(templateId, checked) {
+            const payload = checked ? { add_ids: [templateId] } : { remove_ids: [templateId] };
+            const res = await callManageSelection(payload);
+            if (res) {
+                const row = nucleiState.currentPageTemplates.find(t => t.template_id === templateId);
+                if (row) row.selected = checked;
+                renderNucleiCatalogRows();
+            } else {
+                renderNucleiCatalogRows();
+            }
+        }
+
+        async function toggleSelectCurrentPage(checked) {
+            const ids = nucleiState.currentPageTemplates.map(t => t.template_id);
+            if (!ids.length) return;
+            const payload = checked ? { add_ids: ids } : { remove_ids: ids };
+            const res = await callManageSelection(payload);
+            if (res) {
+                nucleiState.currentPageTemplates.forEach(t => { t.selected = checked; });
+                renderNucleiCatalogRows();
+            }
+        }
+
+        async function selectAllMatchingCatalog() {
+            if (!nucleiState.totalMatching) {
+                alert('⚠️ لا توجد قوالب مطابقة للفلاتر الحالية لتحديدها.');
+                return;
+            }
+            const res = await callManageSelection({
+                select_all_matching: true,
+                filters: buildNucleiFilterPayload()
+            });
+            if (res) {
+                nucleiState.currentPageTemplates.forEach(t => { t.selected = true; });
+                renderNucleiCatalogRows();
+            }
+        }
+
+        async function clearAllNucleiSelections() {
+            const res = await callManageSelection({ clear_all: true });
+            if (res) {
+                nucleiState.currentPageTemplates.forEach(t => { t.selected = false; });
+                nucleiState.lastEvaluationSummary = null;
+                renderNucleiCatalogRows();
+                const prevSec = document.getElementById('nucPreviewSection');
+                if (prevSec) prevSec.style.display = 'none';
+            }
+        }
+
+        async function openSelectedTemplatesModal(page = 1) {
+            const modal = document.getElementById('nucSelectedModal');
+            const body = document.getElementById('nucSelectedModalBody');
+            if (!modal || !body) return;
+            modal.style.display = 'flex';
+            if (!nucleiState.selectionId || !nucleiState.totalSelected) {
+                body.innerHTML = '<div style="color:#94a3b8; text-align:center; padding:1rem;">لا توجد قوالب مختارة حالياً.</div>';
+                document.getElementById('nucSelectedPageInfo').textContent = '';
+                return;
+            }
+            nucleiState.selModalPage = page;
+            body.innerHTML = '⏳ جاري تحميل المختارين...';
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/selections/${encodeURIComponent(nucleiState.selectionId)}?version_id=${encodeURIComponent(nucleiState.versionId)}&page=${page}&page_size=50`);
+                const data = await res.json();
+                if (!res.ok) {
+                    body.innerHTML = `<div style="color:#f87171;">❌ ${escapeHtml(extractApiError(data, 'تعذر قراءة الاختيار'))}</div>`;
+                    return;
+                }
+                nucleiState.selModalTotalPages = data.total_pages || 1;
+                document.getElementById('nucSelectedPrevBtn').disabled = page <= 1;
+                document.getElementById('nucSelectedNextBtn').disabled = page >= nucleiState.selModalTotalPages;
+                document.getElementById('nucSelectedPageInfo').textContent = `صفحة ${data.page} من ${data.total_pages} (الإجمالي: ${Number(data.total_selected).toLocaleString()})`;
+                const items = data.selected_ids || [];
+                body.innerHTML = items.map(tid => `
+                    <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 8px; border-bottom:1px solid rgba(148,163,184,0.12);">
+                        <code style="color:#e2e8f0;">${escapeHtml(tid)}</code>
+                        <button type="button" class="btn btn-secondary" onclick="removeSelectedFromModal('${escapeHtml(tid)}')" style="padding:2px 8px; font-size:0.74rem; color:#f87171;">إزالة</button>
+                    </div>
+                `).join('');
+            } catch (e) {
+                body.innerHTML = `<div style="color:#f87171;">❌ ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        async function removeSelectedFromModal(tid) {
+            await toggleSingleTemplate(tid, false);
+            await openSelectedTemplatesModal(nucleiState.selModalPage);
+        }
+
+        // =========================================================
+        // Pre-Scan Paginated Preview & 5-Dimension Readiness Evaluation
+        // =========================================================
+        async function runNucleiPreviewAndEvaluate(page = 1) {
+            if (!nucleiState.versionId) return false;
+            if (!nucleiState.selectionId || !nucleiState.totalSelected) {
+                alert('⚠️ يرجى اختيار قالب واحد مؤهل على الأقل قبل المعاينة.');
+                return false;
+            }
+            const target = document.getElementById('standaloneTargetInput')?.value?.trim() || null;
+            const sec = document.getElementById('nucPreviewSection');
+            const sumBox = document.getElementById('nucPreviewSummaryBox');
+            const warnBox = document.getElementById('nucPreviewWarningsBox');
+            const tbody = document.getElementById('nucPreviewTableBody');
+            const partialBox = document.getElementById('nucPartialConfirmBox');
+
+            if (sec) sec.style.display = 'block';
+            if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:1.2rem; color:#38bdf8;">⏳ جاري بناء معاينة الفحص وتقييم المفاهيم الخمسة...</td></tr>';
+
+            nucleiState.previewPage = page;
+            try {
+                const prevRes = await fetch(`${API_BASE}/api/tools/nuclei/preview`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        version_id: nucleiState.versionId,
+                        selection_id: nucleiState.selectionId,
+                        target: target,
+                        page: page,
+                        page_size: 20
+                    })
+                });
+                const prevData = await prevRes.json();
+                if (!prevRes.ok) {
+                    if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="color:#f87171; padding:1rem;">❌ ${escapeHtml(extractApiError(prevData, 'فشل المعاينة'))}</td></tr>`;
+                    return false;
+                }
+
+                let evalData = null;
+                if (target) {
+                    const evRes = await fetch(`${API_BASE}/api/tools/nuclei/evaluate`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            version_id: nucleiState.versionId,
+                            selection_id: nucleiState.selectionId,
+                            target: target,
+                            page: page,
+                            page_size: 20
+                        })
+                    });
+                    const evJson = await evRes.json();
+                    if (!evRes.ok) {
+                        if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="color:#f87171; padding:1rem;">❌ رفض تقييم الهدف: ${escapeHtml(extractApiError(evJson, 'هدف غير صالح'))}</td></tr>`;
+                        return false;
+                    }
+                    evalData = evJson;
+                    nucleiState.lastEvaluationSummary = evJson.summary;
+                }
+
+                // Summary Cards (Target, Version, Policy, Distributions, Requirements)
+                const sevDist = Object.entries(prevData.by_severity || {}).map(([k, v]) => `<span class="badge badge-${escapeHtml(k)}">${escapeHtml(k)}: ${v}</span>`).join(' ');
+                const protoDist = Object.entries(prevData.by_protocol || {}).map(([k, v]) => `<span class="nuc-tag-pill">${escapeHtml(k)}: ${v}</span>`).join(' ');
+                const reqSum = prevData.execution_requirements_summary || {};
+                const evSum = evalData ? evalData.summary : null;
+
+                if (sumBox) {
+                    sumBox.innerHTML = `
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:8px; margin-bottom:8px; font-size:0.8rem;">
+                            <div style="background:#0f172a; padding:8px; border-radius:8px; border:1px solid var(--border-color);">
+                                <div style="color:#94a3b8;">الهدف المستهدف</div>
+                                <strong style="color:#e2e8f0;">${escapeHtml(target || 'لم يُحدد هدف بعد')}</strong>
+                                ${evalData ? `<small style="color:#38bdf8;">(${escapeHtml(evalData.target_type)})</small>` : ''}
+                            </div>
+                            <div style="background:#0f172a; padding:8px; border-radius:8px; border:1px solid var(--border-color);">
+                                <div style="color:#94a3b8;">إصدار القوالب والسياسة</div>
+                                <strong style="color:#a78bfa;">${escapeHtml(prevData.repository_version)} (${escapeHtml(prevData.repository_status)})</strong>
+                                <div style="font-size:0.74rem; color:#94a3b8;">السياسة: ${escapeHtml(prevData.policy_version)}</div>
+                            </div>
+                            <div style="background:#0f172a; padding:8px; border-radius:8px; border:1px solid var(--border-color);">
+                                <div style="color:#94a3b8;">عدد القوالب المختارة</div>
+                                <strong style="color:#34d399; font-size:1.05rem;">${Number(prevData.total_selected).toLocaleString()}</strong>
+                                <div style="font-size:0.72rem; color:#94a3b8;">Headless:${reqSum.requires_headless_count || 0} | OAST:${reqSum.requires_interactsh_count || 0} | Auth:${reqSum.requires_authentication_count || 0} | Vars:${reqSum.requires_variables_count || 0}</div>
+                            </div>
+                            ${evSum ? `
+                            <div style="background:#0f172a; padding:8px; border-radius:8px; border:1px solid var(--border-color);">
+                                <div style="color:#94a3b8;">ملخص جاهزية التنفيذ</div>
+                                <div><span class="nuc-dim-badge nuc-dim-pass">جاهز: ${evSum.ready_count}</span> <span class="nuc-dim-badge nuc-dim-warn">غير جاهز: ${evSum.compatible_but_not_ready_count}</span> <span class="nuc-dim-badge nuc-dim-fail">غير متوافق: ${evSum.incompatible_target_count}</span></div>
+                            </div>` : ''}
+                        </div>
+                        <div style="font-size:0.78rem; margin-bottom:4px;">توزيع الخطورة: ${sevDist || '—'}</div>
+                        <div style="font-size:0.78rem;">توزيع البروتوكولات: ${protoDist || '—'}</div>
+                    `;
+                }
+
+                // Render explicit warnings (including staging warning & incompatible templates without dropping them)
+                const warnItems = [...(prevData.warnings || [])];
+                if (prevData.incompatible_templates && prevData.incompatible_templates.length) {
+                    warnItems.push(`قوالب غير متوافقة مسجلة في الاختيار (${prevData.incompatible_templates.length}): لم يتم حذفها صمتاً للمراجعة.`);
+                }
+                if (warnBox) {
+                    warnBox.innerHTML = warnItems.length
+                        ? `<div class="nuc-banner-warning">${warnItems.map(w => `<div>⚠️ ${escapeHtml(w)}</div>`).join('')}</div>`
+                        : '';
+                }
+
+                nucleiState.previewTotalPages = (evalData ? evalData.total_pages : prevData.total_pages) || 1;
+                document.getElementById('nucPreviewPrevBtn').disabled = page <= 1;
+                document.getElementById('nucPreviewNextBtn').disabled = page >= nucleiState.previewTotalPages;
+                document.getElementById('nucPreviewPageInfo').textContent = `صفحة ${page} من ${nucleiState.previewTotalPages}`;
+
+                const evalMap = {};
+                if (evalData && evalData.templates) {
+                    evalData.templates.forEach(item => { evalMap[item.template_id] = item; });
+                }
+
+                if (tbody) {
+                    tbody.innerHTML = (prevData.templates || []).map(t => {
+                        const ev = evalMap[t.template_id];
+                        if (!ev) {
+                            return `
+                                <tr>
+                                    <td><code>${escapeHtml(t.template_id)}</code><br><small style="color:#94a3b8;">${escapeHtml(t.name)}</small></td>
+                                    <td><span class="nuc-dim-badge ${t.independent_eligible ? 'nuc-dim-pass' : 'nuc-dim-fail'}">${t.independent_eligible ? 'مؤهل' : 'غير مؤهل'}</span></td>
+                                    <td><span class="nuc-dim-badge nuc-dim-warn">${escapeHtml(t.engine_validation_status || 'pending')}</span></td>
+                                    <td colspan="3" style="color:#94a3b8; font-size:0.78rem;">أدخل الهدف واضغط معاينة لعرض التوافق والجاهزية الخماسية.</td>
+                                </tr>`;
+                        }
+                        const blocks = (ev.blocking_reasons || []).map(r => `<span class="nuc-req-pill">${escapeHtml(r)}</span>`).join('');
+                        return `
+                            <tr>
+                                <td><code>${escapeHtml(t.template_id)}</code><br><small style="color:#94a3b8;">${escapeHtml(t.name)}</small></td>
+                                <td><span class="nuc-dim-badge ${ev.policy_eligible ? 'nuc-dim-pass' : 'nuc-dim-fail'}">${ev.policy_eligible ? 'مؤهل' : 'محظور'}</span></td>
+                                <td><span class="nuc-dim-badge ${ev.engine_validation_status === 'validated' ? 'nuc-dim-pass' : 'nuc-dim-warn'}">${escapeHtml(ev.engine_validation_status)}</span></td>
+                                <td><span class="nuc-dim-badge ${ev.target_compatible ? 'nuc-dim-pass' : 'nuc-dim-fail'}">${ev.target_compatible ? 'متوافق' : 'غير متوافق'}</span></td>
+                                <td><span class="nuc-dim-badge ${ev.in_scope ? 'nuc-dim-pass' : 'nuc-dim-fail'}">${ev.in_scope ? 'ضمن النطاق' : 'خارج النطاق'}</span></td>
+                                <td>
+                                    <span class="nuc-dim-badge ${ev.execution_ready ? 'nuc-dim-pass' : 'nuc-dim-fail'}">${ev.execution_ready ? 'جاهز للتنفيذ' : 'غير جاهز'}</span>
+                                    ${blocks ? `<div style="margin-top:4px;">${blocks}</div>` : ''}
+                                </td>
+                            </tr>`;
+                    }).join('');
+                }
+
+                if (partialBox) {
+                    const hasPartial = evSum && evSum.ready_count > 0 && (evSum.total_evaluated - evSum.ready_count) > 0;
+                    partialBox.style.display = hasPartial ? 'block' : 'none';
+                    if (hasPartial) {
+                        const nonReady = evSum.total_evaluated - evSum.ready_count;
+                        document.getElementById('nucPartialConfirmText').textContent =
+                            `تنبيه: يوجد ${nonReady} قالب غير متوافق مع الهدف أو يفتقر لمتطلبات البيئة مقابل ${evSum.ready_count} قالب جاهز. فعّل هذا الخيار لتأكيد تشغيل القوالب الجاهزة فقط.`;
+                    }
+                }
+                return true;
+            } catch (e) {
+                if (tbody) tbody.innerHTML = `<tr><td colspan="6" style="color:#f87171;">❌ ${escapeHtml(e.message)}</td></tr>`;
+                return false;
+            }
+        }
+
+        function renderNucleiLifecycleStrip(lifecycle) {
+            const bar = document.getElementById('nucLiveLifecycleBar');
+            if (!bar || !lifecycle) return;
+            bar.style.display = 'flex';
+            bar.innerHTML = NUCLEI_LIFECYCLE_LABELS.map(item => `
+                <span style="background:#0b1120; border:1px solid rgba(148,163,184,0.25); padding:3px 8px; border-radius:6px;">
+                    <span style="color:#94a3b8;">${item.label}:</span>
+                    <strong style="color:${item.color};">${Number(lifecycle[item.key] || 0)}</strong>
+                </span>
+            `).join('');
         }
 
         // =========================================================
@@ -2403,10 +3826,10 @@
             nuclei: {
                 name: 'Nuclei',
                 icon: '🔬',
-                desc: 'فحص الثغرات الأمنية وسوء الإعدادات وفق معايير OWASP و CVE باستخدام قوالب YAML الرسمية.',
-                placeholder: 'أدخل رابط الويب (مثال: http://example.com)',
-                btnText: '⚡ تشغيل فحص Nuclei فوري',
-                endpoint: '/api/tools/nuclei'
+                desc: 'فحص الثغرات الأمنية عبر الكتالوج المركزي لقوالب Nuclei بشكل مستقل تماماً دون اشتراط تشغيل أدوات الاستطلاع المسبقة.',
+                placeholder: 'أدخل الهدف (URL أو Domain أو IP عام، مثال: https://example.com)',
+                btnText: '⚡ تشغيل فحص Nuclei المستقل',
+                endpoint: '/api/tools/nuclei/scans'
             },
             origin: {
                 name: 'Origin Recon',
@@ -2462,50 +3885,40 @@
             if (!STANDALONE_CONFIG[toolKey]) return;
             currentStandaloneTool = toolKey;
 
-            // Update active pill button
             document.querySelectorAll('.tool-card-btn').forEach(btn => btn.classList.remove('active'));
             const activeBtn = document.getElementById(`toolBtn_${toolKey}`);
             if (activeBtn) activeBtn.classList.add('active');
 
             const cfg = STANDALONE_CONFIG[toolKey];
-
-            // Update banner & placeholder
             const banner = document.getElementById('toolDescriptionBanner');
             if (banner) banner.textContent = cfg.desc;
 
             const input = document.getElementById('standaloneTargetInput');
             if (input) input.placeholder = cfg.placeholder;
 
+            const btn = document.getElementById('runStandaloneBtn');
             const btnText = document.getElementById('runStandaloneBtnText');
+            if (btn) btn.disabled = false;
             if (btnText) btnText.textContent = cfg.btnText;
 
-            // Toggle tool-specific input fields
-            const wrapCat = document.getElementById('wrapperCategorySelect');
-            const wrapSev = document.getElementById('wrapperSeveritySelect');
+            const wrapNucControls = document.getElementById('wrapperNucleiQuickControls');
+            const nucWorkspace = document.getElementById('nucleiCatalogWorkspace');
             const wrapPorts = document.getElementById('wrapperPortsInput');
             const wrapMods = document.getElementById('wrapperModulesSelect');
+            const stopBtn = document.getElementById('stopNucleiBtn');
 
-            if (wrapCat) wrapCat.style.display = (toolKey === 'nuclei') ? 'block' : 'none';
-            if (wrapSev) wrapSev.style.display = (toolKey === 'nuclei') ? 'block' : 'none';
+            if (wrapNucControls) wrapNucControls.style.display = (toolKey === 'nuclei') ? 'flex' : 'none';
+            if (nucWorkspace) nucWorkspace.style.display = (toolKey === 'nuclei') ? 'block' : 'none';
             if (wrapPorts) wrapPorts.style.display = (toolKey === 'naabu') ? 'block' : 'none';
             if (wrapMods) wrapMods.style.display = (toolKey === 'wapiti') ? 'block' : 'none';
+            if (stopBtn) stopBtn.style.display = (toolKey === 'nuclei' && nucleiState.activeScanId && nucleiState.activePollTimer) ? 'inline-block' : 'none';
 
-            // Update results title
             const resTitle = document.getElementById('standaloneResultsTitle');
             if (resTitle) resTitle.textContent = `نتائج فحص ${cfg.name} المستقل`;
-        }
 
-        function toggleTemplatesLibrary() {
-            const grid = document.getElementById('templatesListGrid');
-            const icon = document.getElementById('tplToggleIcon');
-            if (grid) {
-                if (grid.style.display === 'none' || !grid.style.display) {
-                    grid.style.display = 'grid';
-                    if (icon) icon.textContent = '🔼 إخفاء المكتبة';
-                } else {
-                    grid.style.display = 'none';
-                    if (icon) icon.textContent = '🔽 إظهار / إخفاء';
-                }
+            if (toolKey === 'nuclei') {
+                initStandaloneNucleiWorkspace(false);
+                syncNucleiScanButtonState();
             }
         }
 
@@ -2524,16 +3937,8 @@
         }
 
         async function loadTemplateLifecycleStatus() {
-            try {
-                const res = await fetch(`${API_BASE}/api/templates/status`);
-                const data = await res.json();
-                const countEl = document.getElementById('tplStatusCount');
-                const verEl = document.getElementById('tplStatusVer');
-                if (countEl && data.total_templates) countEl.textContent = Number(data.total_templates).toLocaleString();
-                if (verEl && data.upstream_version) verEl.textContent = data.upstream_version;
-            } catch (e) {
-                console.error('Template status error:', e);
-            }
+            // Keep catalog versions & eligible counts authoritative via initStandaloneNucleiWorkspace
+            await initStandaloneNucleiWorkspace(true);
         }
 
         async function triggerTemplateUpdate() {
@@ -2547,13 +3952,141 @@
                 const res = await fetch(`${API_BASE}/api/templates/update`, { method: 'POST' });
                 const data = await res.json();
                 alert(data.message || 'تم إرسال أمر تحديث القوالب بنجاح في الخلفية.');
-                setTimeout(loadTemplateLifecycleStatus, 2500);
+                setTimeout(() => initStandaloneNucleiWorkspace(true), 2500);
             } catch (e) {
                 alert('خطأ أثناء إرسال أمر التحديث: ' + e.message);
             } finally {
                 if (btn) btn.disabled = false;
                 if (icon) icon.textContent = '🔄';
                 if (label) label.textContent = 'تحديث القوالب';
+            }
+        }
+
+        async function stopStandaloneNucleiScan() {
+            if (!nucleiState.activeScanId) return;
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/scans/${encodeURIComponent(nucleiState.activeScanId)}/stop`, {
+                    method: 'POST'
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    alert('❌ ' + extractApiError(data, 'تعذر إيقاف الفحص'));
+                    return;
+                }
+                if (nucleiState.activePollTimer) {
+                    clearInterval(nucleiState.activePollTimer);
+                    nucleiState.activePollTimer = null;
+                }
+                const loading = document.getElementById('standaloneLoading');
+                const stopBtn = document.getElementById('stopNucleiBtn');
+                if (loading) loading.style.display = 'none';
+                if (stopBtn) stopBtn.style.display = 'none';
+                nucleiState.activeScanId = null;
+                syncNucleiScanButtonState();
+                alert(`🛑 ${data.message || 'تم إيقاف الفحص.'}`);
+            } catch (e) {
+                alert('❌ ' + e.message);
+            }
+        }
+
+        async function executeStandaloneNucleiScan(target) {
+            if (!nucleiState.versionId) {
+                alert('⚠️ لم يتم تحميل إصدار مستودع القوالب بعد.');
+                return;
+            }
+            if (nucleiState.activeVersionInfo && nucleiState.activeVersionInfo.status !== 'active') {
+                alert('🔒 غير مسموح ببدء فحص فعلي على إصدار staging. اختر إصداراً معتمداً (active).');
+                return;
+            }
+            if (!nucleiState.selectionId || !nucleiState.totalSelected) {
+                alert('⚠️ يرجى اختيار قالب واحد مؤهل على الأقل قبل بدء الفحص.');
+                return;
+            }
+
+            // Refresh preview & readiness automatically if not evaluated yet
+            await runNucleiPreviewAndEvaluate(1);
+            const allowPartial = Boolean(document.getElementById('nucAllowPartialCheckbox')?.checked);
+            const rateLimit = Math.min(300, Math.max(1, parseInt(document.getElementById('nucRateLimitInput')?.value || '150', 10) || 150));
+            const concurrency = Math.min(50, Math.max(1, parseInt(document.getElementById('nucConcurrencyInput')?.value || '25', 10) || 25));
+
+            const btn = document.getElementById('runStandaloneBtn');
+            const stopBtn = document.getElementById('stopNucleiBtn');
+            const loading = document.getElementById('standaloneLoading');
+            const loadingText = document.getElementById('standaloneLoadingText');
+            const body = document.getElementById('standaloneTableBody');
+
+            if (btn) btn.disabled = true;
+            if (loading) loading.style.display = 'block';
+            if (loadingText) loadingText.textContent = `⏳ جاري التحقق النهائي وتجميد القوالب لبدء فحص Nuclei على (${target})...`;
+            if (body) body.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:2rem; color:#38bdf8;">⏳ جاري جدولة فحص Nuclei المستقل...</td></tr>`;
+
+            try {
+                const res = await fetch(`${API_BASE}/api/tools/nuclei/scans`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        version_id: nucleiState.versionId,
+                        target: target,
+                        selection_id: nucleiState.selectionId,
+                        rate_limit: rateLimit,
+                        concurrency: concurrency,
+                        allow_partial_ready: allowPartial
+                    })
+                });
+                const data = await res.json();
+
+                if (!res.ok) {
+                    if (loading) loading.style.display = 'none';
+                    syncNucleiScanButtonState();
+                    const errMsg = extractApiError(data, 'فشل بدء الفحص المستقل.');
+                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ ${escapeHtml(errMsg)}</td></tr>`;
+                    return;
+                }
+
+                const scanId = data.scan_id;
+                nucleiState.activeScanId = scanId;
+                if (stopBtn) stopBtn.style.display = 'inline-block';
+                renderNucleiLifecycleStrip(data.template_lifecycle);
+                if (loadingText) loadingText.textContent = `⏳ تمت جدولة فحص Nuclei (${scanId})... جاري متابعة التنفيذ`;
+
+                const pollStart = Date.now();
+                nucleiState.activePollTimer = setInterval(async () => {
+                    try {
+                        const stRes = await fetch(`${API_BASE}/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/status`);
+                        if (!stRes.ok) return;
+                        const stData = await stRes.json();
+                        if (stData.template_lifecycle) renderNucleiLifecycleStrip(stData.template_lifecycle);
+
+                        if (stData.is_completed) {
+                            clearInterval(nucleiState.activePollTimer);
+                            nucleiState.activePollTimer = null;
+                            nucleiState.activeScanId = null;
+                            if (loading) loading.style.display = 'none';
+                            if (stopBtn) stopBtn.style.display = 'none';
+                            syncNucleiScanButtonState();
+
+                            const resRes = await fetch(`${API_BASE}/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/results`);
+                            const resData = await resRes.json();
+                            if (!resRes.ok) {
+                                const failMsg = extractApiError(resData, stData.error_message || 'فشل التنفيذ');
+                                if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ ${escapeHtml(failMsg)}</td></tr>`;
+                                return;
+                            }
+                            standaloneLastData = resData;
+                            standaloneLastTarget = target;
+                            renderStandaloneResults('nuclei', resData);
+                        } else {
+                            const elapsed = Math.round((Date.now() - pollStart) / 1000);
+                            if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص Nuclei في الخلفية (${elapsed} ثانية - الحالة: ${stData.status})...`;
+                        }
+                    } catch (pollErr) {
+                        console.error('Nuclei poll error:', pollErr);
+                    }
+                }, 1500);
+            } catch (err) {
+                if (loading) loading.style.display = 'none';
+                syncNucleiScanButtonState();
+                if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ خطأ في الاتصال: ${escapeHtml(err.message)}</td></tr>`;
             }
         }
 
@@ -2565,11 +4098,17 @@
                 return;
             }
 
+            if (currentStandaloneTool === 'nuclei') {
+                return executeStandaloneNucleiScan(target);
+            }
+
             const cfg = STANDALONE_CONFIG[currentStandaloneTool];
             const btn = document.getElementById('runStandaloneBtn');
             const loading = document.getElementById('standaloneLoading');
             const loadingText = document.getElementById('standaloneLoadingText');
             const body = document.getElementById('standaloneTableBody');
+            const lifeBar = document.getElementById('nucLiveLifecycleBar');
+            if (lifeBar) lifeBar.style.display = 'none';
 
             if (btn) btn.disabled = true;
             if (loading) loading.style.display = 'block';
@@ -2594,11 +4133,6 @@
                     url = 'https://' + url;
                 }
                 payload = { target_url: url };
-            } else if (currentStandaloneTool === 'nuclei') {
-                let url = target.trim();
-                const cat = document.getElementById('standaloneCategorySelect') ? document.getElementById('standaloneCategorySelect').value : null;
-                const sev = document.getElementById('standaloneSeveritySelect') ? document.getElementById('standaloneSeveritySelect').value : 'medium,high,critical';
-                payload = { target_url: url, category: cat || null, severity: sev || null };
             } else if (currentStandaloneTool === 'wapiti') {
                 let url = target;
                 if (!url.startsWith('http')) url = 'http://' + url;
@@ -2626,8 +4160,8 @@
                 if (!res.ok) {
                     if (loading) loading.style.display = 'none';
                     if (btn) btn.disabled = false;
-                    const errMsg = data.detail || data.message || 'حدث خطأ في الخادم.';
-                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ فشل إرسال طلب الفحص: ${errMsg}</td></tr>`;
+                    const errMsg = extractApiError(data, 'حدث خطأ في الخادم.');
+                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ فشل إرسال طلب الفحص: ${escapeHtml(errMsg)}</td></tr>`;
                     return;
                 }
 
@@ -2650,7 +4184,7 @@
 
                                 if (statData.has_error || statData.status === 'failed' || statData.status === 'scheduling_failed') {
                                     const failMsg = statData.error_message || 'فشل تشغيل الأداة في الخلفية.';
-                                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${failMsg}</td></tr>`;
+                                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(failMsg)}</td></tr>`;
                                     return;
                                 }
 
@@ -2681,12 +4215,12 @@
                 if (data.status === 'success') {
                     renderStandaloneResults(currentStandaloneTool, data);
                 } else {
-                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${data.detail || data.message || 'خطأ غير معروف'}</td></tr>`;
+                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(data.detail || data.message || 'خطأ غير معروف')}</td></tr>`;
                 }
             } catch (err) {
                 if (loading) loading.style.display = 'none';
                 if (btn) btn.disabled = false;
-                if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ فشل الاتصال بالخادم: ${err.message}</td></tr>`;
+                if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ فشل الاتصال بالخادم: ${escapeHtml(err.message)}</td></tr>`;
             }
         }
 
@@ -2695,22 +4229,28 @@
             const body = document.getElementById('standaloneTableBody');
             const countBadge = document.getElementById('standaloneResultsCount');
             const resTitle = document.getElementById('standaloneResultsTitle');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
 
             if (!header || !body) return;
 
             const cfg = STANDALONE_CONFIG[tool] || { name: tool };
             if (resTitle) resTitle.textContent = `نتائج فحص ${cfg.name} المستقل`;
+            if (metaBadge) metaBadge.textContent = '';
 
             if (tool === 'nuclei') {
                 const findings = data.findings || [];
                 if (countBadge) countBadge.textContent = `${findings.length} ثغرة`;
+                if (metaBadge && data.repository_version_id) {
+                    const lc = data.template_lifecycle || {};
+                    metaBadge.textContent = `إصدار القوالب: ${data.repository_version_id.slice(0, 8)}… | منفّذة: ${lc.executed || 0} / مختارة: ${lc.selected || 0}`;
+                }
                 header.innerHTML = `
                     <th style="width: 100px;">الخطورة</th>
                     <th style="width: 110px; text-align: center;">درجة CVSS</th>
                     <th>القالب / الثغرة</th>
-                    <th>التصنيف</th>
-                    <th>الرابط المتأثر</th>
-                    <th>التوصية الأمنية</th>
+                    <th>التصنيف و CVE / CWE</th>
+                    <th>الأصل المتأثر والدليل</th>
+                    <th>التوصية وحالة الاكتشاف</th>
                 `;
                 if (!findings.length) {
                     body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#34d399;">✅ لم يتم العثور على ثغرات أو تسريبات من القوالب المحددة على الهدف.</td></tr>`;
@@ -2720,17 +4260,34 @@
                     const sev = (f.severity || 'info').toLowerCase();
                     const sevClass = 'badge-' + sev;
                     const cvss = renderCvssBadge(f.cvss_score, f.cvss_vector);
+                    const cves = Array.isArray(f.cve_ids) ? f.cve_ids.join(', ') : (f.cve_id || '');
+                    const cwes = Array.isArray(f.cwe_ids) ? f.cwe_ids.join(', ') : (f.cwe_id || '');
+                    const refs = Array.isArray(f.references) && f.references.length
+                        ? `<div style="margin-top:4px; font-size:0.72rem;">🔗 ${escapeHtml(f.references[0])}</div>` : '';
+                    const evidence = f.matched_at || f.evidence || f.curl_command || '';
+                    const detStatus = f.detection_status || f.status || 'confirmed';
                     return `
                         <tr>
-                            <td><span class="badge ${sevClass}">${f.severity}</span></td>
+                            <td><span class="badge ${escapeHtml(sevClass)}">${escapeHtml(f.severity || 'info')}</span></td>
                             <td style="text-align: center;">${cvss}</td>
                             <td>
-                                <strong>${f.title}</strong>
-                                <div style="color:var(--text-muted); font-size:0.8rem; margin-top:4px;">${f.description || ''}</div>
+                                <strong>${escapeHtml(f.title || f.name || f.template_id)}</strong>
+                                <div style="color:var(--text-muted); font-size:0.8rem; margin-top:4px;">${escapeHtml(f.description || '')}</div>
                             </td>
-                            <td><span style="color:#818cf8;">${f.category || 'Vulnerability'}</span><br><small style="color:var(--text-muted);">${f.id || f.template_id || ''}</small></td>
-                            <td><code style="color:#38bdf8;">${f.url || f.affected_url || ''}</code></td>
-                            <td><div class="remediation-box">🛠️ ${f.remediation || 'مراجعة وتحديث الإعدادات'}</div></td>
+                            <td>
+                                <span style="color:#818cf8;">${escapeHtml(f.category || 'Vulnerability')}</span><br>
+                                <small style="color:var(--text-muted); font-family:monospace;">${escapeHtml(f.template_id || f.id || '')}</small>
+                                ${cves ? `<div style="font-size:0.74rem; color:#fca5a5;">${escapeHtml(cves)}</div>` : ''}
+                                ${cwes ? `<div style="font-size:0.72rem; color:#94a3b8;">${escapeHtml(cwes)}</div>` : ''}
+                            </td>
+                            <td>
+                                <code style="color:#38bdf8;">${escapeHtml(f.url || f.affected_url || f.host || '')}</code>
+                                ${evidence ? `<div style="font-size:0.75rem; color:#cbd5e1; margin-top:4px; direction:ltr; text-align:left;"><code>${escapeHtml(String(evidence).slice(0, 140))}</code></div>` : ''}
+                            </td>
+                            <td>
+                                <div class="remediation-box">🛠️ ${escapeHtml(f.remediation || 'مراجعة وتحديث الإعدادات')}${refs}</div>
+                                <div style="font-size:0.72rem; color:#34d399; margin-top:4px;">الحالة: ${escapeHtml(detStatus)}</div>
+                            </td>
                         </tr>
                     `;
                 }).join('');
@@ -3681,7 +5238,7 @@
                     document.getElementById('userProfileBadge').style.display = 'flex';
                     document.getElementById('authOverlay').style.display = 'none';
 
-                    loadScansHistory();
+                    initAuthenticatedDashboard();
                 } catch (err) {
                     alertError.textContent = err.message;
                     alertError.style.display = 'block';
@@ -3726,7 +5283,7 @@
                     document.getElementById('userProfileBadge').style.display = 'flex';
                     document.getElementById('authOverlay').style.display = 'none';
 
-                    loadScansHistory();
+                    initAuthenticatedDashboard();
                 } catch (err) {
                     alertError.textContent = err.message;
                     alertError.style.display = 'block';
@@ -3736,6 +5293,13 @@
                     document.getElementById('authBtnText').textContent = origText;
                 }
             }
+        }
+
+        function initAuthenticatedDashboard() {
+            loadScansHistory();
+            checkToolsHealth();
+            selectStandaloneTool(currentStandaloneTool);
+            initStandaloneNucleiWorkspace(true);
         }
 
         // Global fetch interceptor to append JWT bearer token to all /api/ requests
@@ -3766,11 +5330,7 @@
             }
             const isAuth = await verifyAuthSession();
             if (isAuth) {
-                loadScansHistory();
-                loadNucleiInfo();
-                checkToolsHealth();
-                loadTemplateLifecycleStatus();
-                selectStandaloneTool('nuclei');
+                initAuthenticatedDashboard();
             }
         };
     </script>

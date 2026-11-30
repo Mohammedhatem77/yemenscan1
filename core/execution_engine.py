@@ -636,10 +636,15 @@ def run_standalone_nuclei(
     category: Optional[str] = None,
     tags: Optional[str] = None,
     session_dir: Optional[str] = None,
-    scan_id: Optional[str] = None
+    scan_id: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Runs Nuclei independently against a target URL or domain with full template library and controls."""
+    """Runs Nuclei independently via frozen catalog bundle or legacy signature cleanly."""
     run_id = scan_id or f"nuclei_{uuid.uuid4().hex[:8]}"
+    if (options or {}).get("profile") == "independent_catalog" and session_dir:
+        from core.nuclei_standalone import run_catalog_nuclei_scan
+        return run_catalog_nuclei_scan(session_dir=session_dir, scan_id=run_id)
+
     findings = _run_standalone_nuclei_backend(
         target_url=target_url,
         category=category,
