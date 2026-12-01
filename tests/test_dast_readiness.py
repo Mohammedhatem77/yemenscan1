@@ -649,8 +649,11 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert eval_post_body.total_evaluated == 244
         assert eval_post_body.ineligible_count == 0
         # None of the 44 templates supporting body/path/request fail due to missing query!
+        # Correction B: `python-code-injection` satisfies DAST body input yet is blocked cleanly for active OS cmd exec.
         by_id = {t.template_id: t for t in eval_post_body.templates}
-        assert by_id["python-code-injection"].overall_ready is True
+        assert not any(r.startswith("dast_missing") for r in by_id["python-code-injection"].blocking_reasons)
+        assert by_id["python-code-injection"].overall_ready is False
+        assert "operational_policy_active_command_execution" in by_id["python-code-injection"].blocking_reasons
         assert by_id["reflected-xss"].overall_ready is True
         assert by_id["dom-xss"].overall_ready is True
         assert by_id["sqli-error-based"].overall_ready is True
@@ -675,7 +678,8 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert eval_ind_q.readiness_breakdown["missing_variables"] == 0
         assert eval_ind_q.readiness_breakdown["missing_headless"] == 0
         assert eval_ind_q.readiness_breakdown["missing_oast"] == 32
-        assert eval_ind_q.ready_count == 212  # 194 Headless+DAST + 18 Plain HTTP DAST!
+        assert eval_ind_q.readiness_breakdown["operational_policy_restricted"] == 16
+        assert eval_ind_q.ready_count == 209  # 194 Headless+DAST + 15 safe Plain HTTP DAST (3 non-OAST active cmd/polyglot DAST blocked operationally)
 
         # Scenario E: Independent parameterized URL when Headless is unavailable
         eval_ind_no_hl = sel_down.evaluate_dast_suite_readiness(
@@ -687,8 +691,9 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
             authorized_scopes=["example.com", "*.example.com"],
         )
         assert eval_ind_no_hl.total_evaluated == 244
-        assert eval_ind_no_hl.ready_count == 18
+        assert eval_ind_no_hl.ready_count == 15
         assert eval_ind_no_hl.readiness_breakdown["missing_headless"] == 194
         assert eval_ind_no_hl.readiness_breakdown["missing_oast"] == 32
+        assert eval_ind_no_hl.readiness_breakdown["operational_policy_restricted"] == 16
     finally:
         db.close()

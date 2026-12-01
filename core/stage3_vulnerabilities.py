@@ -143,6 +143,50 @@ def write_nuclei_template_manifest(session_dir: str) -> Dict[str, Any]:
 
     return manifest
 
+
+def plan_sequential_nuclei_execution(
+    session_dir: str,
+    scan_id: Optional[str] = None,
+    repository_version_id: Optional[str] = None,
+    target: Optional[str] = None,
+    authorized_scopes: Optional[List[str]] = None,
+    require_active_version: bool = False,
+    verify_server_headless: bool = True,
+    allow_loopback_for_tests: bool = False,
+    save_manifest: bool = True,
+):
+    """
+    Phase 7.3.1 Sequential Template Selection & Execution Planning Hook.
+
+    Builds and optionally persists `nuclei_execution_manifest.json` using the
+    shared `SequentialExecutionPlanner` (PostgreSQL Policy v1.2.0 + Headless +
+    DAST + Auth/Vars + Scope/Safety gates) WITHOUT invoking template execution
+    and WITHOUT silently falling back to legacy adaptive tag selection on failure.
+    """
+    from core.sequential_execution_planner import (
+        SequentialExecutionPlanner,
+        persist_execution_manifest,
+    )
+
+    planner = SequentialExecutionPlanner()
+    plan = planner.build_execution_plan(
+        session_dir=session_dir,
+        repository_version_id=repository_version_id,
+        scan_job_id=scan_id,
+        target=target,
+        authorized_scopes=authorized_scopes,
+        require_active_version=require_active_version,
+        verify_server_headless=verify_server_headless,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+    )
+    if save_manifest:
+        persist_execution_manifest(
+            plan=plan,
+            session_dir=session_dir,
+            scan_id=scan_id,
+        )
+    return plan
+
 def clean_nuclei_session_artifacts(session_dir: str) -> None:
     """Removes any stale artifacts from prior Nuclei runs in the session directory."""
     artifacts = [
@@ -1041,6 +1085,9 @@ def run_nuclei(
         return False, []
 
     # 1. Generate Adaptive Scan Plan with comprehensive uncapped templates
+    # [Phase 7.3.1 Integration Seam] Phase 7.3.2 will switch this call site to
+    # `plan_sequential_nuclei_execution(...)` + `validate_plan_for_execution(...)`
+    # driving the shared Nuclei executor (never activated in Phase 7.3.1).
     is_uncapped = profile_cfg.get("uncapped_templates", True)
     scan_plan = generate_nuclei_scan_plan(session_dir, origins=targets, uncapped=is_uncapped)
     profiles = scan_plan.get("profiles", [])

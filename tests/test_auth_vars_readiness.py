@@ -720,8 +720,8 @@ def test_07_policy_tags_and_four_category_scope_enforcement():
         assert "operational_policy_restricted_tag:intrusive" in by_id_ts["api-malwarebazaar"].blocking_reasons
         ts_ctx.clear_secrets()
 
-        # Default Login: 14 intrusive templates blocked operationally; compliant target templates unaffected;
-        # oracle-business-intelligence-login (SOAP XML body URLs) MUST NOT be falsely flagged out of scope!
+        # Default Login: 14 intrusive + 1 raw PATCH privilege-escalation (CVE-2025-27134) = 15 blocked operationally;
+        # compliant target templates unaffected (incl. inspur-clusterengine-default-login & oracle-business-intelligence-login)!
         ev_dl = svc.evaluate_target_and_readiness(
             repository_version_id=LIVE_VERSION_ID,
             template_ids=cat_ids["default_login"],
@@ -732,8 +732,10 @@ def test_07_policy_tags_and_four_category_scope_enforcement():
         )
         assert ev_dl.ineligible_count == 0
         assert ev_dl.out_of_scope_count == 0
-        assert ev_dl.readiness_breakdown["operational_policy_restricted"] == 14
+        assert ev_dl.readiness_breakdown["operational_policy_restricted"] == 15
         by_id_dl = {t.template_id: t for t in ev_dl.templates}
+        assert "operational_policy_mutating_http_method:PATCH" in by_id_dl["CVE-2025-27134"].blocking_reasons
+        assert by_id_dl["inspur-clusterengine-default-login"].overall_ready is True
         assert by_id_dl["oracle-business-intelligence-login"].in_scope is True
         assert by_id_dl["oracle-business-intelligence-login"].overall_ready is True
 

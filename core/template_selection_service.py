@@ -1531,7 +1531,7 @@ class TemplateSelectionService:
                         for r in av_reasons
                     )
                     has_policy_restricted = any(
-                        r.startswith("operational_policy_restricted_tag:")
+                        r.startswith("operational_policy_")
                         for r in av_reasons
                     )
                     has_hardcoded_out_of_scope = any(
