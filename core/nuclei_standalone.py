@@ -1,31 +1,703 @@
 """
 Standalone Independent Nuclei Execution Engine for YemenScan.
 
-This module provides dedicated execution logic for independent on-demand Nuclei scanning.
-Separated from the sequential scanning pipeline (core/stage3_vulnerabilities.py) to enable
-Team 2 to evolve catalog-based selection, indexing, and preview without coupling to sequential stages.
-
-Strictly preserves:
-- Official Docker container execution (fail-closed, no fallback)
-- Target normalization and scope validation
-- Exact CLI argument generation and flags
-- Output parsing via shared nuclei parser (core/nuclei_shared.py)
+Provides:
+1. Catalog-driven independent execution (`run_catalog_nuclei_scan`) strictly bound to
+   a frozen PostgreSQL repository version, verified ready templates, SHA-256 snapshot
+   integrity verification, isolated Docker execution, honest 7-state lifecycle tracking,
+   and full provenance/classification enrichment.
+2. Backward-compatible legacy `run_standalone_nuclei` helper preserved for regression tests.
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
 import os
 import shutil
 import tempfile
-from typing import List, Dict, Any, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
-from core.runner import run_docker_tool
 from core.nuclei_shared import (
     NUCLEI_DOCKER_IMAGE,
     NUCLEI_RUNTIME_TEMPLATES_DIR,
     NUCLEI_TEMPLATES_OFFICIAL_DIR,
     normalize_target_origin,
-    parse_nuclei_json_output
+    parse_nuclei_json_output,
 )
+from core.runner import ScanCancelledException, is_scan_cancelled, run_docker_tool
+from core.session import get_session_dir, update_status
 
+
+_SAFE_PROTOCOL_SET = {"http", "dns", "ssl", "network", "tcp", "websocket", "whois", "headless"}
+
+
+def verify_and_stage_template_bundle(
+    source_dir: str,
+    bundle_dir: str,
+    template_specs: Dict[str, Dict[str, Any]],
+) -> List[str]:
+    """
+    Verifies every selected template file on disk against its authoritative
+    PostgreSQL SHA-256 content_hash and stages only verified templates (plus
+    referenced helpers/ and .nuclei-ignore) into bundle_dir.
+    Fails closed on path traversal, missing files, or checksum mismatch.
+    """
+    if not source_dir or not os.path.isdir(source_dir):
+        raise FileNotFoundError(f"مسار مستودع القوالب غير موجود على الخادم: {source_dir}")
+
+    os.makedirs(bundle_dir, exist_ok=True)
+    abs_source_root = os.path.abspath(source_dir)
+    abs_bundle_root = os.path.abspath(bundle_dir)
+    needs_helpers = False
+    verified_ids: List[str] = []
+
+    for tid, spec in template_specs.items():
+        raw_rel = str(spec.get("relative_path") or "").strip().replace("\\", "/").lstrip("/")
+        expected_hash = str(spec.get("content_hash") or "").strip().lower()
+        if (
+            not raw_rel
+            or ".." in raw_rel.split("/")
+            or raw_rel.startswith("/")
+            or len(expected_hash) != 64
+        ):
+            raise ValueError(f"بيانات المسار أو بصمة التحقق للقالب '{tid}' غير صالحة.")
+
+        src_file = os.path.abspath(os.path.join(abs_source_root, raw_rel))
+        if not src_file.startswith(abs_source_root + os.sep) or not os.path.isfile(src_file):
+            raise FileNotFoundError(f"ملف القالب المعتمد '{raw_rel}' غير موجود في اللقطة المجمّدة.")
+
+        hasher = hashlib.sha256()
+        content_bytes: bytes
+        with open(src_file, "rb") as fh:
+            content_bytes = fh.read()
+            hasher.update(content_bytes)
+        actual_hash = hasher.hexdigest().lower()
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"فشل التحقق من سلامة القالب '{tid}' ({raw_rel}): عدم تطابق بصمة SHA-256."
+            )
+
+        if b"helpers/" in content_bytes:
+            needs_helpers = True
+
+        dst_file = os.path.abspath(os.path.join(abs_bundle_root, raw_rel))
+        if not dst_file.startswith(abs_bundle_root + os.sep):
+            raise ValueError(f"وجهة نسخ غير صالحة للقالب '{tid}'.")
+        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+        shutil.copy2(src_file, dst_file)
+        verified_ids.append(tid)
+
+    # Copy helper templates only if referenced by verified templates
+    helpers_src = os.path.join(abs_source_root, "helpers")
+    if needs_helpers and os.path.isdir(helpers_src):
+        helpers_dst = os.path.join(abs_bundle_root, "helpers")
+        if os.path.abspath(helpers_src) != os.path.abspath(helpers_dst):
+            shutil.copytree(helpers_src, helpers_dst, dirs_exist_ok=True)
+
+    # Preserve official .nuclei-ignore exclusions if present
+    ignore_src = os.path.join(abs_source_root, ".nuclei-ignore")
+    if os.path.isfile(ignore_src):
+        ignore_dst = os.path.join(abs_bundle_root, ".nuclei-ignore")
+        if os.path.abspath(ignore_src) != os.path.abspath(ignore_dst):
+            shutil.copy2(ignore_src, ignore_dst)
+
+    return verified_ids
+
+
+def build_catalog_nuclei_args(
+    targets_path: str,
+    bundle_dir: str,
+    output_path: str,
+    protocols: Optional[List[str]] = None,
+    rate_limit: int = 150,
+    concurrency: int = 25,
+    interactsh_enabled: bool = False,
+) -> List[str]:
+    """
+    Constructs strict CLI arguments for catalog-selected Nuclei execution inside Docker.
+    Notice: Does NOT filter out selected info/low templates or force -pt http only;
+    executes the exact verified bundle using dynamic approved protocols.
+    """
+    bounded_rl = max(1, min(300, int(rate_limit or 150)))
+    bounded_c = max(1, min(50, int(concurrency or 25)))
+
+    clean_protos = sorted({
+        str(p).strip().lower()
+        for p in (protocols or [])
+        if str(p).strip().lower() in _SAFE_PROTOCOL_SET
+    })
+
+    args: List[str] = [
+        "-l", targets_path,
+        "-t", bundle_dir,
+        "-jsonl",
+        "-o", output_path,
+        "-stats",
+        "-sj",
+        "-si", "1",
+        "-dut",
+        "-lna",
+        "-iv", "4",
+        "-rl", str(bounded_rl),
+        "-c", str(bounded_c),
+        "-bs", str(bounded_c),
+        "-timeout", "6",
+        "-retries", "1",
+        "-duc",
+        "-nc",
+        "-silent",
+    ]
+    if clean_protos:
+        args.extend(["-pt", ",".join(clean_protos)])
+    if not interactsh_enabled:
+        args.append("-ni")
+
+    return args
+
+
+def _parse_nuclei_stats_from_output(output_text: str) -> Dict[str, Optional[int]]:
+    """
+    Extracts execution counters emitted by Nuclei `-stats -sj` when available.
+    Returns counts or None if stats lines were not emitted.
+    """
+    parsed_stats: Dict[str, Optional[int]] = {
+        "templates": None,
+        "requests": None,
+        "total": None,
+        "matched": None,
+        "errors": None,
+    }
+    if not output_text:
+        return parsed_stats
+
+    for raw_line in str(output_text).splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{") or not line.endswith("}"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in ("templates", "requests", "total", "matched", "errors"):
+            val = obj.get(key)
+            if val is not None:
+                try:
+                    parsed_stats[key] = int(val)
+                except (TypeError, ValueError):
+                    pass
+    return parsed_stats
+
+
+def _build_nuclei_target_inputs(clean_target: str) -> Tuple[List[str], Set[str]]:
+    """Prepares target strings and accepted host origins for provenance checking."""
+    t = clean_target.strip()
+    targets: List[str] = []
+    valid_origins: Set[str] = set()
+
+    if t.startswith("http://") or t.startswith("https://"):
+        norm = normalize_target_origin(t)
+        parsed = urlparse(t)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if norm:
+            targets.append(t)
+            valid_origins.add(norm)
+        if host:
+            valid_origins.update({
+                f"https://{host}",
+                f"http://{host}",
+                f"http://{host}:443",
+                f"http://{host}:80",
+            })
+            if parsed.port:
+                valid_origins.add(f"http://{host}:{parsed.port}")
+                valid_origins.add(f"https://{host}:{parsed.port}")
+    else:
+        host = t.split("/")[0].split(":")[0].strip().lower().rstrip(".")
+        if host:
+            https_origin = f"https://{host}"
+            http_origin = f"http://{host}"
+            targets = [https_origin, http_origin, host]
+            valid_origins.update({
+                https_origin,
+                http_origin,
+                f"http://{host}:443",
+                f"http://{host}:80",
+            })
+            if ":" in t:
+                valid_origins.add(f"http://{t.lower()}")
+                valid_origins.add(f"https://{t.lower()}")
+
+    return targets, valid_origins
+
+
+def _read_raw_jsonl_records(raw_file: str) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
+    """Indexes raw Nuclei JSONL lines by (template_id, matched_at, matcher_name) for metadata enrichment."""
+    raw_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    if not os.path.isfile(raw_file):
+        return raw_map
+    with open(raw_file, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+                if not isinstance(rec, dict):
+                    continue
+                tid = str(rec.get("template-id") or rec.get("template_id") or "").strip()
+                mat = str(rec.get("matched-at") or rec.get("matched_at") or rec.get("host") or "").strip()
+                mname = str(rec.get("matcher-name") or rec.get("matcher_name") or "").strip()
+                if tid and mat:
+                    raw_map[(tid, mat, mname)] = rec
+            except Exception:
+                continue
+    return raw_map
+
+
+def _enrich_catalog_findings(
+    findings: List[Dict[str, Any]],
+    raw_map: Dict[Tuple[str, str, str], Dict[str, Any]],
+    db_rows_by_tid: Dict[str, Any],
+    repo_ver_id: str,
+    upstream_version: str,
+    policy_version: str,
+    scan_id: str,
+    owner_id: Optional[int],
+) -> List[Dict[str, Any]]:
+    """Enriches parsed Nuclei findings with provenance, catalog refs, CVE/CWE lists, and evidence."""
+    enriched: List[Dict[str, Any]] = []
+    for item in findings:
+        f = dict(item)
+        tid = str(f.get("template_id") or f.get("id") or "").strip()
+        mat = str(f.get("matched_at") or f.get("url") or "").strip()
+        mname = str(f.get("matcher_name") or "").strip()
+
+        raw_rec = raw_map.get((tid, mat, mname), {})
+        info = raw_rec.get("info") if isinstance(raw_rec.get("info"), dict) else {}
+        classification = info.get("classification") if isinstance(info.get("classification"), dict) else {}
+        db_row = db_rows_by_tid.get(tid)
+
+        # References (strictly from template info/catalog, never fabricated)
+        raw_refs = info.get("reference") or info.get("references")
+        if isinstance(raw_refs, list):
+            refs = [str(r).strip() for r in raw_refs if str(r).strip()]
+        elif isinstance(raw_refs, str) and raw_refs.strip():
+            refs = [raw_refs.strip()]
+        elif db_row and isinstance(db_row.template_metadata, dict):
+            db_refs = db_row.template_metadata.get("references") or []
+            refs = [str(r).strip() for r in db_refs if str(r).strip()] if isinstance(db_refs, list) else []
+        else:
+            refs = []
+
+        # Preserve full CVE / CWE lists without inventing missing IDs
+        cve_ids: List[str] = []
+        raw_cves = classification.get("cve-id") or classification.get("cve_id")
+        if isinstance(raw_cves, list):
+            cve_ids = [str(c).strip().upper() for c in raw_cves if str(c).strip()]
+        elif isinstance(raw_cves, str) and raw_cves.strip():
+            cve_ids = [raw_cves.strip().upper()]
+        elif db_row and db_row.cve_ids:
+            cve_ids = [str(c).strip().upper() for c in db_row.cve_ids if str(c).strip()]
+        if not cve_ids and f.get("cve_id"):
+            cve_ids = [str(f["cve_id"])]
+
+        cwe_ids: List[str] = []
+        raw_cwes = classification.get("cwe-id") or classification.get("cwe_id")
+        if isinstance(raw_cwes, list):
+            cwe_ids = [str(c).strip().upper() for c in raw_cwes if str(c).strip()]
+        elif isinstance(raw_cwes, str) and raw_cwes.strip():
+            cwe_ids = [raw_cwes.strip().upper()]
+        elif db_row and db_row.cwe_ids:
+            cwe_ids = [str(c).strip().upper() for c in db_row.cwe_ids if str(c).strip()]
+        if not cwe_ids and f.get("cwe_id"):
+            cwe_ids = [str(f["cwe_id"])]
+
+        # Supporting evidence (safe fields; never emit arbitrary credentials)
+        extracted = f.get("extracted_results")
+        curl_cmd = f.get("curl_command")
+        evidence_parts: List[str] = []
+        if mname:
+            evidence_parts.append(f"matcher={mname}")
+        if extracted:
+            evidence_parts.append(f"extracted={extracted}")
+        if curl_cmd:
+            evidence_parts.append(str(curl_cmd))
+        elif mat:
+            evidence_parts.append(f"matched_at={mat}")
+        evidence_str = " | ".join(evidence_parts)[:2000]
+
+        f["cve_ids"] = cve_ids
+        f["cwe_ids"] = cwe_ids
+        f["cve_id"] = f.get("cve_id") or (cve_ids[0] if cve_ids else None)
+        f["cwe_id"] = f.get("cwe_id") or (cwe_ids[0] if cwe_ids else None)
+        f["references"] = refs
+        f["reference"] = refs
+        f["affected_url"] = mat
+        f["evidence"] = evidence_str
+        f["detection_status"] = "confirmed" if (extracted or mname or curl_cmd) else "scanner_match"
+        f["scan_id"] = scan_id
+        f["owner_id"] = owner_id
+        f["repository_version_id"] = repo_ver_id
+        f["upstream_version"] = upstream_version
+        f["templates_version"] = upstream_version
+        f["policy_version"] = policy_version
+        enriched.append(f)
+
+    return enriched
+
+
+def _persist_lifecycle_to_status(scan_id: str, lifecycle: Dict[str, int], log_message: Optional[str] = None) -> None:
+    """Safely updates status.json template_lifecycle counters alongside standard session status."""
+    status_file = os.path.join(get_session_dir(scan_id), "status.json")
+    try:
+        if os.path.isfile(status_file):
+            with open(status_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            data["template_lifecycle"] = dict(lifecycle)
+            if isinstance(data.get("stats"), dict):
+                data["stats"]["executed_templates"] = lifecycle.get("executed", 0)
+                data["stats"]["failed_templates"] = lifecycle.get("failed", 0)
+                data["stats"]["with_findings_templates"] = lifecycle.get("with_findings", 0)
+            with open(status_file, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    if log_message:
+        update_status(scan_id, log_message=log_message)
+
+
+def run_catalog_nuclei_scan(
+    session_dir: str,
+    scan_id: str,
+    db: Optional[Any] = None,
+    run_docker_tool_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Executes a verified, catalog-bound independent Nuclei scan:
+    - Loads frozen selection manifest (`nuclei_frozen_selection.json`).
+    - Re-validates repository version (`active` only), target security, policy eligibility,
+      target compatibility, scope authorization, and server capabilities right before execution.
+    - Verifies SHA-256 checksums of every template file before launching Docker.
+    - Tracks all 7 template lifecycle states accurately without false-success claims.
+    """
+    from core.standalone_nuclei_service import resolve_server_environment_capabilities
+    from core.target_validator import TargetValidationError, validate_standalone_target
+    from core.template_selection_service import ScanMode, TemplateSelectionService
+    from database import SessionLocal
+    from models.template_catalog import NucleiTemplate
+
+    manifest_path = os.path.join(session_dir, "nuclei_frozen_selection.json")
+    if not os.path.isfile(manifest_path):
+        err = "ملف تجميد الاختيارات (nuclei_frozen_selection.json) غير موجود؛ يُمنع التراجع للتنفيذ العشوائي."
+        return {
+            "tool": "nuclei",
+            "status": "failed",
+            "scan_id": scan_id,
+            "error_message": err,
+            "total_findings": 0,
+            "findings": [],
+            "template_lifecycle": {
+                "selected": 0, "compatible": 0, "ready": 0,
+                "dispatched": 0, "executed": 0, "failed": 0, "with_findings": 0,
+            },
+        }
+
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        manifest = json.load(mf)
+
+    repo_ver_id = str(manifest.get("repository_version_id") or "")
+    raw_target = str(manifest.get("target") or "")
+    owner_id = manifest.get("owner_id")
+    frozen_selected_ids = list(manifest.get("frozen_selected_ids") or [])
+    frozen_ready_ids = list(manifest.get("frozen_ready_ids") or [])
+    rate_limit = int(manifest.get("rate_limit") or 150)
+    concurrency = int(manifest.get("concurrency") or 25)
+    lifecycle = dict(manifest.get("template_lifecycle") or {
+        "selected": len(frozen_selected_ids),
+        "compatible": len(frozen_ready_ids),
+        "ready": len(frozen_ready_ids),
+        "dispatched": 0,
+        "executed": 0,
+        "failed": 0,
+        "with_findings": 0,
+    })
+
+    def _fail_result(msg: str, ready_cnt: int = 0) -> Dict[str, Any]:
+        lifecycle["dispatched"] = lifecycle.get("dispatched", 0)
+        lifecycle["executed"] = 0
+        lifecycle["failed"] = max(ready_cnt, lifecycle.get("dispatched", 0))
+        _persist_lifecycle_to_status(scan_id, lifecycle, log_message=f"❌ {msg}")
+        return {
+            "tool": "nuclei",
+            "status": "failed",
+            "scan_id": scan_id,
+            "target": raw_target,
+            "repository_version_id": repo_ver_id,
+            "upstream_version": manifest.get("upstream_version"),
+            "policy_version": manifest.get("policy_version"),
+            "error_message": msg,
+            "total_findings": 0,
+            "findings": [],
+            "template_lifecycle": lifecycle,
+        }
+
+    owns_db = db is None
+    if db is None:
+        db = SessionLocal()
+
+    try:
+        # 1. Re-validate target safety in worker (defense-in-depth)
+        try:
+            clean_target = validate_standalone_target("nuclei", raw_target)
+        except TargetValidationError as ve:
+            return _fail_result(f"فشل التحقق الأمني للهدف: {ve}", len(frozen_ready_ids))
+
+        # 2. Re-validate repository version state (never execute staging)
+        svc = TemplateSelectionService(session=db)
+        v_info = svc.get_version_info(repo_ver_id)
+        if not v_info or v_info.status != "active" or not v_info.is_usable_for_scan:
+            st_lbl = v_info.status if v_info else "missing"
+            return _fail_result(
+                f"إصدار مستودع القوالب '{repo_ver_id}' غير معتمد للتنفيذ الفعلي (الحالة: {st_lbl}).",
+                len(frozen_ready_ids),
+            )
+
+        # 3. Re-validate policy eligibility & server execution readiness before run
+        val = svc.validate_selection(repo_ver_id, frozen_selected_ids, ScanMode.INDEPENDENT)
+        if not val.eligible_ids:
+            return _fail_result("لا توجد قوالب مؤهلة بعد إعادة التحقق في العامل.", len(frozen_ready_ids))
+
+        caps = resolve_server_environment_capabilities()
+        eval_res = svc.evaluate_target_and_readiness(
+            repository_version_id=repo_ver_id,
+            template_ids=val.eligible_ids,
+            target=clean_target,
+            scan_mode=ScanMode.INDEPENDENT,
+            environment_caps=caps,
+        )
+        frozen_set = set(frozen_ready_ids)
+        verified_ready_ids = [
+            item.template_id
+            for item in eval_res.templates
+            if item.overall_ready and item.template_id in frozen_set
+        ]
+        lifecycle["selected"] = len(val.eligible_ids)
+        lifecycle["compatible"] = max(0, eval_res.total_evaluated - eval_res.incompatible_target_count)
+        lifecycle["ready"] = len(verified_ready_ids)
+
+        if not verified_ready_ids:
+            return _fail_result("لم تعد أي من القوالب المختارة متوافقة أو جاهزة عند إعادة التقييم.", len(frozen_ready_ids))
+
+        # 4. Load authoritative DB hashes & protocols
+        db_rows = (
+            db.query(NucleiTemplate)
+            .filter(
+                NucleiTemplate.repository_version_id == repo_ver_id,
+                NucleiTemplate.template_id.in_(verified_ready_ids),
+            )
+            .all()
+        )
+        db_rows_by_tid = {r.template_id: r for r in db_rows}
+        template_specs: Dict[str, Dict[str, Any]] = {}
+        proto_set: Set[str] = set()
+        for tid in verified_ready_ids:
+            row = db_rows_by_tid.get(tid)
+            if not row:
+                return _fail_result(f"القالب '{tid}' مفقود من الكتالوج المركزي.", len(verified_ready_ids))
+            template_specs[tid] = {
+                "relative_path": row.relative_path,
+                "content_hash": row.content_hash,
+            }
+            for p in (row.protocols or []):
+                proto_set.add(str(p).strip().lower())
+
+        # Resolve physical template source (repository_path or session_dir/nuclei_bundle)
+        staged_session_bundle = os.path.join(session_dir, "nuclei_bundle")
+        source_dir = (
+            v_info.repository_path
+            if v_info.repository_path and os.path.isdir(v_info.repository_path)
+            else (staged_session_bundle if os.path.isdir(staged_session_bundle) else "")
+        )
+        if not source_dir:
+            return _fail_result(
+                "تعذر الوصول إلى ملفات لقطة القوالب المجمّدة أو حزمة الجلسة في العامل (تحقق من ربط /app/storage).",
+                len(verified_ready_ids),
+            )
+
+        # 5. Prepare isolated work directory inside session_dir (DooD safe)
+        temp_dir = tempfile.mkdtemp(prefix=".tmp_nuc_exec_", dir=session_dir)
+        runner_fn = run_docker_tool_fn or run_docker_tool
+        exec_bundle_dir = os.path.join(temp_dir, "nuclei_bundle")
+
+        try:
+            verified_ids = verify_and_stage_template_bundle(source_dir, exec_bundle_dir, template_specs)
+            targets_list, valid_origins = _build_nuclei_target_inputs(clean_target)
+            if not targets_list:
+                return _fail_result("تعذر تجهيز قائمة الأهداف الصالحة للتنفيذ.", len(verified_ids))
+
+            tf_path = os.path.join(temp_dir, "nuclei_targets.txt")
+            with open(tf_path, "w", encoding="utf-8") as tf:
+                for tgt in targets_list:
+                    tf.write(f"{tgt}\n")
+
+            args = build_catalog_nuclei_args(
+                targets_path="/data/nuclei_targets.txt",
+                bundle_dir="/data/nuclei_bundle",
+                output_path="/data/nuclei_raw.jsonl",
+                protocols=sorted(proto_set),
+                rate_limit=rate_limit,
+                concurrency=concurrency,
+                interactsh_enabled=caps.interactsh_available,
+            )
+
+            lifecycle["dispatched"] = len(verified_ids)
+            _persist_lifecycle_to_status(
+                scan_id,
+                lifecycle,
+                log_message=f"🚀 إرسال {len(verified_ids)} قالب متحقق منه ببصمة SHA-256 إلى محرك Nuclei.",
+            )
+
+            cancelled = False
+            success = False
+            proc_output = ""
+            try:
+                success, proc_output = runner_fn(
+                    image=NUCLEI_DOCKER_IMAGE,
+                    args=args,
+                    volume_dir=temp_dir,
+                    timeout=600,
+                    scan_id=scan_id,
+                )
+            except ScanCancelledException as ce:
+                cancelled = True
+                proc_output = str(ce)
+
+            # Copy raw JSONL output safely into session_dir for auditability & partial recovery
+            raw_exec_file = os.path.join(temp_dir, "nuclei_raw.jsonl")
+            persisted_raw_file = os.path.join(session_dir, "nuclei_raw.jsonl")
+            if os.path.isfile(raw_exec_file):
+                shutil.copy2(raw_exec_file, persisted_raw_file)
+
+            parsed_findings, raw_counts = parse_nuclei_json_output(
+                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file,
+                valid_target_origins=valid_origins,
+            )
+            raw_map = _read_raw_jsonl_records(
+                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file
+            )
+            enriched_findings = _enrich_catalog_findings(
+                findings=parsed_findings,
+                raw_map=raw_map,
+                db_rows_by_tid=db_rows_by_tid,
+                repo_ver_id=repo_ver_id,
+                upstream_version=v_info.upstream_version,
+                policy_version=v_info.policy_version or manifest.get("policy_version") or "unknown",
+                scan_id=scan_id,
+                owner_id=owner_id,
+            )
+
+            with_findings_cnt = len({str(item.get("template_id")) for item in enriched_findings if item.get("template_id")})
+            stats = _parse_nuclei_stats_from_output(proc_output)
+            dispatched_cnt = len(verified_ids)
+
+            if cancelled or is_scan_cancelled(scan_id):
+                exec_cnt = stats["templates"] if stats["templates"] is not None else with_findings_cnt
+                exec_cnt = min(dispatched_cnt, max(with_findings_cnt, exec_cnt or 0))
+                lifecycle["executed"] = exec_cnt
+                lifecycle["failed"] = max(0, dispatched_cnt - exec_cnt)
+                lifecycle["with_findings"] = with_findings_cnt
+                _persist_lifecycle_to_status(scan_id, lifecycle, log_message="🛑 تم إيقاف الفحص مع حفظ النتائج المتاحة.")
+                return {
+                    "tool": "nuclei",
+                    "status": "stopped",
+                    "scan_id": scan_id,
+                    "target": clean_target,
+                    "repository_version_id": repo_ver_id,
+                    "upstream_version": v_info.upstream_version,
+                    "policy_version": v_info.policy_version,
+                    "template_lifecycle": lifecycle,
+                    "raw_counts": raw_counts,
+                    "total_findings": len(enriched_findings),
+                    "findings": enriched_findings,
+                    "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
+                }
+
+            if not success:
+                if enriched_findings:
+                    exec_cnt = max(with_findings_cnt, stats["templates"] or 0)
+                    lifecycle["executed"] = min(dispatched_cnt, exec_cnt)
+                    lifecycle["failed"] = max(1, dispatched_cnt - lifecycle["executed"])
+                    lifecycle["with_findings"] = with_findings_cnt
+                    _persist_lifecycle_to_status(
+                        scan_id,
+                        lifecycle,
+                        log_message=f"⚠️ انتهى الفحص بشكل جزئي ({proc_output[:200]}).",
+                    )
+                    return {
+                        "tool": "nuclei",
+                        "status": "partial",
+                        "scan_id": scan_id,
+                        "target": clean_target,
+                        "repository_version_id": repo_ver_id,
+                        "upstream_version": v_info.upstream_version,
+                        "policy_version": v_info.policy_version,
+                        "template_lifecycle": lifecycle,
+                        "raw_counts": raw_counts,
+                        "total_findings": len(enriched_findings),
+                        "findings": enriched_findings,
+                        "error_message": proc_output or "توقف التنفيذ جزئياً قبل إتمام كل القوالب.",
+                    }
+                return _fail_result(proc_output or "فشل حاوية محرك Nuclei أثناء التنفيذ.", dispatched_cnt)
+
+            # Container succeeded (exit 0): verify stats never report 0 loaded templates
+            if stats["templates"] is not None and stats["templates"] == 0 and dispatched_cnt > 0:
+                return _fail_result("محرك Nuclei لم يحمّل أو ينفّذ أي قالب فعلياً من الحزمة المرسلة.", dispatched_cnt)
+
+            stat_errors = stats["errors"] or 0
+            executed_cnt = stats["templates"] if stats["templates"] is not None else max(0, dispatched_cnt - stat_errors)
+            executed_cnt = min(dispatched_cnt, max(with_findings_cnt, executed_cnt))
+            failed_cnt = max(0, dispatched_cnt - executed_cnt)
+
+            lifecycle["executed"] = executed_cnt
+            lifecycle["failed"] = failed_cnt
+            lifecycle["with_findings"] = with_findings_cnt
+
+            final_status = "partial" if failed_cnt > 0 else "success"
+            _persist_lifecycle_to_status(
+                scan_id,
+                lifecycle,
+                log_message=f"✅ اكتمل تنفيذ {executed_cnt}/{dispatched_cnt} قالب (ثغرات فريدة من {with_findings_cnt} قالب).",
+            )
+            return {
+                "tool": "nuclei",
+                "status": final_status,
+                "scan_id": scan_id,
+                "target": clean_target,
+                "repository_version_id": repo_ver_id,
+                "upstream_version": v_info.upstream_version,
+                "policy_version": v_info.policy_version,
+                "template_lifecycle": lifecycle,
+                "raw_counts": raw_counts,
+                "total_findings": len(enriched_findings),
+                "findings": enriched_findings,
+                "error_message": "تعذر تنفيذ بعض القوالب المختارة." if final_status == "partial" else None,
+            }
+        except Exception as stage_err:
+            return _fail_result(str(stage_err), len(verified_ready_ids))
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    finally:
+        if owns_db:
+            db.close()
+
+
+# ---------------------------------------------------------------------------
+# Backward-Compatible Legacy Wrapper (Preserved for existing standalone tests)
+# ---------------------------------------------------------------------------
 
 def build_standalone_nuclei_args(
     targets_path: str,
@@ -37,9 +709,7 @@ def build_standalone_nuclei_args(
     concurrency: int = 25,
     additional_tags: Optional[List[str]] = None
 ) -> List[str]:
-    """
-    Constructs the CLI argument vector for standalone Nuclei Docker container execution.
-    """
+    """Constructs the CLI argument vector for standalone Nuclei Docker execution."""
     effective_severity = (severity or "medium,high,critical").strip()
     if effective_severity.lower() in ("all", "*"):
         effective_severity = "info,low,medium,high,critical"
@@ -87,11 +757,7 @@ def run_standalone_nuclei(
     concurrency: int = 25,
     run_docker_tool_fn: Optional[Any] = None
 ) -> List[Dict[str, Any]]:
-    """
-    Runs a targeted safe Nuclei scan on a specific URL or domain using the official Docker container.
-    Supports official template libraries, direct category/tag filtering, configurable severities,
-    and adaptive rate limiting.
-    """
+    """Legacy targeted Nuclei scan kept solely for backward-compatible endpoint callers."""
     if not target_url or not target_url.strip():
         return []
 
@@ -106,7 +772,6 @@ def run_standalone_nuclei(
             targets.append(norm)
             valid_origins.add(norm)
     else:
-        # Target provided without scheme (e.g. toom.de): test both HTTPS and HTTP
         dom = clean_target.split("/")[0].split(":")[0].strip()
         https_origin = f"https://{dom}"
         http_origin = f"http://{dom}"
@@ -128,7 +793,6 @@ def run_standalone_nuclei(
         target_templates_dir = NUCLEI_RUNTIME_TEMPLATES_DIR if os.path.exists(NUCLEI_RUNTIME_TEMPLATES_DIR) else NUCLEI_TEMPLATES_OFFICIAL_DIR
         extra_vols = [(target_templates_dir, "/opt/nuclei-templates")]
 
-        # Determine template directory or path
         selected_t_arg = "/opt/nuclei-templates"
         additional_tags = []
         if tags and tags.strip():
@@ -136,7 +800,6 @@ def run_standalone_nuclei(
 
         if category and category.lower() not in ("all", "", "*", "none"):
             clean_cat = category.strip().lower()
-            # 1. Check if category matches a subfolder under http/ or root
             cat_http_path = os.path.join(target_templates_dir, "http", clean_cat)
             cat_direct_path = os.path.join(target_templates_dir, clean_cat)
             if os.path.exists(cat_http_path):
@@ -144,7 +807,6 @@ def run_standalone_nuclei(
             elif os.path.exists(cat_direct_path):
                 selected_t_arg = f"/opt/nuclei-templates/{clean_cat}"
             else:
-                # 2. Category is a technology or tag (e.g. wordpress, php, apache, nginx, iis, api)
                 http_sub = os.path.join(target_templates_dir, "http")
                 selected_t_arg = "/opt/nuclei-templates/http" if os.path.exists(http_sub) else "/opt/nuclei-templates"
                 additional_tags.append(clean_cat)

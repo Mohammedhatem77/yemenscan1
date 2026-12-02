@@ -173,14 +173,22 @@ def celery_run_standalone_tool(
         elif tool_clean == "kiterunner":
             res = run_standalone_kiterunner(target_url=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "nuclei":
-            res = run_standalone_nuclei(
-                target_url=str(clean_target),
-                severity=opts.get("severity"),
-                category=opts.get("category"),
-                tags=opts.get("tags"),
-                session_dir=session_dir,
-                scan_id=scan_id
-            )
+            if opts.get("profile") == "independent_catalog":
+                res = run_standalone_nuclei(
+                    target_url=str(clean_target),
+                    session_dir=session_dir,
+                    scan_id=scan_id,
+                    options=opts,
+                )
+            else:
+                res = run_standalone_nuclei(
+                    target_url=str(clean_target),
+                    severity=opts.get("severity"),
+                    category=opts.get("category"),
+                    tags=opts.get("tags"),
+                    session_dir=session_dir,
+                    scan_id=scan_id,
+                )
         elif tool_clean == "wapiti":
             res = run_standalone_wapiti(
                 target_url=str(clean_target),
@@ -200,32 +208,68 @@ def celery_run_standalone_tool(
         except Exception as fe:
             logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
 
-        # Update status
-        is_success = res.get("status") == "success"
-        final_status = "completed" if is_success else "failed"
+        # Resolve honest completion status (supporting completed, partial, stopped, failed)
+        res_status = str(res.get("status") or "failed").lower()
+        if res_status == "success":
+            final_status = "completed"
+            final_stage = "completed"
+            has_err = False
+        elif res_status == "partial":
+            final_status = "partial"
+            final_stage = "partial"
+            has_err = True
+        elif res_status == "stopped":
+            final_status = "stopped"
+            final_stage = "stopped"
+            has_err = False
+        else:
+            final_status = "failed"
+            final_stage = "failed"
+            has_err = True
 
-        # Save results directly in status.json
+        # Save results and 7-state template_lifecycle directly in status.json
         status_file = os.path.join(session_dir, "status.json")
         try:
             if os.path.exists(status_file):
                 with open(status_file, "r", encoding="utf-8") as sf:
                     s_dict = json.load(sf)
                 s_dict["results"] = res
+                if isinstance(res.get("template_lifecycle"), dict):
+                    s_dict["template_lifecycle"] = res["template_lifecycle"]
                 with open(status_file, "w", encoding="utf-8") as sf:
                     json.dump(s_dict, sf, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
+        # Persist findings and final session state in PostgreSQL for catalog-driven Nuclei scans
+        if tool_clean == "nuclei" and opts.get("profile") == "independent_catalog":
+            try:
+                from core.db_service import ingest_vulnerabilities
+                with SessionLocal() as db:
+                    findings_list = res.get("findings") or []
+                    if findings_list:
+                        ingest_vulnerabilities(db, scan_id, findings_list)
+                    complete_scan_session(db, scan_id, status=final_status)
+            except Exception as db_err:
+                logger.warning("[Celery Worker] DB ingestion warning for standalone nuclei %s: %s", scan_id, db_err)
+
+        status_msg_map = {
+            "completed": f"اكتمل تنفيذ أداة {tool_clean} بنجاح.",
+            "partial": f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة.",
+            "stopped": f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة.",
+            "failed": res.get("error_message") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل.",
+        }
         update_status(
             scan_id,
             status=final_status,
-            stage="completed" if is_success else "failed",
+            stage=final_stage,
             tool=tool_clean,
             progress=100,
             is_completed=True,
-            has_error=not is_success,
-            tool_status={tool_clean: "success" if is_success else "failed"},
-            log_message=f"اكتمل تنفيذ أداة {tool_clean} بنجاح." if is_success else f"انتهى تنفيذ أداة {tool_clean} بحالة فشل."
+            has_error=has_err,
+            error=res.get("error_message") if has_err else None,
+            tool_status={tool_clean: res_status},
+            log_message=status_msg_map.get(final_status, ""),
         )
         return res
     except Exception as e:

@@ -117,6 +117,7 @@ tags_metadata = [
 ]
 
 from routers.auth import router as auth_router
+from routers.standalone_nuclei import router as standalone_nuclei_router
 from routers.standalone_tools import (
     router as standalone_tools_router,
     StandaloneSubfinderReq,
@@ -148,6 +149,9 @@ _allowed_origins = [o.strip() for o in _cors_origins_env.split(",") if o.strip()
 
 # Register Authentication & RBAC Router
 app.include_router(auth_router, prefix="/api/auth")
+
+# Register Independent Nuclei Scanning Router (mounted before legacy router)
+app.include_router(standalone_nuclei_router)
 
 # Register Standalone Independent Security Tools Router
 app.include_router(standalone_tools_router)
