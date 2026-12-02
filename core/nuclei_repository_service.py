@@ -628,15 +628,119 @@ def publish_version(
     db: Optional[Session] = None
 ) -> TemplateRepositoryVersion:
     """
-    Version publication to 'active' status is strictly disabled in Phase 1.
-    Version activation requires complete template eligibility classification and catalog indexing (Phase 2 & Phase 3).
-    All Phase 1 repository snapshots must remain safely in 'staging' status.
+    Atomically promotes a validated, policy-classified 'staging' repository version
+    to 'active' status after enforcing all governance and cryptographic preconditions:
+      1. Version must exist and be in 'staging' status.
+      2. Classification policy (`policy_version`) must be recorded on the version.
+      3. PostgreSQL catalog (`nuclei_templates`) must contain indexed executable
+         templates and complete Phase 7.1 engine validation (zero 'pending' eligible rows).
+      4. Snapshot directory on disk must pass cryptographic SHA-256 verification.
+      5. Any previously 'active' version is atomically demoted to 'retained' under
+         `RepositoryLock`.
     """
-    raise VersionStateError(
-        "Version publication to 'active' status is strictly disabled in Phase 1. "
-        "Version activation requires template eligibility classification and catalog indexing (Phase 2 & Phase 3). "
-        "All Phase 1 repository snapshots must remain safely in 'staging' status."
-    )
+    from models.template_catalog import NucleiTemplate
+
+    close_db = False
+    if db is None:
+        db = SessionLocal()
+        close_db = True
+
+    try:
+        version = get_version(version_id, db=db)
+        if not version:
+            raise VersionNotFoundError(f"Version ID '{version_id}' not found in registry.")
+
+        if version.status != "staging":
+            raise VersionStateError(
+                f"Cannot publish repository version '{version_id}' from status '{version.status}'; expected 'staging'."
+            )
+
+        if not version.policy_version or not str(version.policy_version).strip():
+            raise VersionStateError(
+                "Version publication to 'active' status is strictly disabled in Phase 1. "
+                "Version activation requires template eligibility classification and catalog indexing (Phase 2 & Phase 3). "
+                "All Phase 1 repository snapshots must remain safely in 'staging' status."
+            )
+
+        with RepositoryLock():
+            version = get_version(version_id, db=db)
+            if not version or version.status != "staging":
+                raise VersionStateError(
+                    f"Repository version '{version_id}' is no longer in 'staging' status."
+                )
+
+            tpl_rows = list(
+                db.execute(
+                    select(NucleiTemplate).where(
+                        NucleiTemplate.repository_version_id == version_id
+                    )
+                ).scalars().all()
+            )
+            if not tpl_rows:
+                raise VersionStateError(
+                    f"Cannot publish repository version '{version_id}': no indexed templates found in nuclei_templates."
+                )
+
+            eligible_rows = [
+                r for r in tpl_rows
+                if bool(r.sequential_eligible) or bool(r.independent_eligible)
+            ]
+            if not eligible_rows:
+                raise VersionStateError(
+                    f"Cannot publish repository version '{version_id}': catalog contains zero eligible templates."
+                )
+
+            validated_count = 0
+            pending_count = 0
+            for r in eligible_rows:
+                ev = (r.policy_details or {}).get("engine_validation")
+                st = ev.get("status") if isinstance(ev, dict) else None
+                if st == "validated":
+                    validated_count += 1
+                elif st != "rejected":
+                    pending_count += 1
+
+            if validated_count == 0 or pending_count > 0:
+                raise VersionStateError(
+                    f"Cannot publish repository version '{version_id}': incomplete Phase 7.1 engine validation "
+                    f"(validated={validated_count}, pending={pending_count})."
+                )
+
+            is_valid, snap_info = verify_snapshot_integrity(version_id, db=db)
+            if not is_valid:
+                raise SnapshotIntegrityError(
+                    f"Cannot publish repository version '{version_id}': snapshot integrity check failed: {snap_info}"
+                )
+
+            now_utc = datetime.now(timezone.utc)
+            db.execute(
+                update(TemplateRepositoryVersion)
+                .where(
+                    TemplateRepositoryVersion.status == "active",
+                    TemplateRepositoryVersion.id != version_id,
+                )
+                .values(status="retained")
+            )
+            db.flush()
+
+            version.status = "active"
+            version.published_at = now_utc
+            db.commit()
+            db.refresh(version)
+            logger.info(
+                "Published template repository version %s (%s, policy=%s, validated=%d) to 'active'.",
+                version.id,
+                version.upstream_version,
+                version.policy_version,
+                validated_count,
+            )
+            return version
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        if close_db:
+            db.close()
 
 
 def initialize_repository(db: Optional[Session] = None) -> TemplateRepositoryVersion:

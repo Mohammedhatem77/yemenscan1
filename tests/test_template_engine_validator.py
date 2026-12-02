@@ -394,7 +394,16 @@ def test_04_environment_failure_preserves_pending_and_resumes_cleanly(tmp_path):
 def test_05_preconditions_block_published_tampered_missing_and_unready(tmp_path):
     db = SessionLocal()
     specs = [{"template_id": "t1", "relative_path": "http/t1.yaml", "content": "id: t1\n"}]
-    vid_active = _create_test_version_with_templates(db, tmp_path, specs, status="active")
+    existing_active = db.execute(
+        select(TemplateRepositoryVersion).where(TemplateRepositoryVersion.status == "active")
+    ).scalar_one_or_none()
+    vid_created_active: Optional[str] = None
+    if existing_active is None:
+        vid_created_active = _create_test_version_with_templates(db, tmp_path, specs, status="active")
+        vid_active = vid_created_active
+    else:
+        vid_active = existing_active.id
+    vid_retained = _create_test_version_with_templates(db, tmp_path, specs, status="retained")
     vid_staging = _create_test_version_with_templates(db, tmp_path, specs, status="staging")
     try:
         validator = NucleiEngineValidator(session=db, executor=FakeEngineExecutor(), use_lock=False)
@@ -404,6 +413,9 @@ def test_05_preconditions_block_published_tampered_missing_and_unready(tmp_path)
 
         with pytest.raises(PublishedVersionImmutableError):
             validator.validate_version(vid_active)
+
+        with pytest.raises(PublishedVersionImmutableError):
+            validator.validate_version(vid_retained)
 
         with pytest.raises(DockerEnvironmentError):
             unready = NucleiEngineValidator(session=db, executor=FakeEngineExecutor(ready=False), use_lock=False)
@@ -420,7 +432,9 @@ def test_05_preconditions_block_published_tampered_missing_and_unready(tmp_path)
         with pytest.raises(SnapshotIntegrityError):
             validator.validate_version(vid_staging)
     finally:
-        _cleanup_test_version(db, vid_active)
+        if vid_created_active:
+            _cleanup_test_version(db, vid_created_active)
+        _cleanup_test_version(db, vid_retained)
         _cleanup_test_version(db, vid_staging)
         db.close()
 
