@@ -58,7 +58,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 import yaml
 try:
@@ -133,6 +133,72 @@ _SENSITIVE_KEY_RE = re.compile(
 OPERATIONAL_ALWAYS_RESTRICTED_TAGS: frozenset[str] = frozenset({"dos", "fuzz", "bruteforce", "local"})
 OPERATIONAL_INTRUSIVE_TAG: str = "intrusive"
 OPERATIONAL_RESTRICTED_TAGS: frozenset[str] = OPERATIONAL_ALWAYS_RESTRICTED_TAGS | {OPERATIONAL_INTRUSIVE_TAG}
+
+# Semantic Operational Safety Constants (Correction B: active exploitation / OS command / state mutation)
+MUTATING_HTTP_METHODS: frozenset[str] = frozenset({
+    "PUT", "DELETE", "PATCH", "MKCOL", "PROPPATCH", "COPY", "MOVE", "LOCK", "UNLOCK",
+})
+_READONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+_ACTIVE_EXPLOIT_BEHAVIOR_TAGS: frozenset[str] = frozenset({
+    "rce", "cmdi", "command-injection", "code-injection", "ssti",
+    "deserialization", "file-upload", "priv-esc", "backdoor",
+})
+_ACTIVE_CMD_CODE_EXEC_RE = re.compile(
+    r"(?i)("
+    r"java\.lang\.Runtime|java\.lang\.ProcessBuilder|\bProcessBuilder\s*\("
+    r"|\.getRuntime\(\)\.exec\s*\(|\bRuntime\.exec\s*\(|\bMethodUtils\.invoke"
+    r"|\bInvoke-Expression\b|\bDownloadString\b|\bFromBase64String\b"
+    r"|\bos\.system\s*\(|\bsubprocess\.(?:Popen|run|call|check_output)|__import__\s*\(\s*[\"']os[\"']\s*\)"
+    r"|\b(?:shell_exec|passthru|proc_open|popen|pcntl_exec|create_function|file_put_contents|move_uploaded_file)\s*\("
+    r"|\b(?:system|eval|assert)\s*\(\s*(?:[\"'][^\"']{1,120}[\"']|\$_(?:GET|POST|REQUEST|COOKIE)|base64_decode|compile\()"
+    r"|<\?(?:php|=)\b[\s\S]{0,240}\b(?:system|exec|shell_exec|passthru|eval|phpinfo|echo|print|unlink|file_put_contents|fopen|move_uploaded_file|md5)\b"
+    r"|\bphpinfo\s*\(\s*\)|<%[\s\S]{0,200}(?:Runtime\.getRuntime|ProcessBuilder|eval\(|Execute\()"
+    r"|\b(?:utilCmdArgs|bsh\.script|groovyProgram)\s*[\"']?\s*[:=]"
+    r"|/bin/(?:bash|sh|ash|zsh|dash)\b"
+    r"|\b(?:cmd\.exe|powershell(?:\.exe)?)\s*(?:/c|-c|-e|-enc|-encodedcommand|&|\|)"
+    r"|\$\{system\(|\$\{T\s*\(\s*java\.lang\.Runtime|\{\{(?:groovy|python)\}\}"
+    r"|#(?:_memberAccess|context\.get\(|dm=@ognl\.OgnlContext)|\bfilter\[\]=system\b"
+    r"|\bCommand=sysCommand\b|/webshell/|\bservice\s+ssh\s+disable\b"
+    r"|(?:[;&|`]\s*(?:/(?:usr/)?bin/)?(?:id|whoami|uname(?:\s+-[a-z]+)?|ifconfig|ipconfig|cat\s+/etc/(?:passwd|shadow)|netstat|systeminfo)\b)(?!\s*=)"
+    r"|(?:(?:[;`]|(?<=[\s'\"])[|&])\s*(?:/(?:usr/)?bin/)?pwd\b)(?!\s*=)"
+    r"|\$\(\s*(?:id|whoami|uname|cat\s+/etc/|echo\s+|pwd|ls)\b[^)]*\)"
+    r"|`\s*(?:id|whoami|uname|cat\s+/etc/|pwd|ls)\b[^`]*`"
+    r"|\b-[ca]\s*['\"]?\s*(?:echo\s+\S+.*?\|\s*(?:rev|md5|md5sum|sha|base64)|id\b|whoami\b|uname\b|cat\s+/etc/)"
+    r"|\becho\s+[A-Za-z0-9_\-\"']+\s*\|\s*(?:rev|md5sum|sha1sum|sha256sum|base64|tr)\b"
+    r"|\bcertutil\b[^&\n]{0,80}-urlcache\b|\bnc\s+-e\b|\bbash\s+-i\b"
+    r")"
+)
+_STATE_MUTATING_SQL_RE = re.compile(
+    r"(?i)\b(?:"
+    r"INSERT\s+INTO\s+\S+"
+    r"|UPDATE\s+[A-Za-z_][A-Za-z0-9_.\"`]*\s+SET\s+"
+    r"|DELETE\s+FROM\s+[A-Za-z_]"
+    r"|DROP\s+(?:TABLE|DATABASE|VIEW|PROCEDURE)\b"
+    r"|CREATE\s+(?:USER|TABLE|DATABASE|FUNCTION|TRIGGER)\b"
+    r"|ALTER\s+(?:TABLE|USER|DATABASE)\b"
+    r"|TRUNCATE\s+TABLE\b"
+    r"|INTO\s+(?:OUTFILE|DUMPFILE)\b"
+    r")"
+)
+_TIME_DELAY_SQL_RE = re.compile(
+    r"(?i)(?:\bpg_sleep\s*\(\s*\d|\bsleep\s*\(\s*[2-9]\d*|\bbenchmark\s*\(\s*\d|\bwaitfor\s+delay\s*[\"']0:0:)"
+)
+_ACTIVE_WRITE_UPLOAD_RE = re.compile(
+    r"(?i)(?:"
+    r"filename\s*=\s*[\"'][^\"'\n]+\.(?:php\d*|phtml|phar|jsp|jspx|asp|aspx|cer|asa|war|cfm|sh|py|pl|cgi|exe|dll|jspf)[\"']"
+    r"|Content-Disposition:\s*form-data[\s\S]{0,300}<\?(?:php|=)"
+    r"|\bfile_put_contents\s*\(|\busers_can_register\b|\boutpath\s*=\s*[\./]|\bcms_changeDeviceContext\b"
+    r"|/wp-comments-post\.php\b|\"base64\"\s*:\s*\"[^\"]+\"[\s\S]{0,120}\"filename\"\s*:"
+    r")"
+)
+_ACTIVE_GADGET_RE = re.compile(
+    r"(?:rO0AB|H4sIAAAAAAAA|AAEAAAD/////|"
+    r"CommonsCollections\d*|BeanComparator|InvokerTransformer|AnnotationInvocationHandler|"
+    r"TypeConfuseDelegate|ObjectDataProvider|WindowsPrincipal)"
+)
+_ACTIVE_COMMAND_VAR_RE = re.compile(
+    r"(?i)\{\{[^}]*\b(?:cmd|command|os_cmd|shell_cmd|exploit|rce_payload|payload)\b[^}]*\}\}"
+)
 
 PLATFORM_TARGET_SCOPE_VARS: frozenset[str] = frozenset({
     "BaseURL", "RootURL", "Host", "Hostname", "FQDN", "DN", "RDN", "SD", "Target", "IP",
@@ -308,6 +374,25 @@ def _secure_delete_file(path: Optional[str]) -> bool:
             return False
 
 
+_HTTP_VERSION_TOKEN_RE = re.compile(r"^HTTP/\d+(?:\.\d+)?$", re.IGNORECASE)
+_INTRUDER_PAYLOAD_TOKEN_RE = re.compile(r"^§([A-Za-z_][A-Za-z0-9_\-]*)§$")
+
+
+def _expand_static_vars(val: str, static_vars: Dict[str, str]) -> str:
+    """Resolve up to two passes of static template variables/constants inside a destination string."""
+    out = val
+    if static_vars and "{{" in out:
+        for _ in range(2):
+            def _sub_fn(m: re.Match[str]) -> str:
+                k = m.group(1).strip()
+                return static_vars.get(k, m.group(0))
+            new_val = re.sub(r"\{\{\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*\}\}", _sub_fn, out)
+            if new_val == out:
+                break
+            out = new_val
+    return out
+
+
 def _classify_destination_authority(
     raw_dest: str,
     static_vars: Dict[str, str],
@@ -318,25 +403,17 @@ def _classify_destination_authority(
     Returns `(hardcoded_host_or_pattern, uses_target_placeholder)`.
     """
     val = (raw_dest or "").strip()
-    if not val or val.startswith("/"):
+    if not val or val.startswith("/") or _HTTP_VERSION_TOKEN_RE.match(val):
         return None, False
 
-    if static_vars and "{{" in val:
-        for _ in range(2):
-            def _sub_fn(m: re.Match[str]) -> str:
-                k = m.group(1).strip()
-                return static_vars.get(k, m.group(0))
-            new_val = re.sub(r"\{\{\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*\}\}", _sub_fn, val)
-            if new_val == val:
-                break
-            val = new_val
+    val = _expand_static_vars(val, static_vars)
 
     toks, _ = _extract_vars_from_text_exprs(val)
     if toks & PLATFORM_TARGET_SCOPE_VARS:
         return None, True
 
     # Relative path after variable expansion means target-bound
-    if val.startswith("/"):
+    if val.startswith("/") or _HTTP_VERSION_TOKEN_RE.match(val):
         return None, False
 
     scheme_stripped = re.sub(r"^[A-Za-z][A-Za-z0-9+\-.]*://", "", val)
@@ -349,7 +426,7 @@ def _classify_destination_authority(
     else:
         host_part = authority.split(":", 1)[0].strip().lower().rstrip(".")
 
-    if not host_part:
+    if not host_part or "§" in host_part:
         return None, False
 
     if "{{" in host_part or "}}" in host_part:
@@ -364,17 +441,66 @@ def _classify_destination_authority(
     return host_part, False
 
 
+def _resolve_intruder_payload_destinations(
+    req_target: str,
+    payloads_dict: Dict[str, Any],
+) -> List[str]:
+    """Inspect explicit payload entries for `§var§` request targets without treating markers as hostnames."""
+    m = _INTRUDER_PAYLOAD_TOKEN_RE.match((req_target or "").strip())
+    if not m:
+        return []
+    items = payloads_dict.get(m.group(1))
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    for item in items:
+        s = str(item or "").strip()
+        if not s or s.startswith("/"):
+            continue
+        if "://" in s or "{{" in s:
+            out.append(s)
+    return out
+
+
+def _should_inspect_uri_as_dest(
+    raw_uri: str,
+    static_vars: Dict[str, str],
+    is_self_contained: bool,
+    has_explicit_socket_host: bool = False,
+) -> bool:
+    """
+    Decide whether an HTTP `path:` or `raw:` request-target carries a network destination
+    (explicit `scheme://`, target scope placeholder, or ambiguous `self-contained` URI)
+    versus a relative path/query (even without leading `/`) against an already-chosen target.
+    """
+    expanded = _expand_static_vars((raw_uri or "").strip(), static_vars)
+    if "://" in expanded:
+        return True
+    toks, _ = _extract_vars_from_text_exprs(expanded)
+    if toks & PLATFORM_TARGET_SCOPE_VARS:
+        return True
+    if is_self_contained and not has_explicit_socket_host and not expanded.startswith("/"):
+        return True
+    return False
+
+
 def _extract_destination_hosts(
     doc: Dict[str, Any],
     raw_vars: Dict[str, Any],
     raw_consts: Dict[str, Any],
 ) -> Tuple[List[str], bool]:
     """
-    Extract concrete/hardcoded destination hosts and target-placeholder usage ONLY
-    from protocol destination fields (HTTP URL paths, Request lines, Host/@Host headers,
-    Headless navigate URLs, DNS names, TCP/SSL/Network hosts, JS target args).
-    Ignores HTTP request bodies, matchers, extractors, and documentation URLs.
+    Extract concrete/hardcoded network destination hosts and target-placeholder usage ONLY
+    from protocol transport destinations:
+      - Explicit HTTP `path:` URLs, `@Host:` directives, `CONNECT` targets, and `scheme://` URLs
+      - `Host:` HTTP headers ONLY when `self-contained: true`, `@Host:` overrides the socket,
+        or an absolute URL overrides request-line authority (HTTP `Host:` headers on non-self-contained
+        templates without `@Host:` dial strictly the authorized target socket in Nuclei v3.11.1)
+      - Headless navigate URLs, DNS names, TCP/SSL/Network hosts, and JS network target args.
+    Ignores HTTP version tokens (`HTTP/1.1`), scheme-less relative request-line URIs on
+    target-bound templates, fuzz markers (`§...§`), bodies, matchers, extractors, and docs.
     """
+    is_self_contained = bool(doc.get("self-contained", False))
     static_vars: Dict[str, str] = {}
     for src in (raw_consts, raw_vars):
         if isinstance(src, dict):
@@ -388,17 +514,30 @@ def _extract_destination_hosts(
         for entry in (doc.get(sec) or []):
             if not isinstance(entry, dict):
                 continue
-            for p in (entry.get("path") or []):
-                if p:
-                    dest_candidates.append(str(p))
+            payloads_dict = entry.get("payloads") if isinstance(entry.get("payloads"), dict) else {}
+            entry_paths = [str(p) for p in (entry.get("path") or []) if p]
+            for p in entry_paths:
+                if _should_inspect_uri_as_dest(p, static_vars, is_self_contained):
+                    dest_candidates.append(p)
+
             hdrs = entry.get("headers")
             if isinstance(hdrs, dict):
                 for hk, hv in hdrs.items():
                     if str(hk).lower() == "host" and hv:
-                        dest_candidates.append(str(hv))
+                        hv_s = str(hv).strip()
+                        htoks, _ = _extract_vars_from_text_exprs(hv_s)
+                        if is_self_contained or (htoks & PLATFORM_TARGET_SCOPE_VARS):
+                            dest_candidates.append(hv_s)
+
             for raw_req in (entry.get("raw") or []):
                 seen_req_line = False
                 in_body = False
+                req_method = ""
+                req_target = ""
+                expanded_req_target = ""
+                req_at_hosts: List[str] = []
+                req_host_headers: List[str] = []
+
                 for line in str(raw_req).splitlines():
                     stripped = line.strip()
                     low = stripped.lower()
@@ -406,18 +545,50 @@ def _extract_destination_hosts(
                         in_body = True
                         continue
                     if low.startswith("@host:"):
-                        dest_candidates.append(stripped.split(":", 1)[1].strip())
+                        ah = stripped.split(":", 1)[1].strip()
+                        if ah:
+                            req_at_hosts.append(ah)
                         continue
                     if in_body or stripped.startswith("@"):
                         continue
                     if not seen_req_line and stripped:
                         seen_req_line = True
                         parts = stripped.split()
-                        if len(parts) >= 2:
-                            dest_candidates.append(parts[1])
+                        if parts:
+                            req_method = parts[0].upper()
+                        if len(parts) >= 2 and not _HTTP_VERSION_TOKEN_RE.match(parts[1]):
+                            req_target = parts[1].strip()
+                            expanded_req_target = _expand_static_vars(req_target, static_vars)
                         continue
                     if low.startswith("host:"):
-                        dest_candidates.append(stripped.split(":", 1)[1].strip())
+                        hh = stripped.split(":", 1)[1].strip()
+                        if hh:
+                            req_host_headers.append(hh)
+
+                dest_candidates.extend(req_at_hosts)
+
+                if req_target:
+                    if req_method == "CONNECT":
+                        dest_candidates.append(req_target)
+                    elif _INTRUDER_PAYLOAD_TOKEN_RE.match(req_target):
+                        dest_candidates.extend(_resolve_intruder_payload_destinations(req_target, payloads_dict))
+                    elif _should_inspect_uri_as_dest(
+                        req_target,
+                        static_vars,
+                        is_self_contained,
+                        has_explicit_socket_host=bool(req_at_hosts or req_host_headers),
+                    ):
+                        dest_candidates.append(req_target)
+
+                for hh in req_host_headers:
+                    htoks, _ = _extract_vars_from_text_exprs(hh)
+                    if (
+                        req_at_hosts
+                        or is_self_contained
+                        or "://" in expanded_req_target
+                        or bool(htoks & PLATFORM_TARGET_SCOPE_VARS)
+                    ):
+                        dest_candidates.append(hh)
 
     for entry in (doc.get("headless") or []):
         if isinstance(entry, dict):
@@ -1075,6 +1246,7 @@ class TemplateAuthVarsRequirements:
     has_skip_variables_check: bool = False
     is_self_contained: bool = False
     restricted_policy_tags: List[str] = field(default_factory=list)
+    operational_safety_violations: List[str] = field(default_factory=list)
     hardcoded_destination_hosts: List[str] = field(default_factory=list)
     uses_target_placeholder: bool = False
     unresolved_destination_scope: bool = False
@@ -1101,10 +1273,136 @@ class TemplateAuthVarsRequirements:
             "platform_provided_vars": list(self.platform_provided_vars),
             "is_self_contained": self.is_self_contained,
             "restricted_policy_tags": list(self.restricted_policy_tags),
+            "operational_safety_violations": list(self.operational_safety_violations),
             "hardcoded_destination_hosts": list(self.hardcoded_destination_hosts),
             "uses_target_placeholder": self.uses_target_placeholder,
             "unresolved_destination_scope": self.unresolved_destination_scope,
         }
+
+
+def _decode_request_views(expanded: str) -> List[str]:
+    """Generate raw, percent-decoded, and Java-unicode-unescaped views for semantic static checks."""
+    views = [expanded]
+    try:
+        unq = unquote_plus(expanded)
+        if unq != expanded:
+            views.append(unq)
+    except Exception:
+        pass
+    if "\\u00" in expanded or "\\x" in expanded:
+        try:
+            u_dec = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                expanded,
+            )
+            if u_dec != expanded:
+                views.append(u_dec)
+        except Exception:
+            pass
+    return views
+
+
+def _analyze_operational_safety(
+    doc: Dict[str, Any],
+    tags_set: Set[str],
+    raw_vars: Dict[str, Any],
+    raw_consts: Dict[str, Any],
+) -> List[str]:
+    """
+    Semantic behavioral analysis of template request definitions (Correction B).
+    Distinguishes passive vulnerability indicator checks (e.g., GET version/exposure probes,
+    even for Critical/RCE CVEs) from active exploitation (OS command execution, code injection,
+    webshell uploads, mutating HTTP methods, state-mutating SQL, time-delay DoS, gadget execution).
+    Does NOT rely on template_id rules or merely the presence/absence of an `intrusive` tag.
+    """
+    static_vars: Dict[str, str] = {}
+    for src in (raw_consts, raw_vars):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                static_vars[str(k)] = "" if v is None else str(v)
+
+    methods: Set[str] = set()
+    non_ro_bodies: List[str] = []
+    request_blobs: List[str] = []
+
+    for vval in static_vars.values():
+        if vval:
+            request_blobs.extend(_decode_request_views(_expand_static_vars(vval, static_vars)))
+
+    for sec in ("http", "requests", "headless", "tcp", "network", "javascript"):
+        for entry in (doc.get(sec) or []):
+            if not isinstance(entry, dict):
+                continue
+            m_explicit = str(entry.get("method") or "").strip().upper()
+            if m_explicit:
+                methods.add(m_explicit)
+            body_val = entry.get("body")
+            if body_val is not None and str(body_val).strip() and m_explicit not in _READONLY_HTTP_METHODS:
+                non_ro_bodies.append(_expand_static_vars(str(body_val), static_vars))
+            for fk in ("path", "body", "code", "init", "args", "data", "headers"):
+                fv = entry.get(fk)
+                if isinstance(fv, list):
+                    for it in fv:
+                        request_blobs.extend(_decode_request_views(_expand_static_vars(str(it), static_vars)))
+                elif isinstance(fv, dict):
+                    for hk, hv in fv.items():
+                        request_blobs.extend(_decode_request_views(_expand_static_vars(f"{hk}: {hv}", static_vars)))
+                elif fv is not None:
+                    request_blobs.extend(_decode_request_views(_expand_static_vars(str(fv), static_vars)))
+            pl = entry.get("payloads")
+            if isinstance(pl, dict):
+                for pv in pl.values():
+                    items = pv if isinstance(pv, list) else [pv]
+                    for it in items:
+                        request_blobs.extend(_decode_request_views(_expand_static_vars(str(it), static_vars)))
+            for raw_req in (entry.get("raw") or []):
+                raw_exp = _expand_static_vars(str(raw_req), static_vars)
+                request_blobs.extend(_decode_request_views(raw_exp))
+                req_method = ""
+                for ln in raw_exp.splitlines():
+                    s = ln.strip()
+                    if s and not s.startswith("@"):
+                        req_method = s.split()[0].upper()
+                        methods.add(req_method)
+                        break
+                if "\n\n" in raw_exp:
+                    r_body = raw_exp.split("\n\n", 1)[1].strip()
+                    if r_body and req_method not in _READONLY_HTTP_METHODS:
+                        non_ro_bodies.append(r_body)
+
+    joined_blob = "\n".join(request_blobs)
+    violations: List[str] = []
+
+    mut_methods = sorted(methods & MUTATING_HTTP_METHODS)
+    if mut_methods:
+        violations.append(f"operational_policy_mutating_http_method:{','.join(mut_methods)}")
+    if _ACTIVE_CMD_CODE_EXEC_RE.search(joined_blob):
+        violations.append("operational_policy_active_command_execution")
+    if _STATE_MUTATING_SQL_RE.search(joined_blob):
+        violations.append("operational_policy_mutating_sql_payload")
+    if _TIME_DELAY_SQL_RE.search(joined_blob):
+        violations.append("operational_policy_time_delay_payload")
+    if _ACTIVE_WRITE_UPLOAD_RE.search(joined_blob):
+        violations.append("operational_policy_file_or_state_mutation")
+    if _ACTIVE_GADGET_RE.search(joined_blob):
+        violations.append("operational_policy_active_deserialization")
+
+    # Precautionary gate: block unresolved exploit-tagged templates with dynamic command/exploit vars
+    # or non-empty mutating-candidate POST/arbitrary bodies, while keeping passive GET/HEAD checks allowed.
+    if not violations and (tags_set & _ACTIVE_EXPLOIT_BEHAVIOR_TAGS):
+        if _ACTIVE_COMMAND_VAR_RE.search(joined_blob):
+            violations.append("operational_policy_unresolved_active_safety")
+        elif (methods - _READONLY_HTTP_METHODS):
+            non_trivial = any(
+                b.strip() not in ("", "{}")
+                and not ({"login", "default-login", "auth-bypass"} & tags_set)
+                for b in non_ro_bodies
+            )
+            if non_trivial:
+                violations.append("operational_policy_unresolved_active_safety")
+
+    return sorted(set(violations))
 
 
 def analyze_template_auth_and_vars(
@@ -1381,6 +1679,12 @@ def analyze_template_auth_and_vars(
     elif isinstance(doc_tags, list):
         tags_set.update(str(t).strip().lower() for t in doc_tags if str(t).strip())
     restricted_policy_tags = sorted(t for t in tags_set if t in OPERATIONAL_RESTRICTED_TAGS)
+    operational_safety_violations = _analyze_operational_safety(
+        doc=doc,
+        tags_set=tags_set,
+        raw_vars=raw_vars,
+        raw_consts=raw_consts,
+    )
 
     hardcoded_destination_hosts, uses_target_placeholder = _extract_destination_hosts(
         doc=doc,
@@ -1414,6 +1718,7 @@ def analyze_template_auth_and_vars(
         has_skip_variables_check=has_skip_var_check,
         is_self_contained=is_self_contained,
         restricted_policy_tags=restricted_policy_tags,
+        operational_safety_violations=operational_safety_violations,
         hardcoded_destination_hosts=hardcoded_destination_hosts,
         uses_target_placeholder=uses_target_placeholder,
         unresolved_destination_scope=unresolved_destination_scope,
@@ -1501,6 +1806,7 @@ def evaluate_template_auth_and_vars(
     request_owner_id: Optional[str] = None,
     authorized_scopes: Sequence[str] = (),
     allow_intrusive: bool = False,
+    allow_active_exploitation: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """
     Evaluate auth + variable readiness + operational policy/scope gates for a single template.
@@ -1510,13 +1816,17 @@ def evaluate_template_auth_and_vars(
     """
     reasons: List[str] = []
 
-    # Operational policy safety gate (matches NUCLEI_SAFE_FLAGS / build_standalone_nuclei_args)
+    # Operational policy safety gate (matches NUCLEI_SAFE_FLAGS / build_standalone_nuclei_args + semantic behavior checks)
     restricted_tags = [
         t for t in req.restricted_policy_tags
         if t in OPERATIONAL_ALWAYS_RESTRICTED_TAGS or (t == OPERATIONAL_INTRUSIVE_TAG and not allow_intrusive)
     ]
     for rtag in restricted_tags:
         reasons.append(f"operational_policy_restricted_tag:{rtag}")
+    if not allow_active_exploitation:
+        for violation in (req.operational_safety_violations or []):
+            if violation not in reasons:
+                reasons.append(violation)
 
     # Destination host authorization scope gate (prevents third-party / out-of-scope traffic)
     effective_scopes: List[str] = [str(s).strip() for s in (authorized_scopes or []) if str(s).strip()]
@@ -1607,6 +1917,7 @@ def evaluate_template_auth_and_vars(
         "optional_defaulted_vars": list(req.optional_defaulted_vars),
         "unresolved_ambiguous_vars": list(req.unresolved_ambiguous_vars),
         "restricted_policy_tags": list(req.restricted_policy_tags),
+        "operational_safety_violations": list(req.operational_safety_violations),
         "hardcoded_destination_hosts": list(req.hardcoded_destination_hosts),
         "unresolved_destination_scope": req.unresolved_destination_scope,
     }
@@ -1657,6 +1968,7 @@ class AuthVarsReadinessService:
         request_owner_id: Optional[str] = None,
         authorized_scopes: Sequence[str] = (),
         allow_intrusive: bool = False,
+        allow_active_exploitation: bool = False,
     ) -> Tuple[bool, List[str], Dict[str, Any]]:
         return evaluate_template_auth_and_vars(
             req=req,
@@ -1667,4 +1979,5 @@ class AuthVarsReadinessService:
             request_owner_id=request_owner_id,
             authorized_scopes=authorized_scopes,
             allow_intrusive=allow_intrusive,
+            allow_active_exploitation=allow_active_exploitation,
         )

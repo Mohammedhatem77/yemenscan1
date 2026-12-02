@@ -16,6 +16,12 @@ from core.nuclei_template_selector import (
     SafeManifestManager,
     RuntimeTemplateMissingError
 )
+from core.sequential_execution_planner import (
+    SequentialExecutionPlanner,
+    SequentialExecutionPlan,
+    SequentialPlanningError,
+    persist_execution_manifest,
+)
 
 # ============================================================
 # Wapiti Module Profiles
@@ -422,6 +428,47 @@ class SecurityScanPlanner:
             cfg = profiles.get("safe", {})
         return cfg
 
+    def generate_sequential_nuclei_execution_plan(
+        self,
+        session_dir: str,
+        scan_job_id: Optional[str] = None,
+        repository_version_id: Optional[str] = None,
+        target: Optional[str] = None,
+        authorized_scopes: Optional[List[str]] = None,
+        require_active_version: bool = False,
+        verify_server_headless: bool = True,
+        allow_loopback_for_tests: bool = False,
+        save_manifest: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Phase 7.3.1 integration hook replacing legacy `generate_nuclei_scan_plan`.
+        Uses `SequentialExecutionPlanner` (Comprehensive Eligibility-Based Selection)
+        without narrowing by HTTPX technology or severity, and FAILS CLOSED on errors
+        (never falls back silently to legacy selection).
+        """
+        planner = SequentialExecutionPlanner()
+        plan: SequentialExecutionPlan = planner.build_execution_plan(
+            session_dir=session_dir,
+            repository_version_id=repository_version_id,
+            scan_job_id=scan_job_id,
+            target=target,
+            authorized_scopes=authorized_scopes,
+            require_active_version=require_active_version,
+            verify_server_headless=verify_server_headless,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+        )
+        manifest_meta: Optional[Dict[str, Any]] = None
+        if save_manifest:
+            manifest_meta = persist_execution_manifest(
+                plan=plan,
+                session_dir=session_dir,
+                scan_id=scan_job_id,
+            )
+        out = plan.to_manifest_dict()
+        if manifest_meta is not None:
+            out["manifest_persistence"] = manifest_meta
+        return out
+
     def generate_joint_scan_plan(
         self,
         session_dir: str,
@@ -430,7 +477,10 @@ class SecurityScanPlanner:
         api_endpoints_file: Optional[str] = None,
         scan_wide_pair_budget: int = 3000,
         wapiti_profile: str = "safe",
-        verify_ssl: bool = True
+        verify_ssl: bool = True,
+        use_comprehensive_nuclei_planner: bool = False,
+        repository_version_id: Optional[str] = None,
+        scan_job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Builds the unified, non-overlapping Joint Security Scan Plan
@@ -479,16 +529,26 @@ class SecurityScanPlanner:
             except Exception:
                 pass
 
-        # 3. Generate Nuclei Plan (Adaptive, comprehensive uncapped templates, safe runtime only)
+        # 3. Generate Nuclei Plan
+        # Phase 7.3.1 integration seam: when `use_comprehensive_nuclei_planner=True`,
+        # strictly routes through SequentialExecutionPlanner (NO silent legacy fallback on error).
+        # Default stays False until Phase 7.3.2 activates the shared execution engine.
         is_uncapped = profile_cfg.get("uncapped_templates", True)
-        nuclei_plan = generate_nuclei_scan_plan(
-            session_dir=session_dir,
-            origins=origins,
-            active_urls_json=active_urls_json,
-            api_endpoints_file=api_endpoints_file,
-            scan_wide_pair_budget=scan_wide_pair_budget,
-            uncapped=is_uncapped
-        )
+        if use_comprehensive_nuclei_planner:
+            nuclei_plan = self.generate_sequential_nuclei_execution_plan(
+                session_dir=session_dir,
+                scan_job_id=scan_job_id,
+                repository_version_id=repository_version_id,
+            )
+        else:
+            nuclei_plan = generate_nuclei_scan_plan(
+                session_dir=session_dir,
+                origins=origins,
+                active_urls_json=active_urls_json,
+                api_endpoints_file=api_endpoints_file,
+                scan_wide_pair_budget=scan_wide_pair_budget,
+                uncapped=is_uncapped
+            )
 
         # 4. Generate Wapiti Plan
         # Extract discovery endpoints to seed Wapiti per target with same-origin validation
@@ -666,11 +726,23 @@ class SecurityScanPlanner:
                 "nuclei": {
                     "tool": "nuclei",
                     "engine_version": "v3.11.1",
-                    "selected_templates_count": nuclei_plan.get("summary", {}).get("selected_template_count", 0),
-                    "estimated_requests": nuclei_plan.get("summary", {}).get("estimated_request_count", 0),
+                    "selected_templates_count": (
+                        nuclei_plan.get("coverage_statistics", {}).get("unique_planned_templates_count")
+                        if use_comprehensive_nuclei_planner
+                        else nuclei_plan.get("summary", {}).get("selected_template_count", 0)
+                    ),
+                    "estimated_requests": (
+                        nuclei_plan.get("coverage_statistics", {}).get("planned_template_target_pairs_count", 0)
+                        if use_comprehensive_nuclei_planner
+                        else nuclei_plan.get("summary", {}).get("estimated_request_count", 0)
+                    ),
                     "rate_limit": nuclei_plan.get("summary", {}).get("rate_limit", 10),
                     "concurrency": nuclei_plan.get("summary", {}).get("concurrency", 5),
-                    "profiles_count": nuclei_plan.get("summary", {}).get("profile_count", 0)
+                    "profiles_count": (
+                        nuclei_plan.get("coverage_statistics", {}).get("execution_groups_count", 0)
+                        if use_comprehensive_nuclei_planner
+                        else nuclei_plan.get("summary", {}).get("profile_count", 0)
+                    )
                 },
                 "wapiti": {
                     "tool": "wapiti",
