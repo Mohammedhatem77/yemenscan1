@@ -28,6 +28,9 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
+from core.dependencies import get_current_user
+from core.scan_access import authorize_scan_access
+from models.user import User
 from core.target_validator import (
     extract_normalized_host,
     validate_standalone_target,
@@ -98,7 +101,7 @@ class SaveStandaloneReq(BaseModel):
 # ---------------------------------------------------------------------------
 
 @router.post("/api/tools/subfinder", tags=[TAG_STANDALONE])
-def run_standalone_subfinder_endpoint(req: StandaloneSubfinderReq):
+def run_standalone_subfinder_endpoint(req: StandaloneSubfinderReq, current_user: User = Depends(get_current_user)):
     """تشغيل Subfinder المستقل لاكتشاف النطاقات الفرعية لنطاق محدد عبر Celery."""
     if not req.domain or len(req.domain.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال نطاق صالح للبحث عن نطاقاته الفرعية.")
@@ -107,7 +110,7 @@ def run_standalone_subfinder_endpoint(req: StandaloneSubfinderReq):
     except TargetValidationError as ve:
         raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
-        return dispatch_standalone_tool("subfinder", clean_domain)
+        return dispatch_standalone_tool("subfinder", clean_domain, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -115,7 +118,7 @@ def run_standalone_subfinder_endpoint(req: StandaloneSubfinderReq):
 
 
 @router.post("/api/tools/naabu", tags=[TAG_STANDALONE])
-def run_standalone_naabu_endpoint(req: StandaloneNaabuReq):
+def run_standalone_naabu_endpoint(req: StandaloneNaabuReq, current_user: User = Depends(get_current_user)):
     """تشغيل Naabu المستقل لفحص المنافذ المفتوحة لنطاق أو عنوان IP محدد عبر Celery."""
     if not req.target or len(req.target.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال هدف صالح لفحص المنافذ.")
@@ -129,7 +132,7 @@ def run_standalone_naabu_endpoint(req: StandaloneNaabuReq):
         raise HTTPException(status_code=400, detail=str(ve))
     try:
         opts = {"ports": req.ports} if req.ports else {}
-        return dispatch_standalone_tool("naabu", clean_target, options=opts)
+        return dispatch_standalone_tool("naabu", clean_target, options=opts, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -137,7 +140,7 @@ def run_standalone_naabu_endpoint(req: StandaloneNaabuReq):
 
 
 @router.post("/api/tools/httpx", tags=[TAG_STANDALONE])
-def run_standalone_httpx_endpoint(req: StandaloneHttpxReq):
+def run_standalone_httpx_endpoint(req: StandaloneHttpxReq, current_user: User = Depends(get_current_user)):
     """تشغيل HTTPX المستقل للتحقق من خدمات الويب النشطة وبصمات التقنيات عبر Celery."""
     if not req.targets:
         raise HTTPException(status_code=400, detail="يرجى إرسال قائمة بالأهداف (نطاقات أو عناوين IP أو روابط).")
@@ -146,7 +149,7 @@ def run_standalone_httpx_endpoint(req: StandaloneHttpxReq):
     except TargetValidationError as ve:
         raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
-        return dispatch_standalone_tool("httpx", clean_targets)
+        return dispatch_standalone_tool("httpx", clean_targets, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -154,7 +157,7 @@ def run_standalone_httpx_endpoint(req: StandaloneHttpxReq):
 
 
 @router.post("/api/tools/kiterunner", tags=[TAG_STANDALONE])
-def run_standalone_kiterunner_endpoint(req: StandaloneKiterunnerReq):
+def run_standalone_kiterunner_endpoint(req: StandaloneKiterunnerReq, current_user: User = Depends(get_current_user)):
     """تشغيل Kiterunner المستقل لاكتشاف مسارات APIs و Endpoints الحساسة عبر Celery."""
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب يبدأ بـ http:// أو https://")
@@ -163,7 +166,7 @@ def run_standalone_kiterunner_endpoint(req: StandaloneKiterunnerReq):
     except TargetValidationError as ve:
         raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
-        return dispatch_standalone_tool("kiterunner", clean_target)
+        return dispatch_standalone_tool("kiterunner", clean_target, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -171,7 +174,7 @@ def run_standalone_kiterunner_endpoint(req: StandaloneKiterunnerReq):
 
 
 @router.post("/api/tools/nuclei", tags=[TAG_STANDALONE])
-def run_standalone_nuclei_endpoint(req: StandaloneNucleiReq):
+def run_standalone_nuclei_endpoint(req: StandaloneNucleiReq, current_user: User = Depends(get_current_user)):
     """تشغيل Nuclei المستقل لفحص الثغرات وفق قوالب محددة ودرجات الخطورة عبر Celery."""
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب أو نطاق صالح للفحص.")
@@ -187,7 +190,7 @@ def run_standalone_nuclei_endpoint(req: StandaloneNucleiReq):
     if req.tags:
         opts["tags"] = req.tags
     try:
-        return dispatch_standalone_tool("nuclei", clean_target, options=opts)
+        return dispatch_standalone_tool("nuclei", clean_target, options=opts, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -195,7 +198,7 @@ def run_standalone_nuclei_endpoint(req: StandaloneNucleiReq):
 
 
 @router.post("/api/tools/wapiti", tags=[TAG_STANDALONE])
-def run_standalone_wapiti_endpoint(req: StandaloneWapitiReq):
+def run_standalone_wapiti_endpoint(req: StandaloneWapitiReq, current_user: User = Depends(get_current_user)):
     """تشغيل Wapiti المستقل للفحص الديناميكي للثغرات الحركية (DAST) عبر Celery."""
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب يبدأ بـ http:// أو https://")
@@ -209,7 +212,7 @@ def run_standalone_wapiti_endpoint(req: StandaloneWapitiReq):
     if req.modules:
         opts["modules"] = req.modules
     try:
-        return dispatch_standalone_tool("wapiti", clean_target, options=opts)
+        return dispatch_standalone_tool("wapiti", clean_target, options=opts, owner_id=current_user.id)
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
     except ValueError as ve:
@@ -223,8 +226,13 @@ def get_tools_status_endpoint():
 
 
 @router.get("/api/tools/{scan_id}/status", tags=[TAG_STANDALONE])
-def get_standalone_tool_status_endpoint(scan_id: str):
-    """الاستعلام عن حالة تقدم وتنفيذ فحص الأداة المستقلة في الخلفية."""
+def get_standalone_tool_status_endpoint(
+    scan_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """الاستعلام عن حالة تقدم وتنفيذ فحص الأداة المستقلة في الخلفية (للمالك فقط)."""
+    authorize_scan_access(db, scan_id, current_user)
     status = get_status(scan_id)
     if not status:
         raise HTTPException(status_code=404, detail=f"جلسة الفحص المستقل '{scan_id}' غير موجودة.")
@@ -243,8 +251,13 @@ def get_standalone_tool_status_endpoint(scan_id: str):
 
 
 @router.get("/api/tools/{scan_id}/results", tags=[TAG_STANDALONE])
-def get_standalone_tool_results_endpoint(scan_id: str):
-    """استرجاع نتائج فحص الأداة المستقلة بعد اكتمال تنفيذها عبر Celery."""
+def get_standalone_tool_results_endpoint(
+    scan_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """استرجاع نتائج فحص الأداة المستقلة بعد اكتمال تنفيذها عبر Celery (للمالك فقط)."""
+    authorize_scan_access(db, scan_id, current_user)
     status = get_status(scan_id)
     if not status:
         raise HTTPException(status_code=404, detail=f"جلسة الفحص المستقل '{scan_id}' غير موجودة.")
@@ -278,7 +291,7 @@ def get_standalone_tool_results_endpoint(scan_id: str):
 
 
 @router.post("/api/tools/origin-ip", tags=[TAG_STANDALONE])
-def run_origin_recon_endpoint(req: OriginReconReq):
+def run_origin_recon_endpoint(req: OriginReconReq, current_user: User = Depends(get_current_user)):
     """كشف السيرفر الحقيقي (Origin IP) وتجاوز جدران الحماية (WAF Bypass)."""
     if not req.domain or len(req.domain.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال نطاق صالح لاستكشاف الأصل.")
@@ -290,7 +303,11 @@ def run_origin_recon_endpoint(req: OriginReconReq):
 
 
 @router.post("/api/tools/save-to-db", tags=[TAG_STANDALONE])
-def save_standalone_to_db_endpoint(req: SaveStandaloneReq, db: Session = Depends(get_db)):
+def save_standalone_to_db_endpoint(
+    req: SaveStandaloneReq,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """حفظ نتائج الفحص المستقل كجلسة موثقة في قاعدة البيانات."""
     try:
         domain_part = extract_normalized_host(req.target)
@@ -301,7 +318,7 @@ def save_standalone_to_db_endpoint(req: SaveStandaloneReq, db: Session = Depends
         rand_id = uuid.uuid4().hex[:6]
         scan_id = f"standalone_{req.tool}_{timestamp}_{rand_id}"
 
-        target, session = create_target_and_session(db, domain_part, scan_id)
+        target, session = create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
         
         tool_lower = req.tool.lower().strip()
         if tool_lower == "subfinder":

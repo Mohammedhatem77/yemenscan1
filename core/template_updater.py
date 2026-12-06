@@ -15,6 +15,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
 
+from core.fs_utils import atomic_write_json
 from core.runner import run_docker_tool, is_docker_available
 from core.stage3_vulnerabilities import (
     NUCLEI_DOCKER_IMAGE,
@@ -82,13 +83,7 @@ def get_template_status() -> Dict[str, Any]:
 def _save_status(data: Dict[str, Any]):
     """Persists template update status to disk atomically."""
     try:
-        tmp_file = STATUS_FILE + ".tmp"
-        with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        if os.path.exists(STATUS_FILE):
-            os.replace(tmp_file, STATUS_FILE)
-        else:
-            os.rename(tmp_file, STATUS_FILE)
+        atomic_write_json(STATUS_FILE, data, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.error("Failed to save template status: %s", e)
 

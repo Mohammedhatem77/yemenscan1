@@ -2,7 +2,8 @@
 YemenScan Models Package.
 
 Re-exports User, UserRole, Targets, ScanSessions, Assets,
-VulnerabilityCatalog, VulnerabilityFindings, AIReports, and SystemSettings.
+VulnerabilityCatalog, FindingCVELink, VulnerabilityFindings, CWEDefinition,
+CISAKEVEntry, EnrichmentSyncMetadata, AIReports, SystemSettings, and Template models.
 """
 
 from models.user import User, UserRole
@@ -11,7 +12,11 @@ from models.scan import (
     ScanSessions,
     Assets,
     VulnerabilityCatalog,
+    FindingCVELink,
     VulnerabilityFindings,
+    CWEDefinition,
+    CISAKEVEntry,
+    EnrichmentSyncMetadata,
     AIReports,
     SystemSettings,
     JSON_TYPE,
@@ -27,7 +32,11 @@ __all__ = [
     "ScanSessions",
     "Assets",
     "VulnerabilityCatalog",
+    "FindingCVELink",
     "VulnerabilityFindings",
+    "CWEDefinition",
+    "CISAKEVEntry",
+    "EnrichmentSyncMetadata",
     "AIReports",
     "SystemSettings",
     "TemplateRepositoryVersion",

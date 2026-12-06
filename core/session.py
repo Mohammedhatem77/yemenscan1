@@ -6,6 +6,8 @@ import threading
 from datetime import datetime
 from typing import Dict, Any, Optional, List
 
+from core.fs_utils import atomic_replace
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCANS_DIR = os.path.join(BASE_DIR, "scans")
 
@@ -32,7 +34,11 @@ def _bind_scan_job_to_target_spec(
     return spec_copy
 
 
-def create_scan_session(domain: str, target_spec: Optional[Dict[str, Any]] = None) -> str:
+def create_scan_session(
+    domain: str,
+    owner_id: Optional[int] = None,
+    target_spec: Optional[Dict[str, Any]] = None,
+) -> str:
     """
     Creates a new scan session with a unique ID and initialized status file.
     Format: scan_YYYYMMDD_HHMMSS_<rand_suffix>_<clean_domain>
@@ -55,6 +61,7 @@ def create_scan_session(domain: str, target_spec: Optional[Dict[str, Any]] = Non
     
     initial_status = {
         "scan_id": scan_id,
+        "owner_id": owner_id,
         "target_domain": safe_domain,
         "target_spec": _bind_scan_job_to_target_spec(target_spec, scan_id),
         "created_at": datetime.now().isoformat(),
@@ -197,7 +204,7 @@ def update_status(
         try:
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(status_dict, f, ensure_ascii=False, indent=2)
-            os.replace(temp_file, status_file)
+            atomic_replace(temp_file, status_file)
         except Exception:
             if os.path.exists(temp_file):
                 try:
@@ -213,20 +220,21 @@ def list_all_scans() -> List[Dict[str, Any]]:
         item_path = os.path.join(SCANS_DIR, item)
         if os.path.isdir(item_path):
             status = get_status(item)
-            if status:
+            if isinstance(status, dict):
                 scans.append({
-                    "scan_id": status["scan_id"],
-                    "target_domain": status["target_domain"],
-                    "created_at": status["created_at"],
+                    "scan_id": status.get("scan_id") or item,
+                    "owner_id": status.get("owner_id"),
+                    "target_domain": status.get("target_domain") or "unknown",
+                    "created_at": status.get("created_at") or status.get("updated_at") or "",
                     "status": status.get("status") or status.get("current_stage"),
                     "current_stage": status.get("current_stage"),
                     "progress": status.get("progress_percentage", 0),
                     "is_completed": status.get("is_completed", False),
                     "has_error": status.get("has_error", False),
-                    "stats": status.get("stats", {})
+                    "stats": status.get("stats") or {}
                 })
     # Sort scans descending by creation time
-    scans.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    scans.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return scans
 
 def stop_scan_session(scan_id: str) -> bool:
@@ -279,7 +287,7 @@ def resume_scan_session(scan_id: str) -> bool:
         try:
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(status_dict, f, ensure_ascii=False, indent=2)
-            os.replace(temp_file, status_file)
+            atomic_replace(temp_file, status_file)
             return True
         except Exception:
             if os.path.exists(temp_file):
@@ -295,6 +303,7 @@ def create_standalone_session(
     target: Any,
     options: Optional[Dict[str, Any]] = None,
     target_spec: Optional[Dict[str, Any]] = None,
+    owner_id: Optional[int] = None,
 ) -> str:
     """
     Initializes a tracked standalone tool scan session directory under SCANS_DIR
@@ -326,6 +335,7 @@ def create_standalone_session(
     initial_status = {
         "scan_id": scan_id,
         "session_type": "standalone",
+        "owner_id": owner_id,
         "tool": tool_clean,
         "target": safe_target_val,
         "target_domain": target_str,

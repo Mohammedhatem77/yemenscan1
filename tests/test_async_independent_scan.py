@@ -33,7 +33,15 @@ from core.session import get_status, get_session_dir
 class TestUnifiedAsyncIndependentScanning(unittest.TestCase):
 
     def setUp(self):
+        from core.dependencies import get_current_user
+        from models.user import User as _User
+        self._owner = _User(id=987654, username="async_owner", role="analyst", is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: self._owner
         self.client = TestClient(app)
+
+    def tearDown(self):
+        from core.dependencies import get_current_user
+        app.dependency_overrides.pop(get_current_user, None)
 
     # -------------------------------------------------------------------------
     # 1. Independent scan endpoints dispatch to Celery

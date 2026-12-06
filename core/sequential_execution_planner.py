@@ -68,6 +68,7 @@ from core.dast_readiness import (
     _record_matches_template_part,
     evaluate_dast_template_inputs,
 )
+from core.fs_utils import atomic_write_bytes
 from core.headless_readiness import HeadlessReadinessService
 from core.nuclei_repository_service import get_version, verify_snapshot_integrity
 from core.nuclei_shared import (
@@ -1365,24 +1366,14 @@ class SequentialExecutionPlan:
         manifest_obj = self.to_manifest_dict()
         raw_bytes = json.dumps(manifest_obj, ensure_ascii=False, indent=2).encode("utf-8")
 
-        fd, tmp_path = tempfile.mkstemp(prefix=".nuc_exec_manifest_", suffix=".tmp", dir=session_dir)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw_bytes)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except Exception:
-                    pass
-            os.replace(tmp_path, out_path)
-            _restrict_manifest_file_permissions(out_path)
-        except BaseException:
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except Exception:
-                pass
-            raise
+        atomic_write_bytes(
+            out_path,
+            raw_bytes,
+            prefix=".nuc_exec_manifest_",
+            suffix=".tmp",
+            fsync=True,
+        )
+        _restrict_manifest_file_permissions(out_path)
         return out_path, self.manifest_hash
 
     @classmethod

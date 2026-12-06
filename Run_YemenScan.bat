@@ -26,13 +26,13 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr :8000 ^| findstr LISTENING') 
     taskkill /F /T /PID %%a >nul 2>&1
 )
 
-:: 3. Start PostgreSQL, Redis, and Celery Worker containers in Docker
-echo [*] [2/4] Starting PostgreSQL, Redis, and Celery Worker containers in Docker...
-docker compose up -d db redis worker >nul 2>&1
+:: 3. Start PostgreSQL, Redis, Celery Worker, and Celery Beat containers in Docker
+echo [*] [2/4] Starting PostgreSQL, Redis, Celery Worker, and Celery Beat containers in Docker...
+docker compose up -d db redis worker beat >nul 2>&1
 if errorlevel 1 (
     echo [!] Note: Docker is not available. Using local SQLite database yemenscan.db
 ) else (
-    echo [+] Docker services db, redis, worker started cleanly.
+    echo [+] Docker services db, redis, worker, beat started cleanly.
     ping 127.0.0.1 -n 3 >nul
 )
 

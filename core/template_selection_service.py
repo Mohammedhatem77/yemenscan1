@@ -1136,60 +1136,38 @@ class TemplateSelectionService:
                 else NucleiTemplate.independent_eligible
             )
 
-            # In PostgreSQL: use unnest(tags) for high performance
-            # In SQLite fallback: use Python aggregation
-            is_sqlite = (db.bind.dialect.name == "sqlite") if db.bind else False
-            if not is_sqlite:
-                search_clause = ""
-                params: Dict[str, Any] = {
-                    "vid": repository_version_id,
-                    "limit": page_size,
-                    "offset": offset,
-                }
-                if search:
-                    search_clause = "AND tag ILIKE :search"
-                    params["search"] = f"%{search.strip().lower()}%"
+            # Use PostgreSQL unnest(tags) for high-performance tag aggregation
+            search_clause = ""
+            params: Dict[str, Any] = {
+                "vid": repository_version_id,
+                "limit": page_size,
+                "offset": offset,
+            }
+            if search:
+                search_clause = "AND tag ILIKE :search"
+                params["search"] = f"%{search.strip().lower()}%"
 
-                elig_filter = "sequential_eligible = true" if scan_mode == ScanMode.SEQUENTIAL else "independent_eligible = true"
+            elig_filter = "sequential_eligible = true" if scan_mode == ScanMode.SEQUENTIAL else "independent_eligible = true"
 
-                count_sql = text(f"""
-                    SELECT count(DISTINCT tag)
-                    FROM nuclei_templates, unnest(tags) as tag
-                    WHERE repository_version_id = :vid AND {elig_filter}
-                    {search_clause}
-                """)
-                total_tags = db.execute(count_sql, params).scalar_one()
+            count_sql = text(f"""
+                SELECT count(DISTINCT tag)
+                FROM nuclei_templates, unnest(tags) as tag
+                WHERE repository_version_id = :vid AND {elig_filter}
+                {search_clause}
+            """)
+            total_tags = db.execute(count_sql, params).scalar_one()
 
-                data_sql = text(f"""
-                    SELECT tag, count(*) as cnt
-                    FROM nuclei_templates, unnest(tags) as tag
-                    WHERE repository_version_id = :vid AND {elig_filter}
-                    {search_clause}
-                    GROUP BY tag
-                    ORDER BY cnt DESC, tag ASC
-                    LIMIT :limit OFFSET :offset
-                """)
-                rows = db.execute(data_sql, params).all()
-                tag_items = [{"tag": r[0], "count": r[1]} for r in rows]
-            else:
-                base_where = and_(
-                    NucleiTemplate.repository_version_id == repository_version_id,
-                    elig_col == True,
-                )
-                tag_rows = db.execute(select(NucleiTemplate.tags).where(base_where)).scalars().all()
-                tag_counts: Dict[str, int] = {}
-                for tl in tag_rows:
-                    if isinstance(tl, list):
-                        for t in tl:
-                            tag_counts[t] = tag_counts.get(t, 0) + 1
-                filtered = [
-                    (t, c) for t, c in tag_counts.items()
-                    if not search or search.lower() in t.lower()
-                ]
-                filtered.sort(key=lambda x: (-x[1], x[0]))
-                total_tags = len(filtered)
-                paged = filtered[offset : offset + page_size]
-                tag_items = [{"tag": t, "count": c} for t, c in paged]
+            data_sql = text(f"""
+                SELECT tag, count(*) as cnt
+                FROM nuclei_templates, unnest(tags) as tag
+                WHERE repository_version_id = :vid AND {elig_filter}
+                {search_clause}
+                GROUP BY tag
+                ORDER BY cnt DESC, tag ASC
+                LIMIT :limit OFFSET :offset
+            """)
+            rows = db.execute(data_sql, params).all()
+            tag_items = [{"tag": r[0], "count": r[1]} for r in rows]
 
             total_pages = max(1, (total_tags + page_size - 1) // page_size)
 

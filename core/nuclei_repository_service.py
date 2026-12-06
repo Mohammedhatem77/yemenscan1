@@ -6,7 +6,7 @@ Provides:
 2. Deterministic SHA-256 cryptographic hashing of snapshot payloads.
 3. Strict path traversal and symlink boundary validation.
 4. Concurrency control via file-based update locking.
-5. Atomic state transitions in PostgreSQL / SQLite version registry.
+5. Atomic state transitions in PostgreSQL version registry.
 6. Zero scan disruption and full isolation from active scan pipelines.
 """
 
@@ -547,7 +547,7 @@ def prepare_repository_version(
             shutil.copytree(staging_path, abs_version_path)
             make_directory_readonly(abs_version_path)
 
-            # 8. Register in PostgreSQL / SQLite
+            # 8. Register in PostgreSQL
             version_record = TemplateRepositoryVersion(
                 id=version_id,
                 upstream_version=final_version,

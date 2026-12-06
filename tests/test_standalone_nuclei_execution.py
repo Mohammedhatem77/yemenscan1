@@ -50,7 +50,7 @@ def _headers_for(user: User) -> Dict[str, str]:
 @pytest.fixture(scope="module")
 def exec_env(tmp_path_factory):
     db_url = os.environ.get("DATABASE_URL", "")
-    assert "yemenscan_test_db" in db_url or "sqlite" in db_url, f"Safety abort: {db_url!r}"
+    assert "yemenscan_test_db" in db_url, f"Safety abort: tests must run against PostgreSQL yemenscan_test_db, got {db_url!r}"
 
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()

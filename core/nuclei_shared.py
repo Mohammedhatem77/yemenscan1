@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from typing import List, Dict, Any, Tuple, Optional, Set
 import yaml
 
+from core.cvss_validator import normalize_nuclei_severity, validate_scanner_published_cvss
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NUCLEI_TEMPLATES_DIR = os.path.join(BASE_DIR, "nuclei_templates")
 NUCLEI_TEMPLATES_OFFICIAL_DIR = os.path.join(BASE_DIR, "nuclei_templates_official")
@@ -159,31 +160,44 @@ def parse_nuclei_json_output(
             seen_keys.add(dedup_key)
 
             # Classification Truth (strictly from info.classification)
+            # Note: Scanner-embedded CVSS/EPSS values are preserved strictly as
+            # non-authoritative scanner metadata (`scanner_cvss_*`, `scanner_epss_*`).
+            # Authoritative CVSS/EPSS come exclusively from NIST NVD, MITRE CVE, and FIRST EPSS.
             classification = info.get("classification")
             cve_id = None
+            cve_ids: List[str] = []
             cwe_id = None
-            cvss_score = None
-            cvss_vector = None
+            cwe_ids: List[str] = []
+            scanner_cvss_score = None
+            scanner_cvss_vector = None
+            scanner_epss_score = None
+            scanner_epss_percentile = None
 
             if isinstance(classification, dict):
                 raw_cve = classification.get("cve-id") or classification.get("cve_id")
-                if isinstance(raw_cve, list) and raw_cve:
-                    cve_id = str(raw_cve[0]).strip().upper()
+                if isinstance(raw_cve, list):
+                    cve_ids = [str(c).strip().upper() for c in raw_cve if str(c).strip()]
                 elif isinstance(raw_cve, str) and raw_cve.strip():
-                    cve_id = raw_cve.strip().upper()
+                    cve_ids = [c.strip().upper() for c in raw_cve.split(",") if c.strip()]
+                cve_id = cve_ids[0] if cve_ids else None
 
                 raw_cwe = classification.get("cwe-id") or classification.get("cwe_id")
-                if isinstance(raw_cwe, list) and raw_cwe:
-                    cwe_id = str(raw_cwe[0]).strip().upper()
+                if isinstance(raw_cwe, list):
+                    cwe_ids = [str(c).strip().upper() for c in raw_cwe if str(c).strip()]
                 elif isinstance(raw_cwe, str) and raw_cwe.strip():
-                    cwe_id = raw_cwe.strip().upper()
+                    cwe_ids = [c.strip().upper() for c in raw_cwe.split(",") if c.strip()]
+                cwe_id = cwe_ids[0] if cwe_ids else None
 
-                raw_score = classification.get("cvss-score") or classification.get("cvss_score")
-                if raw_score is not None:
+                raw_score = (
+                    classification.get("cvss-score")
+                    if classification.get("cvss-score") is not None
+                    else classification.get("cvss_score")
+                )
+                if raw_score is not None and not isinstance(raw_score, bool):
                     try:
-                        cvss_score = float(raw_score)
+                        scanner_cvss_score = float(raw_score)
                     except (ValueError, TypeError):
-                        cvss_score = None
+                        scanner_cvss_score = None
 
                 raw_metrics = (
                     classification.get("cvss-metrics")
@@ -192,21 +206,60 @@ def parse_nuclei_json_output(
                     or classification.get("cvss_vector")
                 )
                 if isinstance(raw_metrics, str) and raw_metrics.strip():
-                    cvss_vector = raw_metrics.strip()
+                    scanner_cvss_vector = raw_metrics.strip()
 
-            severity = str(info.get("severity", "info")).strip().upper()
+                raw_epss = classification.get("epss-score") or classification.get("epss_score")
+                if raw_epss is not None:
+                    try:
+                        scanner_epss_score = float(raw_epss)
+                    except (ValueError, TypeError):
+                        scanner_epss_score = None
+
+                raw_perc = classification.get("epss-percentile") or classification.get("epss_percentile")
+                if raw_perc is not None:
+                    try:
+                        scanner_epss_percentile = float(raw_perc)
+                    except (ValueError, TypeError):
+                        scanner_epss_percentile = None
+
+            raw_refs = info.get("reference") or info.get("references")
+            ref_list: List[str] = []
+            if isinstance(raw_refs, list):
+                ref_list = [str(r).strip() for r in raw_refs if str(r).strip()]
+            elif isinstance(raw_refs, str) and raw_refs.strip():
+                ref_list = [raw_refs.strip()]
+
+            severity = normalize_nuclei_severity(info.get("severity"))
             title = str(info.get("name") or template_id).strip()
             description = str(info.get("description", "")).strip()
             remediation = str(info.get("remediation", "")).strip()
             tags = info.get("tags", [])
             tags_list = tags if isinstance(tags, list) else [str(t).strip() for t in str(tags).split(",") if str(t).strip()]
 
+            template_path = record.get("template-path") or record.get("template_path")
+            tpl_cvss_check = validate_scanner_published_cvss(
+                scanner_cvss_score,
+                scanner_cvss_vector,
+                template_id=template_id,
+                template_path=template_path,
+                template_source="official-nuclei-templates",
+                template_version=NUCLEI_TEMPLATES_VERSION,
+                templates_commit=NUCLEI_TEMPLATES_COMMIT,
+                template_signed=True,
+                scanner_severity=severity,
+                source="nuclei",
+            )
+
             item = {
                 "id": template_id,
                 "template_id": template_id,
+                "template_path": template_path,
+                "template_version": NUCLEI_TEMPLATES_VERSION,
                 "title": title,
                 "name": title,
                 "severity": severity,
+                "scanner_severity": severity,
+                "source_severity": severity,
                 "url": matched_at_str,
                 "matched_at": matched_at_str,
                 "matcher_name": record.get("matcher-name") or record.get("matcher_name"),
@@ -217,6 +270,7 @@ def parse_nuclei_json_output(
                 "description": description or f"تم اكتشاف مطابقة للقالب {template_id} على الهدف.",
                 "remediation": remediation or "مراجعة إعدادات الأمان وتطبيق التحديثات الموصى بها.",
                 "tags": tags_list,
+                "references": ref_list,
                 "finding_status": "scanner_match",
                 "source": "nuclei",
                 "template_source": "official-nuclei-templates",
@@ -224,9 +278,19 @@ def parse_nuclei_json_output(
                 "templates_commit": NUCLEI_TEMPLATES_COMMIT,
                 "template_signed": True,
                 "cve_id": cve_id,
+                "cve_ids": cve_ids,
                 "cwe_id": cwe_id,
-                "cvss_score": cvss_score,
-                "cvss_vector": cvss_vector
+                "cwe_ids": cwe_ids,
+                "scanner_cvss_score": tpl_cvss_check["scanner_cvss_score"],
+                "scanner_cvss_vector": tpl_cvss_check["scanner_cvss_vector"],
+                "scanner_cvss_version": tpl_cvss_check["scanner_cvss_version"],
+                "scanner_cvss_source": tpl_cvss_check["scanner_cvss_source"],
+                "scanner_cvss_reference_url": tpl_cvss_check["scanner_cvss_reference_url"],
+                "scanner_cvss_trusted": tpl_cvss_check["scanner_cvss_trusted"],
+                "scanner_cvss_display_eligible": tpl_cvss_check["scanner_cvss_display_eligible"],
+                "scanner_cvss_validation_status": tpl_cvss_check["scanner_cvss_validation_status"],
+                "scanner_epss_score": scanner_epss_score,
+                "scanner_epss_percentile": scanner_epss_percentile,
             }
             findings.append(item)
             counts["valid_count"] += 1
@@ -282,7 +346,7 @@ def get_nuclei_templates_info() -> List[Dict[str, Any]]:
                             templates.append({
                                 "id": data.get("id", f),
                                 "name": info.get("name", f),
-                                "severity": info.get("severity", "info").upper(),
+                                "severity": normalize_nuclei_severity(info.get("severity")),
                                 "author": info.get("author", "YemenScan"),
                                 "description": info.get("description", ""),
                                 "category": rel_category,

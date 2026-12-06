@@ -322,6 +322,30 @@ def celery_run_standalone_tool(
             except Exception as db_err:
                 logger.warning("[Celery Worker] DB ingestion warning for standalone nuclei %s: %s", scan_id, db_err)
 
+        # Persist findings of independent Wapiti / legacy-profile Nuclei into PostgreSQL under the
+        # authenticated owner so they flow through the same reference-only normalization/enrichment.
+        if (
+            (tool_clean == "wapiti" or (tool_clean == "nuclei" and opts.get("profile") != "independent_catalog"))
+            and isinstance(res.get("findings"), list)
+        ):
+            try:
+                from core.db_service import create_target_and_session, ingest_vulnerabilities
+                from urllib.parse import urlparse as _urlparse
+
+                owner_raw = None
+                if os.path.exists(status_file):
+                    with open(status_file, "r", encoding="utf-8") as _sf:
+                        owner_raw = json.load(_sf).get("owner_id")
+                owner_val = int(owner_raw) if owner_raw is not None else None
+                host_part = _urlparse(str(clean_target)).netloc or str(clean_target)
+                host_part = host_part.split(":")[0].rstrip(".") or "standalone-target"
+                with SessionLocal() as db:
+                    create_target_and_session(db, host_part, scan_id, owner_id=owner_val)
+                    if res["findings"]:
+                        ingest_vulnerabilities(db, scan_id, res["findings"])
+                    complete_scan_session(db, scan_id, status=final_status)
+            except Exception as db_err:
+                logger.warning("[Celery Worker] DB ingestion warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
         update_status(
             scan_id,
             status=final_status,
@@ -545,7 +569,8 @@ def dispatch_standalone_tool(
     tool_name: str,
     target: Any,
     options: Optional[Dict[str, Any]] = None,
-    scan_id: Optional[str] = None
+    scan_id: Optional[str] = None,
+    owner_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Validates tool and inputs, registers a standalone scan session, and dispatches
@@ -587,7 +612,13 @@ def dispatch_standalone_tool(
 
     # Create tracked session
     if not scan_id:
-        scan_id = create_standalone_session(tool_clean, clean_target, opts, target_spec=target_spec)
+        scan_id = create_standalone_session(
+            tool_clean,
+            clean_target,
+            opts,
+            target_spec=target_spec,
+            owner_id=owner_id,
+        )
 
     # Check broker reachability
     if not is_celery_broker_reachable():
@@ -634,5 +665,238 @@ def dispatch_standalone_tool(
             log_message=f"فشل إرسال المهمة إلى Celery: {str(ex)}"
         )
         raise BrokerConnectionError(err_msg)
+
+
+# ---------------------------------------------------------------------------
+# Asynchronous Security Enrichment Tasks (NVD v2 + MITRE + EPSS + CISA KEV)
+# ---------------------------------------------------------------------------
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.enrich_cves",
+    autoretry_for=(RuntimeError, ConnectionError, TimeoutError),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    max_retries=4,
+    soft_time_limit=600,
+    time_limit=900,
+)
+def celery_enrich_cves(
+    self,
+    cve_ids: list[str],
+    scan_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    Asynchronously enriches CVE records in PostgreSQL `vulnerability_catalog`
+    from NIST NVD v2.0 (with MITRE CVE v5 fallback), FIRST.org EPSS batch API,
+    MITRE CWE REST API, and local CISA KEV catalog, then recalibrates linked findings.
+    """
+    from core.enrichment_service import enrich_cve_batch
+
+    logger.info("[Celery Enrichment] Starting CVE enrichment for %d CVEs (scan_id=%s)", len(cve_ids or []), scan_id)
+    with SessionLocal() as db:
+        result = enrich_cve_batch(db, cve_ids or [], force_refresh=force_refresh)
+    logger.info("[Celery Enrichment] Completed: %s", result)
+    return result
+
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.sync_cisa_kev",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    max_retries=3,
+    soft_time_limit=180,
+    time_limit=300,
+)
+def celery_sync_cisa_kev(self) -> Dict[str, Any]:
+    """
+    Daily atomic mirror synchronization of the official CISA Known Exploited
+    Vulnerabilities JSON feed into PostgreSQL `cisa_kev_entries` (including
+    withdrawn entry detection) and catalog propagation.
+    """
+    from core.enrichment_service import sync_cisa_kev_to_db, seed_cwe_definitions_to_db
+    from core.threat_intel_client import _get_redis_client
+
+    r_client = _get_redis_client()
+    lock = None
+    if r_client is not None:
+        try:
+            lock = r_client.lock("yemenscan:lock:sync_cisa_kev", timeout=240, blocking=False)
+            if not lock.acquire(blocking=False):
+                return {"status": "skipped", "reason": "locked_by_peer"}
+        except Exception:
+            lock = None
+
+    try:
+        with SessionLocal() as db:
+            seed_cwe_definitions_to_db(db)
+            res = sync_cisa_kev_to_db(db)
+        logger.info("[Celery KEV Sync] Synced %s CISA KEV records (withdrawn=%s).", res.get("synced_entries"), res.get("withdrawn_entries"))
+        return res
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.sync_first_epss",
+    autoretry_for=(RuntimeError, ConnectionError, TimeoutError),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    max_retries=4,
+    soft_time_limit=300,
+    time_limit=420,
+)
+def celery_sync_first_epss(self, cve_ids: Optional[list[str]] = None) -> Dict[str, Any]:
+    """
+    Independent daily synchronization of FIRST.org EPSS scores/percentiles
+    for all active CVE entries in PostgreSQL `vulnerability_catalog`.
+    """
+    from core.enrichment_service import sync_epss_for_catalog
+    from core.threat_intel_client import _get_redis_client
+
+    r_client = _get_redis_client()
+    lock = None
+    if r_client is not None:
+        try:
+            lock = r_client.lock("yemenscan:lock:sync_first_epss", timeout=360, blocking=False)
+            if not lock.acquire(blocking=False):
+                return {"status": "skipped", "reason": "locked_by_peer"}
+        except Exception:
+            lock = None
+
+    try:
+        with SessionLocal() as db:
+            res = sync_epss_for_catalog(db, cve_ids=cve_ids)
+        logger.info("[Celery EPSS Sync] Updated %s EPSS records (unavailable=%s).", res.get("updated"), res.get("unavailable"))
+        return res
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.check_mitre_cwe_release",
+    soft_time_limit=60,
+    time_limit=120,
+)
+def celery_check_mitre_cwe_release(self) -> Dict[str, Any]:
+    """Checks MITRE CWE REST API `/api/v1/cwe/version` for upstream release updates."""
+    from core.enrichment_service import check_mitre_cwe_release_version
+
+    with SessionLocal() as db:
+        return check_mitre_cwe_release_version(db)
+
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.sync_cwe_owasp",
+    autoretry_for=(RuntimeError, ConnectionError, TimeoutError),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    max_retries=2,
+    soft_time_limit=600,
+    time_limit=900,
+)
+def celery_sync_cwe_owasp(self) -> Dict[str, Any]:
+    """
+    Safe atomic update of the official MITRE CWE & OWASP (2025/2021/API 2023)
+    dataset and PostgreSQL `cwe_definitions` table, guarded by a Redis distributed lock.
+    """
+    from core.enrichment_service import sync_official_cwe_owasp_dataset
+    from core.threat_intel_client import _get_redis_client
+
+    r_client = _get_redis_client()
+    lock = None
+    if r_client is not None:
+        try:
+            lock = r_client.lock("yemenscan:lock:cwe_owasp_sync", timeout=900, blocking=False)
+            if not lock.acquire(blocking=False):
+                return {"status": "skipped", "reason": "locked_by_peer"}
+        except Exception:
+            lock = None
+
+    try:
+        with SessionLocal() as db:
+            res = sync_official_cwe_owasp_dataset(db)
+        logger.info("[Celery CWE/OWASP Sync] Synced %s CWE definitions (version=%s).", res.get("weaknesses_synced"), res.get("cwe_version"))
+        return res
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.refresh_stale_cve_enrichment",
+    soft_time_limit=900,
+    time_limit=1200,
+)
+def celery_refresh_stale_cve_enrichment(self, limit: int = 100) -> Dict[str, Any]:
+    """
+    Refreshes NIST NVD / MITRE CVE official records respecting differentiated cadences:
+    incomplete records (Received / Awaiting Analysis / Undergoing Analysis) retry faster
+    than Analyzed records. Excludes QUARANTINED_TEST synthetic records.
+    """
+    from models import VulnerabilityCatalog
+    from core.enrichment_service import find_cves_needing_enrichment, enrich_cve_batch
+
+    with SessionLocal() as db:
+        rows = (
+            db.query(VulnerabilityCatalog.cve_id)
+            .filter(
+                VulnerabilityCatalog.cve_id.isnot(None),
+                VulnerabilityCatalog.enrichment_status.notin_(("QUARANTINED_TEST",)),
+            )
+            .limit(max(1, limit * 2))
+            .all()
+        )
+        all_cves = [r[0] for r in rows if r and r[0]]
+        stale = find_cves_needing_enrichment(db, all_cves)[:limit]
+        if not stale:
+            return {"requested": 0, "enriched": 0, "skipped": len(all_cves)}
+        return enrich_cve_batch(db, stale, force_refresh=False)
+
+
+def dispatch_cve_enrichment(
+    cve_ids: list[str],
+    scan_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> str:
+    """
+    Dispatches CVE enrichment to Celery worker when Redis broker is reachable.
+    Never blocks the caller; skips silent network calls when broker is offline.
+    """
+    clean = [str(c or "").strip().upper() for c in (cve_ids or []) if str(c or "").strip()]
+    if not clean:
+        return "noop"
+
+    if is_celery_broker_reachable():
+        try:
+            celery_enrich_cves.apply_async(
+                args=[clean, scan_id, force_refresh],
+                ignore_result=True,
+            )
+            logger.info("[Celery Dispatcher] Enqueued %d CVEs for background enrichment (scan_id=%s).", len(clean), scan_id)
+            return "celery"
+        except Exception as ex:
+            logger.warning("[Celery Dispatcher] Failed enqueueing CVE enrichment: %s", ex)
+
+    return "deferred"
+
 
 

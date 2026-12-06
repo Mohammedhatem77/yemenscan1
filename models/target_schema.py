@@ -54,8 +54,8 @@ target_metadata = MetaData()
 TargetBase = declarative_base(metadata=target_metadata)
 
 UUID_TYPE = UUID(as_uuid=True)
-JSONB_TYPE = JSONB().with_variant(JSON(), "sqlite")
-ARRAY_STR_TYPE = ARRAY(String).with_variant(JSON(), "sqlite")
+JSONB_TYPE = JSONB()
+ARRAY_STR_TYPE = ARRAY(String)
 
 
 # ==============================================================================

@@ -143,12 +143,22 @@ class TestSmartRedirectTriage(unittest.TestCase):
         self.assertEqual(len(unified), 2)
         titles = sorted([u["title"] for u in unified])
         self.assertEqual(titles, ["Clickjacking Protection", "MIME Type Confusion"])
+        by_title = {u["title"]: u for u in unified}
         for u in unified:
             self.assertEqual(u["url"], "https://www.hackthebox.com/")
-            # Verify Security Enrichment (CWE / CVSS / OWASP) still runs cleanly on verified findings
-            self.assertIsNotNone(u.get("cwe_id"))
-            self.assertIsNotNone(u.get("cvss_score"))
-            self.assertIsNotNone(u.get("owasp_category"))
+            # Reference-Only Policy: non-CVE passive findings MUST NOT have fabricated CVSS scores
+            self.assertIsNone(u.get("cvss_score"))
+            self.assertEqual(u.get("cvss_status"), "UNAVAILABLE")
+            self.assertEqual(u.get("scanner_severity"), "LOW")
+            self.assertEqual(u.get("effective_severity"), "LOW")
+            self.assertIsNone(u.get("is_cisa_kev"))
+            self.assertEqual(u.get("epss_status"), "NOT_APPLICABLE")
+        # Clickjacking Protection cites OSHP/WSTG only (no CWE) in Wapiti 3.3.2 -> honestly unmapped
+        self.assertIsNone(by_title["Clickjacking Protection"].get("cwe_id"))
+        self.assertIsNone(by_title["Clickjacking Protection"].get("owasp_category"))
+        # MIME Type Confusion has no Allowed MITRE Base CWE -> honestly unmapped
+        self.assertIsNone(by_title["MIME Type Confusion"].get("cwe_id"))
+        self.assertIsNone(by_title["MIME Type Confusion"].get("owasp_category"))
 
         triage_path = os.path.join(self.test_dir, "triage_suppressed.json")
         self.assertTrue(os.path.exists(triage_path))

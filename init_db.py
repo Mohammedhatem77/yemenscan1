@@ -1,12 +1,13 @@
 """
 Database Initialization & Enterprise Schema Migration for YemenScan.
 
-Connects to the database, executes schema upgrades (PostgreSQL / SQLite),
-seeds default system settings, and optionally ingests historical scan
-sessions from the disk storage into PostgreSQL.
+Connects to PostgreSQL, executes non-destructive schema upgrades, quarantines
+legacy fabricated enrichment metrics into audit snapshots without deleting data,
+seeds official MITRE CWE / OWASP reference definitions, and optionally ingests
+historical scan sessions from disk storage.
 
 Usage:
-    python init_db.py                     # Initialize schema & seed settings
+    python init_db.py                     # Initialize schema, quarantine legacy data & seed settings
     python init_db.py --migrate-scans     # Ingest all historical disk scans
     python init_db.py --all               # Initialize, migrate schema & ingest scans
 """
@@ -16,7 +17,7 @@ import logging
 import os
 import sys
 from datetime import datetime, timezone
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -27,7 +28,11 @@ from models import (
     ScanSessions,
     Assets,
     VulnerabilityCatalog,
+    FindingCVELink,
     VulnerabilityFindings,
+    CWEDefinition,
+    CISAKEVEntry,
+    EnrichmentSyncMetadata,
     AIReports,
     SystemSettings,
     TemplateRepositoryVersion,
@@ -61,7 +66,6 @@ def _migrate_nuclei_templates_to_17_columns_pg(conn) -> None:
     if not has_created_at:
         return
 
-    # Copy created_at into policy_details JSONB before any DDL drop
     conn.execute(text(
         "UPDATE nuclei_templates "
         "SET policy_details = jsonb_set("
@@ -106,35 +110,11 @@ def rollback_nuclei_templates_created_at_pg(conn) -> None:
     ))
 
 
-def _migrate_nuclei_templates_to_17_columns_sqlite(conn) -> None:
-    """SQLite helper: preserves created_at inside policy_details.indexed_at and drops extra column."""
-    cols = [row[1] for row in conn.execute(text("PRAGMA table_info(nuclei_templates);")).fetchall()]
-    if "created_at" not in cols:
-        return
-
-    conn.execute(text(
-        "UPDATE nuclei_templates "
-        "SET policy_details = json_set(COALESCE(policy_details, '{}'), '$.indexed_at', created_at) "
-        "WHERE created_at IS NOT NULL "
-        "AND json_extract(COALESCE(policy_details, '{}'), '$.indexed_at') IS NULL"
-    ))
-    unpreserved = conn.execute(text(
-        "SELECT COUNT(*) FROM nuclei_templates "
-        "WHERE created_at IS NOT NULL "
-        "AND json_extract(COALESCE(policy_details, '{}'), '$.indexed_at') IS NULL"
-    )).scalar_one()
-    if unpreserved != 0:
-        raise RuntimeError(
-            f"Aborting SQLite nuclei_templates 17-column migration: {unpreserved} rows unpreserved"
-        )
-
-    conn.execute(text("ALTER TABLE nuclei_templates DROP COLUMN created_at;"))
-
-
 def migrate_schema() -> bool:
     """
-    Executes non-destructive schema migrations for PostgreSQL and SQLite,
-    ensuring newly added columns and indexes exist without dropping data.
+    Executes non-destructive schema migrations for PostgreSQL,
+    ensuring newly added reference columns, provenance tables, and indexes exist
+    without dropping historical scan findings or catalog records.
     """
     dialect = engine.dialect.name
     logger.info("Running schema migration for dialect: %s", dialect)
@@ -155,12 +135,143 @@ def migrate_schema() -> bool:
             # Assets
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS asset_type VARCHAR(50) DEFAULT 'web_service';",
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS status_code INTEGER;",
-            # VulnerabilityCatalog
+            # VulnerabilityCatalog (Reference-Only Security Enrichment Extensions)
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS reference_links JSONB;",
-            # VulnerabilityFindings
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cve_ids JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_ids JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS nvd_cwe_placeholders JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_version VARCHAR(10);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_severity VARCHAR(20);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source_type VARCHAR(50);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_reference_url VARCHAR(500);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_fetched_at TIMESTAMP WITH TIME ZONE;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_last_modified VARCHAR(60);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_assessments JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_api_category VARCHAR(255);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_2025_categories JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_2021_categories JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_api_2023_categories JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_mapping_version VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_mapping_source VARCHAR(160);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS owasp_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
+            # Allow true tri-state (True / False / NULL) on is_cisa_kev
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS is_cisa_kev BOOLEAN;",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN is_cisa_kev DROP NOT NULL;",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN is_cisa_kev DROP DEFAULT;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS kev_status VARCHAR(30) NOT NULL DEFAULT 'NOT_APPLICABLE';",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS kev_checked_at TIMESTAMP WITH TIME ZONE;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cisa_kev_date_added VARCHAR(30);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cisa_kev_due_date VARCHAR(30);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cisa_ransomware_use VARCHAR(50);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS epss_score DOUBLE PRECISION;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS epss_percentile DOUBLE PRECISION;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS epss_date VARCHAR(30);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS epss_status VARCHAR(30) NOT NULL DEFAULT 'NOT_APPLICABLE';",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS epss_fetched_at TIMESTAMP WITH TIME ZONE;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS risk_priority VARCHAR(100);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS vuln_status VARCHAR(50);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS is_disputed BOOLEAN NOT NULL DEFAULT FALSE;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_status VARCHAR(30) NOT NULL DEFAULT 'PENDING';",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_source VARCHAR(160);",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_error TEXT;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS source_provenance JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS legacy_audit_snapshot JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS last_enriched_at TIMESTAMP WITH TIME ZONE;",
+            # CWEDefinition Reference Table Extensions (zero default CVSS)
+            """CREATE TABLE IF NOT EXISTS cwe_definitions (
+                cwe_id VARCHAR(20) PRIMARY KEY,
+                name VARCHAR(500) NOT NULL,
+                description TEXT,
+                abstraction VARCHAR(50),
+                status VARCHAR(50),
+                cwe_version VARCHAR(20),
+                mapping_usage VARCHAR(50),
+                mapping_rationale TEXT,
+                owasp_2025 JSONB,
+                owasp_2021 VARCHAR(120),
+                owasp_2021_list JSONB,
+                owasp_api_2023 VARCHAR(120),
+                owasp_api_2023_list JSONB,
+                remediation TEXT,
+                parent_cwe_ids JSONB,
+                source VARCHAR(50) NOT NULL DEFAULT 'mitre_cwe_official',
+                source_url VARCHAR(500),
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+            );""",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS cwe_version VARCHAR(20);",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS mapping_usage VARCHAR(50);",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS mapping_rationale TEXT;",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_2025 JSONB;",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_2021_list JSONB;",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_api_2023_list JSONB;",
+            "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS source_url VARCHAR(500);",
+            # Non-destructively clear deprecated default CVSS columns if they still exist in legacy PG table
+            """DO $$ BEGIN
+                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='cwe_definitions' AND column_name='default_cvss_score') THEN
+                    UPDATE cwe_definitions SET default_cvss_score = NULL, default_cvss_vector = NULL WHERE default_cvss_score IS NOT NULL OR default_cvss_vector IS NOT NULL;
+                END IF;
+            END $$;""",
+            # CISAKEVEntry Atomic Mirror Table Extensions
+            """CREATE TABLE IF NOT EXISTS cisa_kev_entries (
+                cve_id VARCHAR(50) PRIMARY KEY,
+                vendor_project VARCHAR(255),
+                product VARCHAR(255),
+                vulnerability_name VARCHAR(500),
+                short_description TEXT,
+                required_action TEXT,
+                date_added VARCHAR(30),
+                due_date VARCHAR(30),
+                known_ransomware_campaign_use VARCHAR(50),
+                cwe_ids JSONB,
+                notes TEXT,
+                catalog_version VARCHAR(50),
+                date_released VARCHAR(30),
+                source_url VARCHAR(500),
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                removed_at TIMESTAMP WITH TIME ZONE,
+                synced_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+            );""",
+            "ALTER TABLE cisa_kev_entries ADD COLUMN IF NOT EXISTS date_released VARCHAR(30);",
+            "ALTER TABLE cisa_kev_entries ADD COLUMN IF NOT EXISTS source_url VARCHAR(500);",
+            "ALTER TABLE cisa_kev_entries ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;",
+            "ALTER TABLE cisa_kev_entries ADD COLUMN IF NOT EXISTS removed_at TIMESTAMP WITH TIME ZONE;",
+            # EnrichmentSyncMetadata Table
+            """CREATE TABLE IF NOT EXISTS enrichment_sync_metadata (
+                source_name VARCHAR(80) PRIMARY KEY,
+                source_url VARCHAR(500),
+                source_version VARCHAR(80),
+                source_published_at VARCHAR(60),
+                last_successful_sync TIMESTAMP WITH TIME ZONE,
+                last_attempt_at TIMESTAMP WITH TIME ZONE,
+                record_count INTEGER,
+                status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+                last_error TEXT,
+                details JSONB
+            );""",
+            # FindingCVELink Multi-CVE Join Table
+            """CREATE TABLE IF NOT EXISTS finding_cve_links (
+                id SERIAL PRIMARY KEY,
+                finding_id INTEGER NOT NULL REFERENCES vulnerability_findings(id) ON DELETE CASCADE,
+                catalog_id INTEGER NOT NULL REFERENCES vulnerability_catalog(id) ON DELETE CASCADE,
+                cve_id VARCHAR(50) NOT NULL,
+                is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                CONSTRAINT uq_finding_cve_links_finding_cve UNIQUE (finding_id, cve_id)
+            );""",
+            # VulnerabilityFindings Severity Separation Extensions
             "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS source VARCHAR(100) DEFAULT 'Vulnerability Engine';",
             "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'open';",
+            "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS scanner_severity VARCHAR(20);",
+            "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS effective_severity VARCHAR(20);",
+            "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS severity_source VARCHAR(80);",
+            "ALTER TABLE vulnerability_findings ADD COLUMN IF NOT EXISTS is_api_context BOOLEAN NOT NULL DEFAULT FALSE;",
             # AIReports
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS model_used VARCHAR(100);",
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS report_metadata JSONB;",
@@ -215,8 +326,21 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_name_fts ON nuclei_templates USING gin (to_tsvector('english', COALESCE(name, '')));",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_seq_eligible ON nuclei_templates (repository_version_id) WHERE sequential_eligible = TRUE;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_ind_eligible ON nuclei_templates (repository_version_id) WHERE independent_eligible = TRUE;",
-            # Performance Indexes
+            # Performance & Reference Enrichment Indexes
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_source ON vulnerability_findings (source);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_raw_gin ON vulnerability_findings USING gin (raw_output);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_is_cisa_kev ON vulnerability_catalog (is_cisa_kev);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cvss_status ON vulnerability_catalog (cvss_status);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_enrichment_status ON vulnerability_catalog (enrichment_status);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp ON vulnerability_catalog (owasp_category);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_refs_gin ON vulnerability_catalog USING gin (reference_links);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cwe_ids_gin ON vulnerability_catalog USING gin (cwe_ids);",
+            "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_finding_id ON finding_cve_links (finding_id);",
+            "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_catalog_id ON finding_cve_links (catalog_id);",
+            "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_cve_id ON finding_cve_links (cve_id);",
+            "CREATE INDEX IF NOT EXISTS ix_cwe_definitions_owasp2021 ON cwe_definitions (owasp_2021);",
+            "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_active ON cisa_kev_entries (is_active);",
+            "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_ransomware ON cisa_kev_entries (known_ransomware_campaign_use);",
             "CREATE INDEX IF NOT EXISTS ix_assets_asset_type ON assets (asset_type);",
             "CREATE INDEX IF NOT EXISTS ix_system_settings_key ON system_settings (key);",
             # Synchronize sequences after migrations/imports
@@ -225,6 +349,7 @@ def migrate_schema() -> bool:
             "SELECT setval(pg_get_serial_sequence('assets', 'id'), COALESCE(max(id), 1)) FROM assets;",
             "SELECT setval(pg_get_serial_sequence('vulnerability_catalog', 'id'), COALESCE(max(id), 1)) FROM vulnerability_catalog;",
             "SELECT setval(pg_get_serial_sequence('vulnerability_findings', 'id'), COALESCE(max(id), 1)) FROM vulnerability_findings;",
+            "SELECT setval(pg_get_serial_sequence('finding_cve_links', 'id'), COALESCE(max(id), 1)) FROM finding_cve_links;",
             "SELECT setval(pg_get_serial_sequence('ai_reports', 'id'), COALESCE(max(id), 1)) FROM ai_reports;",
             "SELECT setval(pg_get_serial_sequence('system_settings', 'id'), COALESCE(max(id), 1)) FROM system_settings;",
         ]
@@ -234,119 +359,431 @@ def migrate_schema() -> bool:
                 try:
                     conn.execute(text(stmt))
                 except Exception as ex:
-                    logger.warning("Migration statement note: %s (%s)", stmt.strip(), ex)
+                    logger.warning("Migration statement note: %s (%s)", stmt.strip()[:120], ex)
             _migrate_nuclei_templates_to_17_columns_pg(conn)
 
         logger.info("PostgreSQL schema migration completed successfully.")
         return True
 
-    elif dialect == "sqlite":
-        # SQLite inspection and safe column additions
-        sqlite_columns = [
-            ("targets", "organization", "VARCHAR(255)"),
-            ("targets", "description", "TEXT"),
-            ("targets", "last_scanned_at", "DATETIME"),
-            ("targets", "owner_id", "INTEGER"),
-            ("scan_sessions", "current_stage", "VARCHAR(50)"),
-            ("scan_sessions", "progress", "INTEGER DEFAULT 0"),
-            ("scan_sessions", "stats_summary", "JSON"),
-            ("scan_sessions", "execution_logs", "JSON"),
-            ("scan_sessions", "owner_id", "INTEGER"),
-            ("assets", "asset_type", "VARCHAR(50) DEFAULT 'web_service'"),
-            ("assets", "status_code", "INTEGER"),
-            ("vulnerability_catalog", "severity", "VARCHAR(20)"),
-            ("vulnerability_catalog", "reference_links", "JSON"),
-            ("vulnerability_findings", "source", "VARCHAR(100) DEFAULT 'Vulnerability Engine'"),
-            ("vulnerability_findings", "status", "VARCHAR(50) DEFAULT 'open'"),
-            ("ai_reports", "model_used", "VARCHAR(100)"),
-            ("ai_reports", "report_metadata", "JSON"),
+    raise RuntimeError(f"Unsupported database dialect '{dialect}'. YemenScan requires PostgreSQL.")
+
+
+def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
+    """
+    Non-destructively audits existing `vulnerability_catalog` and `vulnerability_findings`
+    rows to isolate legacy fabricated CVSS scores, default vectors, custom P1-P5
+    `risk_priority` values, and prohibited/guessed CWE mappings (e.g. CWE-16 on WAF
+    banners or CWE-200 on robots.txt) into `legacy_audit_snapshot`.
+
+    NEVER deletes any finding or catalog record; preserves full historical audit trail.
+    Idempotent across repeated executions.
+    """
+    from core.cwe_owasp_kb import get_cwe_mapping_assessment, resolve_owasp_for_cwes
+    from core.cvss_validator import (
+        normalize_scanner_severity,
+        normalize_wapiti_level,
+        resolve_effective_severity,
+    )
+
+    stats = {
+        "catalog_rows_audited": 0,
+        "non_cve_rows_quarantined": 0,
+        "cve_rows_quarantined": 0,
+        "synthetic_test_cves_quarantined": 0,
+        "findings_backfilled": 0,
+        "findings_severity_repaired": 0,
+        "wapiti_findings_verified_against_raw": 0,
+        "wapiti_findings_repaired_from_raw": 0,
+        "wapiti_unverifiable_no_raw_evidence": 0,
+        "wapiti_unverifiable_ambiguous": 0,
+        "scan_stats_refreshed": 0,
+        "cve_links_backfilled": 0,
+    }
+    now_iso = datetime.now(timezone.utc).isoformat()
+    _SYNTHETIC_TEST_CVES = {"CVE-2023-45678", "CVE-2024-99999"}
+
+    rows = db.query(VulnerabilityCatalog).all()
+    for row in rows:
+        stats["catalog_rows_audited"] += 1
+        title_low = (row.title or "").lower()
+
+        if not row.cve_id:
+            # Non-CVE catalog record: official CVSS/EPSS/KEV MUST NOT be fabricated
+            # Also quarantine legacy unverified Wapiti header/cookie CWEs and Discouraged Pillar CWE-693
+            is_unverified_wapiti_cwe = (
+                (row.cwe_id == "CWE-1021" and "clickjacking protection" in title_low)
+                or (row.cwe_id in ("CWE-1004", "CWE-614") and "insecure cookie flag" in title_low)
+                or (row.cwe_id == "CWE-319" and title_low == "unencrypted channels")
+                or (row.cwe_id == "CWE-693" and any(k in title_low for k in ("header", "csp", "hsts", "mime type confusion", "content security policy", "strict transport security")))
+            )
+            has_legacy_pollution = (
+                row.cvss_score is not None
+                or row.cvss_vector is not None
+                or row.risk_priority is not None
+                or row.is_cisa_kev is not None
+                or row.epss_score is not None
+                or row.cwe_id == "CWE-16"
+                or is_unverified_wapiti_cwe
+                or (row.cwe_id == "CWE-200" and any(k in title_low for k in ("robots.txt", "security.txt", "waf", "cloudflare")))
+                or row.owasp_2025_categories is None
+            )
+            if has_legacy_pollution:
+                if row.legacy_audit_snapshot is None:
+                    row.legacy_audit_snapshot = {
+                        "quarantined_at": now_iso,
+                        "reason": "legacy_non_cve_reference_cleanup",
+                        "previous_cvss_score": row.cvss_score,
+                        "previous_cvss_vector": row.cvss_vector,
+                        "previous_cvss_source": row.cvss_source,
+                        "previous_cwe_id": row.cwe_id,
+                        "previous_owasp_category": row.owasp_category,
+                        "previous_owasp_api_category": row.owasp_api_category,
+                        "previous_is_cisa_kev": row.is_cisa_kev,
+                        "previous_epss_score": row.epss_score,
+                        "previous_risk_priority": row.risk_priority,
+                        "previous_enrichment_status": row.enrichment_status,
+                    }
+
+                row.cvss_score = None
+                row.cvss_vector = None
+                row.cvss_version = None
+                row.cvss_severity = None
+                row.cvss_source = None
+                row.cvss_source_type = None
+                row.cvss_status = "UNAVAILABLE"
+                row.cvss_assessments = []
+                row.is_cisa_kev = None
+                row.kev_status = "NOT_APPLICABLE"
+                row.cisa_kev_date_added = None
+                row.cisa_kev_due_date = None
+                row.cisa_ransomware_use = None
+                row.epss_score = None
+                row.epss_percentile = None
+                row.epss_date = None
+                row.epss_status = "NOT_APPLICABLE"
+                row.risk_priority = None
+
+                # Quarantine prohibited CWE-16, discouraged pillar CWE-693 / unverified Wapiti header/cookie CWEs,
+                # or heuristic CWE-200 on benign/informational probes
+                if (
+                    row.cwe_id == "CWE-16"
+                    or is_unverified_wapiti_cwe
+                    or any(k in title_low for k in ("robots.txt", "security.txt", "waf", "cloudflare firewall", "reverse proxy shield"))
+                ):
+                    row.cwe_id = None
+                    row.cwe_ids = []
+                    row.cwe_status = "UNAVAILABLE"
+                elif row.cwe_id:
+                    cwe_check = get_cwe_mapping_assessment(row.cwe_id)
+                    if cwe_check.get("is_prohibited_or_discouraged") and cwe_check.get("status") == "Obsolete":
+                        row.cwe_id = None
+                        row.cwe_ids = []
+                        row.cwe_status = "UNAVAILABLE"
+                    else:
+                        row.cwe_status = "VERIFIED" if cwe_check.get("known") else "UNAVAILABLE"
+                else:
+                    row.cwe_status = "UNAVAILABLE"
+
+                # Re-resolve OWASP strictly from official reconciled OWASP 2025/2021 lists
+                ow = resolve_owasp_for_cwes(
+                    row.cwe_ids or ([row.cwe_id] if row.cwe_id else []),
+                    is_api_context=False,
+                )
+                row.owasp_2025_categories = ow["owasp_2025_categories"]
+                row.owasp_2021_categories = ow["owasp_2021_categories"]
+                row.owasp_api_2023_categories = []
+                row.owasp_category = ow["owasp_primary"]
+                row.owasp_api_category = None
+                row.owasp_mapping_version = ow["owasp_mapping_version"]
+                row.owasp_mapping_source = ow["owasp_mapping_source"]
+                row.owasp_status = ow["owasp_status"]
+                row.enrichment_status = "NOT_APPLICABLE"
+                stats["non_cve_rows_quarantined"] += 1
+        elif str(row.cve_id).strip().upper() in _SYNTHETIC_TEST_CVES:
+            # Isolate legacy synthetic test CVE records from operational catalog without deleting evidence
+            if row.enrichment_status != "QUARANTINED_TEST":
+                snap = dict(row.legacy_audit_snapshot or {})
+                snap.update({
+                    "quarantined_test_at": now_iso,
+                    "reason": "synthetic_test_cve_isolated_from_operational_catalog",
+                    "previous_enrichment_status": row.enrichment_status,
+                })
+                row.legacy_audit_snapshot = snap
+                row.enrichment_status = "QUARANTINED_TEST"
+                row.cvss_status = "NOT_APPLICABLE"
+                row.epss_status = "NOT_APPLICABLE"
+                row.kev_status = "NOT_APPLICABLE"
+                row.risk_priority = None
+                stats["synthetic_test_cves_quarantined"] += 1
+        else:
+            # CVE catalog record: quarantine unverified/legacy scores lacking official source provenance
+            unverified_legacy_cvss = (
+                row.cvss_score is not None
+                and (not row.cvss_source or row.cvss_source in ("scanner_score", "cwe_baseline", "wapiti_cwe_baseline", "nuclei_template_vector"))
+            )
+            needs_cleanup = (
+                unverified_legacy_cvss
+                or row.risk_priority is not None
+                or (row.enrichment_status or "").lower() == "pending"
+            )
+            if needs_cleanup:
+                if row.legacy_audit_snapshot is None and (unverified_legacy_cvss or row.risk_priority is not None):
+                    row.legacy_audit_snapshot = {
+                        "quarantined_at": now_iso,
+                        "reason": "legacy_unverified_cve_metrics_quarantine",
+                        "previous_cvss_score": row.cvss_score,
+                        "previous_cvss_vector": row.cvss_vector,
+                        "previous_cvss_source": row.cvss_source,
+                        "previous_is_cisa_kev": row.is_cisa_kev,
+                        "previous_epss_score": row.epss_score,
+                        "previous_risk_priority": row.risk_priority,
+                        "previous_enrichment_status": row.enrichment_status,
+                    }
+                row.risk_priority = None
+                if unverified_legacy_cvss:
+                    row.cvss_score = None
+                    row.cvss_vector = None
+                    row.cvss_version = None
+                    row.cvss_severity = None
+                    row.cvss_source = None
+                    row.cvss_source_type = None
+                    row.cvss_status = "PENDING"
+                    row.enrichment_status = "PENDING"
+                elif (row.enrichment_status or "").lower() == "pending":
+                    row.enrichment_status = "PENDING"
+                    if row.cvss_score is None:
+                        row.cvss_status = "PENDING"
+                if row.kev_checked_at is None:
+                    row.is_cisa_kev = None
+                    row.kev_status = "PENDING"
+                if row.epss_fetched_at is None and row.epss_score is None:
+                    row.epss_status = "PENDING"
+                stats["cve_rows_quarantined"] += 1
+
+    # Helper: recover authentic scanner severity STRICTLY from trusted raw tool outputs on disk
+    # (NEVER from previously inflated `vulnerability_findings.severity` columns).
+    import json as _json
+    from urllib.parse import urlparse as _urlparse
+
+    scans_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scans")
+    _disk_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _load_disk_raw(scan_id_val: str) -> Dict[str, Any]:
+        """Read-only loader: returns {'wapiti': [occurrence dicts], 'nuclei': {key: SEVERITY}}."""
+        if scan_id_val in _disk_cache:
+            return _disk_cache[scan_id_val]
+        result: Dict[str, Any] = {"wapiti": [], "wapiti_found": False, "nuclei": {}}
+        sdir = os.path.join(scans_root, str(scan_id_val or ""))
+        if os.path.isdir(sdir):
+            for rel in (os.path.join("raw_evidence", "wapiti_raw.json"), "wapiti_raw.json"):
+                wap_path = os.path.join(sdir, rel)
+                if os.path.isfile(wap_path):
+                    try:
+                        with open(wap_path, "r", encoding="utf-8", errors="replace") as fh:
+                            wdata = _json.load(fh)
+                        result["wapiti_found"] = True
+                        for bucket in ("vulnerabilities", "anomalies", "additionals"):
+                            bmap = wdata.get(bucket) or {}
+                            if not isinstance(bmap, dict):
+                                continue
+                            for cat_name, occs in bmap.items():
+                                if not isinstance(occs, list):
+                                    continue
+                                for occ in occs:
+                                    if not isinstance(occ, dict):
+                                        continue
+                                    lvl, sev = normalize_wapiti_level(occ.get("level"))
+                                    result["wapiti"].append({
+                                        "category": str(cat_name).strip(),
+                                        "path": str(occ.get("path") or "").strip(),
+                                        "parameter": str(occ.get("parameter") or "").strip(),
+                                        "level": lvl,
+                                        "severity": sev,
+                                        "source_file": rel,
+                                    })
+                        break
+                    except Exception:
+                        pass
+            for rel in (os.path.join("raw_evidence", "nuclei_raw.jsonl"), "nuclei_raw.jsonl"):
+                nuc_path = os.path.join(sdir, rel)
+                if os.path.isfile(nuc_path):
+                    try:
+                        with open(nuc_path, "r", encoding="utf-8", errors="replace") as fh:
+                            for line in fh:
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                rec = _json.loads(line)
+                                info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
+                                sev = info.get("severity")
+                                tid = str(rec.get("template-id") or "").strip().lower()
+                                name = str(info.get("name") or "").strip().lower()
+                                if sev:
+                                    norm_s = normalize_scanner_severity(sev)
+                                    if tid:
+                                        result["nuclei"][tid] = norm_s
+                                    if name:
+                                        result["nuclei"][name] = norm_s
+                        break
+                    except Exception:
+                        pass
+        _disk_cache[scan_id_val] = result
+        return result
+
+    def _norm_path(p: Any) -> str:
+        p = str(p or "").strip()
+        if "://" in p:
+            p = _urlparse(p).path
+        return p.rstrip("/") or "/"
+
+    def _wapiti_raw_match(f_row, raw_dict):
+        """Returns (status, level, severity, source_file); status in verified/ambiguous/none."""
+        li = raw_dict.get("wapiti_level")
+        if isinstance(li, int) and not isinstance(li, bool):
+            lvl, sev = normalize_wapiti_level(li)
+            if lvl is not None:
+                return "verified", lvl, sev, "raw_output.wapiti_level"
+        disk = _load_disk_raw(f_row.scan_id)
+        if not disk["wapiti_found"]:
+            return "none", None, None, None
+        category = str(raw_dict.get("wapiti_category") or raw_dict.get("source_rule") or "").strip()
+        ev = raw_dict.get("source_evidence") if isinstance(raw_dict.get("source_evidence"), dict) else {}
+        path = _norm_path(ev.get("path") or f_row.affected_url or raw_dict.get("url"))
+        param = str(ev.get("parameter") or "").strip()
+        if not category:
+            return "none", None, None, None
+        cands = [
+            o for o in disk["wapiti"]
+            if o["category"].lower() == category.lower() and _norm_path(o["path"]) == path
         ]
+        if param:
+            narrowed = [o for o in cands if o["parameter"] == param]
+            cands = narrowed or cands
+        if not cands:
+            return "none", None, None, None
+        levels = {o["level"] for o in cands}
+        if len(levels) != 1 or None in levels:
+            return "ambiguous", None, None, None
+        lvl = next(iter(levels))
+        return "verified", lvl, cands[0]["severity"], cands[0]["source_file"]
 
-        with engine.begin() as conn:
-            for table, col_name, col_type in sqlite_columns:
-                try:
-                    # Check if table exists
-                    tbl_check = conn.execute(
-                        text(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table}';")
-                    ).scalar()
-                    if not tbl_check:
-                        continue
-                    # Check if column exists
-                    cols = [
-                        row[1]
-                        for row in conn.execute(text(f"PRAGMA table_info({table});")).fetchall()
-                    ]
-                    if col_name not in cols:
-                        logger.info("Adding column %s.%s (%s)", table, col_name, col_type)
-                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type};"))
-                except Exception as ex:
-                    logger.warning("SQLite migration note for %s.%s: %s", table, col_name, ex)
+    # Backfill / repair scanner_severity & effective_severity & FindingCVELink on existing findings
+    findings = db.query(VulnerabilityFindings).all()
+    existing_links = {
+        (lnk.finding_id, lnk.cve_id)
+        for lnk in db.query(FindingCVELink).all()
+    }
+    catalog_by_id = {c.id: c for c in rows}
+    for f in findings:
+        raw = f.raw_output if isinstance(f.raw_output, dict) else {}
+        info_obj = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+        is_wapiti = "wapiti" in str(f.source or "").lower()
+        cat = catalog_by_id.get(f.catalog_id)
 
-            # Ensure template_repository_versions and partial unique index exist in SQLite
-            try:
-                conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS template_repository_versions (
-                        id VARCHAR(36) PRIMARY KEY,
-                        upstream_version VARCHAR(50) NOT NULL,
-                        upstream_commit VARCHAR(64) NOT NULL,
-                        repository_path VARCHAR(500) NOT NULL,
-                        snapshot_hash VARCHAR(64) NOT NULL,
-                        policy_version VARCHAR(50),
-                        status VARCHAR(20) NOT NULL DEFAULT 'staging' CHECK (status IN ('staging', 'active', 'retained', 'failed')),
-                        error_message TEXT,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                        published_at TIMESTAMP
-                    );
-                """))
-                conn.execute(text("""
-                    CREATE UNIQUE INDEX IF NOT EXISTS uq_template_repo_single_active
-                    ON template_repository_versions (status) WHERE status = 'active';
-                """))
-            except Exception as ex:
-                logger.warning("SQLite migration note for template_repository_versions: %s", ex)
+        recovered_sev = None
+        if is_wapiti:
+            status, w_lvl, w_sev, w_src = _wapiti_raw_match(f, raw)
+            if status == "verified":
+                recovered_sev = w_sev
+                stats["wapiti_findings_verified_against_raw"] += 1
+                prev_sev = f.scanner_severity
+                if prev_sev and prev_sev != w_sev:
+                    history = list(raw.get("severity_audit_history") or [])
+                    history.append({
+                        "repaired_at": now_iso,
+                        "reason": "restore_official_wapiti_3.3.2_level_mapping",
+                        "previous_scanner_severity": prev_sev,
+                        "previous_effective_severity": f.effective_severity,
+                        "repaired_scanner_severity": w_sev,
+                        "recovered_wapiti_level": w_lvl,
+                        "evidence_source": w_src,
+                    })
+                    raw = {**raw, "severity_audit_history": history}
+                    stats["wapiti_findings_repaired_from_raw"] += 1
+                if raw.get("wapiti_level") != w_lvl or raw.get("scanner_severity") != w_sev:
+                    raw = {
+                        **raw,
+                        "wapiti_level": w_lvl,
+                        "scanner_severity": w_sev,
+                        "source_severity": w_sev,
+                        "severity": w_sev,
+                    }
+                f.raw_output = raw
+            elif status == "ambiguous":
+                stats["wapiti_unverifiable_ambiguous"] += 1
+            else:
+                stats["wapiti_unverifiable_no_raw_evidence"] += 1
+        else:
+            raw_orig_sev = (
+                raw.get("source_severity")
+                or raw.get("severity")
+                or info_obj.get("severity")
+            )
+            recovered_sev = normalize_scanner_severity(raw_orig_sev) if raw_orig_sev else None
+            if not recovered_sev or recovered_sev == "UNKNOWN":
+                disk_map = _load_disk_raw(f.scan_id)["nuclei"]
+                for lookup_key in (
+                    str(raw.get("source_rule") or "").strip().lower(),
+                    str(raw.get("template_id") or raw.get("id") or "").strip().lower(),
+                    str(raw.get("title") or (cat.title if cat else "") or "").strip().lower(),
+                ):
+                    if lookup_key and lookup_key in disk_map:
+                        recovered_sev = disk_map[lookup_key]
+                        break
+            if not recovered_sev:
+                recovered_sev = "UNKNOWN"
 
-            # Ensure nuclei_templates exists in SQLite
-            try:
-                conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS nuclei_templates (
-                        id VARCHAR(36) PRIMARY KEY,
-                        repository_version_id VARCHAR(36) NOT NULL REFERENCES template_repository_versions(id) ON DELETE RESTRICT,
-                        template_id VARCHAR(255) NOT NULL,
-                        name VARCHAR(500),
-                        description TEXT,
-                        severity VARCHAR(20) NOT NULL DEFAULT 'unknown' CHECK (severity IN ('info', 'low', 'medium', 'high', 'critical', 'unknown')),
-                        tags JSON NOT NULL DEFAULT '[]',
-                        protocols JSON NOT NULL DEFAULT '[]',
-                        cve_ids JSON NOT NULL DEFAULT '[]',
-                        cwe_ids JSON NOT NULL DEFAULT '[]',
-                        relative_path VARCHAR(500) NOT NULL,
-                        content_hash VARCHAR(64) NOT NULL,
-                        security_status VARCHAR(20) NOT NULL DEFAULT 'ineligible' CHECK (security_status IN ('eligible', 'ineligible', 'conditional')),
-                        sequential_eligible BOOLEAN NOT NULL DEFAULT 0,
-                        independent_eligible BOOLEAN NOT NULL DEFAULT 0,
-                        metadata JSON NOT NULL DEFAULT '{}',
-                        policy_details JSON NOT NULL DEFAULT '{}',
-                        CONSTRAINT ck_nuclei_templates_ineligible_execution CHECK ((security_status = 'eligible') OR (sequential_eligible = 0 AND independent_eligible = 0)),
-                        CONSTRAINT uq_nuclei_templates_repo_tid UNIQUE (repository_version_id, template_id),
-                        CONSTRAINT uq_nuclei_templates_repo_path UNIQUE (repository_version_id, relative_path)
-                    );
-                """))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_id ON nuclei_templates (repository_version_id);"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_template_id ON nuclei_templates (template_id);"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_severity ON nuclei_templates (severity);"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_sev ON nuclei_templates (repository_version_id, severity);"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_status ON nuclei_templates (repository_version_id, security_status);"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_seq_eligible ON nuclei_templates (repository_version_id) WHERE sequential_eligible = 1;"))
-                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_nuclei_templates_ind_eligible ON nuclei_templates (repository_version_id) WHERE independent_eligible = 1;"))
-                _migrate_nuclei_templates_to_17_columns_sqlite(conn)
-            except Exception as ex:
-                logger.warning("SQLite migration note for nuclei_templates: %s", ex)
-                logger.warning("SQLite template_repository_versions migration note: %s", ex)
+        if not f.scanner_severity:
+            f.scanner_severity = recovered_sev or "UNKNOWN"
+            stats["findings_backfilled"] += 1
+        elif recovered_sev and recovered_sev != "UNKNOWN" and f.scanner_severity != recovered_sev:
+            f.scanner_severity = recovered_sev
+            stats["findings_severity_repaired"] += 1
 
-        logger.info("SQLite schema migration completed successfully.")
-        return True
+        prov_cvss = (cat.source_provenance or {}).get("cvss", {}) if cat and isinstance(cat.source_provenance, dict) else {}
+        eff = resolve_effective_severity(
+            scanner_severity=f.scanner_severity,
+            tool_source=f.source,
+            cvss_status=cat.cvss_status if (cat and cat.cve_id) else None,
+            cvss_severity=cat.cvss_severity if (cat and cat.cve_id) else None,
+            cvss_version=cat.cvss_version if cat else None,
+            cvss_source=cat.cvss_source if cat else None,
+            has_internal_conflict=bool(prov_cvss.get("has_internal_conflict", False)),
+        )
+        f.effective_severity = eff["effective_severity"]
+        compat = eff["effective_severity"].lower()
+        f.severity = "info" if compat == "informational" else compat
+        f.severity_source = eff["severity_source"]
 
-    return True
+        if cat and cat.cve_id and (f.id, cat.cve_id) not in existing_links:
+            db.add(FindingCVELink(
+                finding_id=f.id,
+                catalog_id=cat.id,
+                cve_id=cat.cve_id,
+                is_primary=True,
+            ))
+            existing_links.add((f.id, cat.cve_id))
+            stats["cve_links_backfilled"] += 1
+
+    db.commit()
+
+    # Refresh operational stats_summary (excludes QUARANTINED_TEST) on every scan having findings
+    from core.vuln_normalizer import compute_scan_stats_from_db
+
+    scan_ids = {f.scan_id for f in findings if f.scan_id}
+    for sid in scan_ids:
+        sess = db.query(ScanSessions).filter(ScanSessions.scan_id == sid).first()
+        if not sess:
+            continue
+        op = compute_scan_stats_from_db(db, sid)
+        summary = dict(sess.stats_summary or {})
+        summary.update(op)
+        summary["total_vulnerabilities"] = op["vulnerability_count"]
+        sess.stats_summary = summary
+        stats["scan_stats_refreshed"] += 1
+    db.commit()
+    logger.info("Legacy enrichment audit & quarantine complete: %s", stats)
+    return stats
 
 
 def seed_system_settings(db: Session) -> None:
@@ -370,22 +807,30 @@ def seed_system_settings(db: Session) -> None:
 
 def init_database() -> bool:
     """
-    Initializes database schema, creates tables, executes migrations,
-    and seeds default configuration records.
+    Initializes database schema, executes non-destructive migrations, audits and
+    quarantines legacy fabricated metrics, and seeds official MITRE CWE definitions.
     """
     try:
         logger.info("Connecting to database: %s", engine.url)
         logger.info("Creating base database tables if they do not exist...")
 
-        # Base.metadata.create_all creates tables in topological order respecting foreign keys
         Base.metadata.create_all(bind=engine)
-
-        # Non-destructive column additions
         migrate_schema()
 
-        # Seed system settings
         with SessionLocal() as session:
             seed_system_settings(session)
+            try:
+                from core.enrichment_service import seed_cwe_definitions_to_db
+                cwe_count = seed_cwe_definitions_to_db(session)
+                logger.info("Seeded/verified %d official MITRE CWE v4.21 definitions in PostgreSQL.", cwe_count)
+            except Exception as cwe_err:
+                logger.warning("CWE definitions seed note: %s", cwe_err)
+
+            try:
+                audit_stats = audit_and_quarantine_legacy_catalog(session)
+                logger.info("Legacy catalog quarantine stats: %s", audit_stats)
+            except Exception as audit_err:
+                logger.warning("Legacy catalog quarantine note: %s", audit_err)
 
         logger.info("Verified all YemenScan database tables:")
         for table_name in Base.metadata.tables.keys():
@@ -403,9 +848,6 @@ def migrate_scans_from_disk(force: bool = False) -> Dict[str, int]:
     """
     Scans the local 'scans/' directory and ingests all historical scan sessions
     into the database.
-
-    :param force: If True, re-ingests scans even if they already exist in ScanSessions
-    :return: Summary dictionary with counts of processed records
     """
     base_dir = os.path.dirname(os.path.abspath(__file__))
     scans_dir = os.path.join(base_dir, "scans")
@@ -421,8 +863,6 @@ def migrate_scans_from_disk(force: bool = False) -> Dict[str, int]:
     ]
     scan_entries.sort()
 
-    logger.info("Found %d historical scan directories on disk.", len(scan_entries))
-
     stats = {
         "total_scans_on_disk": len(scan_entries),
         "newly_ingested": 0,
@@ -434,7 +874,6 @@ def migrate_scans_from_disk(force: bool = False) -> Dict[str, int]:
         for idx, scan_id in enumerate(scan_entries, start=1):
             session_dir = os.path.join(scans_dir, scan_id)
             try:
-                # Check if session already exists
                 existing = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
                 if existing and not force:
                     stats["already_existing"] += 1
@@ -448,29 +887,6 @@ def migrate_scans_from_disk(force: bool = False) -> Dict[str, int]:
                 stats["errors"] += 1
                 logger.error("Error ingesting scan %s: %s", scan_id, exc)
 
-        # Print final database summary
-        total_targets = db.query(Targets).count()
-        total_sessions = db.query(ScanSessions).count()
-        total_assets = db.query(Assets).count()
-        total_catalog = db.query(VulnerabilityCatalog).count()
-        total_findings = db.query(VulnerabilityFindings).count()
-        total_reports = db.query(AIReports).count()
-
-        logger.info("=" * 60)
-        logger.info(" Historical Scan Ingestion Summary:")
-        logger.info("  - Total on Disk:     %d", stats["total_scans_on_disk"])
-        logger.info("  - Newly Ingested:    %d", stats["newly_ingested"])
-        logger.info("  - Already in DB:     %d", stats["already_existing"])
-        logger.info("  - Ingestion Errors:  %d", stats["errors"])
-        logger.info(" Current PostgreSQL Database Totals:")
-        logger.info("  - Targets:           %d", total_targets)
-        logger.info("  - Scan Sessions:     %d", total_sessions)
-        logger.info("  - Discovered Assets: %d", total_assets)
-        logger.info("  - Vuln Catalog:      %d", total_catalog)
-        logger.info("  - Findings:          %d", total_findings)
-        logger.info("  - AI Reports:        %d", total_reports)
-        logger.info("=" * 60)
-
     return stats
 
 
@@ -478,30 +894,15 @@ def main():
     parser = argparse.ArgumentParser(
         description="YemenScan PostgreSQL Database Initializer & Migration Manager"
     )
-    parser.add_argument(
-        "--migrate-scans",
-        action="store_true",
-        help="Scan and ingest all historical scan sessions from disk into the database",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Force re-ingestion of scan sessions even if already present",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Initialize database, apply schema migrations, and ingest all scans",
-    )
+    parser.add_argument("--migrate-scans", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--all", action="store_true")
 
     args = parser.parse_args()
-
-    # Step 1: Initialize database & schema migrations
     success = init_database()
     if not success:
         sys.exit(1)
 
-    # Step 2: Historical scan ingestion if requested
     if args.migrate_scans or args.all:
         migrate_scans_from_disk(force=args.force)
 

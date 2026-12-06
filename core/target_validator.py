@@ -13,7 +13,6 @@ Separates distinct responsibilities cleanly (Single Source of Truth):
 """
 
 from __future__ import annotations
-
 import concurrent.futures
 import ipaddress
 import json
@@ -122,6 +121,7 @@ SINKHOLE_IPS: Set[str] = {
 }
 
 # Cloud Metadata endpoints (always blocked in every environment)
+
 CLOUD_METADATA_IPS: Set[str] = {
     "169.254.169.254",   # AWS, GCP, Azure, OpenStack instance metadata
     "169.254.169.253",   # AWS DNS
@@ -1467,6 +1467,46 @@ def validate_domain_syntax(domain: str) -> None:
             status_code=400,
             code=TargetErrorCode.LOCAL_TARGET_NOT_ALLOWED_IN_PRODUCTION,
         )
+_UNSAFE_HOST_CHARS_RE = re.compile(r"[\s;&|`$<>'\"\\]")
+
+
+def _normalize_host_token(raw: str) -> str:
+    h = str(raw or "").strip().lower()
+    if not h or _UNSAFE_HOST_CHARS_RE.search(h):
+        return ""
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    h = h.split("/", 1)[0].split(":", 1)[0].strip("[]").rstrip(".")
+    return h
+
+
+def _get_authorized_local_targets() -> Set[str]:
+    """
+    Legacy opt-in allowlist helper preserved for compatibility; permanently protected
+    infrastructure and cloud metadata destinations remain unconditionally excluded.
+    """
+    raw = os.getenv("YEMENSCAN_AUTHORIZED_LOCAL_TARGETS", "").strip()
+    if not raw:
+        return set()
+    allowed: Set[str] = set()
+    for token in raw.split(","):
+        norm = _normalize_host_token(token)
+        if not norm or norm in CLOUD_METADATA_IPS or norm in SINKHOLE_IPS:
+            continue
+        if is_permanently_protected_destination(norm)[0]:
+            continue
+        allowed.add(norm)
+    return allowed
+
+
+def is_authorized_local_target(host_or_url: str) -> bool:
+    """Returns True ONLY if host_or_url matches an explicit `YEMENSCAN_AUTHORIZED_LOCAL_TARGETS` entry."""
+    norm = _normalize_host_token(host_or_url)
+    if not norm or norm in CLOUD_METADATA_IPS or norm in SINKHOLE_IPS:
+        return False
+    if is_permanently_protected_destination(norm)[0]:
+        return False
+    return norm in _get_authorized_local_targets()
 
 
 def is_safe_ip_address(ip_str: str, allow_private: bool = False) -> bool:
@@ -1658,6 +1698,7 @@ def is_safe_host_or_ip(
     if prot:
         return False, f"Protected infrastructure/metadata target rejected: {prot_reason}"
 
+    # Blocked pseudo TLDs & non-routable local domains
     if clean_h in BLOCKED_PSEUDO_TLDS or any(clean_h.endswith(f".{tld}") for tld in BLOCKED_PSEUDO_TLDS):
         return False, f"Host belongs to blocked local/pseudo domain: {clean_h}"
 

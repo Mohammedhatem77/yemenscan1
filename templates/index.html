@@ -2834,24 +2834,60 @@
             return false;
         }
 
-        // Helper to render CVSS pill badge
-        function renderCvssBadge(score, vector) {
-            if (score === null || score === undefined || score === '' || isNaN(score)) {
-                return `<span class="cvss-pill cvss-pill-none" title="CVSS غير محدد">N/A</span>`;
+        // Helper to render CVSS pill badge (strictly separating Reference CVSS vs Nuclei Template CVSS)
+        function renderCvssBadge(score, vector, version, source, status, isStale, scannerOpts) {
+            const naTips = {
+                PENDING: 'قيد جلب التقييم المرجعي الرسمي من المصادر المعتمدة (NVD / CVE Program)',
+                CONFLICT: 'تعارض داخلي في تقييم CVSS المرجعي — لا تُعرض الدرجة المتعارضة كتقييم موثق وتم اعتماد خطورة الأداة الأصلية',
+                NOT_APPLICABLE: 'سجل CVE مرفوض رسمياً (Rejected)'
+            };
+            const st = String(status || 'UNAVAILABLE').toUpperCase();
+            const opts = scannerOpts && typeof scannerOpts === 'object' ? scannerOpts : {};
+            const hasConflict = st === 'CONFLICT' || opts.hasInternalConflict === true;
+
+            if (hasConflict) {
+                return `<span class="cvss-pill cvss-pill-critical" title="${escapeHtml(naTips.CONFLICT)}">CONFLICT</span>`;
             }
-            const s = parseFloat(score);
-            if (isNaN(s)) {
-                return `<span class="cvss-pill cvss-pill-none" title="CVSS غير محدد">N/A</span>`;
+
+            if (score !== null && score !== undefined && score !== '' && !isNaN(score)) {
+                const s = parseFloat(score);
+                if (!isNaN(s)) {
+                    const stale = isStale === true || st === 'STALE';
+                    let cls = 'cvss-pill-none';
+                    if (s >= 9.0) cls = 'cvss-pill-critical';
+                    else if (s >= 7.0) cls = 'cvss-pill-high';
+                    else if (s >= 4.0) cls = 'cvss-pill-medium';
+                    else if (s > 0) cls = 'cvss-pill-low';
+                    else cls = 'cvss-pill-none';
+
+                    const verStr = version ? `v${version}` : '';
+                    const srcStr = source ? ` (${source})` : '';
+                    const staleTip = stale ? ' — آخر تقييم رسمي معروف (STALE) تعذّر تحديثه' : '';
+                    const tip = (vector ? `${vector}${srcStr} (درجة ${s.toFixed(1)})` : `Reference CVSS ${verStr}${srcStr}: ${s.toFixed(1)}`) + staleTip;
+                    return `<span class="cvss-pill ${cls}" title="${escapeHtml(tip)}">⚡ ${verStr ? verStr + ' ' : ''}${s.toFixed(1)}${stale ? ' STALE' : ''}</span>${source ? `<div style="font-size:0.65rem;color:#94a3b8;margin-top:2px;">${escapeHtml(source)}</div>` : ''}`;
+                }
             }
-            let cls = 'cvss-pill-none';
-            if (s >= 9.0) cls = 'cvss-pill-critical';
-            else if (s >= 7.0) cls = 'cvss-pill-high';
-            else if (s >= 4.0) cls = 'cvss-pill-medium';
-            else if (s > 0) cls = 'cvss-pill-low';
-            else cls = 'cvss-pill-none';
-            
-            const tip = vector ? `${vector} (درجة ${s.toFixed(1)})` : `CVSS v3.1: ${s.toFixed(1)}`;
-            return `<span class="cvss-pill ${cls}" title="${tip}">⚡ ${s.toFixed(1)}</span>`;
+
+            if (st === 'PENDING') {
+                return `<span class="cvss-pill cvss-pill-none" style="color:#7dd3fc;border-color:#0284c7;" title="${escapeHtml(naTips.PENDING)}">قيد الإثراء</span>`;
+            }
+
+            // Scanner-Published CVSS (ONLY from verified official Nuclei template; Reference CVSS remains N/A)
+            const scEligible = opts.displayEligible === true;
+            const scRaw = opts.score;
+            if (scEligible && scRaw !== null && scRaw !== undefined && scRaw !== '' && !isNaN(scRaw)) {
+                const scVal = parseFloat(scRaw);
+                if (!isNaN(scVal)) {
+                    const scVer = opts.version ? `v${opts.version} ` : '';
+                    const scSrc = opts.source || 'ProjectDiscovery nuclei-templates';
+                    const scVec = opts.vector || '';
+                    const tip = `Nuclei Template CVSS (${scSrc}): ${scVec || scVal.toFixed(1)} — Reference CVSS: N/A (${st})`;
+                    return `<span class="cvss-pill" style="background:rgba(79,70,229,0.2);color:#c7d2fe;border:1px dashed #818cf8;font-size:0.72rem;" title="${escapeHtml(tip)}">Nuclei Template CVSS ${scVer}${scVal.toFixed(1)}</span><div style="font-size:0.64rem;color:#94a3b8;margin-top:2px;">Reference: N/A</div>`;
+                }
+            }
+
+            const tip = naTips[st] || 'لا يوجد تقييم CVSS مرجعي منشور ومتحقق منه في المصادر الرسمية (NVD / CVE Program / CNA / ADP)';
+            return `<span class="cvss-pill cvss-pill-none" title="${escapeHtml(tip + ' (' + st + ')')}">N/A</span>`;
         }
 
         async function fetchScanDetails() {
@@ -2969,29 +3005,61 @@
 
                 if (vulnsList.length > 0) {
                     vBody.innerHTML = vulnsList.map(v => {
-                        const sevClass = 'badge-' + (v.severity ? v.severity.toLowerCase() : 'info');
-                        const cvssBadge = renderCvssBadge(v.cvss_score, v.cvss_vector);
-                        const cveBadge = v.cve_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#38bdf8; background:rgba(56,189,248,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(56,189,248,0.3); font-weight:700;">${v.cve_id}</span>` : '';
-                        const cweBadge = v.cwe_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#c084fc; background:rgba(192,132,252,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(192,132,252,0.3); font-weight:700;">${v.cwe_id}</span>` : '';
+                        const effSevRaw = String(v.effective_severity || v.severity || '').trim().toUpperCase();
+                        const effSev = (effSevRaw === 'INFO' || effSevRaw === 'INFORMATIONAL') ? 'INFORMATIONAL' : (effSevRaw || 'UNKNOWN');
+                        const sevClass = 'badge-' + (effSev === 'INFORMATIONAL' ? 'info' : effSev.toLowerCase());
+                        const sevSrcBadge = `<div style="font-size:0.68rem; color:#94a3b8; margin-top:3px;" title="مصدر التصنيف">${escapeHtml(v.severity_source || 'unknown')}</div>`;
+                        const cvssBadge = renderCvssBadge(
+                            v.cvss_score,
+                            v.cvss_vector,
+                            v.cvss_version,
+                            v.cvss_source,
+                            v.cvss_status,
+                            v.cvss_is_stale,
+                            {
+                                hasInternalConflict: v.has_internal_conflict === true,
+                                displayEligible: v.scanner_cvss_display_eligible === true,
+                                score: v.scanner_cvss_score,
+                                vector: v.scanner_cvss_vector,
+                                version: v.scanner_cvss_version,
+                                source: v.scanner_cvss_source
+                            }
+                        );
+                        const cveBadge = v.cve_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#38bdf8; background:rgba(56,189,248,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(56,189,248,0.3); font-weight:700;">${escapeHtml(v.cve_id)}</span>` : '';
+                        const cweBadge = v.cwe_id ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#c084fc; background:rgba(192,132,252,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(192,132,252,0.3); font-weight:700;">${escapeHtml(v.cwe_id)}</span>` : '';
+                        const kevBadge = v.is_cisa_kev === true ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#fecdd3; background:rgba(225,29,72,0.25); padding:1px 6px; border-radius:4px; border:1px solid rgba(244,63,94,0.6); font-weight:800;">⚠️ CISA KEV</span>` : '';
+                        const epssBadge = (v.epss_score !== null && v.epss_score !== undefined && !isNaN(Number(v.epss_score)))
+                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#a5b4fc; background:rgba(99,102,241,0.14); padding:1px 6px; border-radius:4px; border:1px solid rgba(99,102,241,0.35); font-weight:700;">EPSS ${(Number(v.epss_score) * 100).toFixed(1)}%</span>`
+                            : '';
+                        const techBadge = v.finding_category === 'technology_detection'
+                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.72rem; color:#7dd3fc; background:rgba(14,165,233,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(14,165,233,0.3);">بصمة تقنية</span>`
+                            : '';
+                        const enrichBadge = v.enrichment_status
+                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.7rem; font-family:monospace; color:#cbd5e1; background:rgba(51,65,85,0.5); padding:1px 5px; border-radius:4px; border:1px solid rgba(100,116,139,0.4);">${escapeHtml(v.enrichment_status)}</span>`
+                            : '';
                         const originBypassBadge = (v.bypassed_origin || v.waf_bypassed) 
-                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#f87171; background:rgba(239,68,68,0.15); padding:1px 6px; border-radius:4px; border:1px solid rgba(239,68,68,0.4); font-weight:700;" title="تم كشف هذه الثغرة مباشرة عبر السيرفر الحقيقي وتجاوز WAF">⚡ تجاوز WAF (${v.origin_ip || 'سيرفر الأصل'})</span>` 
+                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; font-family:monospace; color:#f87171; background:rgba(239,68,68,0.15); padding:1px 6px; border-radius:4px; border:1px solid rgba(239,68,68,0.4); font-weight:700;" title="تم كشف هذه الثغرة مباشرة عبر السيرفر الحقيقي وتجاوز WAF">⚡ تجاوز WAF (${escapeHtml(v.origin_ip || 'سيرفر الأصل')})</span>` 
                             : '';
                         const isInjection = ['sql_injection', 'cross_site_scripting', 'file_inclusion', 'server_side_request_forgery', 'crlf_injection', 'ldap_injection'].includes(v.coverage_family);
                         const injectionBadge = isInjection
-                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; color:#f59e0b; background:rgba(245,158,11,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(245,158,11,0.3); font-weight:700;">💉 حقن DAST (${v.coverage_family})</span>`
+                            ? `<span style="display:inline-block; margin-right:6px; font-size:0.75rem; color:#f59e0b; background:rgba(245,158,11,0.12); padding:1px 6px; border-radius:4px; border:1px solid rgba(245,158,11,0.3); font-weight:700;">💉 حقن DAST (${escapeHtml(v.coverage_family)})</span>`
                             : '';
+                        const owaspLabel = v.owasp_category || (Array.isArray(v.owasp_2025_categories) && v.owasp_2025_categories[0]) || 'غير مصنف مرجعياً';
+                        const apiOwaspHtml = v.owasp_api_category ? `<br><small style="color:#f59e0b; font-weight:600;">🔌 ${escapeHtml(v.owasp_api_category)}</small>` : '';
+                        const descText = v.description ? escapeHtml(v.description) : 'لا يوجد وصف تفصيلي.';
+                        const remText = v.remediation ? escapeHtml(v.remediation) : 'راجع التوصيات المرجعية الرسمية.';
                         return `
                             <tr>
-                                <td><span class="badge ${sevClass}">${v.severity}</span></td>
+                                <td><span class="badge ${sevClass}">${escapeHtml(effSev)}</span>${sevSrcBadge}</td>
                                 <td style="text-align: center;">${cvssBadge}</td>
                                 <td>
-                                    <strong>${v.title}</strong>
-                                    ${cveBadge}${cweBadge}${originBypassBadge}${injectionBadge}
-                                    <div style="color:var(--text-muted); font-size:0.8rem; margin-top:4px;">${v.description}</div>
+                                    <strong>${escapeHtml(v.title)}</strong>
+                                    ${techBadge}${cveBadge}${cweBadge}${kevBadge}${epssBadge}${enrichBadge}${originBypassBadge}${injectionBadge}
+                                    <div style="color:var(--text-muted); font-size:0.8rem; margin-top:4px;">${descText}</div>
                                 </td>
-                                <td><span style="color:#818cf8;">${v.source}</span><br><small style="color:#38bdf8; font-weight:600;">🏷️ ${v.owasp_category || v.category}</small></td>
-                                <td dir="ltr" style="text-align: left;"><code style="color:#38bdf8;">${v.url}</code></td>
-                                <td><div class="remediation-box">🛠️ ${v.remediation}</div></td>
+                                <td><span style="color:#818cf8;">${escapeHtml(v.source || '-')}</span><br><small style="color:#38bdf8; font-weight:600;">🏷️ ${escapeHtml(owaspLabel)}</small>${apiOwaspHtml}</td>
+                                <td dir="ltr" style="text-align: left;"><code style="color:#38bdf8;">${escapeHtml(v.url || '-')}</code></td>
+                                <td><div class="remediation-box">🛠️ ${remText}</div></td>
                             </tr>
                         `;
                     }).join('');
@@ -4273,7 +4341,22 @@
                 body.innerHTML = findings.map(f => {
                     const sev = (f.severity || 'info').toLowerCase();
                     const sevClass = 'badge-' + sev;
-                    const cvss = renderCvssBadge(f.cvss_score, f.cvss_vector);
+                    const cvss = renderCvssBadge(
+                        f.cvss_score,
+                        f.cvss_vector,
+                        f.cvss_version,
+                        f.cvss_source,
+                        f.cvss_status,
+                        f.cvss_is_stale,
+                        {
+                            hasInternalConflict: f.has_internal_conflict === true,
+                            displayEligible: f.scanner_cvss_display_eligible === true,
+                            score: f.scanner_cvss_score,
+                            vector: f.scanner_cvss_vector,
+                            version: f.scanner_cvss_version,
+                            source: f.scanner_cvss_source
+                        }
+                    );
                     const cves = Array.isArray(f.cve_ids) ? f.cve_ids.join(', ') : (f.cve_id || '');
                     const cwes = Array.isArray(f.cwe_ids) ? f.cwe_ids.join(', ') : (f.cwe_id || '');
                     const refs = Array.isArray(f.references) && f.references.length

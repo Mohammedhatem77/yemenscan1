@@ -133,31 +133,47 @@ class TestDeepScanProfile(unittest.TestCase):
 
             fam_map = {f["coverage_family"]: f for f in findings}
 
-            # Check SQLi
+            # Check SQLi (OWASP 2025 primary + OWASP 2021 historical preserved; official Wapiti level=3 -> HIGH)
             self.assertIn("sql_injection", fam_map)
-            self.assertEqual(fam_map["sql_injection"]["category"], "OWASP A03:2021-Injection")
-            self.assertEqual(fam_map["sql_injection"]["severity"], "CRITICAL")
+            self.assertEqual(fam_map["sql_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["sql_injection"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["sql_injection"]["wapiti_level"], 3)
+            self.assertEqual(fam_map["sql_injection"]["severity"], "HIGH")
 
-            # Check XSS
+            # Check XSS (official Wapiti level=2 -> MEDIUM)
             self.assertIn("cross_site_scripting", fam_map)
-            self.assertEqual(fam_map["cross_site_scripting"]["category"], "OWASP A03:2021-Injection")
-            self.assertEqual(fam_map["cross_site_scripting"]["severity"], "HIGH")
+            self.assertEqual(fam_map["cross_site_scripting"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["cross_site_scripting"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["cross_site_scripting"]["wapiti_level"], 2)
+            self.assertEqual(fam_map["cross_site_scripting"]["severity"], "MEDIUM")
 
-            # Check File Handling (Path Traversal)
+            # Check File Handling (Path Traversal -> CWE-22, official level=2 -> MEDIUM)
             self.assertIn("file_inclusion", fam_map)
-            self.assertEqual(fam_map["file_inclusion"]["category"], "OWASP A01:2021-Broken Access Control")
+            self.assertEqual(fam_map["file_inclusion"]["category"], "A01:2025-Broken Access Control")
+            self.assertIn("A01:2021-Broken Access Control", fam_map["file_inclusion"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["file_inclusion"]["wapiti_level"], 2)
+            self.assertEqual(fam_map["file_inclusion"]["severity"], "MEDIUM")
 
-            # Check SSRF
+            # Check SSRF (CWE-918: A01:2025 primary, A10:2021 historical, official level=3 -> HIGH)
             self.assertIn("server_side_request_forgery", fam_map)
-            self.assertEqual(fam_map["server_side_request_forgery"]["category"], "OWASP A10:2021-Server-Side Request Forgery (SSRF)")
+            self.assertEqual(fam_map["server_side_request_forgery"]["category"], "A01:2025-Broken Access Control")
+            self.assertIn("A10:2021-Server-Side Request Forgery (SSRF)", fam_map["server_side_request_forgery"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["server_side_request_forgery"]["wapiti_level"], 3)
+            self.assertEqual(fam_map["server_side_request_forgery"]["severity"], "HIGH")
 
-            # Check CRLF
+            # Check CRLF (official level=2 -> MEDIUM)
             self.assertIn("crlf_injection", fam_map)
-            self.assertEqual(fam_map["crlf_injection"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["crlf_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["crlf_injection"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["crlf_injection"]["wapiti_level"], 2)
+            self.assertEqual(fam_map["crlf_injection"]["severity"], "MEDIUM")
 
-            # Check LDAP
+            # Check LDAP (official level=2 -> MEDIUM)
             self.assertIn("ldap_injection", fam_map)
-            self.assertEqual(fam_map["ldap_injection"]["category"], "OWASP A03:2021-Injection")
+            self.assertEqual(fam_map["ldap_injection"]["category"], "A05:2025-Injection")
+            self.assertIn("A03:2021-Injection", fam_map["ldap_injection"]["owasp_2021_categories"])
+            self.assertEqual(fam_map["ldap_injection"]["wapiti_level"], 2)
+            self.assertEqual(fam_map["ldap_injection"]["severity"], "MEDIUM")
         finally:
             if os.path.exists(tf_path):
                 os.remove(tf_path)

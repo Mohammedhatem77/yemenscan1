@@ -45,11 +45,13 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
-      - GEMINI_API_KEY=AQ.Ab8RN6LIIf8hFT0LClX813K73P-xubA1a2Riy4D90jSK2zDPrA
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - PREFER_LOCAL_TOOLS=true
       - YEMENSCAN_USE_DOCKER=true
       - WAPITI_ALLOW_LOCAL_BUILD=${WAPITI_ALLOW_LOCAL_BUILD:-true}
       - HOST_PROJECT_DIR=${HOST_PROJECT_DIR:-${PWD}}
+      - YEMENSCAN_AUTHORIZED_LOCAL_TARGETS=${YEMENSCAN_AUTHORIZED_LOCAL_TARGETS:-}
+      - YEMENSCAN_DOCKER_NETWORK=${YEMENSCAN_DOCKER_NETWORK:-}
     command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -78,17 +80,19 @@ services:
     image: yemenscan1-web:latest
     pull_policy: if_not_present
     restart: unless-stopped
-    command: celery -A core.tasks worker -E --loglevel=info --concurrency=2
+    command: celery -A core.celery_app worker -E --loglevel=info --concurrency=2
     environment:
       - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
-      - GEMINI_API_KEY=AQ.Ab8RN6LIIf8hFT0LClX813K73P-xubA1a2Riy4D90jSK2zDPrA
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - PREFER_LOCAL_TOOLS=true
       - YEMENSCAN_USE_DOCKER=true
       - WAPITI_ALLOW_LOCAL_BUILD=${WAPITI_ALLOW_LOCAL_BUILD:-true}
       - HOST_PROJECT_DIR=${HOST_PROJECT_DIR:-${PWD}}
+      - YEMENSCAN_AUTHORIZED_LOCAL_TARGETS=${YEMENSCAN_AUTHORIZED_LOCAL_TARGETS:-}
+      - YEMENSCAN_DOCKER_NETWORK=${YEMENSCAN_DOCKER_NETWORK:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./scans:/app/scans
@@ -112,11 +116,33 @@ services:
       redis:
         condition: service_healthy
 
+  beat:
+    image: yemenscan1-web:latest
+    pull_policy: if_not_present
+    restart: unless-stopped
+    command: celery -A core.celery_app beat --loglevel=info --schedule /tmp/celerybeat-schedule
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    volumes:
+      - ./scans:/app/scans
+      - ./core:/app/core
+      - ./models:/app/models
+      - ./database.py:/app/database.py
+      - ./init_db.py:/app/init_db.py
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   flower:
     image: yemenscan1-web:latest
     pull_policy: if_not_present
     restart: unless-stopped
-    command: celery -A core.tasks flower --port=5555
+    command: celery -A core.celery_app flower --port=5555
     ports:
       - "5555:5555"
     environment:

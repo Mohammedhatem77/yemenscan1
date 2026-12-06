@@ -11,6 +11,8 @@ if _PROJECT_ROOT not in sys.path:
 
 from fastapi.testclient import TestClient
 from main import app, get_session_dir
+from core.dependencies import get_current_user
+from models.user import User
 
 
 class TestStage4UiReporting(unittest.TestCase):
@@ -22,8 +24,16 @@ class TestStage4UiReporting(unittest.TestCase):
     - templates/index.html includes UI metric card and badges for WAF & Origin Recon.
     """
 
+    OWNER_ID = 424242
+
+    def _as(self, user_id, role="analyst"):
+        """Authenticate requests as an in-memory user (no weakening of ownership checks)."""
+        u = User(id=user_id, username=f"u{user_id}", role=role, is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: u
+
     def setUp(self):
         self.client = TestClient(app)
+        self._as(self.OWNER_ID)
         self.test_scan_id = "test_scan_ui_phase4"
         self.session_dir = get_session_dir(self.test_scan_id)
         os.makedirs(self.session_dir, exist_ok=True)
@@ -49,6 +59,7 @@ class TestStage4UiReporting(unittest.TestCase):
         # Mock status.json
         status_data = {
             "scan_id": self.test_scan_id,
+            "owner_id": self.OWNER_ID,
             "target_domain": "vulterx.com",
             "current_stage": "completed",
             "is_completed": True,
@@ -84,6 +95,7 @@ class TestStage4UiReporting(unittest.TestCase):
 
     def tearDown(self):
         import shutil
+        app.dependency_overrides.pop(get_current_user, None)
         if os.path.exists(self.session_dir):
             shutil.rmtree(self.session_dir, ignore_errors=True)
 
@@ -115,6 +127,31 @@ class TestStage4UiReporting(unittest.TestCase):
         waf = export_data.get("waf_bypass", {})
         self.assertTrue(waf.get("waf_bypassed"))
         self.assertEqual(waf.get("waf_provider"), "Cloudflare")
+
+    def test_anonymous_access_is_denied_401(self):
+        app.dependency_overrides.pop(get_current_user, None)
+        for suffix in ("status", "vulnerabilities", "export/json"):
+            res = self.client.get(f"/api/scan/{self.test_scan_id}/{suffix}")
+            self.assertEqual(res.status_code, 401, suffix)
+
+    def test_other_user_and_admin_are_denied_403(self):
+        for uid, role in ((999001, "analyst"), (999002, "admin")):
+            self._as(uid, role)
+            for suffix in ("status", "vulnerabilities", "export/json", "report"):
+                res = self.client.get(f"/api/scan/{self.test_scan_id}/{suffix}")
+                self.assertEqual(res.status_code, 403, (role, suffix))
+
+    def test_legacy_unowned_session_is_isolated_for_everyone(self):
+        status_path = os.path.join(self.session_dir, "status.json")
+        with open(status_path, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        st["owner_id"] = None
+        with open(status_path, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        for uid, role in ((self.OWNER_ID, "analyst"), (999003, "admin")):
+            self._as(uid, role)
+            res = self.client.get(f"/api/scan/{self.test_scan_id}/vulnerabilities")
+            self.assertEqual(res.status_code, 403, role)
 
     def test_index_html_has_waf_elements(self):
         html_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")

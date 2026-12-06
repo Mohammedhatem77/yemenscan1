@@ -52,23 +52,19 @@ from core.nuclei_repository_service import (
 
 @pytest.fixture
 def test_db():
-    """In-memory SQLite database for isolated test execution with constraints enabled."""
-    engine = create_engine("sqlite:///:memory:", echo=False)
+    """Isolated PostgreSQL schema inside yemenscan_test_db for test execution."""
+    from tests.pg_test_utils import create_isolated_pg_engine
+
+    engine, _schema, cleanup = create_isolated_pg_engine(prefix="repo_svc")
     Base.metadata.create_all(bind=engine)
-    
-    # Ensure SQLite enforces partial unique index
-    with engine.begin() as conn:
-        conn.execute(text("""
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_template_repo_single_active 
-            ON template_repository_versions (status) WHERE status = 'active';
-        """))
-        
+
     TestingSession = sessionmaker(bind=engine)
     session = TestingSession()
     try:
         yield session
     finally:
         session.close()
+        cleanup()
 
 
 @pytest.fixture(scope="module")

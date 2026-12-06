@@ -164,10 +164,15 @@ def run_all_tests():
         analyst_user1 = User(id=10, username="analyst_1", role=UserRole.analyst.value)
         analyst_user2 = User(id=20, username="analyst_2", role=UserRole.analyst.value)
 
-        # Admin can access any resource
-        assert verify_ownership(resource_owner_id=10, current_user=admin_user) is True
-        assert verify_ownership(resource_owner_id=20, current_user=admin_user) is True
-        assert verify_ownership(resource_owner_id=None, current_user=admin_user) is True
+        # Strict Deny-by-Default: admin role does NOT grant access to other users' private data
+        for foreign_owner in (10, 20, None):
+            try:
+                verify_ownership(resource_owner_id=foreign_owner, current_user=admin_user)
+                assert False, f"Admin must be denied for owner_id={foreign_owner}"
+            except HTTPException as exc:
+                assert exc.status_code == 403
+        # Admin may access only resources they own
+        assert verify_ownership(resource_owner_id=1, current_user=admin_user) is True
 
         # Analyst can only access resources they own
         assert verify_ownership(resource_owner_id=10, current_user=analyst_user1) is True
@@ -180,7 +185,39 @@ def run_all_tests():
             assert exc.status_code == 403
             assert "Access denied" in exc.detail
 
-        print("  -> Data Ownership Isolation (Analyst isolated, Admin full-access): PASSED")
+        # Legacy unowned resource (owner_id IS NULL) is isolated for every role
+        try:
+            verify_ownership(resource_owner_id=None, current_user=analyst_user1)
+            assert False, "Unowned legacy resource must be isolated (403)"
+        except HTTPException as exc:
+            assert exc.status_code == 403
+
+        # verify_strict_scan_ownership: anonymous -> 401, unowned -> 403, cross-user (admin) -> 403
+        from core.dependencies import verify_strict_scan_ownership
+        try:
+            verify_strict_scan_ownership(10, None)
+            assert False, "Anonymous must be 401"
+        except HTTPException as exc:
+            assert exc.status_code == 401
+        for who in (admin_user, analyst_user1):
+            try:
+                verify_strict_scan_ownership(None, who)
+                assert False, "Unowned legacy scan must be 403"
+            except HTTPException as exc:
+                assert exc.status_code == 403
+        try:
+            verify_strict_scan_ownership(10, admin_user)
+            assert False, "Admin must not read another user's scan"
+        except HTTPException as exc:
+            assert exc.status_code == 403
+        assert verify_strict_scan_ownership(10, analyst_user1) is True
+
+        # filter_by_ownership scopes strictly by owner for EVERY role (admin included, NULL excluded)
+        for who in (admin_user, analyst_user1):
+            compiled = str(filter_by_ownership(db.query(ScanSessions), ScanSessions, who).statement.compile(compile_kwargs={"literal_binds": True}))
+            assert f"owner_id = {who.id}" in compiled, compiled
+
+        print("  -> Strict Data Ownership Isolation (Deny-by-Default, admin NOT exempt, NULL isolated): PASSED")
 
         print("\n=======================================================")
         print("  ALL AUTH, RBAC, AND OWNERSHIP TESTS PASSED (100%)    ")

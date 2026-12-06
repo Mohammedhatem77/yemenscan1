@@ -114,8 +114,8 @@ def api_env():
     spanning >55 tags so pagination/search beyond top 50 are tested thoroughly.
     """
     db_url = os.environ.get("DATABASE_URL", "")
-    assert "yemenscan_test_db" in db_url or "sqlite" in db_url, (
-        f"Safety abort: tests must run against yemenscan_test_db or sqlite, got {db_url!r}"
+    assert "yemenscan_test_db" in db_url, (
+        f"Safety abort: tests must run against PostgreSQL yemenscan_test_db, got {db_url!r}"
     )
 
     Base.metadata.create_all(bind=engine)
@@ -652,11 +652,9 @@ def test_04_selection_management_and_ownership(api_env: Dict[str, Any]):
         json={"version_id": active_vid, "selection_id": sid, "add_ids": ["tid-http-ready-1"]},
     ).status_code == 403
 
-    # Admin CAN inspect selection
+    # Admin is strictly isolated from another user's private selection (Deny-by-Default)
     admin_get = client.get(f"/api/tools/nuclei/selections/{sid}?page=1&page_size=10", headers=headers_admin)
-    assert admin_get.status_code == 200
-    assert admin_get.json()["total_selected"] == 30
-    assert len(admin_get.json()["selected_ids"]) == 10
+    assert admin_get.status_code == 403
 
     # 5. Cross-version mixing rejected -> 409
     mix_resp = client.post(
@@ -924,7 +922,7 @@ def test_06_scan_lifecycle_staging_block_and_isolation(api_env: Dict[str, Any]):
     assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_b).status_code == 403
     assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_viewer).status_code == 403
 
-    # Owner and admin can inspect status & results
+    # Owner can inspect status & results; admin is strictly isolated from other users' scans
     st_a = client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_a)
     assert st_a.status_code == 200
     assert st_a.json()["template_lifecycle"]["selected"] == 2
@@ -934,7 +932,10 @@ def test_06_scan_lifecycle_staging_block_and_isolation(api_env: Dict[str, Any]):
     assert res_a.json()["is_completed"] is False
 
     st_adm = client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_admin)
-    assert st_adm.status_code == 200
+    assert st_adm.status_code == 403
+    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/results", headers=headers_admin).status_code == 403
+    list_adm = client.get("/api/tools/nuclei/scans", headers=headers_admin).json()
+    assert not any(item["scan_id"] == scan_id for item in list_adm["scans"])
 
     # Owner can stop scan cleanly
     stop_a = client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_a)

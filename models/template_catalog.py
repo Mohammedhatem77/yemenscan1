@@ -5,7 +5,7 @@ Persists the centralized catalog of parsed and classified Nuclei templates
 associated with immutable repository versions.
 
 Design rules:
-- Uses PostgreSQL UUID, ARRAY, and JSONB types (with SQLite JSON fallback via with_variant).
+- Uses native PostgreSQL UUID, ARRAY, and JSONB types.
 - The Python attribute for the 'metadata' column is named 'template_metadata' to avoid
   collision with SQLAlchemy's reserved Declarative 'metadata' attribute.
 - Table name is strictly 'nuclei_templates'.
@@ -46,7 +46,7 @@ class NucleiTemplate(Base):
 
     # 1. Primary Key: UUID
     id = Column(
-        UUID(as_uuid=True).with_variant(String(36), "sqlite"),
+        UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
         nullable=False,
@@ -74,28 +74,28 @@ class NucleiTemplate(Base):
 
     # 7. Tags (array of strings)
     tags = Column(
-        ARRAY(String).with_variant(JSON(), "sqlite"),
+        ARRAY(String),
         nullable=False,
         default=list,
     )
 
     # 8. Protocols (array of canonical protocol strings)
     protocols = Column(
-        ARRAY(String).with_variant(JSON(), "sqlite"),
+        ARRAY(String),
         nullable=False,
         default=list,
     )
 
     # 9. CVE IDs (array of strings)
     cve_ids = Column(
-        ARRAY(String).with_variant(JSON(), "sqlite"),
+        ARRAY(String),
         nullable=False,
         default=list,
     )
 
     # 10. CWE IDs (array of strings)
     cwe_ids = Column(
-        ARRAY(String).with_variant(JSON(), "sqlite"),
+        ARRAY(String),
         nullable=False,
         default=list,
     )
@@ -118,14 +118,14 @@ class NucleiTemplate(Base):
     # 16. Template Metadata JSONB (aliased to template_metadata to avoid Declarative collision)
     template_metadata = Column(
         "metadata",
-        JSONB().with_variant(JSON(), "sqlite"),
+        JSONB(),
         nullable=False,
         default=dict,
     )
 
     # 17. Policy Details JSONB (reasons, requirements, exclusions, rule IDs, indexed_at)
     policy_details = Column(
-        JSONB().with_variant(JSON(), "sqlite"),
+        JSONB(),
         nullable=False,
         default=dict,
     )
@@ -182,13 +182,11 @@ class NucleiTemplate(Base):
             "ix_nuclei_templates_seq_eligible",
             "repository_version_id",
             postgresql_where=text("sequential_eligible = TRUE"),
-            sqlite_where=text("sequential_eligible = 1"),
         ),
         Index(
             "ix_nuclei_templates_ind_eligible",
             "repository_version_id",
             postgresql_where=text("independent_eligible = TRUE"),
-            sqlite_where=text("independent_eligible = 1"),
         ),
     )
 

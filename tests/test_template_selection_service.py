@@ -1370,48 +1370,55 @@ class TestPhase6AdvancedCapabilities:
             session.close()
 
     def test_17_column_migration_preserves_created_at_no_loss(self):
-        """Legacy 18-column table migration preserves created_at in policy_details.indexed_at before drop."""
-        import json
-        from init_db import _migrate_nuclei_templates_to_17_columns_sqlite
+        """Legacy 18-column PostgreSQL table migration preserves created_at in policy_details.indexed_at before drop."""
+        from init_db import _migrate_nuclei_templates_to_17_columns_pg
+        from tests.pg_test_utils import create_isolated_pg_engine
 
-        eng = create_engine("sqlite:///:memory:")
-        with eng.begin() as conn:
-            conn.execute(text("""
-                CREATE TABLE nuclei_templates (
-                    id VARCHAR(36) PRIMARY KEY,
-                    repository_version_id VARCHAR(36) NOT NULL,
-                    template_id VARCHAR(255) NOT NULL,
-                    name VARCHAR(500),
-                    description TEXT,
-                    severity VARCHAR(20) NOT NULL,
-                    tags JSON NOT NULL DEFAULT '[]',
-                    protocols JSON NOT NULL DEFAULT '[]',
-                    cve_ids JSON NOT NULL DEFAULT '[]',
-                    cwe_ids JSON NOT NULL DEFAULT '[]',
-                    relative_path VARCHAR(500) NOT NULL,
-                    content_hash VARCHAR(64) NOT NULL,
-                    security_status VARCHAR(20) NOT NULL,
-                    sequential_eligible BOOLEAN NOT NULL DEFAULT 0,
-                    independent_eligible BOOLEAN NOT NULL DEFAULT 0,
-                    metadata JSON NOT NULL DEFAULT '{}',
-                    policy_details JSON NOT NULL DEFAULT '{}',
-                    created_at TIMESTAMP NOT NULL
-                )
-            """))
-            conn.execute(text(
-                "INSERT INTO nuclei_templates VALUES ("
-                "'11111111-1111-1111-1111-111111111111', 'v1', 'tpl-legacy', 'Legacy', 'desc', "
-                "'high', '[]', '[\"http\"]', '[]', '[]', 'http/legacy.yaml', :h, 'eligible', 1, 1, '{}', '{\"policy_version\": \"v1.2.0\"}', "
-                "'2026-11-27T16:28:36.745562+00:00')"
-            ), {"h": "a" * 64})
+        eng, _schema, cleanup = create_isolated_pg_engine(prefix="mig17")
+        try:
+            with eng.begin() as conn:
+                conn.execute(text("""
+                    CREATE TABLE nuclei_templates (
+                        id UUID PRIMARY KEY,
+                        repository_version_id VARCHAR(36) NOT NULL,
+                        template_id VARCHAR(255) NOT NULL,
+                        name VARCHAR(500),
+                        description TEXT,
+                        severity VARCHAR(20) NOT NULL,
+                        tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+                        protocols TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+                        cve_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+                        cwe_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+                        relative_path VARCHAR(500) NOT NULL,
+                        content_hash VARCHAR(64) NOT NULL,
+                        security_status VARCHAR(20) NOT NULL,
+                        sequential_eligible BOOLEAN NOT NULL DEFAULT FALSE,
+                        independent_eligible BOOLEAN NOT NULL DEFAULT FALSE,
+                        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        policy_details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL
+                    )
+                """))
+                conn.execute(text(
+                    "INSERT INTO nuclei_templates VALUES ("
+                    "'11111111-1111-1111-1111-111111111111'::uuid, 'v1', 'tpl-legacy', 'Legacy', 'desc', "
+                    "'high', ARRAY[]::TEXT[], ARRAY['http']::TEXT[], ARRAY[]::TEXT[], ARRAY[]::TEXT[], "
+                    "'http/legacy.yaml', :h, 'eligible', TRUE, TRUE, '{}'::jsonb, '{\"policy_version\": \"v1.2.0\"}'::jsonb, "
+                    "'2026-11-27T16:28:36.745562+00:00'::timestamptz)"
+                ), {"h": "a" * 64})
 
-            _migrate_nuclei_templates_to_17_columns_sqlite(conn)
+                _migrate_nuclei_templates_to_17_columns_pg(conn)
 
-            cols = [r[1] for r in conn.execute(text("PRAGMA table_info(nuclei_templates)")).fetchall()]
-            assert len(cols) == 17
-            assert "created_at" not in cols
-            pd_raw = conn.execute(text("SELECT policy_details FROM nuclei_templates WHERE template_id = 'tpl-legacy'")).scalar()
-            pd = json.loads(pd_raw) if isinstance(pd_raw, str) else pd_raw
-            assert pd["indexed_at"] == "2026-11-27T16:28:36.745562+00:00"
-            assert pd["policy_version"] == "v1.2.0"
-        eng.dispose()
+                cols = [r[0] for r in conn.execute(text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'nuclei_templates'"
+                )).fetchall()]
+                assert len(cols) == 17
+                assert "created_at" not in cols
+                pd = conn.execute(text(
+                    "SELECT policy_details FROM nuclei_templates WHERE template_id = 'tpl-legacy'"
+                )).scalar()
+                assert "2026-11-27" in str(pd["indexed_at"])
+                assert pd["policy_version"] == "v1.2.0"
+        finally:
+            cleanup()

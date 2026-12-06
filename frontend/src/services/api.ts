@@ -18,12 +18,23 @@ import {
 const API_BASE_URL = import.meta.env?.VITE_API_URL || '';
 
 class ApiService {
+  /** Attaches the JWT access token (Deny-by-Default backend requires authentication). */
+  private authHeader(): Record<string, string> {
+    try {
+      const token = localStorage.getItem('yemenscan_access_token');
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    } catch {
+      return {};
+    }
+  }
+
   private async request<T>(endpoint: string, options?: RequestInit): Promise<T> {
     const url = `${API_BASE_URL}${endpoint}`;
     const response = await fetch(url, {
       ...options,
       headers: {
         'Content-Type': 'application/json',
+        ...(this.authHeader()),
         ...(options?.headers || {}),
       },
     });

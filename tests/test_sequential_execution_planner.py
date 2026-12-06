@@ -138,7 +138,7 @@ def _create_lab_session_dir(
 
 
 def _build_isolated_lab_catalog(root: str, status: str = "active", allow_invalid_engine: bool = False):
-    """Build an isolated SQLite catalog + YAML snapshot on disk (never touches live DB)."""
+    """Build an isolated PostgreSQL catalog schema + YAML snapshot on disk (never touches live DB)."""
     snap = os.path.join(root, "snap")
     os.makedirs(os.path.join(snap, "http", "cves"), exist_ok=True)
     os.makedirs(os.path.join(snap, "http", "exposures"), exist_ok=True)
@@ -393,8 +393,9 @@ http:
             )
         )
 
-    db_path = os.path.join(root, "lab_catalog.db")
-    engine = create_engine(f"sqlite:///{db_path}")
+    from tests.pg_test_utils import create_isolated_pg_engine
+
+    engine, _schema, _cleanup = create_isolated_pg_engine(prefix="seq_lab")
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
     db = Session()
@@ -421,7 +422,7 @@ http:
             fh.write(raw_b)
         chash = _sha256_bytes(raw_b)
         row = NucleiTemplate(
-            id=str(uuid.uuid4()),
+            id=uuid.uuid4(),
             repository_version_id=ver_id,
             template_id=tid,
             name=tid,

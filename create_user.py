@@ -4,7 +4,7 @@ User Management & Provisioning CLI for YemenScan.
 Allows administrators and developers to:
 - Create or reset users with proper Argon2id password hashing.
 - Assign roles (admin, analyst, viewer).
-- Synchronize users across PostgreSQL (Docker) and SQLite.
+- Manage users directly in PostgreSQL.
 - List all existing registered users.
 
 Usage:
@@ -16,7 +16,8 @@ Usage:
 import argparse
 import sys
 import os
-from sqlalchemy import create_engine, text
+from dotenv import load_dotenv
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 # Add current directory to path
@@ -24,16 +25,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
 from models.user import User, UserRole
 from core.security import get_password_hash
-
-
-def get_sqlite_engine():
-    return create_engine(
-        "sqlite:///yemenscan.db",
-        echo=False,
-        connect_args={"check_same_thread": False}
-    )
 
 
 def get_postgres_engine():
@@ -115,23 +110,19 @@ def main():
     parser.add_argument("--list", "-l", action="store_true", help="List all users")
     args = parser.parse_args()
 
-    sqlite_eng = get_sqlite_engine()
+    pg_eng = get_postgres_engine()
 
     # If no arguments provided, or --list
     if args.list or (not args.username and not args.password):
-        # List users in SQLite
-        users_sqlite = list_users(sqlite_eng, "SQLite (yemenscan.db)")
-
-        # Also list in PostgreSQL if accessible
         try:
-            pg_eng = get_postgres_engine()
             with pg_eng.connect():
                 pass
-            list_users(pg_eng, "PostgreSQL (Docker)")
+            users_pg = list_users(pg_eng, "PostgreSQL")
         except Exception as e:
-            print(f"\n--- PostgreSQL (Docker) ---: Connection unavailable ({e})")
+            print(f"\n--- PostgreSQL ---: Connection unavailable ({e})")
+            sys.exit(1)
 
-        if not args.list and not users_sqlite:
+        if not args.list and not users_pg:
             print("\n[*] Initializing default administrator account...")
             args.username = "admin"
             args.email = "admin@yemenscan.ye"
@@ -146,17 +137,10 @@ def main():
 
         print(f"\n[*] Provisioning user: {username} ({role})...")
 
-        # 1. Provision in SQLite
-        ok_sq, msg_sq = add_or_update_user(sqlite_eng, username, email, password, role)
-        print(f"  [SQLite]     : {'SUCCESS' if ok_sq else 'FAILED'} - {msg_sq}")
-
-        # 2. Provision in PostgreSQL (if reachable)
-        try:
-            pg_eng = get_postgres_engine()
-            ok_pg, msg_pg = add_or_update_user(pg_eng, username, email, password, role)
-            print(f"  [PostgreSQL] : {'SUCCESS' if ok_pg else 'FAILED'} - {msg_pg}")
-        except Exception as e:
-            print(f"  [PostgreSQL] : Skipped ({e})")
+        ok_pg, msg_pg = add_or_update_user(pg_eng, username, email, password, role)
+        print(f"  [PostgreSQL] : {'SUCCESS' if ok_pg else 'FAILED'} - {msg_pg}")
+        if not ok_pg:
+            sys.exit(1)
 
         print("\n[✔] Provisioning complete! You can now log in with:")
         print(f"    - Username / Email : {username}  (or {email})")

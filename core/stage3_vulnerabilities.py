@@ -16,6 +16,7 @@ from typing import List, Dict, Any, Tuple, Optional, Set
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from core.runner import run_docker_tool, run_local_tool, is_docker_available, is_scan_cancelled, ScanCancelledException
 from core.session import update_status
+from core.cvss_validator import normalize_wapiti_level, normalize_nuclei_severity
 from core.target_prioritizer import prioritize_urls, prioritize_hosts, prioritize_dict_records
 from core.target_validator import validate_redirect_hop, is_safe_host_or_ip
 from core.nuclei_template_selector import (
@@ -949,8 +950,12 @@ def _legacy_parse_nuclei_json_output(
                 elif isinstance(raw_cwe, str) and raw_cwe.strip():
                     cwe_id = raw_cwe.strip().upper()
 
-                raw_score = classification.get("cvss-score") or classification.get("cvss_score")
-                if raw_score is not None:
+                raw_score = (
+                    classification.get("cvss-score")
+                    if classification.get("cvss-score") is not None
+                    else classification.get("cvss_score")
+                )
+                if raw_score is not None and not isinstance(raw_score, bool):
                     try:
                         cvss_score = float(raw_score)
                     except (ValueError, TypeError):
@@ -965,7 +970,7 @@ def _legacy_parse_nuclei_json_output(
                 if isinstance(raw_metrics, str) and raw_metrics.strip():
                     cvss_vector = raw_metrics.strip()
 
-            severity = str(info.get("severity", "info")).strip().upper()
+            severity = normalize_nuclei_severity(info.get("severity"))
             title = str(info.get("name") or template_id).strip()
             description = str(info.get("description", "")).strip()
             remediation = str(info.get("remediation", "")).strip()
@@ -978,6 +983,8 @@ def _legacy_parse_nuclei_json_output(
                 "title": title,
                 "name": title,
                 "severity": severity,
+                "scanner_severity": severity,
+                "source_severity": severity,
                 "url": matched_at_str,
                 "matched_at": matched_at_str,
                 "matcher_name": record.get("matcher-name") or record.get("matcher_name"),
@@ -996,8 +1003,10 @@ def _legacy_parse_nuclei_json_output(
                 "template_signed": True,
                 "cve_id": cve_id,
                 "cwe_id": cwe_id,
-                "cvss_score": cvss_score,
-                "cvss_vector": cvss_vector
+                "cvss_score": None,
+                "cvss_vector": None,
+                "scanner_cvss_score": cvss_score,
+                "scanner_cvss_vector": cvss_vector
             }
             findings.append(item)
             counts["valid_count"] += 1
@@ -1425,7 +1434,50 @@ def run_comprehensive_sequential_nuclei(
 
         acct = run_res.template_accounting
         pcounts = dict(run_res.finding_parser_counts or {})
-        findings = list(run_res.findings or [])
+        raw_phase733_findings = list(run_res.findings or [])
+        findings: List[Dict[str, Any]] = []
+        if raw_phase733_findings:
+            from core.vuln_normalizer import normalize_vulnerability
+            from sqlalchemy import inspect as sa_inspect
+            enrich_db = None
+            try:
+                if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog"):
+                    enrich_db = active_db
+            except Exception:
+                enrich_db = None
+            for f_item in raw_phase733_findings:
+                enriched_f = dict(f_item)
+                try:
+                    norm_f = normalize_vulnerability(f_item, db=enrich_db)
+                    for k in (
+                        "scanner_severity", "cvss_severity", "effective_severity", "severity_source",
+                        "is_api_context", "cve_id", "cve_ids", "cve_status", "finding_category",
+                        "cwe_id", "cwe_ids", "scanner_cwe_ids", "cwe_status", "cwe_mapping_source",
+                        "cwe_mapping_method", "cwe_mapping_usage", "cwe_review_notes",
+                        "cwe_assessments", "csp_violation_types", "nvd_cwe_placeholders",
+                        "cvss_score", "cvss_vector", "cvss_version", "cvss_source",
+                        "cvss_source_type", "cvss_status", "cvss_assessments",
+                        "scanner_cvss_score", "scanner_cvss_vector", "scanner_cvss_version",
+                        "scanner_cvss_source", "scanner_cvss_reference_url",
+                        "scanner_cvss_trusted", "scanner_cvss_display_eligible",
+                        "scanner_cvss_validation_status", "scanner_epss_score",
+                        "scanner_epss_percentile", "owasp_category", "owasp_2025_categories",
+                        "owasp_2021_categories", "owasp_api_category", "owasp_api_2023_categories",
+                        "owasp_mappings_detail", "owasp_mapping_version", "owasp_mapping_source",
+                        "owasp_mapping_method", "owasp_status", "is_cisa_kev", "kev_status",
+                        "cisa_kev_date_added", "cisa_kev_due_date", "cisa_ransomware_use",
+                        "epss_score", "epss_percentile", "epss_date", "epss_status",
+                        "enrichment_status", "enrichment_source", "fingerprint",
+                    ):
+                        if k in norm_f:
+                            enriched_f[k] = norm_f[k]
+                    enriched_f["severity"] = norm_f.get("effective_severity") or enriched_f.get("severity") or "UNKNOWN"
+                    if norm_f.get("standard_remediation"):
+                        enriched_f["standard_remediation"] = norm_f["standard_remediation"]
+                    enriched_f["enrichment_snapshot_type"] = "initial_local_normalization"
+                except Exception:
+                    pass
+                findings.append(enriched_f)
         ok_nuc = (
             run_res.status == ExecutionRunStatus.COMPLETED
             and bool(acct.execution_evidence_complete)
@@ -2046,6 +2098,264 @@ def run_standalone_nuclei(
         **kwargs
     )
 
+_WAPITI_CSP_DIRECTIVE_RE = re.compile(
+    r'CSP\s+(?:attribute\s+)?"([a-z0-9-]+)"',
+    re.IGNORECASE,
+)
+_WAPITI_HEADER_NAME_RE = re.compile(
+    r'\b(X-Frame-Options|X-Content-Type-Options|Strict-Transport-Security|Content-Security-Policy|Referrer-Policy|Permissions-Policy|X-XSS-Protection)\b',
+    re.IGNORECASE,
+)
+_WAPITI_COOKIE_NAME_RE = re.compile(
+    r'\bcookie\s+["\']?([a-zA-Z0-9_.-]+)["\']?',
+    re.IGNORECASE,
+)
+
+_SEVERITY_RANK_MAP: Dict[str, int] = {
+    "CRITICAL": 5,
+    "HIGH": 4,
+    "MEDIUM": 3,
+    "LOW": 2,
+    "INFORMATIONAL": 1,
+    "INFO": 1,
+    "NONE": 0,
+    "UNKNOWN": -1,
+}
+
+
+def _extract_wapiti_structured_subkey(vuln_category: str, occ: Dict[str, Any]) -> str:
+    """
+    Derives a deterministic structured violation discriminator from Wapiti's structured
+    fields (`method`, `module`, `wstg`) plus fixed structured directive/header/cookie
+    identifiers when Wapiti groups multiple distinct checks under one category (e.g., CSP
+    directives `default-src` vs `script-src` vs `base-uri`).
+    NEVER uses volatile free-form prose/body text as the sole identity key.
+    """
+    cat_low = str(vuln_category or "").strip().lower()
+    method = str(occ.get("method") or "GET").strip().upper()
+    module = str(occ.get("module") or "").strip().lower()
+    raw_wstg = occ.get("wstg")
+    wstg_key = ",".join(sorted(str(w).strip().upper() for w in raw_wstg if str(w).strip())) if isinstance(raw_wstg, list) else ""
+    info_str = str(occ.get("info") or "")
+
+    sub_token = ""
+    if "csp" in cat_low or "content security policy" in cat_low:
+        m = _WAPITI_CSP_DIRECTIVE_RE.search(info_str)
+        if m:
+            sub_token = f"csp:{m.group(1).lower()}"
+        elif "not set" in info_str.lower() or "missing" in info_str.lower():
+            sub_token = "csp:not_set"
+    elif "header" in cat_low or "hsts" in cat_low or "clickjacking" in cat_low or "mime" in cat_low:
+        m = _WAPITI_HEADER_NAME_RE.search(info_str)
+        if m:
+            sub_token = f"header:{m.group(1).lower()}"
+    elif "cookie" in cat_low or "httponly" in cat_low or "secure flag" in cat_low:
+        m = _WAPITI_COOKIE_NAME_RE.search(info_str)
+        if m:
+            sub_token = f"cookie:{m.group(1).lower()}"
+
+    return f"{method}|{module}|{wstg_key}|{sub_token}"
+
+
+def _canonical_evidence_sort_key(ev: Any) -> str:
+    if isinstance(ev, dict):
+        return json.dumps(
+            {
+                "method": ev.get("method"),
+                "path": ev.get("path"),
+                "parameter": ev.get("parameter"),
+                "module": ev.get("module"),
+                "subkey": ev.get("subkey"),
+                "wapiti_level": ev.get("wapiti_level"),
+                "severity": ev.get("severity"),
+                "info": ev.get("info"),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    return str(ev)
+
+
+def _merge_wapiti_finding_pair(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Order-independent merge for two Wapiti findings sharing an identity or correlation
+    group:
+      - Preserves EVERY individual evidence entry with its original `wapiti_level` & `severity`.
+      - Computes group severity as the highest valid official level/severity observed
+        (NEVER First-Seen Wins, NEVER modifying individual violation severities).
+      - Uses deterministic tie-breaking so reversing input order produces identical output.
+    """
+    def _rank_tuple(item: Dict[str, Any]) -> Tuple[int, int, int, str, str, str]:
+        wl = item.get("wapiti_level")
+        wl_rank = wl if (isinstance(wl, int) and not isinstance(wl, bool)) else -1
+        sev_rank = _SEVERITY_RANK_MAP.get(str(item.get("severity") or "UNKNOWN").upper(), -1)
+        is_https = 1 if str(item.get("url") or "").lower().startswith("https://") else 0
+        # Deterministic lexical tie-breakers (inverted via string comparison below)
+        return (
+            sev_rank,
+            wl_rank,
+            is_https,
+            str(item.get("wapiti_subkey") or ""),
+            str(item.get("url") or ""),
+            str(item.get("finding_id") or item.get("id") or ""),
+        )
+
+    if _rank_tuple(incoming) > _rank_tuple(existing):
+        primary = dict(incoming)
+        secondary = existing
+    else:
+        primary = dict(existing)
+        secondary = incoming
+
+    # Collect all valid observed Wapiti levels across both items & their evidence lists
+    observed_levels: Set[int] = set()
+    for src_item in (primary, secondary):
+        wl = src_item.get("wapiti_level")
+        if isinstance(wl, int) and not isinstance(wl, bool):
+            observed_levels.add(wl)
+        for lv in (src_item.get("wapiti_levels_observed") or []):
+            if isinstance(lv, int) and not isinstance(lv, bool):
+                observed_levels.add(lv)
+        for ev in (src_item.get("evidence") or []):
+            if isinstance(ev, dict):
+                ev_l = ev.get("wapiti_level")
+                if isinstance(ev_l, int) and not isinstance(ev_l, bool):
+                    observed_levels.add(ev_l)
+
+    sorted_levels = sorted(observed_levels)
+    if sorted_levels:
+        max_lvl = sorted_levels[-1]
+        _, max_sev = normalize_wapiti_level(max_lvl)
+        primary["wapiti_level"] = max_lvl
+        primary["wapiti_levels_observed"] = sorted_levels
+        primary["severity"] = max_sev
+        primary["scanner_severity"] = max_sev
+        primary["source_severity"] = max_sev
+    else:
+        primary["wapiti_levels_observed"] = []
+
+    # Deduplicate and deterministically sort evidence without altering individual entries
+    ev_map: Dict[str, Any] = {}
+    for ev in list(primary.get("evidence") or []) + list(secondary.get("evidence") or []):
+        k = _canonical_evidence_sort_key(ev)
+        if k not in ev_map:
+            ev_map[k] = ev
+    primary["evidence"] = [ev_map[k] for k in sorted(ev_map.keys())]
+
+    # Preserve response_evidence headers/body when secondary had richer protocol capture
+    p_re = dict(primary.get("response_evidence") or {})
+    s_re = dict(secondary.get("response_evidence") or {})
+    if s_re:
+        if not p_re.get("headers") and s_re.get("headers"):
+            p_re["headers"] = dict(s_re["headers"])
+        if not p_re.get("content_type") and s_re.get("content_type"):
+            p_re["content_type"] = s_re["content_type"]
+        if p_re.get("status_code") is None and s_re.get("status_code") is not None:
+            p_re["status_code"] = s_re["status_code"]
+        if not p_re.get("body_excerpt") and s_re.get("body_excerpt"):
+            p_re["body_excerpt"] = s_re["body_excerpt"]
+        primary["response_evidence"] = p_re
+
+    # Preserve WAF/Origin metadata
+    primary["waf_bypassed"] = bool(primary.get("waf_bypassed") or secondary.get("waf_bypassed"))
+    primary["bypassed_origin"] = bool(primary.get("bypassed_origin") or secondary.get("bypassed_origin"))
+    if not primary.get("origin_ip") and secondary.get("origin_ip"):
+        primary["origin_ip"] = secondary.get("origin_ip")
+
+    return primary
+
+
+def deduplicate_wapiti_findings(findings_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Order-independent deduplication of Wapiti findings by `finding_id`.
+    Replaces First-Seen Wins so higher-severity duplicates are NEVER dropped and
+    distinct structured violations (different `finding_id`) are ALL preserved.
+    """
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for item in findings_list or []:
+        fid = str(item.get("finding_id") or item.get("id") or "")
+        if not fid:
+            continue
+        if fid not in by_id:
+            by_id[fid] = dict(item)
+        else:
+            by_id[fid] = _merge_wapiti_finding_pair(by_id[fid], item)
+
+    return sorted(
+        by_id.values(),
+        key=lambda x: (
+            -_SEVERITY_RANK_MAP.get(str(x.get("severity") or "UNKNOWN").upper(), -1),
+            str(x.get("url") or ""),
+            str(x.get("wapiti_category") or x.get("source_rule") or ""),
+            str(x.get("wapiti_subkey") or ""),
+            str(x.get("finding_id") or ""),
+        ),
+    )
+
+
+def merge_wapiti_raw_outputs(
+    combined_raw: Dict[str, Any],
+    rdata: Dict[str, Any],
+    origin: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Aggregates per-origin Wapiti raw JSON outputs into `combined_raw` while strictly
+    preserving `vulnerabilities`, `anomalies`, `additionals`, `classifications`, and
+    `infos` with source provenance and non-destructive conflict retention.
+    """
+    if not isinstance(rdata, dict):
+        return combined_raw
+
+    for bucket in ("vulnerabilities", "anomalies", "additionals"):
+        combined_raw.setdefault(bucket, {})
+        b_data = rdata.get(bucket)
+        if isinstance(b_data, dict):
+            for cat_name, items in b_data.items():
+                if isinstance(items, list):
+                    combined_raw[bucket].setdefault(cat_name, []).extend(items)
+
+    combined_raw.setdefault("classifications", {})
+    raw_classifs = rdata.get("classifications")
+    if isinstance(raw_classifs, dict):
+        for cat_name, cls_obj in raw_classifs.items():
+            if not isinstance(cls_obj, dict):
+                continue
+            existing_cls = combined_raw["classifications"].get(cat_name)
+            if existing_cls is None:
+                entry = dict(cls_obj)
+                if origin:
+                    entry["_sources"] = [origin]
+                combined_raw["classifications"][cat_name] = entry
+            else:
+                # Compare core classification fields excluding metadata keys
+                core_existing = {k: v for k, v in existing_cls.items() if not k.startswith("_")}
+                core_incoming = {k: v for k, v in cls_obj.items() if not k.startswith("_")}
+                if origin:
+                    srcs = list(existing_cls.get("_sources") or [])
+                    if origin not in srcs:
+                        srcs.append(origin)
+                    existing_cls["_sources"] = srcs
+                if core_incoming != core_existing:
+                    variants = list(existing_cls.get("_conflict_variants") or [])
+                    variant_rec = {"origin": origin, "classification": core_incoming}
+                    if variant_rec not in variants:
+                        variants.append(variant_rec)
+                    existing_cls["_conflict_variants"] = variants
+
+    combined_raw.setdefault("infos", {})
+    if "infos" in rdata and isinstance(rdata["infos"], dict):
+        for ik, iv in rdata["infos"].items():
+            if ik not in combined_raw["infos"]:
+                combined_raw["infos"][ik] = iv
+            elif ik == "blocked_crawler_request_count":
+                combined_raw["infos"][ik] += iv
+            elif ik == "blocked_method_counts" and isinstance(iv, dict):
+                for m_k, m_v in iv.items():
+                    combined_raw["infos"].setdefault(ik, {})[m_k] = combined_raw["infos"].get(ik, {}).get(m_k, 0) + m_v
+
+    return combined_raw
+
+
 def parse_wapiti_json_output(
     raw_path: str,
     target_origin: str
@@ -2067,9 +2377,12 @@ def parse_wapiti_json_output(
         return [], {"raw_count": 0, "finding_count": 0}
 
     vulns_dict = data.get("vulnerabilities", {})
+    classifications_dict = data.get("classifications", {}) if isinstance(data.get("classifications"), dict) else {}
     for vuln_category, occurrences in vulns_dict.items():
         if not isinstance(occurrences, list):
             continue
+        cat_classif = classifications_dict.get(vuln_category)
+        cat_refs = cat_classif.get("ref") if isinstance(cat_classif, dict) else None
         for occ in occurrences:
             raw_items_count += 1
             path = occ.get("path") or ""
@@ -2078,7 +2391,11 @@ def parse_wapiti_json_output(
             info = occ.get("info") or ""
             http_req = occ.get("http_request") or ""
             curl_cmd = occ.get("curl_command") or ""
-            level = occ.get("level", 2)
+            raw_level = occ.get("level")
+            wapiti_level, severity = normalize_wapiti_level(raw_level)
+            wapiti_module = str(occ.get("module") or "").strip() or None
+            raw_wstg = occ.get("wstg")
+            wapiti_wstg = [str(w).strip() for w in raw_wstg if str(w).strip()] if isinstance(raw_wstg, list) else []
 
             # Layer 2: Evidence-Aware Normalization — preserve raw HTTP response context
             detail_obj = occ.get("detail") if isinstance(occ.get("detail"), dict) else {}
@@ -2094,11 +2411,21 @@ def parse_wapiti_json_output(
             if isinstance(raw_hdrs, dict):
                 for hk, hv in raw_hdrs.items():
                     if hk:
-                        resp_headers_map[str(hk).lower()] = str(hv or "")
+                        k_low = str(hk).lower()
+                        val_str = str(hv or "")
+                        if k_low in resp_headers_map and k_low == "set-cookie":
+                            resp_headers_map[k_low] = f"{resp_headers_map[k_low]}\n{val_str}"
+                        else:
+                            resp_headers_map[k_low] = val_str
             elif isinstance(raw_hdrs, list):
                 for pair in raw_hdrs:
                     if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[0]:
-                        resp_headers_map[str(pair[0]).lower()] = str(pair[1] or "")
+                        k_low = str(pair[0]).lower()
+                        val_str = str(pair[1] or "")
+                        if k_low in resp_headers_map and k_low == "set-cookie":
+                            resp_headers_map[k_low] = f"{resp_headers_map[k_low]}\n{val_str}"
+                        else:
+                            resp_headers_map[k_low] = val_str
 
             resp_location = resp_headers_map.get("location", "")
             resp_content_type = resp_headers_map.get("content-type", "")
@@ -2136,6 +2463,31 @@ def parse_wapiti_json_output(
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "LDAP Injection"
                 remediation = "Use parameterized LDAP queries or escape filter characters before constructing search filters."
+            elif "command" in cat_low or "exec" in cat_low:
+                cov_family = "command_execution"
+                owasp_cat = "OWASP A03:2021-Injection"
+                title = "OS Command Execution"
+                remediation = "Avoid invoking OS shells directly; use parameterized APIs and strict argument allowlists."
+            elif "xxe" in cat_low or "xml external" in cat_low:
+                cov_family = "xxe_injection"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "XML External Entity (XXE) Injection"
+                remediation = "Disable DTD and external entity resolution in XML parsers."
+            elif "ssti" in cat_low or "template" in cat_low:
+                cov_family = "template_injection"
+                owasp_cat = "OWASP A03:2021-Injection"
+                title = "Server-Side Template Injection (SSTI)"
+                remediation = "Never pass untrusted user input directly into template expressions; run template engines sandboxed."
+            elif "backup" in cat_low:
+                cov_family = "backup_file_discovery"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "Exposed Backup File"
+                remediation = "Remove temporary and backup files from publicly accessible web directories."
+            elif "htaccess" in cat_low:
+                cov_family = "htaccess_bypass"
+                owasp_cat = "OWASP A01:2021-Broken Access Control"
+                title = "Htaccess Access Control Bypass"
+                remediation = "Enforce authorization rules across all HTTP methods rather than relying on <Limit> directives."
             elif "csrf" in cat_low or "cross site request forgery" in cat_low:
                 cov_family = "csrf"
                 owasp_cat = "OWASP A01:2021-Broken Access Control"
@@ -2166,9 +2518,24 @@ def parse_wapiti_json_output(
                 owasp_cat = "OWASP A05:2021-Security Misconfiguration"
                 title = "Content Security Policy (CSP) Misconfiguration"
                 remediation = "Deploy Content-Security-Policy header restricting trusted origins and script execution."
-            elif "cookie" in cat_low or "secure flag" in cat_low or "httponly" in cat_low or "samesite" in cat_low:
+            elif "httponly" in cat_low:
+                cov_family = "cookie_httponly"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "HttpOnly Flag Cookie"
+                remediation = "Enforce the HttpOnly flag on sensitive session and authentication cookies to prevent client-side script access."
+            elif "secure flag" in cat_low:
+                cov_family = "cookie_secure"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
+                title = "Secure Flag Cookie"
+                remediation = "Enforce the Secure flag on sensitive cookies in HTTPS sessions so browsers never transmit them over cleartext HTTP."
+            elif "samesite" in cat_low:
+                cov_family = "cookie_samesite"
+                owasp_cat = "OWASP A01:2021-Broken Access Control"
+                title = "SameSite Attribute Cookie"
+                remediation = "Configure explicit SameSite=Lax or SameSite=Strict attributes on sensitive cookies."
+            elif "cookie" in cat_low:
                 cov_family = "cookie_security"
-                owasp_cat = "OWASP A07:2021-Identification and Authentication Failures"
+                owasp_cat = "OWASP A05:2021-Security Misconfiguration"
                 title = "Insecure Cookie Flag Configuration"
                 remediation = "Enforce Secure, HttpOnly, and SameSite flags on session and authentication cookies."
             elif "stack" in cat_low or "traceback" in cat_low or "exception" in cat_low:
@@ -2192,32 +2559,68 @@ def parse_wapiti_json_output(
                 title = vuln_category
                 remediation = "Review server configuration and security headers."
 
-            # Severity mapping: active injection flaws get appropriate baseline severity
-            if "sql" in cat_low or "ssrf" in cat_low:
-                severity = "CRITICAL" if level >= 3 else "HIGH"
-            elif "file" in cat_low or "xss" in cat_low or "cross site scripting" in cat_low:
-                severity = "HIGH" if level >= 2 else "MEDIUM"
-            elif level >= 4:
-                severity = "CRITICAL"
-            elif level == 3:
-                severity = "HIGH"
-            elif level == 2:
-                severity = "MEDIUM"
-            else:
-                severity = "LOW"
-
-            finding_seed = f"{target_origin}:{cov_family}:{path}:{param}:{vuln_category}"
+            # Severity = official Wapiti 3.3.2 level mapping only (set above); no name-based rules.
+            wapiti_subkey = _extract_wapiti_structured_subkey(vuln_category, occ)
+            finding_seed = f"{target_origin}:{cov_family}:{path}:{param}:{vuln_category}:{wapiti_subkey}"
             finding_id = hashlib.sha256(finding_seed.encode("utf-8")).hexdigest()[:16]
 
             target_url = f"{target_origin.rstrip('/')}/{path.lstrip('/')}" if path else target_origin
+
+            from core.cwe_owasp_kb import (
+                assess_api_context,
+                match_wapiti_official_cwe,
+                resolve_owasp_for_cwes,
+            )
+            occ_refs = occ.get("references") or cat_refs
+            wapiti_cwe_match = match_wapiti_official_cwe(
+                vuln_category=vuln_category,
+                module_name=wapiti_module,
+                raw_references=occ_refs,
+            )
+            wap_cwe_ids = list(wapiti_cwe_match.get("cwe_ids") or []) if wapiti_cwe_match else []
+            wap_cwe_id = wap_cwe_ids[0] if wap_cwe_ids else None
+            wap_cwe_review_notes = list(wapiti_cwe_match.get("cwe_review_notes") or []) if wapiti_cwe_match else []
+            api_ctx_info = assess_api_context(
+                url=target_url,
+                tags=["wapiti", cov_family, "dast"],
+                source_rule=vuln_category,
+                source="wapiti",
+            )
+            is_api_ctx = api_ctx_info["is_verified_api_context"]
+            ow_resolved = resolve_owasp_for_cwes(wap_cwe_ids, is_api_context=is_api_ctx)
 
             findings.append({
                 "finding_id": finding_id,
                 "id": f"WAP-{cov_family.upper()[:8]}-{finding_id[:4].upper()}",
                 "title": title,
                 "severity": severity,
+                "scanner_severity": severity,
                 "source_severity": severity,
-                "category": owasp_cat,
+                "wapiti_level": wapiti_level,
+                "wapiti_levels_observed": [wapiti_level] if wapiti_level is not None else [],
+                "wapiti_level_raw": raw_level if wapiti_level is None and raw_level is not None else None,
+                "wapiti_category": vuln_category,
+                "wapiti_subkey": wapiti_subkey,
+                "wapiti_classification": dict(cat_classif) if isinstance(cat_classif, dict) else None,
+                "category": ow_resolved["owasp_primary"],
+                "owasp_category": ow_resolved["owasp_primary"],
+                "owasp_2025_categories": ow_resolved["owasp_2025_categories"],
+                "owasp_2021_categories": ow_resolved["owasp_2021_categories"],
+                "owasp_api_category": ow_resolved["owasp_api_2023"],
+                "owasp_api_2023_categories": ow_resolved["owasp_api_2023_categories"],
+                "owasp_mappings_detail": ow_resolved["owasp_mappings_detail"],
+                "owasp_mapping_version": ow_resolved["owasp_mapping_version"],
+                "owasp_mapping_source": ow_resolved["owasp_mapping_source"],
+                "owasp_status": ow_resolved["owasp_status"],
+                "is_api_context": is_api_ctx,
+                "api_context_basis": api_ctx_info["context_basis"],
+                "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
+                "cwe_id": wap_cwe_id,
+                "cwe_ids": wap_cwe_ids,
+                "cwe_review_notes": wap_cwe_review_notes,
+                "wapiti_module": wapiti_module,
+                "wapiti_wstg": wapiti_wstg,
+                "wapiti_references": occ_refs,
                 "coverage_family": cov_family,
                 "target": target_origin,
                 "url": target_url,
@@ -2228,18 +2631,22 @@ def parse_wapiti_json_output(
                     "status_code": resp_status_int,
                     "location": resp_location,
                     "content_type": resp_content_type,
+                    "headers": resp_headers_map,
                     "body_excerpt": resp_body_excerpt,
                 },
                 "source_evidence": {
                     "method": method,
                     "path": path,
                     "parameter": param,
+                    "module": wapiti_module,
+                    "wstg": wapiti_wstg,
                     "http_request": http_req,
                     "curl_command": curl_cmd,
                     "info": info,
                     "response_status_code": resp_status_int,
                     "response_location": resp_location,
                     "response_content_type": resp_content_type,
+                    "response_headers": resp_headers_map,
                     "response_body_excerpt": resp_body_excerpt,
                 },
                 "description": info or f"Wapiti DAST reported {vuln_category} on {path}",
@@ -2248,14 +2655,30 @@ def parse_wapiti_json_output(
                     "method": method,
                     "path": path,
                     "parameter": param,
+                    "module": wapiti_module,
+                    "wstg": wapiti_wstg,
+                    "subkey": wapiti_subkey,
+                    "wapiti_level": wapiti_level,
+                    "severity": severity,
                     "http_request": http_req,
                     "curl_command": curl_cmd,
-                    "info": info
+                    "info": info,
+                    **(
+                        {"response_status_code": resp_status_int}
+                        if resp_status_int is not None
+                        else {}
+                    ),
+                    **(
+                        {"response_headers": resp_headers_map}
+                        if resp_headers_map
+                        else {}
+                    ),
                 }],
                 "tags": ["wapiti", cov_family, "dast"]
             })
 
-    return findings, {"raw_count": raw_items_count, "finding_count": len(findings)}
+    deduped_findings = deduplicate_wapiti_findings(findings)
+    return deduped_findings, {"raw_count": raw_items_count, "finding_count": len(deduped_findings)}
 
 def run_wapiti_dast(
     session_dir: str,
@@ -2412,7 +2835,13 @@ def run_wapiti_dast(
         )
 
     targets_to_audit = (preferred_targets or target_origins)[:_max_origins]
-    combined_raw: Dict[str, Any] = {"vulnerabilities": {}, "anomalies": {}, "infos": {}}
+    combined_raw: Dict[str, Any] = {
+        "vulnerabilities": {},
+        "anomalies": {},
+        "additionals": {},
+        "classifications": {},
+        "infos": {},
+    }
     start_time = time.time()
     total_raw_count = 0
     executed_any = False
@@ -2575,19 +3004,7 @@ def run_wapiti_dast(
             try:
                 with open(raw_output_path, "r", encoding="utf-8", errors="replace") as rf:
                     rdata = json.load(rf)
-                for v_cat, v_list in rdata.get("vulnerabilities", {}).items():
-                    combined_raw["vulnerabilities"].setdefault(v_cat, []).extend(v_list)
-                for a_cat, a_list in rdata.get("anomalies", {}).items():
-                    combined_raw["anomalies"].setdefault(a_cat, []).extend(a_list)
-                if "infos" in rdata and isinstance(rdata["infos"], dict):
-                    for ik, iv in rdata["infos"].items():
-                        if ik not in combined_raw["infos"]:
-                            combined_raw["infos"][ik] = iv
-                        elif ik == "blocked_crawler_request_count":
-                            combined_raw["infos"][ik] += iv
-                        elif ik == "blocked_method_counts" and isinstance(iv, dict):
-                            for m_k, m_v in iv.items():
-                                combined_raw["infos"].setdefault(ik, {})[m_k] = combined_raw["infos"].get(ik, {}).get(m_k, 0) + m_v
+                merge_wapiti_raw_outputs(combined_raw, rdata, origin=target_orig)
             except Exception:
                 pass
 
@@ -2596,9 +3013,15 @@ def run_wapiti_dast(
                 f["waf_bypassed"] = True
                 f["origin_ip"] = origin_ip
                 f["bypassed_origin"] = True
-            if not any(x["finding_id"] == f["finding_id"] for x in wapiti_findings):
+            existing_idx = next(
+                (i for i, x in enumerate(wapiti_findings) if x.get("finding_id") == f.get("finding_id")),
+                None,
+            )
+            if existing_idx is None:
                 wapiti_findings.append(f)
                 print(f"[{f['severity']}] {f['title']} -> {f['url']}", flush=True)
+            else:
+                wapiti_findings[existing_idx] = _merge_wapiti_finding_pair(wapiti_findings[existing_idx], f)
 
         # Runtime Circuit Breaker: detect 429 / 503 / rate-limit spikes and step down tasks safely
         out_low = (output or "").lower()
@@ -2727,7 +3150,14 @@ def _extract_finding_archetype(item: Dict[str, Any]) -> Tuple[str, ...]:
         return ("server", "csp")
     if any(k in fid or k in title for k in ["x-frame", "clickjacking", "frame-ancestors"]):
         return ("server", "clickjacking")
-    if any(k in fid or k in title for k in ["cookie", "httponly"]):
+    rule_low = str(item.get("source_rule", "") or item.get("wapiti_category", "")).lower()
+    if any(k in fid or k in title or k in rule_low for k in ["httponly"]):
+        return ("server", "cookie-httponly")
+    if any(k in fid or k in title or k in rule_low for k in ["secure flag", "cookie_secure"]):
+        return ("server", "cookie-secure")
+    if any(k in fid or k in title or k in rule_low for k in ["samesite", "cookie_samesite"]):
+        return ("server", "cookie-samesite")
+    if any(k in fid or k in title for k in ["cookie"]):
         return ("server", "cookie")
     if any(k in fid or k in title for k in ["banner", "server-tokens"]):
         return ("server", "banner")
@@ -3158,7 +3588,7 @@ def unify_and_save_vulnerabilities(
     """
     print("[*] جاري توحيد ودمج نتائج فحص Nuclei و Wapiti بدون تكرار...", flush=True)
     
-    severity_rank = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
+    severity_rank = dict(_SEVERITY_RANK_MAP)
     combined_raw = nuclei_findings + wapiti_findings
 
     # Smart Redirect-Aware Header Verification & Canonical Deduplication Triage
@@ -3221,7 +3651,7 @@ def unify_and_save_vulnerabilities(
     
     # Check if there are substantive vulnerabilities
     has_substantive_findings = any(
-        f.get("severity", "INFO").upper() in ("CRITICAL", "HIGH", "MEDIUM", "LOW") and f.get("id") != "WAP-AUDIT-BASELINE"
+        str(f.get("severity") or "UNKNOWN").upper() in ("CRITICAL", "HIGH", "MEDIUM", "LOW") and f.get("id") != "WAP-AUDIT-BASELINE"
         for f in combined_raw
     )
     
@@ -3255,7 +3685,7 @@ def unify_and_save_vulnerabilities(
 
         # Ensure source attribution details are populated
         if "source_severity" not in finding:
-            finding["source_severity"] = finding.get("severity", "INFO")
+            finding["source_severity"] = finding.get("severity") or "UNKNOWN"
         if "source_rule" not in finding:
             finding["source_rule"] = finding.get("id") or finding.get("template_id") or finding.get("title")
         if "source_evidence" not in finding:
@@ -3265,29 +3695,69 @@ def unify_and_save_vulnerabilities(
             unified_map[group_key] = dict(finding)
         else:
             existing = unified_map[group_key]
-            existing_sev = existing.get("severity", "INFO").upper()
-            new_sev = finding.get("severity", "INFO").upper()
+            existing_sev = str(existing.get("severity") or "UNKNOWN").upper()
+            new_sev = str(finding.get("severity") or "UNKNOWN").upper()
             
-            existing_score = severity_rank.get(existing_sev, 0)
-            new_score = severity_rank.get(new_sev, 0)
-            
+            existing_score = severity_rank.get(existing_sev, -1)
+            new_score = severity_rank.get(new_sev, -1)
+
             # Combine source attribution as structured list
             merged_sources = sorted(list(set(existing.get("sources", []) + finding.get("sources", []))))
-            
+
             sources = set()
             for s in [existing.get("source", ""), finding.get("source", "")]:
                 if s:
                     for sub in s.split(" + "):
                         sources.add(sub.strip())
-            
+
             merged_source_str = " + ".join(sorted(list(sources))) if len(sources) > 1 else list(sources)[0] if sources else "Security Scanner"
-            
-            if new_score > existing_score:
+
+            # Order-independent primary selection: highest severity rank, then highest valid
+            # wapiti_level, then HTTPS over HTTP, then deterministic lexical tie-breakers.
+            def _unify_tie_key(it: Dict[str, Any], sc: int) -> Tuple[int, int, int, str, str, str]:
+                wl = it.get("wapiti_level")
+                wl_r = wl if (isinstance(wl, int) and not isinstance(wl, bool)) else -1
+                is_https = 1 if str(it.get("url") or "").lower().startswith("https://") else 0
+                return (
+                    sc,
+                    wl_r,
+                    is_https,
+                    str(it.get("wapiti_subkey") or ""),
+                    str(it.get("url") or ""),
+                    str(it.get("finding_id") or it.get("id") or ""),
+                )
+
+            if _unify_tie_key(finding, new_score) > _unify_tie_key(existing, existing_score):
                 primary = dict(finding)
                 secondary = existing
             else:
-                primary = existing
+                primary = dict(existing)
                 secondary = finding
+
+            # Preserve all observed Wapiti levels & set group level to max valid level (never altering individual evidence)
+            obs_lvls: Set[int] = set()
+            for item_ref in (primary, secondary):
+                wl = item_ref.get("wapiti_level")
+                if isinstance(wl, int) and not isinstance(wl, bool):
+                    obs_lvls.add(wl)
+                for lv in (item_ref.get("wapiti_levels_observed") or []):
+                    if isinstance(lv, int) and not isinstance(lv, bool):
+                        obs_lvls.add(lv)
+                for ev_it in (item_ref.get("evidence") or []):
+                    if isinstance(ev_it, dict):
+                        ev_l = ev_it.get("wapiti_level")
+                        if isinstance(ev_l, int) and not isinstance(ev_l, bool):
+                            obs_lvls.add(ev_l)
+            if obs_lvls:
+                sorted_obs = sorted(obs_lvls)
+                primary["wapiti_levels_observed"] = sorted_obs
+                primary["wapiti_level"] = sorted_obs[-1]
+                # Only update severity from Wapiti levels when Wapiti is the sole source
+                if merged_sources == ["wapiti"]:
+                    _, max_w_sev = normalize_wapiti_level(sorted_obs[-1])
+                    primary["severity"] = max_w_sev
+                    primary["scanner_severity"] = max_w_sev
+                    primary["source_severity"] = max_w_sev
 
             # Prefer canonical HTTPS URL over HTTP when deduplicating the same web service
             p_url = (primary.get("url") or "").strip()
@@ -3317,10 +3787,13 @@ def unify_and_save_vulnerabilities(
                 }
             primary["tool_sources"] = tool_sources
             
-            # Combine evidence lists
-            ev1 = list(primary.get("evidence", []))
-            ev2 = list(secondary.get("evidence", []))
-            primary["evidence"] = ev1 + [e for e in ev2 if e not in ev1]
+            # Combine evidence lists deterministically (order-independent, preserving individual severities)
+            ev_map: Dict[str, Any] = {}
+            for ev_it in list(primary.get("evidence") or []) + list(secondary.get("evidence") or []):
+                k = _canonical_evidence_sort_key(ev_it)
+                if k not in ev_map:
+                    ev_map[k] = ev_it
+            primary["evidence"] = [ev_map[k] for k in sorted(ev_map.keys())]
             
             desc1 = primary.get("description", "").strip()
             desc2 = secondary.get("description", "").strip()
@@ -3336,6 +3809,20 @@ def unify_and_save_vulnerabilities(
             t2 = set(secondary.get("tags", []))
             primary["tags"] = sorted(list(t1 | t2))
             
+            # Preserve response_evidence headers/body across merged group
+            p_re = dict(primary.get("response_evidence") or {})
+            s_re = dict(secondary.get("response_evidence") or {})
+            if s_re:
+                if not p_re.get("headers") and s_re.get("headers"):
+                    p_re["headers"] = dict(s_re["headers"])
+                if not p_re.get("content_type") and s_re.get("content_type"):
+                    p_re["content_type"] = s_re["content_type"]
+                if p_re.get("status_code") is None and s_re.get("status_code") is not None:
+                    p_re["status_code"] = s_re["status_code"]
+                if not p_re.get("body_excerpt") and s_re.get("body_excerpt"):
+                    p_re["body_excerpt"] = s_re["body_excerpt"]
+                primary["response_evidence"] = p_re
+
             # Merge WAF bypass / Origin attribution
             primary["waf_bypassed"] = bool(primary.get("waf_bypassed") or secondary.get("waf_bypassed"))
             primary["bypassed_origin"] = bool(primary.get("bypassed_origin") or secondary.get("bypassed_origin"))
@@ -3350,86 +3837,161 @@ def unify_and_save_vulnerabilities(
     # Security Normalization & Reference Standards Enrichment (CVE, CWE, CVSS, OWASP)
     # --------------------------------------------------------------------------
     from core.vuln_normalizer import normalize_vulnerability
+    enrich_db = None
+    try:
+        from database import SessionLocal
+        from sqlalchemy import inspect as sa_inspect
+        cand_db = SessionLocal()
+        if sa_inspect(cand_db.get_bind()).has_table("vulnerability_catalog"):
+            enrich_db = cand_db
+        else:
+            cand_db.close()
+    except Exception:
+        enrich_db = None
+
     all_vulns: List[Dict[str, Any]] = []
-    for v in all_vulns_raw:
-        norm = normalize_vulnerability(v)
-        enriched_item = dict(v)
+    try:
+        for v in all_vulns_raw:
+            norm = normalize_vulnerability(v, db=enrich_db)
+            enriched_item = dict(v)
 
-        u = v.get("url", "")
-        p_u = urlparse(u)
-        v_netloc = (p_u.netloc or "").lower()
-        v_path = p_u.path or "/"
-        v_origin = normalize_target_origin(u) or f"{p_u.scheme or 'http'}://{v_netloc}"
+            u = v.get("url", "")
+            p_u = urlparse(u)
+            v_netloc = (p_u.netloc or "").lower()
+            v_path = p_u.path or "/"
+            v_origin = normalize_target_origin(u) or f"{p_u.scheme or 'http'}://{v_netloc}"
 
-        # Determine coverage family
-        cov_family = v.get("coverage_family")
-        if not cov_family:
-            fid_low = str(v.get("id", "")).lower()
-            if fid_low.startswith("cve-") or fid_low.startswith("cnvd-"):
-                cov_family = "known_cve_signature"
-            elif "csrf" in fid_low:
-                cov_family = "csrf"
-            elif "redirect" in fid_low:
-                cov_family = "open_redirect"
-            elif "env" in fid_low or "config" in fid_low:
-                cov_family = "exposed_configuration"
-            elif "panel" in fid_low:
-                cov_family = "exposed_panels"
-            elif "backup" in fid_low:
-                cov_family = "backup_file_discovery"
-            elif "cookie" in fid_low:
-                cov_family = "cookie_security"
-            elif "password" in fid_low or "unsecure" in fid_low:
-                cov_family = "cleartext_password_submission"
-            elif "csp" in fid_low:
-                cov_family = "csp_posture"
-            elif "header" in fid_low or "hsts" in fid_low:
-                cov_family = "web_headers"
-            elif "tech" in fid_low or "version" in fid_low:
-                cov_family = "technology_version_check"
-            elif any(cat in fid_low for cat in ["cves", "vulnerabilities"]):
-                cov_family = "product_specific_vulnerability"
-            else:
-                cov_family = "safe_signature_based_checks"
+            # Determine coverage family
+            cov_family = v.get("coverage_family")
+            if not cov_family:
+                fid_low = str(v.get("id", "")).lower()
+                if fid_low.startswith("cve-") or fid_low.startswith("cnvd-"):
+                    cov_family = "known_cve_signature"
+                elif "csrf" in fid_low:
+                    cov_family = "csrf"
+                elif "redirect" in fid_low:
+                    cov_family = "open_redirect"
+                elif "env" in fid_low or "config" in fid_low:
+                    cov_family = "exposed_configuration"
+                elif "panel" in fid_low:
+                    cov_family = "exposed_panels"
+                elif "backup" in fid_low:
+                    cov_family = "backup_file_discovery"
+                elif "cookie" in fid_low:
+                    cov_family = "cookie_security"
+                elif "password" in fid_low or "unsecure" in fid_low:
+                    cov_family = "cleartext_password_submission"
+                elif "csp" in fid_low:
+                    cov_family = "csp_posture"
+                elif "header" in fid_low or "hsts" in fid_low:
+                    cov_family = "web_headers"
+                elif "tech" in fid_low or "version" in fid_low:
+                    cov_family = "technology_version_check"
+                elif any(cat in fid_low for cat in ["cves", "vulnerabilities"]):
+                    cov_family = "product_specific_vulnerability"
+                else:
+                    cov_family = "safe_signature_based_checks"
 
-        # Deterministic finding_id
-        f_id = v.get("finding_id")
-        if not f_id:
-            seed = f"{v_origin}:{cov_family}:{v_path}::{v.get('id', '')}"
-            f_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            # Deterministic finding_id
+            f_id = v.get("finding_id")
+            if not f_id:
+                seed = f"{v_origin}:{cov_family}:{v_path}::{v.get('id', '')}"
+                f_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
-        enriched_item.update({
-            "finding_id": f_id,
-            "target": v.get("target") or v_origin,
-            "coverage_family": cov_family,
-            "sources": v.get("sources", ["nuclei"]),
-            "source_severity": v.get("source_severity", v.get("severity", "INFO")),
-            "source_rule": v.get("source_rule", v.get("id")),
-            "source_evidence": v.get("source_evidence", v.get("evidence", [])),
-            "tool_sources": v.get("tool_sources", {}),
-            "cve_id": norm.get("cve_id"),
-            "cwe_id": norm.get("cwe_id"),
-            "cvss_score": norm.get("cvss_score"),
-            "cvss_vector": norm.get("cvss_vector"),
-            "severity": norm.get("severity", v.get("severity", "INFO")).upper(),
-            "owasp_category": norm.get("owasp_category") or v.get("category"),
-            "owasp_api_category": norm.get("owasp_api_category"),
-            "standard_remediation": norm.get("standard_remediation") or v.get("remediation"),
-            "is_cisa_kev": norm.get("is_cisa_kev", False),
-            "epss_score": norm.get("epss_score"),
-            "fingerprint": norm.get("fingerprint"),
-        })
-        all_vulns.append(enriched_item)
+            enriched_item.update({
+                "finding_id": f_id,
+                "target": v.get("target") or v_origin,
+                "coverage_family": cov_family,
+                "sources": v.get("sources", ["nuclei"]),
+                "scanner_severity": norm.get("scanner_severity"),
+                "source_severity": norm.get("scanner_severity"),
+                "cvss_severity": norm.get("cvss_severity"),
+                "effective_severity": norm.get("effective_severity"),
+                "severity": norm.get("effective_severity", "UNKNOWN"),
+                "severity_source": norm.get("severity_source"),
+                "is_api_context": norm.get("is_api_context", False),
+                "source_rule": v.get("source_rule", v.get("id")),
+                "source_evidence": v.get("source_evidence", v.get("evidence", [])),
+                "tool_sources": v.get("tool_sources", {}),
+                "cve_id": norm.get("cve_id"),
+                "cve_ids": norm.get("cve_ids") or ([norm["cve_id"]] if norm.get("cve_id") else []),
+                "cve_status": norm.get("cve_status"),
+                "finding_category": norm.get("finding_category"),
+                "cwe_id": norm.get("cwe_id"),
+                "cwe_ids": norm.get("cwe_ids") or ([norm["cwe_id"]] if norm.get("cwe_id") else []),
+                "scanner_cwe_ids": norm.get("scanner_cwe_ids") or [],
+                "cwe_status": norm.get("cwe_status"),
+                "cwe_mapping_source": norm.get("cwe_mapping_source"),
+                "cwe_mapping_method": norm.get("cwe_mapping_method"),
+                "cwe_mapping_usage": norm.get("cwe_mapping_usage"),
+                "cwe_review_notes": norm.get("cwe_review_notes") or [],
+                "cwe_assessments": norm.get("cwe_assessments") or [],
+                "csp_violation_types": norm.get("csp_violation_types") or [],
+                "nvd_cwe_placeholders": norm.get("nvd_cwe_placeholders") or [],
+                "cvss_score": norm.get("cvss_score"),
+                "cvss_vector": norm.get("cvss_vector"),
+                "cvss_version": norm.get("cvss_version"),
+                "cvss_source": norm.get("cvss_source"),
+                "cvss_source_type": norm.get("cvss_source_type"),
+                "cvss_status": norm.get("cvss_status"),
+                "cvss_assessments": norm.get("cvss_assessments") or [],
+                "scanner_cvss_score": norm.get("scanner_cvss_score"),
+                "scanner_cvss_vector": norm.get("scanner_cvss_vector"),
+                "scanner_cvss_version": norm.get("scanner_cvss_version"),
+                "scanner_cvss_source": norm.get("scanner_cvss_source"),
+                "scanner_cvss_reference_url": norm.get("scanner_cvss_reference_url"),
+                "scanner_cvss_trusted": norm.get("scanner_cvss_trusted"),
+                "scanner_cvss_display_eligible": norm.get("scanner_cvss_display_eligible"),
+                "scanner_cvss_validation_status": norm.get("scanner_cvss_validation_status"),
+                "template_version": norm.get("template_version") or v.get("template_version") or v.get("templates_version"),
+                "scanner_epss_score": norm.get("scanner_epss_score"),
+                "scanner_epss_percentile": norm.get("scanner_epss_percentile"),
+                "owasp_category": norm.get("owasp_category"),
+                "owasp_2025_categories": norm.get("owasp_2025_categories") or [],
+                "owasp_2021_categories": norm.get("owasp_2021_categories") or [],
+                "owasp_api_category": norm.get("owasp_api_category"),
+                "owasp_api_2023_categories": norm.get("owasp_api_2023_categories") or [],
+                "owasp_mappings_detail": norm.get("owasp_mappings_detail") or [],
+                "owasp_mapping_version": norm.get("owasp_mapping_version"),
+                "owasp_mapping_source": norm.get("owasp_mapping_source"),
+                "owasp_mapping_method": norm.get("owasp_mapping_method"),
+                "owasp_status": norm.get("owasp_status"),
+                "standard_remediation": norm.get("standard_remediation") or v.get("remediation"),
+                "is_cisa_kev": norm.get("is_cisa_kev"),
+                "kev_status": norm.get("kev_status"),
+                "cisa_kev_date_added": norm.get("cisa_kev_date_added"),
+                "cisa_kev_due_date": norm.get("cisa_kev_due_date"),
+                "cisa_ransomware_use": norm.get("cisa_ransomware_use"),
+                "epss_score": norm.get("epss_score"),
+                "epss_percentile": norm.get("epss_percentile"),
+                "epss_date": norm.get("epss_date"),
+                "epss_status": norm.get("epss_status"),
+                "enrichment_status": norm.get("enrichment_status"),
+                "enrichment_source": norm.get("enrichment_source"),
+                "enrichment_snapshot_type": "initial_local_normalization",
+                "fingerprint": norm.get("fingerprint"),
+            })
+            all_vulns.append(enriched_item)
+    finally:
+        if enrich_db is not None:
+            try:
+                enrich_db.close()
+            except Exception:
+                pass
 
-    # Sort strictly by calibrated severity: CRITICAL -> HIGH -> MEDIUM -> LOW -> INFO
-    sort_rank = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4, "INFO": 5}
-    all_vulns.sort(key=lambda x: sort_rank.get(x.get("severity", "INFO").upper(), 6))
-    
-    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    # Sort strictly by effective severity: CRITICAL -> HIGH -> MEDIUM -> LOW -> NONE -> INFORMATIONAL -> UNKNOWN
+    sort_rank = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4, "NONE": 5, "INFORMATIONAL": 6, "INFO": 6, "UNKNOWN": 7}
+    all_vulns.sort(key=lambda x: sort_rank.get(str(x.get("effective_severity") or x.get("severity") or "UNKNOWN").upper(), 8))
+
+    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
     for v in all_vulns:
-        s = v.get("severity", "info").lower()
-        if s in severity_counts:
+        s = str(v.get("effective_severity") or v.get("severity") or "unknown").lower()
+        if s in ("informational", "none"):
+            severity_counts["info"] += 1
+        elif s in severity_counts:
             severity_counts[s] += 1
+        else:
+            severity_counts["unknown"] += 1
             
     unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
     with open(unified_file, "w", encoding="utf-8") as f:

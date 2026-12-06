@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from core.db_service import complete_scan_session, create_target_and_session
 from core.dependencies import verify_ownership
+from core.fs_utils import atomic_write_json
 from core.nuclei_repository_service import list_versions
 from core.runner import mark_scan_cancelled
 from core.session import SCANS_DIR, get_session_dir, get_status, list_all_scans, update_status
@@ -337,22 +338,26 @@ def _load_selection_record(selection_id: str) -> Optional[Dict[str, Any]]:
 
 def _save_selection_record(record: Dict[str, Any]) -> None:
     selection_id = record["selection_id"]
-    payload = json.dumps(record, ensure_ascii=False)
 
     r_client = _get_redis_client()
     if r_client is not None:
         try:
+            payload = json.dumps(record, ensure_ascii=False)
             r_client.setex(_selection_redis_key(selection_id), _SELECTION_TTL_SECONDS, payload)
         except Exception:
             pass
 
     os.makedirs(_SELECTIONS_DIR, exist_ok=True)
     fpath = _selection_file_path(selection_id)
-    tmp_path = f"{fpath}.{uuid.uuid4().hex[:6]}.tmp"
     with _SELECTION_LOCK:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp_path, fpath)
+        atomic_write_json(
+            fpath,
+            record,
+            indent=None,
+            ensure_ascii=False,
+            prefix=f".{selection_id}.",
+            suffix=".tmp",
+        )
 
 
 def get_owned_selection(
@@ -1013,10 +1018,9 @@ def _resolve_owned_nuclei_session(
 
 
 def list_user_nuclei_scans(db: Session, current_user: User) -> Dict[str, Any]:
-    """Lists standalone Nuclei scans visible to current_user (admins see all, others own only)."""
+    """Lists standalone Nuclei scans owned by current_user only (strict isolation, admins included)."""
     q = db.query(ScanSessions).filter(ScanSessions.scan_id.like("standalone_nuclei_%"))
-    if current_user.role != UserRole.admin.value:
-        q = q.filter(ScanSessions.owner_id == current_user.id)
+    q = q.filter(ScanSessions.owner_id == current_user.id)
     db_rows = q.order_by(ScanSessions.started_at.desc()).limit(100).all()
 
     items: List[Dict[str, Any]] = []
@@ -1041,7 +1045,7 @@ def list_user_nuclei_scans(db: Session, current_user: User) -> Dict[str, Any]:
         if not sid.startswith("standalone_nuclei_") or sid in seen_ids:
             continue
         st = get_status(sid) or {}
-        if current_user.role == UserRole.admin.value or st.get("owner_id") == current_user.id:
+        if st.get("owner_id") is not None and st.get("owner_id") == current_user.id:
             seen_ids.add(sid)
             items.append({
                 "scan_id": sid,

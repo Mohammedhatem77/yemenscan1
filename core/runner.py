@@ -243,6 +243,32 @@ def _communicate_with_idle_watchdog(
     return "".join(stdout_chunks), "".join(stderr_chunks)
 
 
+def _sanitize_nuclei_args(raw_args: List[str]) -> List[str]:
+    """
+    Normalizes Nuclei v3 CLI flags:
+      - Strips unsupported `-delay` / `--delay` flag and its argument.
+      - Strips `-lna` / `-restrict-local-network-access` ONLY when explicit opt-in
+        local lab targets (`YEMENSCAN_AUTHORIZED_LOCAL_TARGETS`) are configured.
+        In production (empty allowlist), `-lna` remains strictly enforced.
+    """
+    from core.target_validator import _get_authorized_local_targets
+
+    allow_local_lab = bool(_get_authorized_local_targets())
+    sanitized_args: List[str] = []
+    skip_val = False
+    for a in raw_args:
+        if skip_val:
+            skip_val = False
+            continue
+        if a in ("-delay", "--delay"):
+            skip_val = True
+            continue
+        if allow_local_lab and a in ("-lna", "-restrict-local-network-access"):
+            continue
+        sanitized_args.append(a)
+    return sanitized_args
+
+
 def run_docker_tool(
     image: str,
     args: List[str],
@@ -288,8 +314,9 @@ def run_docker_tool(
         if not local_bin and "kiterunner" in tool_binary:
             local_bin = shutil.which("kr") or shutil.which("kr.exe")
         if local_bin:
+            base_args = _sanitize_nuclei_args(list(args)) if "nuclei" in image.lower() else list(args)
             local_args = []
-            for arg in args:
+            for arg in base_args:
                 translated = arg.replace(container_mount, volume_dir)
                 if extra_volumes:
                     for host_p, cont_p in extra_volumes:
@@ -316,10 +343,12 @@ def run_docker_tool(
         clean_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in scan_id) if scan_id else "tool"
         container_name = f"ys_{clean_name}_{container_suffix}"
         cmd.extend(["--name", container_name])
-
         if verified_net_mode is not None:
             cmd.extend(["--network", verified_net_mode])
-
+        else:
+            docker_network = os.getenv("YEMENSCAN_DOCKER_NETWORK", "").strip()
+            if docker_network:
+                cmd.extend(["--network", docker_network])
         cmd.extend(["-v", f"{vol_path}:{container_mount}"])
         if extra_volumes:
             for host_p, cont_p in extra_volumes:
@@ -332,21 +361,7 @@ def run_docker_tool(
         cmd.append(image)
         
         # Tool-specific CLI sanitization for isolated Docker containers
-        tool_args = list(args)
-        if "nuclei" in image.lower():
-            # Nuclei CLI flag sanitization: Nuclei v3 does not support -delay in scan mode (fails with exit code 2).
-            # If passed by evasion engine or configs, strip it from real Docker invocation.
-            sanitized_args = []
-            skip_val = False
-            for a in tool_args:
-                if skip_val:
-                    skip_val = False
-                    continue
-                if a in ("-delay", "--delay"):
-                    skip_val = True
-                    continue
-                sanitized_args.append(a)
-            tool_args = sanitized_args
+        tool_args = _sanitize_nuclei_args(list(args)) if "nuclei" in image.lower() else list(args)
 
         cmd.extend(tool_args)
         

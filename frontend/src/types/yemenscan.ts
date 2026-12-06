@@ -3,7 +3,7 @@
  * Strict TypeScript interfaces matching backend models and API contracts.
  */
 
-export type SeverityLevel = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
+export type SeverityLevel = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFORMATIONAL' | 'INFO' | 'NONE' | 'UNKNOWN';
 
 export type ReportType = 'executive' | 'technical';
 
@@ -22,6 +22,9 @@ export interface SeveritySummary {
   medium: number;
   low: number;
   info: number;
+  informational?: number;
+  unknown?: number;
+  none?: number;
 }
 
 export interface ScanStats {
@@ -127,18 +130,58 @@ export interface EndpointsResponse {
 export interface VulnerabilityItem {
   id: string;
   title: string;
-  severity: SeverityLevel | string;
-  source?: string;
-  category?: string;
+  severity: SeverityLevel | string | null;
+  source?: string | null;
+  category?: string | null;
   url: string;
-  description?: string;
-  remediation?: string;
-  evidence?: string;
+  description?: string | null;
+  remediation?: string | null;
+  evidence?: string | null;
   cve_id?: string | null;
+  cve_ids?: string[] | null;
   cwe_id?: string | null;
+  cwe_ids?: string[] | null;
   cvss_score?: number | null;
   cvss_vector?: string | null;
+  cvss_version?: string | null;
+  cvss_source?: string | null;
+  cvss_severity?: string | null;
+  cvss_status?: string | null;
+  has_source_divergence?: boolean | null;
+  has_internal_conflict?: boolean | null;
+  internal_conflict_details?: string[] | null;
+  cvss_is_stale?: boolean | null;
+  scanner_cvss_score?: number | null;
+  scanner_cvss_vector?: string | null;
+  scanner_cvss_version?: string | null;
+  scanner_cvss_source?: string | null;
+  scanner_cvss_reference_url?: string | null;
+  scanner_cvss_trusted?: boolean | null;
+  scanner_cvss_display_eligible?: boolean | null;
+  scanner_cvss_validation_status?: string | null;
+  template_id?: string | null;
+  template_version?: string | null;
+  wapiti_level?: number | null;
+  scanner_severity?: string | null;
+  effective_severity?: string | null;
+  severity_source?: string | null;
   owasp_category?: string | null;
+  owasp_2025_categories?: string[] | null;
+  owasp_2021_categories?: string[] | null;
+  owasp_api_category?: string | null;
+  owasp_api_2023_categories?: string[] | null;
+  owasp_mapping_source?: string | null;
+  is_cisa_kev?: boolean | null;
+  kev_date_added?: string | null;
+  kev_due_date?: string | null;
+  kev_ransomware_use?: string | null;
+  kev_status?: string | null;
+  epss_score?: number | null;
+  epss_percentile?: number | null;
+  epss_date?: string | null;
+  epss_status?: string | null;
+  enrichment_status?: string | null;
+  finding_category?: string | null;
   discovered_at?: string | null;
   raw_output?: Record<string, any>;
 }
@@ -147,6 +190,16 @@ export interface VulnerabilitiesResponse {
   status: 'success' | 'error';
   scan_id: string;
   total_vulnerabilities_found: number;
+  vulnerability_count?: number;
+  technology_detection_count?: number;
+  informational_count?: number;
+  unknown_severity_count?: number;
+  vulnerabilities_with_verified_cvss_count?: number;
+  vulnerabilities_without_verified_cvss_count?: number;
+  vulnerabilities_with_stale_cvss_count?: number;
+  cvss_coverage_percentage?: number;
+  quarantined_test_count?: number;
+  total_observations?: number;
   vulnerabilities: VulnerabilityItem[];
   data?: VulnerabilityItem[];
 }
@@ -158,4 +211,12 @@ export interface AIReportResponse {
   model_used: string;
   cached: boolean;
   ai_report_markdown: string;
+  reference_fidelity_audit?: {
+    status: string;
+    checked_findings?: number;
+    unrecognized_cves?: string[];
+    unrecognized_cwes?: string[];
+    unmatched_cvss_scores?: string[];
+    disallowed_priority_labels?: string[];
+  };
 }
