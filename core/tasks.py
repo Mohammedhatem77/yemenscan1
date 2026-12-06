@@ -29,8 +29,18 @@ from core.execution_engine import (
 from core.session import (
     create_standalone_session,
     get_session_dir,
+    get_session_execution_context,
     get_status,
     update_status,
+)
+from core.target_validator import (
+    TargetErrorCode,
+    TargetValidationError,
+    evaluate_target_policy,
+    parse_and_normalize_target,
+    redact_target_string,
+    validate_standalone_target,
+    validate_target_decision,
 )
 from core.db_service import ingest_scan_from_directory, complete_scan_session
 from database import SessionLocal
@@ -52,12 +62,50 @@ ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules"
 # Celery Asynchronous Tasks
 # ---------------------------------------------------------------------------
 
+def _verify_worker_session_target(scan_id: str, supplied_domain: Optional[str] = None) -> None:
+    """
+    Defense-in-depth Celery worker verification: ensures bound session target parity,
+    re-checks server-side local lab posture, and enforces central SSRF/target policy
+    so queued or tampered jobs cannot bypass FastAPI ingress validation.
+    """
+    session_dir = get_session_dir(scan_id)
+    stat = get_status(scan_id) or {}
+    if stat:
+        get_session_execution_context(session_dir)
+
+    bound = stat.get("target_domain")
+    if supplied_domain and bound:
+        p_sup = parse_and_normalize_target(supplied_domain)
+        p_bnd = parse_and_normalize_target(bound)
+        if p_sup.normalized_host != p_bnd.normalized_host:
+            raise TargetValidationError(
+                f"تم رفض تنفيذ المهمة: الهدف '{supplied_domain}' لا يطابق هدف الجلسة '{bound}'.",
+                status_code=403,
+                code=TargetErrorCode.TARGET_OUT_OF_SCOPE,
+                stage="worker_execution",
+            )
+
+    effective = bound or supplied_domain
+    if effective and effective != "unknown":
+        validate_target_decision(effective, check_dns=False, verify_lab_network=True)
+
+
+def _validate_standalone_with_lab(tool_clean: str, target: Any) -> Any:
+    try:
+        return validate_standalone_target(tool_clean, target, verify_lab_network=True)
+    except TypeError:
+        return validate_standalone_target(tool_clean, target)
+
+
 @celery_app.task(bind=True, name="yemenscan.tasks.full_scan_pipeline",
                  soft_time_limit=1800, time_limit=2400)
-def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
+def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str = "comprehensive", resume: bool = False):
     """Executes the full pipeline via Celery worker and ingests into DB."""
-    logger.info("[Celery Worker] Starting full scan (resume=%s) for %s (Scan ID: %s, Profile: %s)", resume, domain, scan_id, scan_profile)
+    from core.security_scan_planner import normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    logger.info("[Celery Worker] Starting full scan (resume=%s) for %s (Scan ID: %s, Policy: %s)", resume, domain, scan_id, scan_profile)
     try:
+        _verify_worker_session_target(scan_id, domain)
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
         try:
             with SessionLocal() as db:
@@ -78,32 +126,31 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
 def celery_run_stage1(self, scan_id: str, domain: str):
     """Executes stage 1 (Discovery) via Celery worker."""
+    _verify_worker_session_target(scan_id, domain)
     return run_stage1_pipeline(scan_id, domain)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage2_web_probing")
 def celery_run_stage2(self, scan_id: str):
     """Executes stage 2 (Web Probing) via Celery worker."""
+    _verify_worker_session_target(scan_id)
     return run_stage2_pipeline(scan_id)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage3_vulnerabilities",
                  soft_time_limit=1800, time_limit=2400)
-def celery_run_stage3(self, scan_id: str, scan_profile: str = "safe"):
-    """Executes stage 3 (Vulnerabilities) via Celery worker.
-    
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Drives timeouts,
-                      rate-limits, concurrency and DAST module selection.
-                      Note: deep profile overrides soft_time_limit/time_limit
-                      at dispatch time via apply_async(kwargs).
-    """
+def celery_run_stage3(self, scan_id: str, scan_profile: str = "comprehensive"):
+    """Executes stage 3 (Vulnerabilities) via Celery worker under unified comprehensive policy."""
+    from core.security_scan_planner import normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    _verify_worker_session_target(scan_id)
     return run_stage3_pipeline(scan_id, scan_profile=scan_profile)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.tool_in_session")
 def celery_run_tool(self, scan_id: str, tool_name: str, options: Dict[str, Any]):
     """Executes an individual tool in a session via Celery worker."""
+    _verify_worker_session_target(scan_id)
     return run_tool_in_session(scan_id, tool_name, options)
 
 
@@ -138,10 +185,12 @@ def celery_run_standalone_tool(
         update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err)
         raise ValueError(err)
 
-    # Defense-in-depth: re-verify target safety inside Celery Worker before Docker execution
-    from core.target_validator import validate_standalone_target, TargetValidationError
+    # Defense-in-depth: re-verify target safety & lab posture inside Celery Worker before Docker execution
+    session_dir = get_session_dir(scan_id)
     try:
-        clean_target = validate_standalone_target(tool_clean, target)
+        clean_target = _validate_standalone_with_lab(tool_clean, target)
+        if os.path.isfile(os.path.join(session_dir, "status.json")):
+            get_session_execution_context(session_dir)
     except TargetValidationError as ve:
         err = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
         logger.error("[Celery Worker] %s", err)
@@ -150,7 +199,7 @@ def celery_run_standalone_tool(
 
     session_dir = get_session_dir(scan_id)
     opts = options or {}
-    logger.info("[Celery Worker] Starting standalone tool %s for scan %s (target=%s)", tool_clean, scan_id, clean_target)
+    logger.info("[Celery Worker] Starting standalone tool %s for scan %s (target=%s)", tool_clean, scan_id, redact_target_string(clean_target))
 
     update_status(
         scan_id,
@@ -208,24 +257,44 @@ def celery_run_standalone_tool(
         except Exception as fe:
             logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
 
-        # Resolve honest completion status (supporting completed, partial, stopped, failed)
-        res_status = str(res.get("status") or "failed").lower()
-        if res_status == "success":
+        # Resolve honest completion status preserving both catalog lifecycle states & unified target guard states
+        raw_status = str(res.get("status") or "failed").strip().lower()
+        if raw_status == "success":
             final_status = "completed"
-            final_stage = "completed"
+            stage_status = "completed"
+            tool_stat = "success"
             has_err = False
-        elif res_status == "partial":
+            log_msg = f"اكتمل تنفيذ أداة {tool_clean} بنجاح."
+        elif raw_status == "partial":
             final_status = "partial"
-            final_stage = "partial"
+            stage_status = "partial"
+            tool_stat = "partial"
             has_err = True
-        elif res_status == "stopped":
+            log_msg = f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة."
+        elif raw_status == "stopped":
             final_status = "stopped"
-            final_stage = "stopped"
+            stage_status = "stopped"
+            tool_stat = "stopped"
             has_err = False
+            log_msg = f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة."
+        elif raw_status in ("not_applicable", "skipped"):
+            final_status = "skipped"
+            stage_status = "skipped"
+            tool_stat = raw_status
+            has_err = False
+            log_msg = f"أداة {tool_clean} غير منطبقة على نوع الهدف وتم تخطيها ({res.get('reason') or raw_status})."
+        elif raw_status in ("unsupported", "blocked"):
+            final_status = raw_status
+            stage_status = raw_status
+            tool_stat = raw_status
+            has_err = True
+            log_msg = f"تعذر تشغيل أداة {tool_clean} ({raw_status}): {res.get('reason') or res.get('error_code') or raw_status}"
         else:
             final_status = "failed"
-            final_stage = "failed"
+            stage_status = "failed"
+            tool_stat = "failed"
             has_err = True
+            log_msg = res.get("error_message") or res.get("reason") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل."
 
         # Save results and 7-state template_lifecycle directly in status.json
         status_file = os.path.join(session_dir, "status.json")
@@ -253,23 +322,17 @@ def celery_run_standalone_tool(
             except Exception as db_err:
                 logger.warning("[Celery Worker] DB ingestion warning for standalone nuclei %s: %s", scan_id, db_err)
 
-        status_msg_map = {
-            "completed": f"اكتمل تنفيذ أداة {tool_clean} بنجاح.",
-            "partial": f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة.",
-            "stopped": f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة.",
-            "failed": res.get("error_message") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل.",
-        }
         update_status(
             scan_id,
             status=final_status,
-            stage=final_stage,
+            stage=stage_status,
             tool=tool_clean,
             progress=100,
             is_completed=True,
             has_error=has_err,
-            error=res.get("error_message") if has_err else None,
-            tool_status={tool_clean: res_status},
-            log_message=status_msg_map.get(final_status, ""),
+            error=(res.get("error_message") or res.get("reason")) if has_err else None,
+            tool_status={tool_clean: tool_stat},
+            log_message=log_msg,
         )
         return res
     except Exception as e:
@@ -325,19 +388,15 @@ def _compute_dynamic_celery_limits(
     return scaled_soft, scaled_hard
 
 
-def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", background_tasks=None, resume: bool = False) -> str:
+def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehensive", background_tasks=None, resume: bool = False) -> str:
     """
     Dispatches full scan to Celery worker if Redis is reachable;
     otherwise gracefully falls back to FastAPI BackgroundTasks or in-process.
-    Dynamically loads profile config to set Celery soft/hard time limits.
-    Supports atomic resumption (resume=True).
-    Returns: 'celery' or 'background_tasks'
+    Enforces the unified comprehensive sequential policy regardless of any
+    legacy safe/deep hint and configures dynamic Celery timeouts.
     """
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    if scan_profile not in _VALID_PROFILES:
-        scan_profile = "safe"
-
-    from core.security_scan_planner import SecurityScanPlanner
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
     planner = SecurityScanPlanner()
     profile_cfg = planner.get_profile_config(scan_profile)
     sess_dir = None
@@ -369,6 +428,7 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
 
 
 def dispatch_stage1(scan_id: str, domain: str, background_tasks=None) -> str:
+    _verify_worker_session_target(scan_id, domain)
     if is_celery_broker_reachable():
         try:
             celery_run_stage1.apply_async(args=[scan_id, domain], ignore_result=True)
@@ -398,20 +458,10 @@ def dispatch_stage2(scan_id: str, background_tasks=None) -> str:
     return "background_tasks"
 
 
-def dispatch_stage3(scan_id: str, scan_profile: str = "safe", background_tasks=None) -> str:
-    """Dispatches Stage 3 to Celery worker or BackgroundTasks fallback.
-    
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Passed to the
-                      pipeline and all tool calls. Deep profile extends
-                      Celery time limits automatically.
-    """
-    # Validate profile
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    if scan_profile not in _VALID_PROFILES:
-        scan_profile = "safe"
-
-    from core.security_scan_planner import SecurityScanPlanner
+def dispatch_stage3(scan_id: str, scan_profile: str = "comprehensive", background_tasks=None) -> str:
+    """Dispatches sequential Stage 3 under unified comprehensive policy."""
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
     planner = SecurityScanPlanner()
     profile_cfg = planner.get_profile_config(scan_profile)
     sess_dir = None
@@ -455,7 +505,7 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
     return "background_tasks"
 
 
-def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
+def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "comprehensive", resume: bool = False):
     """In-process execution of full scan with DB ingestion."""
     try:
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
@@ -512,9 +562,8 @@ def dispatch_standalone_tool(
     if not target or (isinstance(target, str) and not target.strip()) or (isinstance(target, list) and not target):
         raise ValueError("الهدف المطلوب فحصه غير صالح أو فارغ.")
 
-    from core.target_validator import validate_standalone_target, TargetValidationError
     try:
-        clean_target = validate_standalone_target(tool_clean, target)
+        clean_target = _validate_standalone_with_lab(tool_clean, target)
     except TargetValidationError as ve:
         raise ValueError(str(ve))
 
@@ -524,9 +573,21 @@ def dispatch_standalone_tool(
     if disallowed_keys:
         raise ValueError(f"خيارات تشغيل غير مصرح بها: {', '.join(sorted(disallowed_keys))}")
 
+    # Build server-signed/redacted target_spec when policy decision applies cleanly
+    target_spec: Optional[Dict[str, Any]] = None
+    try:
+        first_item = clean_target[0] if isinstance(clean_target, list) and clean_target else str(clean_target)
+        target_spec = evaluate_target_policy(
+            str(first_item),
+            check_dns=False,
+            verify_lab_network=True,
+        ).to_audit_dict()
+    except Exception:
+        target_spec = None
+
     # Create tracked session
     if not scan_id:
-        scan_id = create_standalone_session(tool_clean, clean_target, opts)
+        scan_id = create_standalone_session(tool_clean, clean_target, opts, target_spec=target_spec)
 
     # Check broker reachability
     if not is_celery_broker_reachable():

@@ -3,7 +3,7 @@ import time
 import json
 import shutil
 import inspect
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from core.session import get_session_dir, update_status
 from core.runner import is_scan_cancelled, clear_scan_cancelled, ScanCancelledException
 from core.stage1_discovery import run_subfinder, run_naabu
@@ -22,7 +22,8 @@ def package_session_evidence_and_metadata(
     scan_id: str,
     domain: str,
     final_status: str,
-    tool_statuses: Dict[str, str]
+    tool_statuses: Dict[str, str],
+    scan_profile: Optional[str] = None,
 ) -> None:
     """
     Consolidates individual tool metadata into a unified scan_metadata.json
@@ -51,9 +52,12 @@ def package_session_evidence_and_metadata(
             elif tool in tool_statuses:
                 tool_metas[tool] = {"status": tool_statuses[tool]}
 
+        from core.security_scan_planner import UNIFIED_SEQUENTIAL_POLICY
         unified_meta = {
             "scan_id": scan_id,
             "target_domain": domain,
+            "scan_profile": scan_profile or UNIFIED_SEQUENTIAL_POLICY,
+            "sequential_policy": scan_profile or UNIFIED_SEQUENTIAL_POLICY,
             "final_status": final_status,
             "tool_statuses": tool_statuses,
             "tools": tool_metas
@@ -137,25 +141,24 @@ def _invoke_tool_with_profile(tool_func, *args, **kwargs):
     except (ValueError, TypeError):
         return tool_func(*args, **kwargs)
 
-def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False) -> None:
+def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehensive", resume: bool = False) -> None:
     """
     Executes the end-to-end 3-phase Black-box attack surface management pipeline:
     1. Phase 1: Subfinder (Subdomains) -> Naabu (Ports)
     2. Phase 2: HTTPX (Live Web Servers) -> Kiterunner (API & Route Discovery)
-    3. Phase 3: Nuclei (CVEs & OWASP API Top 10) + Wapiti (DAST Web Top 10) -> Unified Report
+    3. Phase 3: Nuclei (Comprehensive Catalog) + Wapiti (Complementary DAST) -> Unified Report
     Supports real-time cancellation, preserves stage assets, and honors tool outcomes.
     Supports atomic artifact-aware resumption (resume=True) skipping completed tools.
 
     Args:
         domain: Target domain to scan.
         scan_id: Session ID.
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Controls tool timeouts,
-                      rate limits, concurrency, and DAST module injection depth.
+        scan_profile: Unified sequential policy ('comprehensive'). Any legacy
+                      'safe'/'deep' parameter is normalized to 'comprehensive'.
         resume: If True, skips tools whose outputs are already successfully completed.
     """
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    if scan_profile not in _VALID_PROFILES:
-        scan_profile = "safe"
+    from core.security_scan_planner import normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
     session_dir = get_session_dir(scan_id)
     tool_statuses: Dict[str, str] = {}
     phase_completed = {"phase1": False, "phase2": False, "phase3": False}
@@ -184,10 +187,37 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                 log_message=f"بدء تنفيذ خط الفحص الشامل للنطاق المستهدف: {domain}"
             )
         
-        clean_domain = domain.strip().lower()
-        if "://" in clean_domain:
-            clean_domain = clean_domain.split("://", 1)[1]
-        clean_domain = clean_domain.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+        from core.target_validator import (
+            extract_normalized_host,
+            normalize_origin_value,
+            parse_and_normalize_target,
+            validate_target_decision,
+            TargetValidationError,
+        )
+        from core.session import get_session_execution_context
+
+        exec_ctx = get_session_execution_context(session_dir)
+        is_lab = exec_ctx.get("authorization_mode") == "local_lab"
+        eff_network_mode = exec_ctx.get("network_mode")
+        authorized_ports = exec_ctx.get("authorized_ports") or []
+        target_ports_str = (
+            ",".join(str(int(p)) for p in authorized_ports if 1 <= int(p) <= 65535)
+            if authorized_ports
+            else None
+        )
+
+        clean_domain = extract_normalized_host(domain) or domain.strip().lower().rstrip(".")
+        target_kind = exec_ctx.get("target_kind") or "domain"
+        try:
+            p_dom = parse_and_normalize_target(domain)
+            target_kind = p_dom.target_kind
+            clean_domain = p_dom.normalized_host
+        except TargetValidationError:
+            pass
+
+        # Defense-in-depth worker boundary revalidation when executing from a session target
+        if is_lab:
+            validate_target_decision(domain, check_dns=False, verify_lab_network=True)
 
         # -------------------------------------------------------------
         # Phase 0: WAF Detection & Scope-Guarded Origin IP Discovery Gateway
@@ -198,7 +228,10 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
         waf_file = os.path.join(session_dir, "waf_bypass.json")
         waf_done = False
         waf_result = None
-        if resume and os.path.exists(waf_file) and os.path.getsize(waf_file) > 0:
+        if is_lab or target_kind in ("ipv4", "ipv6", "localhost", "lab_host"):
+            waf_done = True
+            print(f"[*] [Stage 0] تخطي استكشاف WAF/Origin الخارجي للهدف من النوع '{target_kind}' ({'Local Lab' if is_lab else 'Direct IP/Host'}).", flush=True)
+        elif resume and os.path.exists(waf_file) and os.path.getsize(waf_file) > 0:
             try:
                 with open(waf_file, "r", encoding="utf-8") as wf:
                     waf_result = json.load(wf)
@@ -274,7 +307,16 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                 log_message=f"المرحلة الأولى: تشغيل Subfinder للنطاق: {clean_domain}"
             )
             ok_sub, subdomains = run_subfinder(clean_domain, session_dir, scan_id)
-            if ok_sub:
+            sub_status_meta = None
+            if os.path.exists(subfinder_meta):
+                try:
+                    with open(subfinder_meta, "r", encoding="utf-8") as smf:
+                        sub_status_meta = json.load(smf).get("status")
+                except Exception:
+                    sub_status_meta = None
+            if sub_status_meta == "not_applicable":
+                tool_statuses["subfinder"] = "not_applicable"
+            elif ok_sub:
                 tool_statuses["subfinder"] = "success" if subdomains else "empty"
             else:
                 tool_statuses["subfinder"] = "failed"
@@ -326,8 +368,22 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                 progress=20,
                 log_message=f"المرحلة الأولى: تشغيل Naabu لفحص المنافذ المفتوحة."
             )
-            ok_ports, open_ports = _invoke_tool_with_profile(run_naabu, naabu_targets, session_dir, scan_id, scan_profile=scan_profile)
-            if ok_ports:
+            naabu_kw: Dict[str, Any] = {"scan_profile": scan_profile}
+            if target_ports_str:
+                naabu_kw["target_ports"] = target_ports_str
+            if eff_network_mode is not None:
+                naabu_kw["network_mode"] = eff_network_mode
+            ok_ports, open_ports = _invoke_tool_with_profile(run_naabu, naabu_targets, session_dir, scan_id, **naabu_kw)
+            naabu_meta_st = None
+            if os.path.exists(naabu_meta):
+                try:
+                    with open(naabu_meta, "r", encoding="utf-8") as nmf:
+                        naabu_meta_st = json.load(nmf).get("status")
+                except Exception:
+                    naabu_meta_st = None
+            if naabu_meta_st == "unsupported":
+                tool_statuses["naabu"] = "unsupported"
+            elif ok_ports:
                 tool_statuses["naabu"] = "success" if open_ports else "empty"
             else:
                 tool_statuses["naabu"] = "failed"
@@ -524,9 +580,9 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
         # 1. Nuclei — فحص CVEs على الأصول الداخلية فقط
         all_targets = prepare_nuclei_targets(session_dir)
         if in_scope_urls and all_targets:
-            from urllib.parse import urlparse
-            in_scope_origins = {f"{urlparse(u).scheme}://{urlparse(u).netloc}".rstrip("/") for u in in_scope_urls if u}
-            filtered_targets = [t for t in all_targets if any(t.startswith(o) or o.startswith(t) for o in in_scope_origins)]
+            in_scope_origins = {normalize_origin_value(u) for u in in_scope_urls if u}
+            in_scope_origins.discard(None)
+            filtered_targets = [t for t in all_targets if normalize_origin_value(t) in in_scope_origins or any(t.startswith(o) or o.startswith(t) for o in in_scope_origins)]
             if filtered_targets:
                 all_targets = filtered_targets
                 nuclei_txt = os.path.join(session_dir, "nuclei_targets.txt")
@@ -547,7 +603,10 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                 try:
                     with open(nuclei_meta_file, "r", encoding="utf-8") as nmf:
                         nmeta = json.load(nmf)
-                    if nmeta.get("status") in ("completed", "success"):
+                    if (
+                        nmeta.get("status") in ("completed", "success")
+                        and nmeta.get("execution_evidence_complete", True) is True
+                    ):
                         with open(nuclei_findings_file, "r", encoding="utf-8") as nff:
                             nuclei_findings = json.load(nff)
                         nuclei_done = True
@@ -564,11 +623,37 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                     nuclei_done = False
 
             if not nuclei_done:
-                ok_nuc, nuclei_findings = _invoke_tool_with_profile(run_nuclei, session_dir, scan_id, scan_profile=scan_profile)
+                use_comp_nuclei = (
+                    os.getenv("YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER", "true")
+                    .strip()
+                    .lower()
+                    not in ("0", "false", "no", "off")
+                )
+                ok_nuc, nuclei_findings = _invoke_tool_with_profile(
+                    run_nuclei,
+                    session_dir,
+                    scan_id,
+                    scan_profile=scan_profile,
+                    use_comprehensive_planner=use_comp_nuclei,
+                )
                 if ok_nuc:
                     tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
                 else:
-                    tool_statuses["nuclei"] = "failed"
+                    nuc_status_token = "failed"
+                    if os.path.exists(nuclei_meta_file):
+                        try:
+                            with open(nuclei_meta_file, "r", encoding="utf-8") as nmf:
+                                nmeta = json.load(nmf)
+                            mstat = str(nmeta.get("status") or "").strip().lower()
+                            if mstat in ("blocked_pre_execution", "blocked_no_eligible_templates", "blocked"):
+                                nuc_status_token = "blocked"
+                            elif mstat == "partial_success":
+                                nuc_status_token = "partial"
+                            elif mstat == "timed_out":
+                                nuc_status_token = "timed_out"
+                        except Exception:
+                            pass
+                    tool_statuses["nuclei"] = nuc_status_token
         else:
             tool_statuses["nuclei"] = "skipped"
             ok_nuc = True
@@ -627,18 +712,24 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
         # Unify and generate executive findings (completely isolated inside session_dir)
         unify_and_save_vulnerabilities(session_dir, scan_id, nuclei_findings, wapiti_findings)
 
-        # Accurately compute final status based on tool outcomes
-        failed_tools = [t for t, s in tool_statuses.items() if s == "failed"]
+        # Accurately compute final status based on tool outcomes (blocked/partial/timed_out NEVER count as clean success)
+        failed_tools = [
+            t for t, s in tool_statuses.items()
+            if s in ("failed", "unsupported", "blocked", "partial", "timed_out")
+        ]
         success_tools = [t for t, s in tool_statuses.items() if s in ("success", "empty")]
-        
+
         if failed_tools and not success_tools:
             final_status = "failed"
             has_error = True
-            msg = "فشلت جميع أدوات الفحص أثناء التنفيذ."
+            msg = "فشلت أو توقفت جميع أدوات الفحص أثناء التنفيذ أو التحقق الأمني."
         elif failed_tools and success_tools:
             final_status = "partial"
             has_error = True
-            msg = f"اكتمل الفحص جزئياً: نجحت {len(success_tools)} أدوات وفشلت {len(failed_tools)} أدوات."
+            msg = (
+                f"اكتمل الفحص جزئياً: نجحت {len(success_tools)} أدوات وتعذّر/حُظر استكمال "
+                f"{len(failed_tools)} أدوات ({', '.join(failed_tools)})."
+            )
         elif not open_ports and not active_urls:
             final_status = "blocked_no_targets"
             has_error = True
@@ -654,7 +745,8 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
             scan_id=scan_id,
             domain=domain,
             final_status=final_status,
-            tool_statuses=tool_statuses
+            tool_statuses=tool_statuses,
+            scan_profile=scan_profile,
         )
 
         update_status(

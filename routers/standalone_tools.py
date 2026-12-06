@@ -28,10 +28,14 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
-from core.target_validator import validate_standalone_target, TargetValidationError
+from core.target_validator import (
+    extract_normalized_host,
+    validate_standalone_target,
+    TargetValidationError,
+)
 from core.tasks import dispatch_standalone_tool, BrokerConnectionError
 from core.session import get_status, get_session_dir
-from core.execution_engine import get_tools_readiness_status
+from core.execution_engine import _parse_naabu_ports_option, get_tools_readiness_status
 from core.db_service import (
     create_target_and_session,
     save_discovered_assets,
@@ -99,9 +103,9 @@ def run_standalone_subfinder_endpoint(req: StandaloneSubfinderReq):
     if not req.domain or len(req.domain.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال نطاق صالح للبحث عن نطاقاته الفرعية.")
     try:
-        clean_domain = validate_standalone_target("subfinder", req.domain)
+        clean_domain = validate_standalone_target("subfinder", req.domain, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
         return dispatch_standalone_tool("subfinder", clean_domain)
     except BrokerConnectionError as bce:
@@ -116,8 +120,12 @@ def run_standalone_naabu_endpoint(req: StandaloneNaabuReq):
     if not req.target or len(req.target.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال هدف صالح لفحص المنافذ.")
     try:
-        clean_target = validate_standalone_target("naabu", req.target)
+        clean_target = validate_standalone_target("naabu", req.target, verify_lab_network=True)
+        if req.ports:
+            _parse_naabu_ports_option(req.ports)
     except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
+    except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     try:
         opts = {"ports": req.ports} if req.ports else {}
@@ -134,9 +142,9 @@ def run_standalone_httpx_endpoint(req: StandaloneHttpxReq):
     if not req.targets:
         raise HTTPException(status_code=400, detail="يرجى إرسال قائمة بالأهداف (نطاقات أو عناوين IP أو روابط).")
     try:
-        clean_targets = validate_standalone_target("httpx", req.targets)
+        clean_targets = validate_standalone_target("httpx", req.targets, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
         return dispatch_standalone_tool("httpx", clean_targets)
     except BrokerConnectionError as bce:
@@ -151,9 +159,9 @@ def run_standalone_kiterunner_endpoint(req: StandaloneKiterunnerReq):
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب يبدأ بـ http:// أو https://")
     try:
-        clean_target = validate_standalone_target("kiterunner", req.target_url)
+        clean_target = validate_standalone_target("kiterunner", req.target_url, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     try:
         return dispatch_standalone_tool("kiterunner", clean_target)
     except BrokerConnectionError as bce:
@@ -168,9 +176,9 @@ def run_standalone_nuclei_endpoint(req: StandaloneNucleiReq):
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب أو نطاق صالح للفحص.")
     try:
-        clean_target = validate_standalone_target("nuclei", req.target_url)
+        clean_target = validate_standalone_target("nuclei", req.target_url, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     opts = {}
     if req.severity:
         opts["severity"] = req.severity
@@ -192,9 +200,9 @@ def run_standalone_wapiti_endpoint(req: StandaloneWapitiReq):
     if not req.target_url:
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط ويب يبدأ بـ http:// أو https://")
     try:
-        clean_target = validate_standalone_target("wapiti", req.target_url)
+        clean_target = validate_standalone_target("wapiti", req.target_url, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     _VALID_PROFILES = {"safe", "dast_light", "deep"}
     prof = req.profile if req.profile in _VALID_PROFILES else "safe"
     opts = {"profile": prof}
@@ -274,19 +282,18 @@ def run_origin_recon_endpoint(req: OriginReconReq):
     """كشف السيرفر الحقيقي (Origin IP) وتجاوز جدران الحماية (WAF Bypass)."""
     if not req.domain or len(req.domain.strip()) < 3:
         raise HTTPException(status_code=400, detail="يرجى إدخال نطاق صالح لاستكشاف الأصل.")
-    return run_origin_recon(req.domain.strip())
+    try:
+        clean_domain = validate_standalone_target("subfinder", req.domain.strip())
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
+    return run_origin_recon(clean_domain)
 
 
 @router.post("/api/tools/save-to-db", tags=[TAG_STANDALONE])
 def save_standalone_to_db_endpoint(req: SaveStandaloneReq, db: Session = Depends(get_db)):
     """حفظ نتائج الفحص المستقل كجلسة موثقة في قاعدة البيانات."""
     try:
-        clean_target = req.target.strip()
-        if "://" in clean_target:
-            domain_part = urlparse(clean_target).netloc or clean_target
-        else:
-            domain_part = clean_target.split("/")[0]
-        domain_part = domain_part.split(":")[0].rstrip(".")
+        domain_part = extract_normalized_host(req.target)
         if not domain_part:
             domain_part = "standalone-target"
 

@@ -7,6 +7,33 @@
     "no_phantom_coverage": true
   },
   "scan_profiles": {
+    "comprehensive": {
+      "description": "السياسة الموحدة للفحص الشامل المتسلسل: تعتمد المخطط الشامل لـ Nuclei على كامل الكتالوج المؤهل مع فحص Top 1000 لـ Naabu وفحص Wapiti التكاملي غير المدمر دون Safe/Deep أو تجاوز WAF",
+      "wapiti_form_submission": true,
+      "wapiti_max_origins": 25,
+      "wapiti_max_scan_time": 900,
+      "wapiti_max_attack_time": 450,
+      "wapiti_tasks": 6,
+      "wapiti_depth": 6,
+      "wapiti_timeout": 15,
+      "wapiti_max_parameters": 120,
+      "wapiti_max_links_per_page": 150,
+      "wapiti_max_files_per_dir": 120,
+      "nuclei_rate_limit": 50,
+      "nuclei_concurrency": 20,
+      "nuclei_bulk_size": 20,
+      "nuclei_timeout": 10,
+      "nuclei_retries": 1,
+      "nuclei_exclude_tags": ["dos", "fuzz", "bruteforce", "intrusive", "local"],
+      "uncapped_templates": true,
+      "container_timeout_wapiti": 2700,
+      "container_timeout_nuclei_per_template": 8,
+      "container_timeout_nuclei_min": 600,
+      "container_timeout_nuclei_max": 1800,
+      "nuclei_total_timeout": 7200,
+      "celery_soft_time_limit": 7200,
+      "celery_time_limit": 9000
+    },
     "safe": {
       "description": "بروفايل الفحص الآمن الافتراضي: يستخدم قوالب Nuclei الموثوقة وفحص رؤوس HTTP ولا يحقن أي حمولات هجومية في النماذج",
       "wapiti_form_submission": false,

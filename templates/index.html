@@ -1522,10 +1522,9 @@
         <div class="scan-card">
             <h2 style="font-size: 1.15rem; margin-bottom: 12px; color: #38bdf8;">بدء فحص استطلاعي وأمني شامل جديد</h2>
             <div class="scan-form" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
-                <input type="text" id="targetDomain" class="scan-input" style="flex: 1; min-width: 250px;" placeholder="أدخل النطاق المستهدف (مثال: example.com أو testphp.vulnweb.com)" onkeydown="if(event.key==='Enter') startScan()">
+                <input type="text" id="targetDomain" class="scan-input" style="flex: 1; min-width: 250px;" placeholder="أدخل النطاق أو رابط المختبر (مثال: example.com أو http://juice-shop:3000)" onkeydown="if(event.key==='Enter') startScan()">
                 <select id="scanProfileSelect" class="scan-input" style="min-width: 260px; font-weight: 600; cursor: pointer; background: #0f172a; color: #f8fafc; border-color: #334155;">
-                    <option value="safe" selected>🛡️ فحص عادي (استكشافي وسلبي - بدون DoS)</option>
-                    <option value="deep">🔥 فحص عميق (شامل ونشط - كشف الثغرات المتقدمة)</option>
+                    <option value="comprehensive" selected>🔍 السياسة الشاملة الموحدة (Comprehensive Sequential Policy)</option>
                 </select>
                 <button id="startScanBtn" class="scan-btn" onclick="startScan()">
                     <span>🚀 إطلاق الفحص الأمني</span>
@@ -1551,6 +1550,7 @@
                 <div class="progress-bar-bg">
                     <div id="progressBarFill" class="progress-bar-fill"></div>
                 </div>
+                <div id="toolStatusStrip" style="display: none; margin-top: 10px; gap: 6px; flex-wrap: wrap; align-items: center;"></div>
             </div>
         </div>
 
@@ -1823,7 +1823,7 @@
                     <!-- Dynamic Fields -->
                     <div class="scan-form" id="standaloneDynamicForm" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
                         <!-- Primary Target Input -->
-                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" placeholder="أدخل الهدف (URL أو Domain أو IP عام، مثال: https://example.com)">
+                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" placeholder="أدخل رابط الهدف العام أو المختبري المعتمد (مثال: https://example.com أو https://example.com:8443)">
 
                         <!-- Nuclei Rate Limit & Concurrency Controls -->
                         <div id="wrapperNucleiQuickControls" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -2444,6 +2444,8 @@
             if (triageBox) { triageBox.style.display = 'none'; triageBox.innerHTML = ''; }
             document.getElementById('vulnsTableBody').innerHTML = '<tr><td colspan="6" class="empty-state">جاري التحميل...</td></tr>';
             document.getElementById('logsBox').innerHTML = '<div>[SYSTEM] جاري تحميل بيانات الجلسة...</div>';
+            const toolStrip = document.getElementById('toolStatusStrip');
+            if (toolStrip) { toolStrip.style.display = 'none'; toolStrip.innerHTML = ''; }
             showResumeButton(false);
         }
 
@@ -2644,22 +2646,15 @@
             document.getElementById('currentStatusText').textContent = 'جاري التحقق من النطاق وتهيئة خط الفحص الأمني...';
 
             const profileSelect = document.getElementById('scanProfileSelect');
-            const scan_profile = profileSelect ? profileSelect.value : 'safe';
+            const scan_profile = profileSelect ? profileSelect.value : 'comprehensive';
 
             const profBadge = document.getElementById('activeProfileBadge');
             if (profBadge) {
                 profBadge.style.display = 'inline-block';
-                if (scan_profile === 'deep') {
-                    profBadge.textContent = '🔥 فحص عميق (Deep Profile)';
-                    profBadge.style.color = '#ef4444';
-                    profBadge.style.background = 'rgba(239, 68, 68, 0.15)';
-                    profBadge.style.border = '1px solid rgba(239, 68, 68, 0.35)';
-                } else {
-                    profBadge.textContent = '🛡️ فحص عادي (Normal Profile)';
-                    profBadge.style.color = '#38bdf8';
-                    profBadge.style.background = 'rgba(56, 189, 248, 0.15)';
-                    profBadge.style.border = '1px solid rgba(56, 189, 248, 0.35)';
-                }
+                profBadge.textContent = '🔍 السياسة الشاملة الموحدة (Comprehensive Policy)';
+                profBadge.style.color = '#38bdf8';
+                profBadge.style.background = 'rgba(56, 189, 248, 0.15)';
+                profBadge.style.border = '1px solid rgba(56, 189, 248, 0.35)';
             }
 
             try {
@@ -2677,7 +2672,8 @@
                     pollStatus();
                     loadScansHistory();
                 } else {
-                    const errDetail = data.detail || data.message || 'النطاق المدخل غير صالح أو غير مسجل في خوادم DNS العالمية.';
+                    const rawDet = data.detail || data.message || 'النطاق المدخل غير صالح أو غير مسجل.';
+                    const errDetail = (typeof rawDet === 'object') ? (rawDet.message || JSON.stringify(rawDet)) : String(rawDet);
                     alert('خطأ في النطاق المستهدف:\n\n' + errDetail);
                     document.getElementById('progressBox').style.display = 'none';
                     setScanRunningUI(false);
@@ -2780,9 +2776,39 @@
                         }
                     }
 
-                    // Update Logs
+                    // Update Tool Status Strip
+                    const toolStrip = document.getElementById('toolStatusStrip');
+                    if (toolStrip && d.tool_statuses && typeof d.tool_statuses === 'object') {
+                        const toolOrder = ['subfinder', 'naabu', 'httpx', 'kiterunner', 'nuclei', 'wapiti'];
+                        const toolEntries = toolOrder
+                            .filter(k => Object.prototype.hasOwnProperty.call(d.tool_statuses, k))
+                            .concat(Object.keys(d.tool_statuses).filter(k => !toolOrder.includes(k) && k !== 'cancellation'));
+                        if (toolEntries.length > 0) {
+                            const statusStyleMap = {
+                                success: { bg: 'rgba(16,185,129,0.16)', col: '#34d399', bdr: 'rgba(16,185,129,0.4)', lbl: 'ناجح' },
+                                empty: { bg: 'rgba(56,189,248,0.14)', col: '#38bdf8', bdr: 'rgba(56,189,248,0.35)', lbl: 'لا توجد نتائج' },
+                                partial: { bg: 'rgba(245,158,11,0.16)', col: '#fbbf24', bdr: 'rgba(245,158,11,0.45)', lbl: 'جزئي' },
+                                timed_out: { bg: 'rgba(245,158,11,0.16)', col: '#fbbf24', bdr: 'rgba(245,158,11,0.45)', lbl: 'انتهت المهلة' },
+                                failed: { bg: 'rgba(239,68,68,0.16)', col: '#f87171', bdr: 'rgba(239,68,68,0.45)', lbl: 'فشل' },
+                                blocked: { bg: 'rgba(239,68,68,0.16)', col: '#f87171', bdr: 'rgba(239,68,68,0.45)', lbl: 'محظور' },
+                                unsupported: { bg: 'rgba(148,163,184,0.15)', col: '#cbd5e1', bdr: 'rgba(148,163,184,0.35)', lbl: 'غير مدعوم' },
+                                not_applicable: { bg: 'rgba(148,163,184,0.15)', col: '#cbd5e1', bdr: 'rgba(148,163,184,0.35)', lbl: 'غير منطبق' },
+                                skipped: { bg: 'rgba(148,163,184,0.15)', col: '#cbd5e1', bdr: 'rgba(148,163,184,0.35)', lbl: 'متجاوز' },
+                                running: { bg: 'rgba(56,189,248,0.2)', col: '#7dd3fc', bdr: 'rgba(56,189,248,0.5)', lbl: 'قيد التشغيل' },
+                            };
+                            toolStrip.style.display = 'flex';
+                            toolStrip.innerHTML = toolEntries.map(tName => {
+                                const stKey = String(d.tool_statuses[tName] || 'pending').toLowerCase();
+                                const cfg = statusStyleMap[stKey] || { bg: 'rgba(148,163,184,0.12)', col: '#94a3b8', bdr: 'rgba(148,163,184,0.25)', lbl: stKey };
+                                return `<span style="display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:0.75rem;font-weight:600;background:${cfg.bg};color:${cfg.col};border:1px solid ${cfg.bdr};"><span style="text-transform:uppercase;">${tName}</span><span>• ${cfg.lbl}</span></span>`;
+                            }).join('');
+                        }
+                    }
+
+                    // Update Logs safely (escape HTML characters inside error/log messages)
                     const logsBox = document.getElementById('logsBox');
-                    logsBox.innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+                    const _escLog = (txt) => String(txt || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    logsBox.innerHTML = (d.logs || []).map(l => `<div>${_escLog(l)}</div>`).join('');
                     logsBox.scrollTop = logsBox.scrollHeight;
 
                     // If completed, stopped, or error, stop polling and fetch full results
@@ -3851,7 +3877,7 @@
                 name: 'Naabu',
                 icon: '🚪',
                 desc: 'فاحص المنافذ المفتوحة عالي السرعة مع التحقق من الاتصال وسلامة الشبكة.',
-                placeholder: 'أدخل الهدف أو العنوان (مثال: example.com أو 192.168.1.1)',
+                placeholder: 'أدخل الهدف أو العنوان (مثال: example.com أو example.com:8443 أو IP عام)',
                 btnText: '⚡ تشغيل فحص Naabu فوري',
                 endpoint: '/api/tools/naabu'
             },
@@ -4117,36 +4143,24 @@
 
             let payload = {};
             if (currentStandaloneTool === 'subfinder') {
-                let cleanDom = target;
-                if (cleanDom.includes('://')) cleanDom = cleanDom.split('://')[1];
-                cleanDom = cleanDom.split('/')[0].split(':')[0];
-                payload = { domain: cleanDom };
+                payload = { domain: target.trim() };
             } else if (currentStandaloneTool === 'naabu') {
                 const ports = document.getElementById('standalonePortsInput') ? document.getElementById('standalonePortsInput').value.trim() : '';
-                payload = { target: target, ports: ports || null };
+                payload = { target: target.trim(), ports: ports || null };
             } else if (currentStandaloneTool === 'httpx') {
                 const targetsList = target.split(/[\n,]+/).map(t => t.trim()).filter(Boolean);
-                payload = { targets: targetsList.length ? targetsList : [target] };
+                payload = { targets: targetsList.length ? targetsList : [target.trim()] };
             } else if (currentStandaloneTool === 'kiterunner') {
-                let url = target.trim();
-                if (!url.startsWith('http://') && !url.startsWith('https://')) {
-                    url = 'https://' + url;
-                }
-                payload = { target_url: url };
+                payload = { target_url: target.trim() };
             } else if (currentStandaloneTool === 'wapiti') {
-                let url = target;
-                if (!url.startsWith('http')) url = 'http://' + url;
                 const mods = document.getElementById('standaloneModulesSelect') ? document.getElementById('standaloneModulesSelect').value : null;
                 let prof = 'safe';
                 if (mods && (mods.includes('sql') || mods.includes('xss') || mods.includes('csrf') || mods.includes('redirect'))) {
                     prof = 'deep';
                 }
-                payload = { target_url: url, modules: mods || null, profile: prof };
+                payload = { target_url: target.trim(), modules: mods || null, profile: prof };
             } else if (currentStandaloneTool === 'origin') {
-                let cleanDom = target.trim();
-                if (cleanDom.includes('://')) cleanDom = cleanDom.split('://')[1];
-                cleanDom = cleanDom.split('/')[0].split(':')[0];
-                payload = { domain: cleanDom };
+                payload = { domain: target.trim() };
             }
 
             try {

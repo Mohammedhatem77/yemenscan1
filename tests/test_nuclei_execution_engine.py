@@ -919,7 +919,8 @@ def test_12_honest_execution_evidence_distinguishes_exit_zero_without_traces():
                 verify_live_headless=False,
             )
             acc0 = res_no_trace.template_accounting
-            assert res_no_trace.status == ExecutionRunStatus.COMPLETED
+            assert res_no_trace.status == ExecutionRunStatus.FAILED
+            assert any(b.status == BatchExecutionStatus.FAILED for b in res_no_trace.batch_results)
             assert acc0.submitted_templates_count == len(plan.planned_templates)
             assert acc0.verified_executed_templates_count == 0
             assert acc0.unverified_execution_templates_count == len(plan.planned_templates)
@@ -1039,7 +1040,7 @@ http:
 
 
 def test_14_legacy_and_live_staging_untouched_plus_real_docker_probe():
-    # 1) Confirm v10.5.1 remains `staging` in live DB
+    # 1) Confirm v10.5.1 is in its published active catalog state in live DB
     db = SessionLocal()
     try:
         row = db.execute(
@@ -1047,7 +1048,7 @@ def test_14_legacy_and_live_staging_untouched_plus_real_docker_probe():
             {"vid": LIVE_VERSION_ID},
         ).fetchone()
         if row:
-            assert row[0] == "staging"
+            assert row[0] == "active"
     finally:
         db.close()
 

@@ -199,6 +199,8 @@ def clean_nuclei_session_artifacts(session_dir: str) -> None:
         "nuclei_safe_manifest.json",
         "nuclei_safe_manifest.txt",
         "nuclei_scan_plan.json",
+        "nuclei_execution_manifest.json",
+        "nuclei_execution_result.json",
     ]
     for filename in artifacts:
         fp = os.path.join(session_dir, filename)
@@ -552,7 +554,8 @@ def prepare_nuclei_targets(session_dir: str) -> List[str]:
                 target_domain = json.load(sf).get("target_domain", "")
         except Exception:
             pass
-    clean_dom = target_domain.split(":")[0].strip().lower() if target_domain else ""
+    from core.target_validator import extract_normalized_host
+    clean_dom = extract_normalized_host(target_domain)
     if clean_dom and final_targets:
         final_targets = prioritize_urls(final_targets, clean_dom)
 
@@ -1002,21 +1005,540 @@ def _legacy_parse_nuclei_json_output(
 
     return findings, counts
 
+def _write_comprehensive_nuclei_outputs(
+    session_dir: str,
+    findings: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+    execution_result_summary: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Persist normalized Nuclei findings, metadata, and execution accounting safely."""
+    with open(os.path.join(session_dir, "nuclei_findings.json"), "w", encoding="utf-8") as ff:
+        json.dump(findings, ff, ensure_ascii=False, indent=2)
+    with open(os.path.join(session_dir, "nuclei_metadata.json"), "w", encoding="utf-8") as mf:
+        json.dump(metadata, mf, ensure_ascii=False, indent=2)
+    if execution_result_summary is not None:
+        with open(os.path.join(session_dir, "nuclei_execution_result.json"), "w", encoding="utf-8") as rf:
+            json.dump(execution_result_summary, rf, ensure_ascii=False, indent=2)
+
+
+def _build_comprehensive_batch_policy(
+    profile_cfg: Dict[str, Any],
+    session_dir: str,
+    is_lab: bool,
+    eff_network_mode: Optional[str],
+    batch_policy: Optional[Any] = None,
+):
+    """Build bounded `ExecutionBatchPolicy` for sequential Nuclei execution."""
+    if batch_policy is not None:
+        return batch_policy
+
+    from core.nuclei_execution_engine import (
+        EgressControllerSpec,
+        ExecutionBatchPolicy,
+        MAX_SAFE_BATCH_TIMEOUT_SECONDS,
+        MAX_SAFE_BULK_SIZE,
+        MAX_SAFE_CONCURRENCY,
+        MAX_SAFE_RATE_LIMIT,
+        MAX_SAFE_REQUEST_TIMEOUT_SECONDS,
+        MAX_SAFE_TEMPLATES_PER_BATCH,
+        MAX_SAFE_TOTAL_TIMEOUT_SECONDS,
+    )
+
+    rl = max(1, min(MAX_SAFE_RATE_LIMIT, int(profile_cfg.get("nuclei_rate_limit", 50))))
+    conc = max(1, min(MAX_SAFE_CONCURRENCY, int(profile_cfg.get("nuclei_concurrency", 20))))
+    bulk = max(1, min(MAX_SAFE_BULK_SIZE, int(profile_cfg.get("nuclei_bulk_size", conc))))
+    req_to = max(1, min(MAX_SAFE_REQUEST_TIMEOUT_SECONDS, int(profile_cfg.get("nuclei_timeout", 5))))
+    retries = max(0, min(3, int(profile_cfg.get("nuclei_retries", 0))))
+    batch_to = max(
+        60,
+        min(
+            MAX_SAFE_BATCH_TIMEOUT_SECONDS,
+            int(profile_cfg.get("container_timeout_nuclei_min", 600)),
+        ),
+    )
+    total_to = max(
+        batch_to,
+        min(
+            MAX_SAFE_TOTAL_TIMEOUT_SECONDS,
+            int(profile_cfg.get("nuclei_total_timeout", 7200)),
+        ),
+    )
+
+    egress_ctrl = None
+    iso_net = eff_network_mode if (is_lab and eff_network_mode) else None
+    if is_lab:
+        egress_net = (os.getenv("YEMENSCAN_LAB_EGRESS_NETWORK") or "").strip()
+        ctrl_id = (os.getenv("YEMENSCAN_EGRESS_CONTROLLER_ID") or "").strip()
+        ctrl_ep = (os.getenv("YEMENSCAN_EGRESS_CONTROL_ENDPOINT") or "").strip()
+        if egress_net and ctrl_id and ctrl_ep:
+            egress_ctrl = EgressControllerSpec(
+                network_name=egress_net,
+                proxy_endpoint=ctrl_ep,
+                enforced_protocols=("http", "dns", "javascript", "ssl", "network", "headless"),
+                controller_id=ctrl_id,
+            )
+            iso_net = egress_net
+
+    return ExecutionBatchPolicy(
+        max_templates_per_batch=MAX_SAFE_TEMPLATES_PER_BATCH,
+        rate_limit=rl,
+        concurrency=conc,
+        bulk_size=bulk,
+        request_timeout_seconds=req_to,
+        retries_per_request=retries,
+        batch_timeout_seconds=batch_to,
+        total_execution_timeout_seconds=total_to,
+        require_egress_isolation=True,
+        isolated_egress_network=iso_net,
+        egress_controller=egress_ctrl,
+        retain_unredacted_raw=False,
+        preserve_redacted_artifacts_dir=os.path.join(session_dir, "nuclei_redacted_artifacts"),
+    )
+
+
+def run_comprehensive_sequential_nuclei(
+    session_dir: str,
+    scan_id: Optional[str] = None,
+    scan_profile: str = "comprehensive",
+    *,
+    db: Optional[Any] = None,
+    execution_engine: Optional[Any] = None,
+    batch_policy: Optional[Any] = None,
+    repository_version_id: Optional[str] = None,
+    allow_loopback_for_tests: bool = False,
+    verify_server_headless: bool = True,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """
+    Phase 7.3.3 Sequential Integration entrypoint:
+      - Plans comprehensively via Phase 7.3.1 `SequentialExecutionPlanner`
+        against the active PostgreSQL template catalog (no tech/severity narrowing,
+        no silent legacy fallback, no WAF bypass).
+      - Executes batches cleanly via Phase 7.3.2 `NucleiExecutionEngine` preserving
+        Fail-Closed ownership, active catalog, scope/SSRF, egress isolation, and
+        output protection invariants.
+      - Never reports planned templates as executed without `-tlog`/finding proof,
+        and never reports blocked/partial/failed states as clean completion.
+    """
+    from core.auth_vars_readiness import AuthVarsContext
+    from core.db_service import resolve_execution_owner_id
+    from core.nuclei_execution_engine import (
+        ExecutionAuthorizationError,
+        ExecutionConfigurationError,
+        ExecutionContext,
+        ExecutionRunStatus,
+        ExecutionSecurityError,
+        NucleiExecutionContract,
+        NucleiExecutionEngine,
+    )
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    from core.sequential_execution_planner import (
+        EphemeralProtectedInputStore,
+        PlanIntegrityError,
+        RepositoryUnavailableError,
+        SequentialExecutionPlanner,
+        SequentialPlanningError,
+        StagingExecutionBlockedError,
+        persist_execution_manifest,
+    )
+    from core.session import get_session_execution_context
+    from core.template_selection_service import ScanMode
+    from database import SessionLocal
+    from models.scan import ScanSessions
+
+    start_ts = time.monotonic()
+    if scan_id and is_scan_cancelled(scan_id):
+        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    profile_cfg = SecurityScanPlanner().get_profile_config(scan_profile)
+    effective_scan_id = scan_id or os.path.basename(os.path.abspath(session_dir))
+
+    print(
+        f"[4/4] جاري تخطيط وتنفيذ فحص Nuclei الشامل المتسلسل (Phase 7.3.3 Comprehensive Planner) [{scan_profile.upper()}]...",
+        flush=True,
+    )
+
+    try:
+        session_exec_ctx = get_session_execution_context(session_dir)
+    except Exception as exc:
+        err_msg = f"Failed to verify session execution context: {exc}"
+        _write_comprehensive_nuclei_outputs(
+            session_dir,
+            [],
+            {
+                "tool": "nuclei",
+                "selection_strategy": "comprehensive_sequential",
+                "status": "blocked_pre_execution",
+                "error": err_msg,
+                "execution_evidence_complete": False,
+                "verified_executed_templates_count": 0,
+                "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+            },
+        )
+        if scan_id:
+            update_status(scan_id, stage="phase3_vulnerabilities", tool="nuclei", progress=85, log_message=err_msg)
+        return False, []
+
+    auth_mode = str(session_exec_ctx.get("authorization_mode") or "public").strip().lower()
+    is_lab = auth_mode == "local_lab"
+    eff_network_mode = session_exec_ctx.get("network_mode")
+
+    nuclei_targets_file = os.path.join(session_dir, "nuclei_targets.txt")
+    targets: List[str] = []
+    if os.path.exists(nuclei_targets_file):
+        with open(nuclei_targets_file, "r", encoding="utf-8") as tf:
+            targets = [line.strip() for line in tf if line.strip()]
+    if not targets:
+        targets = prepare_nuclei_targets(session_dir)
+
+    clean_nuclei_session_artifacts(session_dir)
+    with open(nuclei_targets_file, "w", encoding="utf-8") as tf:
+        for t in targets:
+            tf.write(f"{t}\n")
+
+    active_db = db
+    owns_db = False
+    if active_db is None:
+        active_db = SessionLocal()
+        owns_db = True
+
+    protected_store = EphemeralProtectedInputStore()
+    try:
+        session_row = active_db.query(ScanSessions).filter(ScanSessions.scan_id == effective_scan_id).first()
+        db_session_exists = session_row is not None
+        resolved_owner = resolve_execution_owner_id(
+            active_db,
+            scan_id=effective_scan_id,
+            authorization_mode=auth_mode,
+            bind_session_if_unset=True,
+        )
+        if resolved_owner is None:
+            err_msg = (
+                "Authorization failed: trusted non-empty owner_id is required "
+                "(development owner context unavailable in production or unconfigured)."
+            )
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                [],
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "status": "blocked_pre_execution",
+                    "error": err_msg,
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=85,
+                    log_message=f"تم حظر تنفيذ Nuclei لغياب owner_id موثوق: {err_msg}",
+                )
+            return False, []
+
+        owner_str = str(resolved_owner)
+        target_hint = str(session_exec_ctx.get("effective_host") or "").strip() or None
+        if not target_hint and session_row is not None and getattr(session_row, "target", None) is not None:
+            target_hint = str(getattr(session_row.target, "domain_name", None) or "").strip() or None
+
+        try:
+            hl_svc = getattr(execution_engine, "_hl_svc", None) if execution_engine is not None else None
+            planner = SequentialExecutionPlanner(db=active_db, headless_readiness_service=hl_svc)
+            plan = planner.build_execution_plan(
+                session_dir=session_dir,
+                repository_version_id=repository_version_id,
+                scan_job_id=effective_scan_id,
+                target=target_hint,
+                require_active_version=True,
+                verify_snapshot=True,
+                verify_server_headless=verify_server_headless,
+                allow_loopback_for_tests=allow_loopback_for_tests,
+                protected_input_store=protected_store,
+                owner_id=owner_str,
+            )
+            persist_execution_manifest(plan=plan, session_dir=session_dir, scan_id=effective_scan_id)
+        except (
+            SequentialPlanningError,
+            RepositoryUnavailableError,
+            StagingExecutionBlockedError,
+            PlanIntegrityError,
+            ExecutionAuthorizationError,
+            ExecutionConfigurationError,
+            ExecutionSecurityError,
+        ) as p_exc:
+            status_str = (
+                "blocked_pre_execution"
+                if isinstance(p_exc, (StagingExecutionBlockedError, PlanIntegrityError, ExecutionSecurityError))
+                else "failed"
+            )
+            err_msg = str(p_exc)
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                [],
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "status": status_str,
+                    "error": err_msg,
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=85,
+                    log_message=f"تعذر إتمام التخطيط الشامل لـ Nuclei ({status_str}): {err_msg[:180]}",
+                )
+            return False, []
+        except Exception as p_exc:
+            err_msg = f"Unexpected planning error: {p_exc}"
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                [],
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "status": "failed",
+                    "error": err_msg,
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=85,
+                    log_message=f"فشل تخطيط Nuclei الشامل: {err_msg[:180]}",
+                )
+            return False, []
+
+        cov = dict(plan.coverage_statistics or {})
+        exec_reqs = dict(plan.execution_requirements or {})
+        primary_target = str((plan.authorized_target_scope or {}).get("primary_target") or target_hint or "").strip()
+        auth_scopes = list((plan.authorized_target_scope or {}).get("authorized_scopes") or [])
+
+        if scan_id:
+            update_status(
+                scan_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei",
+                progress=75,
+                log_message=(
+                    f"اكتمل التخطيط الشامل لـ Nuclei: مؤهلة={cov.get('total_sequential_eligible_count', 0)}، "
+                    f"مخطط للتنفيذ={len(plan.planned_templates)} قالبًا عبر {len(plan.planned_execution_groups)} مجموعات، "
+                    f"محجوب تخطيطيًا={len(plan.blocked_templates)}."
+                ),
+            )
+
+        if not plan.execution_permitted or not plan.planned_templates or not plan.planned_execution_groups:
+            reason = plan.staging_block_reason or "No executable template groups passed planning gates."
+            status_val = "blocked_pre_execution" if plan.staging_blocked else "blocked_no_eligible_templates"
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                [],
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "repository_version_id": plan.repository_version_id,
+                    "templates_version": plan.upstream_templates_version,
+                    "classification_policy_version": plan.classification_policy_version,
+                    "engine_version": NUCLEI_ENGINE_VERSION,
+                    "engine_digest": NUCLEI_ENGINE_DIGEST,
+                    "eligible_templates_count": cov.get("total_sequential_eligible_count", 0),
+                    "planned_templates_count": len(plan.planned_templates),
+                    "blocked_templates_count": len(plan.blocked_templates),
+                    "planned_pairs_count": cov.get("planned_template_target_pairs_count", 0),
+                    "submitted_templates_count": 0,
+                    "verified_executed_templates_count": 0,
+                    "verified_errored_templates_count": 0,
+                    "unverified_execution_templates_count": 0,
+                    "matched_templates_count": 0,
+                    "detected_findings_count": 0,
+                    "execution_evidence_complete": False,
+                    "coverage_statistics": cov,
+                    "execution_requirements": exec_reqs,
+                    "status": status_val,
+                    "error": reason,
+                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                },
+            )
+            return False, []
+
+        seq_auth_ctx = AuthVarsContext.for_sequential_scan(
+            target=primary_target,
+            authorized_scopes=auth_scopes,
+            owner_id=owner_str,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            session_dir=session_dir,
+        )
+        exec_ctx = ExecutionContext(
+            scan_job_id=plan.scan_job_id,
+            scan_mode=ScanMode.SEQUENTIAL.value,
+            owner_id=owner_str,
+            primary_target=primary_target,
+            authorized_scopes=auth_scopes,
+            repository_version_id=plan.repository_version_id,
+            session_dir=session_dir,
+            auth_vars_context=seq_auth_ctx,
+            protected_input_store=protected_store,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            require_db_scan_session=db_session_exists,
+            authorization_mode=auth_mode,
+        )
+        contract = NucleiExecutionContract.from_sequential_plan(plan, exec_ctx)
+        eff_policy = _build_comprehensive_batch_policy(
+            profile_cfg=profile_cfg,
+            session_dir=session_dir,
+            is_lab=is_lab,
+            eff_network_mode=eff_network_mode,
+            batch_policy=batch_policy,
+        )
+        engine = execution_engine or NucleiExecutionEngine()
+        run_res = engine.execute(
+            contract,
+            policy=eff_policy,
+            db=active_db,
+            verify_template_hashes=True,
+            verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
+        )
+
+        if run_res.status == ExecutionRunStatus.CANCELLED:
+            raise ScanCancelledException(run_res.cancellation_reason or f"Scan {effective_scan_id} cancelled.")
+
+        acct = run_res.template_accounting
+        pcounts = dict(run_res.finding_parser_counts or {})
+        findings = list(run_res.findings or [])
+        ok_nuc = (
+            run_res.status == ExecutionRunStatus.COMPLETED
+            and bool(acct.execution_evidence_complete)
+            and int(acct.verified_executed_templates_count or 0) > 0
+        )
+
+        metadata = {
+            "tool": "nuclei",
+            "scan_profile": scan_profile,
+            "sequential_policy": scan_profile,
+            "selection_strategy": "comprehensive_sequential",
+            "authorization_mode": auth_mode,
+            "owner_id": owner_str,
+            "repository_version_id": run_res.repository_version_id,
+            "engine_version": run_res.nuclei_engine_version,
+            "engine_digest": run_res.nuclei_image_digest,
+            "templates_version": run_res.upstream_templates_version,
+            "templates_commit": plan.upstream_templates_commit,
+            "classification_policy_version": plan.classification_policy_version,
+            "input_count": len(targets),
+            "profile_count": len(plan.planned_execution_groups),
+            "waf_bypassed": False,
+            "origin_ip": None,
+            "resolved_to_origin": False,
+            "waf_provider": "Disabled (Policy)",
+            "eligible_templates_count": acct.eligible_templates_count,
+            "selected_template_count": acct.planned_templates_count,
+            "planned_templates_count": acct.planned_templates_count,
+            "blocked_templates_count": acct.blocked_templates_count,
+            "planned_pairs_count": run_res.planned_pairs_count,
+            "submitted_pairs_count": run_res.submitted_pairs_count,
+            "submitted_templates_count": acct.submitted_templates_count,
+            "verified_executed_templates_count": acct.verified_executed_templates_count,
+            "verified_errored_templates_count": acct.verified_errored_templates_count,
+            "unverified_execution_templates_count": acct.unverified_execution_templates_count,
+            "matched_templates_count": acct.matched_templates_count,
+            "detected_findings_count": acct.detected_findings_count,
+            "execution_evidence_complete": acct.execution_evidence_complete,
+            "evidence_notes": list(acct.evidence_notes or []),
+            "raw_count": pcounts.get("raw_count", 0),
+            "valid_count": pcounts.get("valid_count", 0),
+            "invalid_count": pcounts.get("invalid_count", 0),
+            "duplicate_count": pcounts.get("duplicate_count", 0),
+            "out_of_scope_count": pcounts.get("out_of_scope_count", 0),
+            "finding_count": len(findings),
+            "egress_isolation_mode": run_res.egress_isolation_mode,
+            "egress_isolation_enforced": run_res.egress_isolation_enforced,
+            "egress_verification_detail": run_res.egress_verification_detail,
+            "artifact_classification": run_res.artifact_classification,
+            "unencrypted_raw_retention_supported": run_res.unencrypted_raw_retention_supported,
+            "redacted_artifacts_dir": run_res.redacted_artifacts_dir,
+            "cleanup_completed": run_res.cleanup_completed,
+            "execution_requirements": exec_reqs,
+            "coverage_statistics": cov,
+            "errors": list(run_res.errors or []),
+            "error": "; ".join(run_res.errors[:3]) if run_res.errors else None,
+            "status": run_res.status.value,
+            "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+        }
+        _write_comprehensive_nuclei_outputs(
+            session_dir=session_dir,
+            findings=findings,
+            metadata=metadata,
+            execution_result_summary=run_res.to_summary_dict(),
+        )
+
+        if scan_id:
+            if ok_nuc:
+                log_msg = (
+                    f"اكتمل تنفيذ Nuclei الشامل: تم التحقق من تنفيذ {acct.verified_executed_templates_count}/"
+                    f"{acct.planned_templates_count} قالبًا (أدلة -tlog مكتملة)، ورصد {len(findings)} نتيجة."
+                )
+            else:
+                err_hint = (metadata["error"] or run_res.egress_verification_detail or run_res.status.value)[:180]
+                log_msg = (
+                    f"لم يكتمل تنفيذ Nuclei الشامل (status={run_res.status.value}, "
+                    f"executed={acct.verified_executed_templates_count}/{acct.planned_templates_count}): {err_hint}"
+                )
+            update_status(scan_id, progress=85, log_message=log_msg)
+
+        return ok_nuc, findings
+    finally:
+        protected_store.clear()
+        if owns_db and active_db is not None:
+            active_db.close()
+
+
 def run_nuclei(
     session_dir: str,
     scan_id: Optional[str] = None,
     severity: Optional[str] = None,
-    scan_profile: str = "safe"
+    scan_profile: str = "comprehensive",
+    use_comprehensive_planner: Optional[bool] = None,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Standard production entrypoint for Nuclei in YemenScan pipeline.
-    Runs the official pinned Nuclei container with safe default flags, signed templates,
-    and adaptive 3-layer template selection. Strictly NO native fallback.
-
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Controls rate-limits,
-                      concurrency, timeouts and retry counts read from scan_capability_matrix.json.
+    When `use_comprehensive_planner` (or `YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER=true`)
+    is active, delegates strictly to Phase 7.3.1/7.3.2 `run_comprehensive_sequential_nuclei`
+    without falling back silently to legacy adaptive tags.
     """
+    use_comp = (
+        bool(use_comprehensive_planner)
+        if use_comprehensive_planner is not None
+        else os.getenv("YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER", "false").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    if use_comp:
+        return run_comprehensive_sequential_nuclei(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            scan_profile=scan_profile,
+        )
+
     import time
     print(f"[4/4] جاري تشغيل فحص الثغرات الرسمي الآمن التكيفي (ProjectDiscovery Nuclei Adaptive) [{scan_profile.upper()}]...", flush=True)
 
@@ -1141,24 +1663,32 @@ def run_nuclei(
     with open(combined_raw_path, "w", encoding="utf-8") as crf:
         pass  # initialize empty file
 
-    # Check for confirmed Origin IP & WAF Bypass
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
+    # Check execution context (isolated local_lab vs public) and WAF Bypass
+    from core.session import get_session_execution_context
+    exec_ctx = get_session_execution_context(session_dir)
+    is_lab = exec_ctx.get("authorization_mode") == "local_lab"
+    eff_network_mode = exec_ctx.get("network_mode")
+
     origin_extra_hosts: Optional[Dict[str, str]] = None
-    waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
-    origin_ip = None
-    if waf_bypassed:
-        candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
-        from core.target_validator import is_safe_ip_address
-        if candidate_orig and is_safe_ip_address(candidate_orig):
-            origin_ip = candidate_orig
-            root_dom = waf_info.get("domain") or ""
-            if root_dom and origin_ip:
-                origin_extra_hosts = {
-                    root_dom: origin_ip,
-                    f"www.{root_dom}": origin_ip
-                }
-                print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Nuclei: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}) عبر حاوية الفحص.", flush=True)
+    waf_info: Dict[str, Any] = {}
+    waf_bypassed: bool = False
+    origin_ip: Optional[str] = None
+    if not is_lab:
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
+        waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
+        if waf_bypassed:
+            candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
+            from core.target_validator import is_safe_ip_address
+            if candidate_orig and is_safe_ip_address(candidate_orig):
+                origin_ip = candidate_orig
+                root_dom = waf_info.get("domain") or ""
+                if root_dom and origin_ip:
+                    origin_extra_hosts = {
+                        root_dom: origin_ip,
+                        f"www.{root_dom}": origin_ip
+                    }
+                    print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Nuclei: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}) عبر حاوية الفحص.", flush=True)
 
     # WAF Evasion Engine (Active when WAF is present without verified origin, or in deep profile)
     from core.waf_evasion import WAFEvasionEngine
@@ -1269,7 +1799,10 @@ def run_nuclei(
             "-etags", _nuclei_exclude_tags,
             "-dut",
             "-ni",
-            "-lna",
+        ]
+        if not eff_network_mode:
+            args.append("-lna")
+        args.extend([
             "-iv", "4",
             "-irr",
             "-rl", _nuclei_rate_limit,
@@ -1280,7 +1813,7 @@ def run_nuclei(
             "-duc",
             "-nc",
             "-silent"
-        ]
+        ])
         if nuclei_evasion_args:
             args.extend(nuclei_evasion_args)
 
@@ -1295,15 +1828,19 @@ def run_nuclei(
 
         print(f"[*] تشغيل مجموعة الفحص {p_idx}/{len(profiles)} ({len(selected_templates)} قوالب مختارة ضد {len(profile_targets)} أهداف)...", flush=True)
 
-        success, output = run_docker_tool(
-            image=NUCLEI_DOCKER_IMAGE,
-            args=args,
-            volume_dir=session_dir,
-            timeout=p_timeout,
-            extra_volumes=extra_vols,
-            scan_id=scan_id,
-            extra_hosts=origin_extra_hosts
-        )
+        nuc_docker_kwargs: Dict[str, Any] = {
+            "image": NUCLEI_DOCKER_IMAGE,
+            "args": args,
+            "volume_dir": session_dir,
+            "timeout": p_timeout,
+            "extra_volumes": extra_vols,
+            "scan_id": scan_id,
+            "extra_hosts": origin_extra_hosts,
+        }
+        if eff_network_mode is not None:
+            nuc_docker_kwargs["network_mode"] = eff_network_mode
+
+        success, output = run_docker_tool(**nuc_docker_kwargs)
 
         executed_any_profile = True
         if success:
@@ -1751,18 +2288,21 @@ def run_wapiti_dast(
     # Verify local image identity before execution (fail closed)
     verify_wapiti_image_identity()
 
-    # Normalize and validate profile
-    from core.security_scan_planner import SecurityScanPlanner, is_same_origin, VALID_SCAN_PROFILES
-    if profile not in VALID_SCAN_PROFILES:
+    # Normalize and validate profile (supporting unified sequential 'comprehensive' + independent profiles)
+    from core.security_scan_planner import SecurityScanPlanner, is_same_origin, ALL_SCAN_PROFILES
+    if profile not in ALL_SCAN_PROFILES:
         profile = "safe"
+    is_read_only_wapiti = profile == "safe"
+    # Unified sequential 'comprehensive' policy restores the original Deep Wapiti baseline
+    is_deep_like_wapiti = profile in ("deep", "comprehensive")
     planner = SecurityScanPlanner()
     # Load profile config from matrix for timeout/parameter values
     profile_cfg = planner.get_profile_config(profile)
 
-    _default_origins = 25 if profile == "deep" else (15 if profile == "dast_light" else 10)
-    _default_params  = 120 if profile == "deep" else (50 if profile == "dast_light" else 30)
-    _default_links   = 150 if profile == "deep" else (80 if profile == "dast_light" else 50)
-    _default_files   = 120 if profile == "deep" else (60 if profile == "dast_light" else 30)
+    _default_origins = 25 if is_deep_like_wapiti else (15 if profile == "dast_light" else 10)
+    _default_params  = 120 if is_deep_like_wapiti else (50 if profile == "dast_light" else 30)
+    _default_links   = 150 if is_deep_like_wapiti else (80 if profile == "dast_light" else 50)
+    _default_files   = 120 if is_deep_like_wapiti else (60 if profile == "dast_light" else 30)
 
     _wapiti_max_scan_time    = profile_cfg.get("wapiti_max_scan_time", 240)
     _wapiti_max_attack_time  = profile_cfg.get("wapiti_max_attack_time", 60)
@@ -1775,9 +2315,9 @@ def run_wapiti_dast(
     _container_timeout       = profile_cfg.get("container_timeout_wapiti", 360)
     _max_origins             = profile_cfg.get("wapiti_max_origins", _default_origins)
 
-    if profile == "deep":
+    if is_deep_like_wapiti:
         print(
-            f"[*] بروفايل الفحص العميق (deep) مفعّل — الحد الأقصى للأصول: {_max_origins}، "
+            f"[*] بروفايل الفحص العميق ({profile}) مفعّل — الحد الأقصى للأصول: {_max_origins}، "
             f"التوازي المبدئي: {_wapiti_tasks}، مهلة الأصل: {_wapiti_max_scan_time}s، عمق الزحف: {_wapiti_depth}",
             flush=True
         )
@@ -1818,8 +2358,8 @@ def run_wapiti_dast(
                     "python_dependencies_locked": True
                 },
                 "profile": profile,
-                "crawl_policy": "read_only" if profile == "safe" else "standard",
-                "allowed_http_methods": ["GET", "HEAD"] if profile == "safe" else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                "crawl_policy": "read_only" if is_read_only_wapiti else "standard",
+                "allowed_http_methods": ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                 "form_submission_enabled": profile_cfg.get("wapiti_form_submission", False),
                 "blocked_crawler_request_count": 0,
                 "blocked_method_counts": {},
@@ -1878,24 +2418,32 @@ def run_wapiti_dast(
     executed_any = False
     any_success = False
 
-    # Check for confirmed Origin IP & WAF Bypass
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
+    # Check session isolation context and confirmed Origin IP & WAF Bypass (never runs origin bypass in local_lab)
+    from core.session import get_session_execution_context
+    wap_exec_ctx = get_session_execution_context(session_dir)
+    wap_is_lab = wap_exec_ctx.get("authorization_mode") == "local_lab"
+    wap_network_mode = wap_exec_ctx.get("network_mode")
+
     origin_extra_hosts: Optional[Dict[str, str]] = None
-    waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
+    waf_info: Dict[str, Any] = {}
+    waf_bypassed = False
     origin_ip = None
-    if waf_bypassed:
-        candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
-        from core.target_validator import is_safe_ip_address
-        if candidate_orig and is_safe_ip_address(candidate_orig):
-            origin_ip = candidate_orig
-            root_dom = waf_info.get("domain") or ""
-            if root_dom and origin_ip:
-                origin_extra_hosts = {
-                    root_dom: origin_ip,
-                    f"www.{root_dom}": origin_ip
-                }
-                print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Wapiti DAST: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
+    if not wap_is_lab:
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
+        waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
+        if waf_bypassed:
+            candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
+            from core.target_validator import is_safe_ip_address
+            if candidate_orig and is_safe_ip_address(candidate_orig):
+                origin_ip = candidate_orig
+                root_dom = waf_info.get("domain") or ""
+                if root_dom and origin_ip:
+                    origin_extra_hosts = {
+                        root_dom: origin_ip,
+                        f"www.{root_dom}": origin_ip
+                    }
+                    print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Wapiti DAST: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
 
     # WAF Evasion Engine (Active when WAF is present without verified origin, or in deep profile)
     from core.waf_evasion import WAFEvasionEngine
@@ -1958,12 +2506,12 @@ def run_wapiti_dast(
 
         if is_redirect_only:
             args.extend(["-l", "1", "-dr", "1", "--no-form-submission"])
-        elif profile == "deep":
+        elif is_deep_like_wapiti:
             args.extend(["-l", "2", "-dr", "2"])
         else:
             args.extend(["-l", "1", "-dr", "1"])
 
-        if profile == "safe" and not is_redirect_only:
+        if is_read_only_wapiti and not is_redirect_only:
             args.append("--no-form-submission")
 
         if verify_ssl:
@@ -1979,18 +2527,32 @@ def run_wapiti_dast(
             if t_spec.get("origin") == target_orig:
                 seeds = [s for s in t_spec.get("seed_urls", []) if is_same_origin(s, target_orig)]
                 break
-        max_seeds = 15 if profile == "deep" else 8
+        seed_urls_file = os.path.join(session_dir, "seed_urls.json")
+        if os.path.exists(seed_urls_file):
+            try:
+                with open(seed_urls_file, "r", encoding="utf-8") as suf:
+                    preserved_seeds = (json.load(suf) or {}).get("seed_urls", [])
+                for ps in preserved_seeds:
+                    if isinstance(ps, str) and is_same_origin(ps, target_orig) and ps not in seeds:
+                        seeds.insert(0, ps)
+            except Exception:
+                pass
+        max_seeds = 15 if is_deep_like_wapiti else 8
         for s in seeds[:max_seeds]:
             args.extend(["-s", s])
 
-        success, output = run_docker_tool(
-            image=WAPITI_DOCKER_IMAGE,
-            args=args,
-            volume_dir=session_dir,
-            timeout=_container_timeout,
-            scan_id=scan_id,
-            extra_hosts=origin_extra_hosts
-        )
+        wap_docker_kwargs: Dict[str, Any] = {
+            "image": WAPITI_DOCKER_IMAGE,
+            "args": args,
+            "volume_dir": session_dir,
+            "timeout": _container_timeout,
+            "scan_id": scan_id,
+            "extra_hosts": origin_extra_hosts,
+        }
+        if wap_network_mode is not None:
+            wap_docker_kwargs["network_mode"] = wap_network_mode
+
+        success, output = run_docker_tool(**wap_docker_kwargs)
 
         # Clean up ephemeral Wapiti SQLite session folder after each origin
         if os.path.exists(sess_sub_dir):
@@ -2095,8 +2657,8 @@ def run_wapiti_dast(
     disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
     review_modules = planner.matrix.get("wapiti_active_attack_modules_review", [])
 
-    crawl_policy = "read_only" if profile == "safe" else "standard"
-    allowed_methods = ["GET", "HEAD"] if profile == "safe" else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    crawl_policy = "read_only" if is_read_only_wapiti else "standard"
+    allowed_methods = ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     form_submission_enabled = profile_cfg.get("wapiti_form_submission", False)
     blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
     blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})

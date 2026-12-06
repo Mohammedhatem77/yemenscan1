@@ -1388,6 +1388,17 @@ class TemplateSelectionService:
 
         # Classify target type
         target_type, target_host = self._classify_target(clean_target)
+        dns_inapplicable_local_target = False
+        if target_type != "ip":
+            try:
+                from core.target_validator import TargetValidationError as _TVErr, parse_and_normalize_target
+                _parsed_tgt = parse_and_normalize_target(clean_target)
+                dns_inapplicable_local_target = (
+                    _parsed_tgt.target_kind in ("lab_host", "localhost")
+                    or "." not in (_parsed_tgt.normalized_host or "")
+                )
+            except _TVErr:
+                dns_inapplicable_local_target = "." not in (target_host or "")
 
         # Check scope
         in_scope_default = True
@@ -1473,8 +1484,12 @@ class TemplateSelectionService:
 
                 # 3. Target Compatibility
                 is_compat = self._is_template_compatible_with_target(t, target_type)
+                reason_tag = target_type
+                if is_compat and dns_inapplicable_local_target and ("dns" in {str(p).lower() for p in t.protocols}):
+                    is_compat = False
+                    reason_tag = "local_lab"
                 if not is_compat:
-                    blocking.append(f"incompatible_target_type:{target_type}")
+                    blocking.append(f"incompatible_target_type:{reason_tag}")
                     breakdown["incompatible_protocol"] += 1
                     incompatible_target += 1
 
@@ -1752,21 +1767,19 @@ class TemplateSelectionService:
 
     @staticmethod
     def _classify_target(target: str) -> Tuple[str, str]:
-        """Returns (target_type, host_string). target_type is 'url', 'ip', or 'domain'."""
-        t = target.strip()
-        if t.startswith("http://") or t.startswith("https://"):
-            parsed = urlparse(t)
-            host = parsed.hostname or t
-            return "url", host
-        # Check IP
+        """Returns (target_type, host_string) via central target parser (fixes IPv6 & host:port)."""
+        from core.target_validator import parse_and_normalize_target, TargetValidationError
+        t = (target or "").strip()
         try:
-            ipaddress.ip_address(t)
-            return "ip", t
-        except ValueError:
-            pass
-        # Domain
-        host = t.split(":")[0]  # strip port if present
-        return "domain", host
+            parsed = parse_and_normalize_target(t)
+            if parsed.input_kind == "url":
+                return "url", parsed.normalized_host
+            if parsed.target_kind in ("ipv4", "ipv6"):
+                return "ip", parsed.normalized_host
+            return "domain", parsed.normalized_host
+        except TargetValidationError:
+            host = t.split(":")[0]
+            return "domain", host
 
     @staticmethod
     def _is_host_in_scope(host: str, authorized_scopes: List[str]) -> bool:

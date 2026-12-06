@@ -270,14 +270,11 @@ def _is_verified_shared_hosting(
     return _san_covers_domain(sans, clean_root) and _san_covers_domain(sans, clean_host)
 
 def clean_domain(domain_str: str) -> str:
-    """Extracts a normalized, lowercase host without protocols, ports, or paths."""
+    """Extracts a normalized, lowercase host (preserving IPv6) via central target helper."""
     if not domain_str or not isinstance(domain_str, str):
         return ""
-    d = domain_str.strip().lower()
-    if "://" in d:
-        d = d.split("://", 1)[1]
-    d = d.split("/", 1)[0].split(":", 1)[0].rstrip(".")
-    return d
+    from core.target_validator import extract_normalized_host
+    return extract_normalized_host(domain_str)
 
 def is_domain_matching_root(candidate: str, root_domain: str) -> bool:
     """Checks whether candidate domain is identical to root_domain or a subdomain of it."""

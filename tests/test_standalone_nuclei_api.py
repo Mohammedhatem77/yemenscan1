@@ -793,13 +793,13 @@ def test_05_preview_and_five_dimension_readiness(api_env: Dict[str, Any]):
     assert sc_item["in_scope"] is False
     assert sc_item["overall_ready"] is False
 
-    # 4. SSRF blocked -> 400
+    # 4. SSRF / loopback blocked -> 403 via Unified Target Validation (no bypass allowed)
     ssrf_resp = client.post(
         "/api/tools/nuclei/evaluate",
         headers=headers,
         json={"version_id": active_vid, "target": "http://127.0.0.1:8080", "template_ids": ["tid-http-ready-1"]},
     )
-    assert ssrf_resp.status_code == 400
+    assert ssrf_resp.status_code == 403
 
     # 5. Client readiness spoofing / extra fields forbidden -> 422
     spoof_resp = client.post(

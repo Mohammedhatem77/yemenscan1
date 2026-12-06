@@ -137,3 +137,11 @@ volumes:
     driver: local
   redis_data:
     driver: local
+
+# Optional isolated internal bridge network strictly for development/testing local labs
+# (db, redis, web, worker, and flower are intentionally NOT attached to this network).
+networks:
+  yemenscan_lab_net:
+    name: yemenscan_lab_net
+    driver: bridge
+    internal: true

@@ -520,11 +520,36 @@ headless:
           - jsval
 """
 
-        with tempfile.TemporaryDirectory(prefix="yemenscan_headless_probe_") as tmp_dir:
-            with open(os.path.join(tmp_dir, "probe.yaml"), "w", encoding="utf-8") as fh:
+        probe_parent: Optional[str] = None
+        if os.getenv("HOST_PROJECT_DIR", "").strip():
+            # Inside DooD worker/web containers, only shared project subdirs (like /app/scans)
+            # map via HOST_PROJECT_DIR to the host filesystem for sibling docker run mounts.
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            shared_scans = os.path.join(base_dir, "scans")
+            if os.path.isdir(shared_scans):
+                probe_parent = os.path.join(shared_scans, ".headless_probe_tmp")
+                os.makedirs(probe_parent, mode=0o755, exist_ok=True)
+                try:
+                    os.chmod(probe_parent, 0o755)
+                except Exception:
+                    pass
+
+        with tempfile.TemporaryDirectory(prefix="yemenscan_headless_probe_", dir=probe_parent) as tmp_dir:
+            try:
+                os.chmod(tmp_dir, 0o755)
+            except Exception:
+                pass
+            probe_yaml_path = os.path.join(tmp_dir, "probe.yaml")
+            targets_txt_path = os.path.join(tmp_dir, "targets.txt")
+            with open(probe_yaml_path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(probe_tmpl)
-            with open(os.path.join(tmp_dir, "targets.txt"), "w", encoding="utf-8") as fh:
+            with open(targets_txt_path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("http://127.0.0.1:18080/\n")
+            for p_file in (probe_yaml_path, targets_txt_path):
+                try:
+                    os.chmod(p_file, 0o644)
+                except Exception:
+                    pass
 
             docker_args = build_hardened_docker_run_args(
                 config=config,

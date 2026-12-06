@@ -22,6 +22,7 @@ from models import (
 )
 from core.db_service import (
     create_target_and_session,
+    resolve_execution_owner_id,
     save_discovered_assets,
     ingest_vulnerabilities,
     complete_scan_session,
@@ -32,11 +33,21 @@ from core.session import (
     create_scan_session,
     get_status,
     get_session_dir,
+    get_session_execution_context,
     list_all_scans,
     resume_scan_session
 )
 from core.pipeline import run_full_pipeline
-from core.target_validator import validate_target_domain, validate_standalone_target, TargetValidationError
+from core.target_validator import (
+    TargetErrorCode,
+    TargetValidationError,
+    extract_normalized_host,
+    parse_and_normalize_target,
+    redact_target_string,
+    validate_standalone_target,
+    validate_target_decision,
+    validate_target_domain,
+)
 from core.target_prioritizer import prioritize_hosts, prioritize_ports, prioritize_urls, prioritize_dict_records
 from core.scope_classifier import build_scope_badge
 from core.tasks import (
@@ -90,6 +101,7 @@ except ImportError:
     genai = None
 
 from core.execution_engine import (
+    _validate_session_override_items,
     run_stage1_pipeline,
     run_stage2_pipeline,
     run_stage3_pipeline,
@@ -181,7 +193,7 @@ if os.path.exists(FRONTEND_ASSETS):
 class ScanRequest(BaseModel):
     domain: Optional[str] = None
     target: Optional[str] = None
-    scan_profile: Optional[str] = "safe"  # 'safe' | 'dast_light' | 'deep'
+    scan_profile: Optional[str] = "comprehensive"
 
 class Stage1RunRequest(BaseModel):
     domain: Optional[str] = None
@@ -285,33 +297,44 @@ def validate_target_endpoint(
             detail="يرجى إدخال اسم النطاق أو الرابط المستهدف للتحقق منه."
         )
 
+    safe_raw = redact_target_string(raw_target)
     try:
-        clean_domain, resolved_ips = validate_target_domain(raw_target, check_dns=True)
+        decision = validate_target_decision(raw_target, check_dns=True, verify_lab_network=True)
+        clean_domain = decision.effective_host
+        resolved_ips = list(decision.resolved_ips)
+        audit = decision.to_audit_dict()
         return {
             "status": "valid",
             "valid": True,
-            "target_raw": raw_target,
+            "target_raw": safe_raw,
             "clean_domain": clean_domain,
+            "normalized_target": audit["effective_destination"],
+            "target_kind": decision.parsed.target_kind,
+            "input_kind": decision.parsed.input_kind,
+            "authorization_mode": decision.authorization.authorization_mode,
+            "tool_compatibility": audit["tool_compatibility"],
             "resolved_ips": resolved_ips,
             "primary_ip": resolved_ips[0] if resolved_ips else None,
-            "message": f"النطاق '{clean_domain}' صالح ونشط على شبكة الإنترنت ويمتلك سجلات DNS موثوقة ({len(resolved_ips)} IP).",
+            "message": f"النطاق '{clean_domain}' صالح ونشط ومصرح بفحصه ({len(resolved_ips)} IP).",
             "ready_to_scan": True
         }
     except TargetValidationError as ve:
         return {
             "status": "invalid",
             "valid": False,
-            "target_raw": raw_target,
-            "error": ve.message,
+            "target_raw": safe_raw,
+            "error": redact_target_string(ve.message),
             "error_code": ve.code,
+            "target_kind": ve.target_kind,
+            "authorization_mode": ve.authorization_mode,
             "ready_to_scan": False
         }
     except Exception as exc:
         return {
             "status": "invalid",
             "valid": False,
-            "target_raw": raw_target,
-            "error": f"خطأ أثناء فحص النطاق عبر خوادم DNS: {str(exc)}",
+            "target_raw": safe_raw,
+            "error": f"خطأ أثناء فحص النطاق عبر خوادم DNS: {redact_target_string(str(exc))}",
             "error_code": "DNS_ERROR",
             "ready_to_scan": False
         }
@@ -345,22 +368,14 @@ def start_scan(
     db: Session = Depends(get_db)
 ):
     """
-    Starts an end-to-end security assessment across Phase 1, Phase 2, and Phase 3.
+    Starts an end-to-end security assessment across Phase 1, Phase 2, and Phase 3
+    under the single Unified Comprehensive Sequential Policy ('comprehensive').
     Accepts target domain via query parameter ?domain=... OR JSON body {"domain": "..."}.
-    Enforces strict RFC syntax, public TLD validation, and active DNS resolution before starting.
-
-    scan_profile: 'safe' (default) | 'dast_light' | 'deep'
-      - safe:       Passive checks only. No form submission. Fast.
-      - dast_light: Adds CSRF + open-redirect form testing. Medium depth.
-      - deep:       Full non-destructive injection suite (SQLi, XSS, LFI, SSRF, CRLF, LDAP).
-                    For authorised/benchmark targets ONLY. Extended timeouts.
+    Enforces strict RFC syntax, TLD/local-lab policy, and target authorization before starting.
     """
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
+    from core.security_scan_planner import normalize_sequential_scan_policy
     target_raw = None
-    # Resolve scan_profile from query or body
-    effective_profile = "safe"
-    if isinstance(scan_profile, str) and scan_profile.strip() in _VALID_PROFILES:
-        effective_profile = scan_profile.strip()
+    effective_profile = normalize_sequential_scan_policy(scan_profile)
 
     if isinstance(domain, str) and domain.strip():
         target_raw = domain.strip()
@@ -369,8 +384,7 @@ def start_scan(
             target_raw = request.domain.strip()
         elif isinstance(request.target, str) and request.target.strip():
             target_raw = request.target.strip()
-        if isinstance(request.scan_profile, str) and request.scan_profile.strip() in _VALID_PROFILES:
-            effective_profile = request.scan_profile.strip()
+        effective_profile = normalize_sequential_scan_policy(request.scan_profile or effective_profile)
         
     if not target_raw:
         raise HTTPException(
@@ -378,21 +392,44 @@ def start_scan(
             detail="يرجى تحديد النطاق المستهدف عبر query parameter ?domain=... أو داخل الـ JSON body."
         )
 
-    # 1. Strict Target Validation (Syntax, TLD, and Live DNS Resolution)
+    # 1. Unified Central Target Validation (Syntax, Policy/Lab Isolation, Live DNS & SSRF)
     try:
-        clean_domain, resolved_ips = validate_target_domain(target_raw, check_dns=True)
+        decision = validate_target_decision(target_raw, check_dns=True, verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=ve.status_code, detail=ve.message)
+        raise HTTPException(status_code=ve.status_code, detail=redact_target_string(ve.message))
 
-    # 2. Initialize Scan Session & Database Tracking
-    scan_id = create_scan_session(clean_domain)
+    if decision.parsed.target_kind == "ipv6":
+        raise HTTPException(
+            status_code=400,
+            detail=f"عنوان IPv6 غير مدعوم للتنفيذ الآلي عبر أدوات الفحص الحالية ({TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED}).",
+        )
+
+    clean_domain = decision.effective_host
+    resolved_ips = list(decision.resolved_ips)
+    target_spec = decision.to_audit_dict()
+
+    dev_owner_id: Optional[int] = None
+    try:
+        dev_owner_id = resolve_execution_owner_id(
+            db,
+            scan_id=None,
+            authorization_mode=decision.authorization.authorization_mode,
+        )
+    except Exception as e:
+        print(f"[!] Warning: Could not resolve dev execution owner: {e}", flush=True)
+
+    if dev_owner_id is not None and isinstance(target_spec.get("authorization"), dict):
+        target_spec["authorization"]["owner_id"] = dev_owner_id
+
+    # 2. Initialize Scan Session & Database Tracking (persisting redacted target_spec without secrets)
+    scan_id = create_scan_session(clean_domain, target_spec=target_spec)
 
     try:
-        create_target_and_session(db, clean_domain, scan_id)
+        create_target_and_session(db, clean_domain, scan_id, owner_id=dev_owner_id)
     except Exception as e:
         print(f"[!] Warning: Could not register scan session in DB: {e}", flush=True)
 
-    print(f"\n[*] تم التحقق بنجاح من النطاق ({clean_domain} -> {resolved_ips}). تشغيل أدوات الفحص في الخلفية (profile={effective_profile})...", flush=True)
+    print(f"\n[*] تم التحقق بنجاح من الهدف ({clean_domain} -> {resolved_ips}, mode={decision.authorization.authorization_mode}). تشغيل أدوات الفحص في الخلفية (profile={effective_profile})...", flush=True)
     
     # 3. Pass to distributed execution (Celery worker with BackgroundTasks fallback)
     dispatch_scan_pipeline(clean_domain, scan_id, scan_profile=effective_profile, background_tasks=background_tasks)
@@ -401,9 +438,12 @@ def start_scan(
         "status": "success",
         "scan_id": scan_id,
         "target_domain": clean_domain,
+        "normalized_target": target_spec["effective_destination"],
+        "target_kind": decision.parsed.target_kind,
+        "authorization_mode": decision.authorization.authorization_mode,
         "resolved_ips": resolved_ips,
         "scan_profile": effective_profile,
-        "message": f"تم التحقق بنجاح من النطاق '{clean_domain}'. بدأت منظومة الفحص الأمني العمل في الخلفية.",
+        "message": f"تم التحقق بنجاح من الهدف '{clean_domain}'. بدأت منظومة الفحص الأمني العمل في الخلفية.",
         "phases": [
             "المرحلة الأولى: Subfinder (النطاقات) + Naabu (المنافذ)",
             "المرحلة الثانية: HTTPX (الخدمات الحية) + Kiterunner (واجهات الـ APIs)",
@@ -489,9 +529,16 @@ def resume_scan_endpoint(
     if not target_domain:
         session_record = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
         if session_record and session_record.target:
-            target_domain = session_record.target.domain
-        else:
+            target_domain = getattr(session_record.target, "domain_name", None) or getattr(session_record.target, "domain", None)
+        if not target_domain:
             raise HTTPException(status_code=400, detail="تعذر تحديد النطاق المستهدف لجلسة الفحص.")
+
+    session_dir = get_session_dir(scan_id)
+    try:
+        get_session_execution_context(session_dir)
+        validate_target_decision(target_domain, check_dns=False, verify_lab_network=True)
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
     # 1. Safely reset session status to running and clear cancellation
     resume_scan_session(scan_id)
@@ -505,18 +552,9 @@ def resume_scan_endpoint(
     except Exception as e:
         print(f"[!] Warning: failed to update DB session status on resume: {e}", flush=True)
 
-    # 3. Determine scan_profile from metadata if available
-    session_dir = get_session_dir(scan_id)
-    scan_profile = "safe"
-    unified_meta_path = os.path.join(session_dir, "scan_metadata.json")
-    if os.path.exists(unified_meta_path):
-        try:
-            with open(unified_meta_path, "r", encoding="utf-8") as mf:
-                mdata = json.load(mf)
-                if mdata.get("scan_profile"):
-                    scan_profile = mdata["scan_profile"]
-        except Exception:
-            pass
+    # 3. Enforce unified comprehensive policy on sequential resume
+    from core.security_scan_planner import normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(None)
 
     # 4. Dispatch scan pipeline with resume=True
     dispatch_scan_pipeline(target_domain, scan_id, scan_profile=scan_profile, background_tasks=background_tasks, resume=True)
@@ -558,16 +596,36 @@ def run_stage1_endpoint(
     if not status:
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
 
-    domain = (req.domain if req and req.domain else None) or status.get("target_domain")
+    bound_domain = status.get("target_domain")
+    requested_domain = req.domain.strip() if (req and req.domain and req.domain.strip()) else None
+    domain = bound_domain or requested_domain
     if not domain:
         raise HTTPException(status_code=400, detail="يرجى إرسال النطاق المستهدف للمرحلة الأولى.")
 
-    dispatch_stage1(scan_id, domain, background_tasks=background_tasks)
+    try:
+        get_session_execution_context(get_session_dir(scan_id))
+        if requested_domain and bound_domain:
+            p_req = parse_and_normalize_target(requested_domain)
+            p_bnd = parse_and_normalize_target(bound_domain)
+            if p_req.normalized_host != p_bnd.normalized_host:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"تم رفض تبديل الهدف في المرحلة الأولى: الهدف المطلوب '{requested_domain}' لا يطابق هدف الجلسة '{bound_domain}'.",
+                )
+        decision = validate_target_decision(domain, check_dns=False, verify_lab_network=True)
+        clean_domain = decision.effective_host
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
+
+    try:
+        dispatch_stage1(scan_id, clean_domain, background_tasks=background_tasks)
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
     return {
         "status": "started",
         "scan_id": scan_id,
         "stage": "stage1_discovery",
-        "target_domain": domain,
+        "target_domain": clean_domain,
         "message": "بدأ تنفيذ المرحلة الأولى (الاستكشاف وفحص المنافذ) في الخلفية."
     }
 
@@ -578,6 +636,13 @@ def run_stage2_endpoint(scan_id: str, background_tasks: BackgroundTasks):
     status = get_status(scan_id)
     if not status:
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
+
+    try:
+        get_session_execution_context(get_session_dir(scan_id))
+        if status.get("target_domain"):
+            validate_target_decision(status["target_domain"], check_dns=False, verify_lab_network=True)
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
     dispatch_stage2(scan_id, background_tasks=background_tasks)
     return {
@@ -592,22 +657,22 @@ def run_stage2_endpoint(scan_id: str, background_tasks: BackgroundTasks):
 def run_stage3_endpoint(
     scan_id: str,
     background_tasks: BackgroundTasks,
-    scan_profile: Optional[str] = Query("safe", description="'safe' | 'dast_light' | 'deep'")
+    scan_profile: Optional[str] = Query("comprehensive", description="Unified comprehensive sequential policy")
 ):
-    """تشغيل المرحلة الثالثة فقط (Nuclei + Wapiti) لجلسة الفحص المحددة.
-    
-    scan_profile: 'safe' (افتراضي) | 'dast_light' | 'deep'
-      - safe:       فحص سلبي فقط — رؤوس وإعدادات. بدون إرسال نماذج. سريع.
-      - dast_light: يضيف اختبار CSRF + Open Redirect للنماذج. عمق متوسط.
-      - deep:       مجموعة حقن كاملة غير مدمرة (SQLi, XSS, LFI, SSRF, CRLF, LDAP).
-                    للأهداف المرخصة وبيئات الاختبار القياسية فقط. مهلات ممتدة.
-    """
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    effective_profile = scan_profile if scan_profile in _VALID_PROFILES else "safe"
+    """تشغيل المرحلة الثالثة (Nuclei الشامل + Wapiti التكاملي) وفق السياسة الشاملة الموحدة."""
+    from core.security_scan_planner import normalize_sequential_scan_policy
+    effective_profile = normalize_sequential_scan_policy(scan_profile)
 
     status = get_status(scan_id)
     if not status:
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
+
+    try:
+        get_session_execution_context(get_session_dir(scan_id))
+        if status.get("target_domain"):
+            validate_target_decision(status["target_domain"], check_dns=False, verify_lab_network=True)
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
     dispatch_stage3(scan_id, scan_profile=effective_profile, background_tasks=background_tasks)
     return {
@@ -639,6 +704,22 @@ def run_session_tool_endpoint(
         )
 
     opts = req.options if req else {}
+    session_dir = get_session_dir(scan_id)
+    bound_domain = status.get("target_domain")
+    try:
+        exec_ctx = get_session_execution_context(session_dir)
+        if bound_domain:
+            validate_target_decision(bound_domain, check_dns=False, verify_lab_network=True)
+        if opts and isinstance(opts, dict):
+            if opts.get("targets"):
+                opts = dict(opts)
+                opts["targets"] = _validate_session_override_items(list(opts["targets"]), session_dir, bound_domain, exec_ctx)
+            if opts.get("urls"):
+                opts = dict(opts)
+                opts["urls"] = _validate_session_override_items(list(opts["urls"]), session_dir, bound_domain, exec_ctx)
+    except TargetValidationError as ve:
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
+
     dispatch_tool(scan_id, tool_name.lower(), opts, background_tasks=background_tasks)
     return {
         "status": "started",
@@ -678,7 +759,8 @@ def get_all_scans(db: Session = Depends(get_db)):
                     if sev in vuln_by_sev:
                         vuln_by_sev[sev] += 1
 
-                subdomains = {urlparse(a.url).netloc.split(":")[0] for a in s.assets if a.url}
+                subdomains = {extract_normalized_host(a.url) for a in s.assets if a.url}
+                subdomains.discard("")
                 ports = set()
                 for a in s.assets:
                     if a.open_ports:
@@ -750,7 +832,8 @@ def get_scan_status(scan_id: Optional[str] = None, db: Session = Depends(get_db)
             if db_session:
                 stats = db_session.stats_summary
                 if not stats:
-                    subdomains = {urlparse(a.url).netloc.split(":")[0] for a in db_session.assets if a.url}
+                    subdomains = {extract_normalized_host(a.url) for a in db_session.assets if a.url}
+                    subdomains.discard("")
                     stats = {
                         "subdomains_count": len(subdomains),
                         "live_urls_count": len([a for a in db_session.assets if not a.is_api]),
@@ -1030,8 +1113,7 @@ def get_discovery_results(scan_id: str, db: Session = Depends(get_db)):
             port_set = set()
             for a in assets:
                 if a.url:
-                    parsed = urlparse(a.url)
-                    host = parsed.hostname or (parsed.netloc.split(":")[0] if parsed.netloc else "")
+                    host = extract_normalized_host(a.url)
                     if host:
                         sub_set.add(host)
                 if a.open_ports:
@@ -1213,8 +1295,7 @@ def get_executive_report(scan_id: str, db: Session = Depends(get_db)):
             sub_set = set()
             for a in assets:
                 if a.url:
-                    parsed = urlparse(a.url)
-                    host = parsed.hostname or (parsed.netloc.split(":")[0] if parsed.netloc else "")
+                    host = extract_normalized_host(a.url)
                     if host:
                         sub_set.add(host)
                 if a.is_api:
@@ -1379,9 +1460,9 @@ def scan_nuclei_endpoint(req: NucleiScanRequest):
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط هدف صالح للفحص.")
     
     try:
-        clean_target = validate_standalone_target("nuclei", req.target.strip())
+        clean_target = validate_standalone_target("nuclei", req.target.strip(), verify_lab_network=True)
     except TargetValidationError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
+        raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
     try:
         opts = {"category": req.category} if req.category else {}
@@ -2374,7 +2455,7 @@ def generate_ai_report(
                 if not apis_count:
                     apis_count = len([a for a in db_assets if a.is_api])
                 if not sub_count:
-                    sub_count = len({urlparse(a.url).netloc.split(":")[0] for a in db_assets if a.url})
+                    sub_count = len({h for h in (extract_normalized_host(a.url) for a in db_assets if a.url) if h})
                 if not ports_count:
                     ports_count = len({a.open_ports for a in db_assets if a.open_ports})
         except Exception:
@@ -2623,8 +2704,7 @@ def export_scan_json(
             port_set = set()
             for a in assets:
                 if a.url:
-                    parsed = urlparse(a.url)
-                    host = parsed.hostname or (parsed.netloc.split(":")[0] if parsed.netloc else "")
+                    host = extract_normalized_host(a.url)
                     if host:
                         sub_set.add(host)
                 if a.open_ports:

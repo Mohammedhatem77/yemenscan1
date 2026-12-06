@@ -71,57 +71,19 @@ NUCLEI_SAFE_FLAGS: List[str] = [
 
 def normalize_target_origin(url_str: str) -> Optional[str]:
     """
-    Normalizes an HTTP/HTTPS URL into its canonical base origin (scheme://hostname[:port]).
-    - Strips whitespace.
-    - Lowers scheme and hostname.
-    - Strips trailing dots from hostname.
-    - Omits default ports (80 for http, 443 for https).
-    - Omits paths, query parameters, fragments, userinfo.
-    Returns None if invalid.
+    Normalizes an HTTP/HTTPS URL into its canonical base origin (scheme://url_host[:port])
+    delegating to the unified parser (preserving IPv6 brackets and explicit non-default ports).
     """
-    if not url_str or not isinstance(url_str, str):
-        return None
-    raw = url_str.strip()
-    if "://" in raw:
-        proto = raw.split("://", 1)[0].lower()
-        if proto not in ("http", "https"):
-            return None
-    else:
-        raw = f"http://{raw}"
-    try:
-        parsed = urlparse(raw)
-        scheme = (parsed.scheme or "http").lower()
-        if scheme not in ("http", "https"):
-            return None
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        if not hostname:
-            return None
-        port = parsed.port
-        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) or port is None:
-            return f"{scheme}://{hostname}"
-        if port is not None:
-            return f"{scheme}://{hostname}:{port}"
-        return f"{scheme}://{hostname}"
-    except Exception:
-        return None
+    from core.target_validator import normalize_origin_value
+    return normalize_origin_value(url_str, default_scheme="http")
 
 
 def normalize_matched_url(matched_url: str) -> str:
     """
     Normalizes a matched URL for deduplication while preserving path/query if present.
     """
-    if not matched_url:
-        return ""
-    try:
-        parsed = urlparse(matched_url.strip())
-        origin = normalize_target_origin(matched_url)
-        if not origin:
-            return matched_url.strip()
-        path = parsed.path.rstrip("/")
-        query = f"?{parsed.query}" if parsed.query else ""
-        return f"{origin}{path}{query}"
-    except Exception:
-        return matched_url.strip()
+    from core.target_validator import normalize_matched_url_value
+    return normalize_matched_url_value(matched_url)
 
 
 def parse_nuclei_json_output(

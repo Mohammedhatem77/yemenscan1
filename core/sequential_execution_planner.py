@@ -78,7 +78,14 @@ from core.nuclei_shared import (
     normalize_matched_url,
     normalize_target_origin,
 )
-from core.target_validator import is_safe_host_or_ip
+from core.target_validator import (
+    TargetValidationError,
+    extract_normalized_host,
+    is_host_authorized_for_session_assets,
+    is_safe_host_or_ip,
+    normalize_host_port_value as _shared_normalize_host_port_value,
+    parse_and_normalize_target,
+)
 from core.template_engine_validator import VALIDATION_STATUS_VALIDATED
 from core.template_selection_service import (
     EnvironmentCapabilities,
@@ -346,23 +353,20 @@ def _restrict_manifest_file_permissions(file_path: str) -> None:
 
 
 def _normalize_host_port_value(raw_val: str) -> Optional[Tuple[str, int, str]]:
-    """Parse `host:port` preserving non-standard ports; returns `(host, port, 'host:port')`."""
+    """Parse `host:port` or `[ipv6]:port` preserving non-standard ports via central parser."""
     s = (raw_val or "").strip()
     if not s or "://" in s or "/" in s:
         return None
-    if ":" not in s:
-        return None
-    host_part, port_part = s.rsplit(":", 1)
-    host = host_part.strip().lower().rstrip(".")
-    if not host:
+    canon = _shared_normalize_host_port_value(s, allow_scheme_default_port=False)
+    if not canon:
         return None
     try:
-        port = int(port_part.strip())
-    except ValueError:
+        parsed = parse_and_normalize_target(s)
+    except TargetValidationError:
         return None
-    if not (1 <= port <= 65535):
+    if parsed.explicit_port is None:
         return None
-    return host, port, f"{host}:{port}"
+    return parsed.normalized_host, parsed.explicit_port, canon
 
 
 def _derive_default_scopes(target: str) -> List[str]:
@@ -431,6 +435,7 @@ class SequentialAssetInventory:
     observed_technologies: List[str] = field(default_factory=list)  # Informational telemetry ONLY (never narrows templates)
     dast_context: Optional[DastInputContext] = None
     tool_sources_present: Dict[str, bool] = field(default_factory=dict)
+    is_local_lab: bool = False
 
     @property
     def has_any_in_scope_assets(self) -> bool:
@@ -491,18 +496,22 @@ class SequentialAssetCollector:
         host: str,
         authorized_scopes: Sequence[str],
         allow_loopback_for_tests: bool = False,
+        *,
+        target_domain: str = "",
+        session_dir: Optional[str] = None,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+        verify_lab_network: bool = True,
     ) -> Tuple[bool, Optional[str]]:
-        clean = (host or "").strip().lower().rstrip(".")
-        if not clean:
-            return False, "empty_host"
-        if authorized_scopes and not _host_matches_scope(clean, authorized_scopes):
-            return False, f"outside_authorized_scope:{clean}"
-        is_loopback = clean in ("127.0.0.1", "localhost", "::1")
-        if not (allow_loopback_for_tests and is_loopback):
-            safe, ssrf_msg = is_safe_host_or_ip(clean)
-            if not safe:
-                return False, f"unsafe_or_internal_host:{ssrf_msg or clean}"
-        return True, None
+        return is_host_authorized_for_session_assets(
+            host,
+            target_domain=target_domain,
+            authorized_scopes=authorized_scopes,
+            session_dir=session_dir,
+            exec_ctx=exec_ctx,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            verify_lab_network=verify_lab_network,
+            ssrf_check_fn=is_safe_host_or_ip,
+        )
 
     @staticmethod
     def _sanitize_dast_context(
@@ -605,25 +614,64 @@ class SequentialAssetCollector:
         authorized_scopes: Optional[Sequence[str]] = None,
         allow_loopback_for_tests: bool = False,
         protected_input_store: Optional[EphemeralProtectedInputStore] = None,
+        verify_lab_network: bool = True,
     ) -> SequentialAssetInventory:
         if not session_dir or not os.path.isdir(session_dir):
             raise SequentialPlanningError(f"Scan session directory does not exist: {session_dir!r}")
 
+        from core.session import get_session_execution_context
+        session_exec_ctx: Optional[Dict[str, Any]]
+        try:
+            session_exec_ctx = get_session_execution_context(session_dir)
+        except TargetValidationError as exc:
+            session_exec_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "",
+                "_ctx_error": exc.code,
+            }
+
         resolved_target = (target or "").strip()
-        if not resolved_target:
-            status_file = os.path.join(session_dir, "status.json")
-            if os.path.isfile(status_file):
-                try:
-                    with open(status_file, "r", encoding="utf-8", errors="replace") as sf:
-                        resolved_target = str(json.load(sf).get("target_domain") or "").strip()
-                except Exception as exc:
-                    logger.warning("Unable to read status.json in %s: %s", session_dir, exc)
+        parsed_target_kind = ""
+        status_file = os.path.join(session_dir, "status.json")
+        if os.path.isfile(status_file):
+            try:
+                with open(status_file, "r", encoding="utf-8", errors="replace") as sf:
+                    st_obj = json.load(sf)
+                    ts_parsed = (st_obj.get("target_spec") or {}).get("parsed") or {}
+                    parsed_target_kind = str(ts_parsed.get("target_kind") or "").strip().lower()
+                    if not resolved_target:
+                        resolved_target = str(
+                            st_obj.get("target_domain")
+                            or ((session_exec_ctx or {}).get("effective_host") or "")
+                        ).strip()
+            except Exception as exc:
+                logger.warning("Unable to read status.json in %s: %s", session_dir, exc)
+
+        is_local_lab = (
+            str((session_exec_ctx or {}).get("authorization_mode") or "").strip().lower() == "local_lab"
+        )
+        if not parsed_target_kind and resolved_target:
+            try:
+                from core.target_validator import parse_and_normalize_target
+                parsed_target_kind = str(parse_and_normalize_target(resolved_target).target_kind or "").strip().lower()
+            except Exception:
+                parsed_target_kind = ""
+
+        def _is_dns_applicable_host(candidate_host: str) -> bool:
+            ch = (candidate_host or "").strip().lower().rstrip(".")
+            if not ch or _is_ip_literal(ch):
+                return False
+            if is_local_lab or parsed_target_kind in ("lab_host", "localhost", "ipv4", "ipv6"):
+                return False
+            if "." not in ch:
+                return False
+            return True
 
         scopes: List[str] = [str(s).strip() for s in (authorized_scopes or []) if str(s).strip()]
         if not scopes and resolved_target:
             scopes = _derive_default_scopes(resolved_target)
 
-        target_host = _extract_host(resolved_target)
+        target_host = _extract_host(resolved_target) or str((session_exec_ctx or {}).get("effective_host") or "").strip()
         if not resolved_target and scopes:
             resolved_target = scopes[0].lstrip("*.")
             target_host = _extract_host(resolved_target)
@@ -661,10 +709,18 @@ class SequentialAssetCollector:
         observed_tech: Set[str] = set()
 
         def _add_domain(candidate: str, source: str) -> None:
-            dom = (candidate or "").strip().lower().rstrip(".")
-            if not dom or _is_ip_literal(dom):
+            dom = extract_normalized_host(candidate or "")
+            if not _is_dns_applicable_host(dom):
                 return
-            ok_h, err_h = cls._is_host_authorized(dom, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                dom,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "domain", "value": dom, "source": source, "reason": err_h})
                 return
@@ -674,7 +730,8 @@ class SequentialAssetCollector:
                 assets.append(DiscoveredAsset(asset_type="domain", value=dom, host=dom, source=source))
 
         def _add_tls_endpoint(host: str, port: int, source: str) -> None:
-            ep = f"{host}:{port}"
+            fmt_h = f"[{host}]" if ":" in host else host
+            ep = f"{fmt_h}:{port}"
             if ep not in tls_ep_seen:
                 tls_ep_seen.add(ep)
                 tls_ep_list.append(ep)
@@ -704,7 +761,15 @@ class SequentialAssetCollector:
             scheme = (p_orig.scheme or "http").lower()
             port = p_orig.port or (443 if scheme == "https" else 80)
 
-            ok_h, err_h = cls._is_host_authorized(host, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                host,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             disp_raw, raw_sens, raw_markers = _detect_and_redact_sensitive_url(raw_url)
             if not ok_h:
                 excluded.append({"asset_type": "web_url", "value": disp_raw, "source": source, "reason": err_h})
@@ -721,7 +786,7 @@ class SequentialAssetCollector:
                 web_ports_by_host.setdefault(host, set()).add(port)
                 if scheme == "https":
                     https_origins_list.append(origin)
-                if not _is_ip_literal(host):
+                if _is_dns_applicable_host(host):
                     domain_web_origins_list.append(origin)
                 assets.append(
                     DiscoveredAsset(
@@ -804,7 +869,15 @@ class SequentialAssetCollector:
             if not parsed_hp:
                 return
             h, pt, canon = parsed_hp
-            ok_h, err_h = cls._is_host_authorized(h, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                h,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "network_endpoint", "value": canon, "source": "naabu", "reason": err_h})
                 return
@@ -890,6 +963,25 @@ class SequentialAssetCollector:
                     if u:
                         _add_web_origin_and_url(u, source="httpx")
 
+        # 3b. Explicit live seed URLs preserved from validated user target (`seed_urls.json`)
+        seed_json = os.path.join(session_dir, "seed_urls.json")
+        if os.path.isfile(seed_json):
+            try:
+                with open(seed_json, "r", encoding="utf-8", errors="replace") as fh:
+                    seed_data = json.load(fh)
+                if isinstance(seed_data, dict):
+                    seed_entries = seed_data.get("seed_urls") or []
+                elif isinstance(seed_data, list):
+                    seed_entries = seed_data
+                else:
+                    seed_entries = []
+                for su in seed_entries:
+                    su_s = str(su or "").strip()
+                    if su_s:
+                        _add_web_origin_and_url(su_s, source="seed_url")
+            except Exception as exc:
+                logger.warning("Failed parsing seed_urls.json in %s: %s", session_dir, exc)
+
         # 4. Kiterunner (`api_endpoints.json` or fallback `api_endpoints.txt`)
         api_json = os.path.join(session_dir, "api_endpoints.json")
         api_txt = os.path.join(session_dir, "api_endpoints.txt")
@@ -903,7 +995,15 @@ class SequentialAssetCollector:
             p = urlsplit(norm_full)
             host = (p.hostname or "").lower().rstrip(".")
             disp_raw, _, _ = _detect_and_redact_sensitive_url(url_s)
-            ok_h, err_h = cls._is_host_authorized(host, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                host,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "api_endpoint", "value": disp_raw, "source": "kiterunner", "reason": err_h})
                 return
@@ -959,6 +1059,8 @@ class SequentialAssetCollector:
             session_dir=session_dir,
             authorized_scopes=scopes,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            target_domain=target_host,
+            verify_lab_network=verify_lab_network,
         )
         dast_ctx = cls._sanitize_dast_context(
             raw_dast_ctx=raw_dast_ctx,
@@ -997,6 +1099,7 @@ class SequentialAssetCollector:
                 "httpx": has_httpx,
                 "kiterunner": has_kiterunner,
             },
+            is_local_lab=is_local_lab,
         )
 
 
@@ -1599,6 +1702,8 @@ class SequentialExecutionPlanner:
 
         if protos == {"dns"}:
             if not inventory.domain_targets:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_dns_not_applicable"
                 return None, [], "incompatible_protocol_no_matching_assets:dns"
             return "domain_list", [
                 {"input": d, "input_key": f"domain|{d}", "domain": d}
@@ -1607,6 +1712,8 @@ class SequentialExecutionPlanner:
 
         if protos == {"dns", "http"}:
             if not inventory.domain_web_origins:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_dns_http_not_applicable"
                 return None, [], "incompatible_protocol_no_matching_assets:dns_http"
             return "domain_web_origin_list", [
                 {
@@ -1804,6 +1911,7 @@ class SequentialExecutionPlanner:
         allow_loopback_for_tests: bool = False,
         asset_inventory: Optional[SequentialAssetInventory] = None,
         protected_input_store: Optional[EphemeralProtectedInputStore] = None,
+        owner_id: Optional[str] = None,
     ) -> SequentialExecutionPlan:
         """
         Build a complete, non-executing `SequentialExecutionPlan` using comprehensive
@@ -1921,7 +2029,9 @@ class SequentialExecutionPlanner:
             seq_auth_ctx = AuthVarsContext.for_sequential_scan(
                 target=inventory.primary_target or "",
                 authorized_scopes=inventory.authorized_scopes,
+                owner_id=owner_id,
                 allow_loopback_for_tests=allow_loopback_for_tests,
+                session_dir=session_dir,
             )
 
             # 6. Evaluate each eligible template independently without dropping multi-protocol/DAST needs
@@ -2287,6 +2397,7 @@ def validate_plan_for_execution(
     db: Optional[Session] = None,
     verify_live_headless: bool = False,
     headless_service: Optional[HeadlessReadinessService] = None,
+    session_dir: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Mandatory pre-execution re-verification gate required before Phase 7.3.2's shared
@@ -2629,18 +2740,27 @@ def validate_plan_for_execution(
                 for nep in (ti.get("network_endpoints") or []):
                     candidates.append(str(nep))
 
+                plan_session_dir = session_dir or getattr(plan, "session_dir", None)
+                plan_target = str(
+                    (plan.authorized_target_scope or {}).get("primary_target")
+                    or getattr(plan, "target", "")
+                    or ""
+                ).strip()
                 for raw_c in candidates:
                     host = _extract_host(raw_c)
                     if not host:
                         continue
-                    if scopes and not _host_matches_scope(host, scopes):
-                        raise PlanIntegrityError(f"Execution recheck blocked out-of-scope host: {host!r}")
                     if host not in checked_hosts:
-                        is_loop = host in ("127.0.0.1", "localhost", "::1")
-                        if not (allow_loopback_for_tests and is_loop):
-                            safe, ssrf_msg = is_safe_host_or_ip(host)
-                            if not safe:
-                                raise PlanIntegrityError(f"Execution live SSRF recheck blocked '{host}': {ssrf_msg}")
+                        ok_auth, auth_err = is_host_authorized_for_session_assets(
+                            host,
+                            target_domain=plan_target,
+                            authorized_scopes=scopes,
+                            session_dir=plan_session_dir if (plan_session_dir and os.path.isdir(plan_session_dir)) else None,
+                            allow_loopback_for_tests=allow_loopback_for_tests,
+                            ssrf_check_fn=is_safe_host_or_ip,
+                        )
+                        if not ok_auth:
+                            raise PlanIntegrityError(f"Execution live SSRF/scope recheck blocked '{host}': {auth_err}")
                         checked_hosts.add(host)
 
         if grouped_template_ids_all != set(planned_map.keys()):

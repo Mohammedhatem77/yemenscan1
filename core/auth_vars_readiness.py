@@ -66,7 +66,7 @@ try:
 except ImportError:
     from yaml import SafeLoader as _FastYAMLLoader
 
-from core.target_validator import is_safe_host_or_ip
+from core.target_validator import extract_normalized_host, is_safe_host_or_ip
 
 logger = logging.getLogger("yemenscan.auth_vars_readiness")
 
@@ -298,33 +298,26 @@ def is_self_referential_placeholder(key: str, val: Any) -> bool:
 
 
 def _host_matches_scope(host: str, authorized_scopes: Sequence[str]) -> bool:
-    clean_host = (host or "").strip().lower().rstrip(".")
+    clean_host = extract_normalized_host(host)
     if not clean_host:
         return False
     for raw_pat in authorized_scopes:
-        pat = (raw_pat or "").strip().lower().rstrip(".")
-        if not pat:
+        pat_s = (raw_pat or "").strip().lower().rstrip(".")
+        if not pat_s:
             continue
-        if "://" in pat:
-            pat = pat.split("://", 1)[1].split("/", 1)[0]
-        pat = pat.split(":", 1)[0]
-        if pat.startswith("*."):
-            base = pat[2:]
-            if clean_host == base or clean_host.endswith("." + base):
+        if pat_s.startswith("*."):
+            base = extract_normalized_host(pat_s[2:])
+            if base and (clean_host == base or clean_host.endswith("." + base)):
                 return True
-        elif clean_host == pat:
+            continue
+        pat = extract_normalized_host(pat_s)
+        if pat and clean_host == pat:
             return True
     return False
 
 
 def _extract_host(target_or_url: str) -> str:
-    s = (target_or_url or "").strip()
-    if not s:
-        return ""
-    if "://" in s:
-        return (urlsplit(s).hostname or "").strip().lower().rstrip(".")
-    # bare domain:port or IP
-    return s.split("/", 1)[0].split(":", 1)[0].strip().lower().rstrip(".")
+    return extract_normalized_host(target_or_url)
 
 
 def _hardcoded_dest_matches_scope(dest_host: str, authorized_scopes: Sequence[str]) -> bool:
@@ -728,6 +721,7 @@ class AuthVarsContext:
         disable_redirects_with_auth: bool = True,
         binding_errors: Optional[List[str]] = None,
         allow_loopback_for_tests: bool = False,
+        session_dir: Optional[str] = None,
     ) -> None:
         self.scan_mode = scan_mode
         self.owner_id = str(owner_id).strip() if owner_id else None
@@ -741,6 +735,7 @@ class AuthVarsContext:
         self.disable_redirects_with_auth = disable_redirects_with_auth
         self.binding_errors: List[str] = list(binding_errors or [])
         self.allow_loopback_for_tests = allow_loopback_for_tests
+        self.session_dir = str(session_dir).strip() if session_dir else None
         self.server_verified = True
         # Instance-local SSRF cache ONLY, keyed by `(owner_key, sorted_scopes, host)` + monotonic timestamp.
         # Authorization decisions (owner, scope, target binding) are NEVER cached; execution enforces `fresh_ssrf_check=True`.
@@ -770,6 +765,7 @@ class AuthVarsContext:
         authorized_scopes: Sequence[str] = (),
         owner_id: Optional[str] = None,
         allow_loopback_for_tests: bool = False,
+        session_dir: Optional[str] = None,
     ) -> "AuthVarsContext":
         """
         Sequential mode constructor: user supplies target only.
@@ -785,6 +781,7 @@ class AuthVarsContext:
             auth_type="none",
             disable_redirects_with_auth=True,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            session_dir=session_dir,
         )
         ok_bind, err = ctx.validate_binding(request_owner_id=owner_id, target=target)
         if not ok_bind and err:
@@ -939,21 +936,46 @@ class AuthVarsContext:
 
         is_loopback = host in ("127.0.0.1", "localhost", "::1")
         if not (self.allow_loopback_for_tests and is_loopback):
-            owner_key = self.owner_id or ""
-            scopes_key = tuple(sorted(s.lower().rstrip(".") for s in self.authorized_scopes))
-            cache_key = (owner_key, scopes_key, host)
-            now = time.monotonic()
+            is_lab_verified = False
+            if self.session_dir and os.path.isdir(self.session_dir):
+                try:
+                    from core.session import get_session_execution_context
+                    from core.target_validator import is_host_authorized_for_session_assets
 
-            cached_entry = None if fresh_ssrf_check else self._ssrf_host_cache.get(cache_key)
-            if cached_entry is not None and (now - cached_entry[2]) <= _SSRF_CACHE_TTL_SECONDS:
-                is_safe = cached_entry[0]
-            else:
-                safe, ssrf_msg = is_safe_host_or_ip(host)
-                is_safe = bool(safe)
-                if is_safe:
-                    self._ssrf_host_cache[cache_key] = (True, ssrf_msg, now)
+                    exec_ctx = get_session_execution_context(self.session_dir)
+                    if isinstance(exec_ctx, dict) and exec_ctx.get("authorization_mode") == "local_lab":
+                        ok_lab, _ = is_host_authorized_for_session_assets(
+                            host,
+                            target_domain=_extract_host(self.bound_target or "") or host,
+                            authorized_scopes=self.authorized_scopes,
+                            session_dir=self.session_dir,
+                            exec_ctx=exec_ctx,
+                            allow_loopback_for_tests=self.allow_loopback_for_tests,
+                            verify_lab_network=True,
+                            ssrf_check_fn=is_safe_host_or_ip,
+                        )
+                        is_safe = bool(ok_lab)
+                        is_lab_verified = True
+                except Exception:
+                    is_safe = False
+                    is_lab_verified = True
+
+            if not is_lab_verified:
+                owner_key = self.owner_id or ""
+                scopes_key = tuple(sorted(s.lower().rstrip(".") for s in self.authorized_scopes))
+                cache_key = (owner_key, scopes_key, host)
+                now = time.monotonic()
+
+                cached_entry = None if fresh_ssrf_check else self._ssrf_host_cache.get(cache_key)
+                if cached_entry is not None and (now - cached_entry[2]) <= _SSRF_CACHE_TTL_SECONDS:
+                    is_safe = cached_entry[0]
                 else:
-                    self._ssrf_host_cache.pop(cache_key, None)
+                    safe, ssrf_msg = is_safe_host_or_ip(host)
+                    is_safe = bool(safe)
+                    if is_safe:
+                        self._ssrf_host_cache[cache_key] = (True, ssrf_msg, now)
+                    else:
+                        self._ssrf_host_cache.pop(cache_key, None)
 
             if not is_safe:
                 return False, "auth_target_unsafe_or_internal"

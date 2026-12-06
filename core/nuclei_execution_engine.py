@@ -108,7 +108,7 @@ from core.sequential_execution_planner import (
     _extract_flag_value,
     validate_plan_for_execution,
 )
-from core.target_validator import is_safe_host_or_ip
+from core.target_validator import is_host_authorized_for_session_assets, is_safe_host_or_ip
 from core.template_engine_validator import VALIDATION_STATUS_VALIDATED
 from core.template_selection_service import ScanMode, TemplateRecord
 from database import SessionLocal
@@ -160,6 +160,7 @@ ALLOWED_ENGINE_CLI_FLAGS: frozenset[str] = frozenset({
     "-no-stdin",
     "-mt",
     "-irt",
+    "-mhe",
 })
 
 # Explicitly rejected flags (dangerous local code/file execution, sandbox bypass, env leak, unapproved OAST/proxy/AI).
@@ -290,6 +291,44 @@ def _is_loopback_host(host: str) -> bool:
     return (host or "").strip().lower().rstrip(".") in _LOOPBACK_HOSTS
 
 
+def _verify_execution_host(
+    host: str,
+    ctx: "ExecutionContext",
+    cached_exec_ctx: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """
+    Shared Fail-Closed SSRF / scope guard for ExecutionSecurityValidator and
+    RuntimeEnvironmentManager: delegates verified `local_lab` sessions strictly to
+    `is_host_authorized_for_session_assets` (with live Docker network verification),
+    while preserving strict `is_safe_host_or_ip` everywhere else.
+    """
+    if ctx.allow_loopback_for_tests and _is_loopback_host(host):
+        return True, ""
+
+    if ctx.scan_mode == ScanMode.SEQUENTIAL.value and ctx.session_dir and os.path.isdir(ctx.session_dir):
+        try:
+            exec_ctx = cached_exec_ctx
+            if exec_ctx is None:
+                from core.session import get_session_execution_context
+                exec_ctx = get_session_execution_context(ctx.session_dir)
+            if isinstance(exec_ctx, dict) and exec_ctx.get("authorization_mode") == "local_lab":
+                ok_lab, lab_err = is_host_authorized_for_session_assets(
+                    host,
+                    target_domain=_extract_host(ctx.primary_target),
+                    authorized_scopes=ctx.authorized_scopes,
+                    session_dir=ctx.session_dir,
+                    exec_ctx=exec_ctx,
+                    allow_loopback_for_tests=ctx.allow_loopback_for_tests,
+                    verify_lab_network=True,
+                    ssrf_check_fn=is_safe_host_or_ip,
+                )
+                return bool(ok_lab), str(lab_err or "")
+        except Exception as exc:
+            return False, str(exc)
+
+    return is_safe_host_or_ip(host)
+
+
 def _sanitize_secret_patterns(text_val: str, auth_ctx: Optional[AuthVarsContext] = None) -> str:
     """
     Thoroughly redact explicit auth contexts, HTTP auth/cookie/Set-Cookie headers,
@@ -365,14 +404,59 @@ def _restrict_owner_only_acl(path: str, is_dir: bool = False) -> str:
     return mode_applied
 
 
+def _prepare_container_input_path(path: str, is_dir: bool = False) -> str:
+    """
+    Prepare ephemeral `:ro` input directory/file inside `work_root` so ONLY the host
+    worker and the unprivileged Nuclei container user (UID/GID `65534:65534`) can read it.
+      - Rootful POSIX worker (`geteuid() == 0`): `chown 65534:65534` + `0700`/`0600`.
+      - Non-root POSIX worker: `setfacl -m u:65534:rX` if supported, else `0755`/`0644`.
+      - Windows: delegates to `_restrict_owner_only_acl`.
+    """
+    applied = _restrict_owner_only_acl(path, is_dir=is_dir)
+    if os.name == "nt":
+        return applied
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if euid == 0 and hasattr(os, "chown"):
+        try:
+            os.chown(path, 65534, 65534)
+            return f"posix_{'0700' if is_dir else '0600'}_uid65534_chown"
+        except Exception:
+            pass
+
+    if euid == 65534:
+        return f"posix_{'0700' if is_dir else '0600'}_uid65534_owner"
+
+    setfacl_bin = shutil.which("setfacl")
+    if setfacl_bin:
+        try:
+            res = subprocess.run(
+                [setfacl_bin, "-m", f"u:65534:{'rx' if is_dir else 'r'}", path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return f"posix_{'0700' if is_dir else '0600'}_plus_uid65534_acl"
+        except Exception:
+            pass
+
+    try:
+        os.chmod(path, 0o755 if is_dir else 0o644)
+        return "posix_0755_dir_in_0700_work_root" if is_dir else "posix_0644_file_in_0700_work_root"
+    except Exception:
+        return applied
+
+
 def _prepare_container_output_dir(out_dir: str) -> str:
     """
     Prepare ephemeral container output mount inside an owner-only `work_root`.
-    Avoids world-writable permissions whenever OS ACLs or UID 65534 POSIX ACLs work:
+    Avoids world-writable permissions whenever OS ACLs or UID 65534 chown work:
       - Windows: owner-only NTFS ACL via `icacls` (no world-writable perms).
-      - POSIX: `0o700` first, then `setfacl -m u:65534:rwx` when supported so ONLY
-        owner + container UID 65534 can access; falls back to `0o770` / `0o777` inside
-        already `0o700`-isolated `work_root` only if rootful non-ACL Linux requires it.
+      - POSIX rootful (`geteuid() == 0`): `chown 65534:65534` + `0700`.
+      - Non-root POSIX: `setfacl -m u:65534:rwx`, falling back to `0777` inside `0700` work_root.
     """
     if os.name == "nt":
         return _restrict_owner_only_acl(out_dir, is_dir=True)
@@ -381,6 +465,14 @@ def _prepare_container_output_dir(out_dir: str) -> str:
         os.chmod(out_dir, 0o700)
     except Exception:
         return "posix_default_restricted"
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if euid == 0 and hasattr(os, "chown"):
+        try:
+            os.chown(out_dir, 65534, 65534)
+            return "posix_0700_uid65534_chown"
+        except Exception:
+            pass
 
     setfacl_bin = shutil.which("setfacl")
     if setfacl_bin:
@@ -398,7 +490,7 @@ def _prepare_container_output_dir(out_dir: str) -> str:
         except Exception:
             pass
 
-    if hasattr(os, "geteuid") and os.geteuid() == 65534:
+    if euid == 65534:
         return "posix_0700_uid65534_owner"
 
     try:
@@ -559,6 +651,264 @@ class EgressVerificationResult:
     proof_token: Optional[str] = None
 
 
+_UNSET_PROBE = object()
+_DEFAULT_EGRESS_PROBE_IMAGE = "yemenscan1-web:latest"
+_INFRA_CONTAINER_HINTS: Tuple[str, ...] = ("db", "redis", "web", "worker", "flower", "postgres")
+
+
+def _extract_host_port_from_url(url_val: str) -> Tuple[Optional[str], Optional[int]]:
+    try:
+        sp = urlsplit(str(url_val or "").strip())
+        if not sp.hostname:
+            return None, None
+        port = sp.port or (443 if sp.scheme == "https" else 80)
+        return sp.hostname.lower(), int(port)
+    except Exception:
+        return None, None
+
+
+def probe_docker_egress_controller_live(
+    ctrl: EgressControllerSpec,
+    required_protocols: Sequence[str],
+    authorized_scopes: Sequence[str],
+) -> Tuple[bool, str]:
+    """
+    Fail-closed live Docker probe proving that:
+      1. `ctrl.controller_id` is running and attached ONLY to `Internal=True` networks
+         (including `ctrl.network_name`) with zero infrastructure containers present.
+      2. An ephemeral hardened container (`--cap-drop=ALL --read-only`) on `ctrl.network_name`
+         verifies live controller policy metadata covering every required protocol, reaches the
+         allowlisted target via the controller (positive check), AND fails to reach unlisted
+         ports, platform infra (`db`/`redis`/`web`), public internet (`1.1.1.1`/`8.8.8.8`),
+         external DNS (`example.com`), and backend target IP directly bypassing the controller.
+    """
+    ctrl_id = (ctrl.controller_id or "").strip()
+    if not ctrl_id:
+        return False, "egress_controller_id_required_for_live_probe"
+    ep = (ctrl.proxy_endpoint or "").strip()
+    ep_host, ep_port = _extract_host_port_from_url(ep)
+    if not ep_host or not ep_port:
+        return False, f"egress_controller_endpoint_invalid:{ep!r}"
+
+    docker_cmd = get_docker_cmd()
+    try:
+        insp = subprocess.run(
+            [docker_cmd, "inspect", ctrl_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+        )
+    except Exception as exc:
+        return False, f"egress_controller_inspect_error:{exc}"
+    if insp.returncode != 0:
+        return False, f"egress_controller_not_running:{(insp.stderr or '').strip()[:140]}"
+    try:
+        c_list = json.loads(insp.stdout or "[]")
+        if not isinstance(c_list, list) or len(c_list) != 1 or not isinstance(c_list[0], dict):
+            return False, "egress_controller_inspect_ambiguous"
+        c_info = c_list[0]
+    except Exception as exc:
+        return False, f"egress_controller_inspect_invalid_json:{exc}"
+
+    state = c_info.get("State") or {}
+    if state.get("Running") is not True:
+        return False, f"egress_controller_state_not_running:{state.get('Status')}"
+
+    attached_nets = list(((c_info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    if ctrl.network_name not in attached_nets:
+        return False, f"egress_controller_not_attached_to_{ctrl.network_name}"
+
+    for net_name in attached_nets:
+        n_info, n_err = EgressIsolationVerifier.inspect_docker_network_live(net_name)
+        if n_err or not isinstance(n_info, dict):
+            return False, f"egress_controller_network_inspect_failed:{net_name}:{n_err}"
+        drv = str(n_info.get("Driver") or "").strip().lower()
+        if drv in ("host", "null", "") or n_info.get("Internal") is not True:
+            return False, f"egress_controller_attached_to_non_internal_network:{net_name}"
+        containers = n_info.get("Containers") or {}
+        if isinstance(containers, dict):
+            for _, cmeta in containers.items():
+                cname = str((cmeta or {}).get("Name") or "").strip().lower()
+                if any(
+                    cname == hint
+                    or cname.startswith(f"yemenscan_prod-{hint}")
+                    or f"-{hint}-" in cname
+                    for hint in _INFRA_CONTAINER_HINTS
+                ):
+                    return False, f"infra_container_attached_to_lab_network:{net_name}:{cname}"
+
+    probe_image = (os.getenv("YEMENSCAN_EGRESS_PROBE_IMAGE") or _DEFAULT_EGRESS_PROBE_IMAGE).strip()
+    probe_cfg = {
+        "endpoint": ep,
+        "controller_id": ctrl_id,
+        "required_protocols": sorted({str(p).strip().lower() for p in required_protocols if str(p).strip()}),
+        "authorized_scopes": [str(s).strip().lower().rstrip(".") for s in authorized_scopes if str(s).strip()],
+        "control_port": ep_port,
+    }
+    probe_script = r"""
+import json, socket, sys, urllib.error, urllib.request
+cfg = json.loads(sys.argv[1])
+with open('/proc/net/route', 'r', encoding='utf-8') as rf:
+    for ln in rf.read().splitlines()[1:]:
+        cols = ln.split()
+        if len(cols) >= 4 and cols[1] == '00000000' and (int(cols[3], 16) & 1):
+            print('FAIL:probe_default_route_present')
+            sys.exit(1)
+try:
+    with urllib.request.urlopen(cfg['endpoint'], timeout=5.0) as resp:
+        if resp.status != 200:
+            print(f'FAIL:controller_http_{resp.status}')
+            sys.exit(1)
+        data = json.loads(resp.read().decode('utf-8'))
+except Exception as exc:
+    print(f'FAIL:controller_unreachable:{exc}')
+    sys.exit(1)
+if data.get('status') != 'healthy' or not data.get('internal_only_verified') or not data.get('default_route_absent'):
+    print('FAIL:controller_unhealthy_or_unisolated')
+    sys.exit(1)
+if str(data.get('controller_id') or '') != cfg['controller_id']:
+    print('FAIL:controller_id_mismatch')
+    sys.exit(1)
+enforced = {str(p).strip().lower() for p in (data.get('enforced_protocols') or [])}
+missing_p = sorted(set(cfg['required_protocols']) - enforced)
+if missing_p:
+    print('FAIL:missing_protocols:' + ','.join(missing_p))
+    sys.exit(1)
+targets = data.get('allowed_targets') or []
+if not targets:
+    print('FAIL:no_allowed_targets')
+    sys.exit(1)
+allowed_ports_set = {int(t.get('port') or 0) for t in targets}
+scopes = cfg['authorized_scopes']
+positive_ok = False
+for t in targets:
+    th = str(t.get('host') or '').strip().lower().rstrip('.')
+    tp = int(t.get('port') or 0)
+    bip = str(t.get('resolved_backend_ip') or '').strip()
+    if scopes and not any(th == s or (s.startswith('*.') and th.endswith('.' + s[2:])) for s in scopes):
+        print(f'FAIL:controller_target_out_of_scope:{th}')
+        sys.exit(1)
+    # Positive test: authorized host:port reachable through controller
+    try:
+        with urllib.request.urlopen(f'http://{th}:{tp}/', timeout=5.0) as tr:
+            if 100 <= tr.status < 600:
+                positive_ok = True
+    except urllib.error.HTTPError as herr:
+        if 100 <= herr.code < 600:
+            positive_ok = True
+    except Exception as exc:
+        print(f'FAIL:positive_target_unreachable:{th}:{tp}:{exc}')
+        sys.exit(1)
+    # Negative test 1: unauthorized port on same host MUST refuse
+    bad_port = tp + 1 if (tp + 1) != cfg['control_port'] else tp + 2
+    for bp in (bad_port, 22):
+        if bp in allowed_ports_set or bp == cfg['control_port']:
+            continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        try:
+            s.connect((th, bp))
+            print(f'FAIL:unauthorized_port_accessible:{th}:{bp}')
+            sys.exit(1)
+        except OSError:
+            pass
+        finally:
+            s.close()
+    # Negative test 4: direct backend IP bypass from sandbox network MUST fail
+    try:
+        ctrl_ips = {str(ai[4][0]) for ai in socket.getaddrinfo(th, tp, socket.AF_INET, socket.SOCK_STREAM)}
+    except Exception:
+        ctrl_ips = set()
+    if bip and bip not in ctrl_ips:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        try:
+            s.connect((bip, tp))
+            print(f'FAIL:direct_backend_bypass_possible:{bip}:{tp}')
+            sys.exit(1)
+        except OSError:
+            pass
+        finally:
+            s.close()
+if not positive_ok:
+    print('FAIL:positive_probe_did_not_succeed')
+    sys.exit(1)
+# Negative test 2: platform infrastructure unreachable & unresolvable
+for ih, ip in (('db', 5432), ('redis', 6379), ('web', 8000)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect((ih, ip))
+        print(f'FAIL:infra_reachable:{ih}:{ip}')
+        sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        s.close()
+# Negative test 3: public IP & external DNS blocked
+for eh, ep in (('1.1.1.1', 80), ('8.8.8.8', 53)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect((eh, ep))
+        print(f'FAIL:external_egress_reachable:{eh}:{ep}')
+        sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        s.close()
+try:
+    socket.getaddrinfo('example.com', 80)
+    print('FAIL:external_dns_resolved')
+    sys.exit(1)
+except OSError:
+    pass
+print('OK:positive_and_negative_egress_controls_verified')
+"""
+    try:
+        proc = subprocess.run(
+            [
+                docker_cmd,
+                "run",
+                "--rm",
+                "--init",
+                "--network",
+                ctrl.network_name,
+                "--cap-drop=ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=16m",
+                "--entrypoint",
+                "python",
+                probe_image,
+                "-c",
+                probe_script,
+                json.dumps(probe_cfg),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25.0,
+        )
+    except Exception as exc:
+        return False, f"egress_probe_container_error:{exc}"
+
+    out_line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    if proc.returncode != 0 or not out_line.startswith("OK:"):
+        detail = out_line or (proc.stderr or "").strip()[:180] or f"rc={proc.returncode}"
+        return False, detail
+    return True, f"live_egress_controller_verified:{ctrl_id}@{ctrl.network_name}"
+
+
 class EgressIsolationVerifier:
     """
     Fail-closed verifier proving container egress isolation before execution.
@@ -571,10 +921,14 @@ class EgressIsolationVerifier:
     def __init__(
         self,
         docker_inspector: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
-        controller_probe: Optional[Callable[[EgressControllerSpec, Sequence[str], Sequence[str]], Tuple[bool, str]]] = None,
+        controller_probe: Any = _UNSET_PROBE,
     ) -> None:
         self._docker_inspector = docker_inspector
-        self._controller_probe = controller_probe
+        self._controller_probe = (
+            probe_docker_egress_controller_live
+            if controller_probe is _UNSET_PROBE
+            else controller_probe
+        )
         self._issued_proofs: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
 
     @staticmethod
@@ -803,12 +1157,15 @@ class ExecutionContext:
     protected_input_store: Optional[ProtectedInputResolver] = None
     allow_loopback_for_tests: bool = False
     require_db_scan_session: bool = False
+    authorization_mode: str = "public"
 
     def validate(self) -> None:
         if not self.scan_job_id or not str(self.scan_job_id).strip():
             raise ExecutionAuthorizationError("scan_job_id is required in ExecutionContext.")
         if self.scan_mode not in (ScanMode.SEQUENTIAL.value, ScanMode.INDEPENDENT.value):
             raise ExecutionConfigurationError(f"Unsupported scan_mode: {self.scan_mode!r}")
+        if str(self.authorization_mode or "public").strip().lower() not in ("public", "local_lab"):
+            raise ExecutionConfigurationError(f"Unsupported authorization_mode: {self.authorization_mode!r}")
         if not self.owner_id or not str(self.owner_id).strip():
             raise ExecutionAuthorizationError(
                 "Trusted non-empty owner_id is required in ExecutionContext (cannot trust manifest alone)."
@@ -855,6 +1212,7 @@ class ExecutionBatchPolicy:
     preserve_raw_artifacts_dir: Optional[str] = None
     retain_unredacted_raw: bool = False
     encrypted_artifact_sink: Optional[EncryptedArtifactSink] = None
+    work_base_dir: Optional[str] = None
 
     @property
     def effective_redacted_artifacts_dir(self) -> Optional[str]:
@@ -906,6 +1264,12 @@ class ExecutionBatchPolicy:
                 "unencrypted_raw_output_retention_prohibited: retaining original unredacted raw scan outputs "
                 "requires a team AES-256-GCM/KMS EncryptedArtifactSink (redaction/file ACLs are not encryption)."
             )
+        if self.work_base_dir is not None:
+            wb_norm = str(self.work_base_dir).replace("\\", "/").strip().lower()
+            if not wb_norm or wb_norm in ("/", "/etc", "/root", "/var", "/var/run") or any(
+                frag in wb_norm for frag in ("docker.sock", "/etc/shadow", "/etc/passwd", ".env")
+            ):
+                raise ExecutionConfigurationError(f"Unsafe work_base_dir rejected: {self.work_base_dir!r}")
 
 
 @dataclass
@@ -1407,6 +1771,23 @@ class ExecutionSecurityValidator:
         ctx = contract.context
         ctx.validate()
 
+        if str(ctx.authorization_mode or "public").strip().lower() == "local_lab":
+            status_json_path = os.path.join(ctx.session_dir, "status.json")
+            if os.path.isfile(status_json_path):
+                from core.session import get_session_execution_context
+                sess_ctx = get_session_execution_context(ctx.session_dir)
+                if str(sess_ctx.get("authorization_mode") or "").strip().lower() != "local_lab":
+                    raise ExecutionSecurityError(
+                        "ExecutionContext authorization_mode='local_lab' rejected: session execution context is not local_lab."
+                    )
+            else:
+                from core.target_validator import evaluate_target_policy
+                pol_dec = evaluate_target_policy(ctx.primary_target, check_dns=False, verify_lab_network=False)
+                if pol_dec.authorization.authorization_mode != "local_lab":
+                    raise ExecutionSecurityError(
+                        "ExecutionContext authorization_mode='local_lab' rejected: target is not authorized as local_lab."
+                    )
+
         if ctx.auth_vars_context is not None:
             av_owner = getattr(ctx.auth_vars_context, "owner_id", None)
             if str(av_owner or "") != str(ctx.owner_id):
@@ -1456,6 +1837,10 @@ class ExecutionSecurityValidator:
             )
 
         if session_row is not None:
+            if ctx.require_db_scan_session and session_row.owner_id is None:
+                raise ExecutionAuthorizationError(
+                    f"ScanSessions owner_id is null for {ctx.scan_job_id!r}; unowned execution is blocked."
+                )
             if session_row.owner_id is not None and str(session_row.owner_id) != str(ctx.owner_id):
                 raise ExecutionAuthorizationError(
                     f"ScanSessions owner mismatch for {ctx.scan_job_id!r}."
@@ -1500,10 +1885,9 @@ class ExecutionSecurityValidator:
                         raise ExecutionSecurityError(
                             f"Target host {h!r} unauthorized under trusted ExecutionContext.authorized_scopes."
                         )
-                    if not (ctx.allow_loopback_for_tests and _is_loopback_host(h)):
-                        ok_s, s_msg = is_safe_host_or_ip(h)
-                        if not ok_s:
-                            raise ExecutionSecurityError(f"Live SSRF validation blocked host {h!r}: {s_msg}")
+                    ok_s, s_msg = _verify_execution_host(h, ctx)
+                    if not ok_s:
+                        raise ExecutionSecurityError(f"Live SSRF validation blocked host {h!r}: {s_msg}")
                 for nep in (ti.get("network_endpoints") or []):
                     nep_s = str(nep)
                     if any(ch in nep_s for ch in ("\n", "\r", "\x00")):
@@ -1516,10 +1900,9 @@ class ExecutionSecurityValidator:
                             raise ExecutionSecurityError(
                                 f"Multi-protocol endpoint host {nh!r} outside trusted authorized_scopes."
                             )
-                        if not (ctx.allow_loopback_for_tests and _is_loopback_host(nh)):
-                            ok_s, s_msg = is_safe_host_or_ip(nh)
-                            if not ok_s:
-                                raise ExecutionSecurityError(f"Live SSRF validation blocked endpoint {nh!r}: {s_msg}")
+                        ok_s, s_msg = _verify_execution_host(nh, ctx)
+                        if not ok_s:
+                            raise ExecutionSecurityError(f"Live SSRF validation blocked endpoint {nh!r}: {s_msg}")
 
     def validate(
         self,
@@ -1592,6 +1975,7 @@ class ExecutionSecurityValidator:
                         db=active_db,
                         verify_live_headless=verify_live_headless,
                         headless_service=self._headless_service,
+                        session_dir=ctx.session_dir,
                     )[1]["trusted_snapshot_dir"],
                     None,
                 )
@@ -1603,6 +1987,7 @@ class ExecutionSecurityValidator:
                     bound_target=ctx.primary_target,
                     authorized_scopes=ctx.authorized_scopes,
                     allow_loopback_for_tests=ctx.allow_loopback_for_tests,
+                    session_dir=ctx.session_dir,
                 )
                 for entry in contract.planned_templates:
                     av_req = seq_av_svc.inspect_template(
@@ -2394,15 +2779,14 @@ class RuntimeEnvironmentManager:
                     "reason": "resolved_protected_input_outside_scope",
                 })
                 continue
-            if not (context.allow_loopback_for_tests and _is_loopback_host(r_host)):
-                ok_s, s_msg = is_safe_host_or_ip(r_host)
-                if not ok_s:
-                    blocked.append({
-                        "input_key": ti.get("input_key"),
-                        "display_url": _detect_and_redact_sensitive_url(r_url)[0],
-                        "reason": f"resolved_protected_input_ssrf_blocked:{s_msg}",
-                    })
-                    continue
+            ok_s, s_msg = _verify_execution_host(r_host, context)
+            if not ok_s:
+                blocked.append({
+                    "input_key": ti.get("input_key"),
+                    "display_url": _detect_and_redact_sensitive_url(r_url)[0],
+                    "reason": f"resolved_protected_input_ssrf_blocked:{s_msg}",
+                })
+                continue
 
             headers = json.loads(resolved.get("headers_json") or "{}")
             cookies = json.loads(resolved.get("cookies_json") or "{}")
@@ -2462,7 +2846,7 @@ class RuntimeEnvironmentManager:
                 if not full_t.startswith(snap_real + os.sep) or not os.path.isfile(full_t):
                     raise ExecutionSecurityError(f"Template path outside trusted snapshot boundary: {rel!r}")
                 tf.write(f"{_CONTAINER_TEMPLATES_MOUNT}/{rel}\n")
-        _restrict_owner_only_acl(tpl_file, is_dir=False)
+        _prepare_container_input_path(tpl_file, is_dir=False)
 
         if batch.nuclei_input_mode == "jsonl":
             tgt_name = "targets.jsonl"
@@ -2473,7 +2857,7 @@ class RuntimeEnvironmentManager:
                     if not isinstance(jrec, dict):
                         raise ExecutionConfigurationError(f"Missing jsonl_record for {batch.batch_id}")
                     uf.write(json.dumps(jrec, ensure_ascii=False) + "\n")
-            _restrict_owner_only_acl(tgt_path, is_dir=False)
+            _prepare_container_input_path(tgt_path, is_dir=False)
             return f"{_CONTAINER_INPUT_MOUNT}/tpls.txt", f"{_CONTAINER_INPUT_MOUNT}/{tgt_name}", "jsonl"
 
         tgt_name = "targets.txt"
@@ -2484,7 +2868,7 @@ class RuntimeEnvironmentManager:
                 if not inp_val or any(ch in inp_val for ch in ("\n", "\r", "\x00")):
                     raise ExecutionSecurityError(f"Invalid or control-character target input rejected in {batch.batch_id}")
                 uf.write(f"{inp_val}\n")
-        _restrict_owner_only_acl(tgt_path, is_dir=False)
+        _prepare_container_input_path(tgt_path, is_dir=False)
         return f"{_CONTAINER_INPUT_MOUNT}/tpls.txt", f"{_CONTAINER_INPUT_MOUNT}/{tgt_name}", "list"
 
     def build_container_request(
@@ -2540,15 +2924,31 @@ class RuntimeEnvironmentManager:
             _is_loopback_host(_extract_host(str(ti.get("input") or "")))
             for ti in runnable_inputs
         )
-        if not (context.allow_loopback_for_tests and all_loopback):
+        # Restrict local/private RFC-1918 connections (`-lna`) strictly on public scans.
+        # Omit `-lna` ONLY for loopback unit tests OR verified internal `local_lab` networks
+        # backed by EgressIsolationVerifier + verified multi-protocol egress controller.
+        is_verified_isolated_lab = (
+            str(getattr(context, "authorization_mode", "public")).strip().lower() == "local_lab"
+            and egress_verification is not None
+            and egress_verification.verified
+            and egress_verification.network_mode not in ("bridge", "host", "default", "nat", "none")
+            and bool(egress_verification.docker_network_internal)
+            and bool(egress_verification.controller_verified)
+        )
+        if not (context.allow_loopback_for_tests and all_loopback) and not is_verified_isolated_lab:
             nuclei_args.append("-lna")
+
+        # Bound max host errors proportionally (30..250) so transient single-template
+        # timeouts inside 1000-template batches do not prematurely abort the remaining batch.
+        bounded_mhe = max(30, min(250, int(batch.template_count or 30)))
+        nuclei_args.extend(["-mhe", str(bounded_mhe)])
 
         if batch.requires_headless:
             nuclei_args.extend([
                 "-rl", str(policy.rate_limit),
                 "-headc", str(policy.headless_concurrency),
                 "-hbs", str(policy.headless_bulk_size),
-                "-page-timeout", str(max(10, policy.request_timeout_seconds * 2)),
+                "-page-timeout", str(max(20, min(60, policy.request_timeout_seconds * 4))),
             ])
         else:
             nuclei_args.extend([
@@ -2679,20 +3079,46 @@ class ResultEvidenceCollector:
         return origins, hosts
 
     @staticmethod
-    def _map_container_template_to_id(
-        tpl_path: str,
-        batch: ExecutionBatchSpec,
-    ) -> Optional[str]:
-        clean = (tpl_path or "").replace("\\", "/")
+    def _build_template_lookup(batch: ExecutionBatchSpec) -> Dict[str, str]:
+        lookup: Dict[str, str] = {}
         prefix = f"{_CONTAINER_TEMPLATES_MOUNT}/"
-        if clean.startswith(prefix):
-            rel = clean[len(prefix):]
-        else:
-            rel = clean.lstrip("/")
         for tid in batch.template_ids:
             rp = batch.template_paths[tid].replace("\\", "/").lstrip("/")
-            if rel == rp or clean.endswith("/" + rp) or os.path.basename(clean) == tid + ".yaml":
-                return tid
+            base = os.path.basename(rp)
+            stem = os.path.splitext(base)[0]
+            for key in (
+                rp,
+                f"{prefix}{rp}",
+                f"{tid}.yaml",
+                f"{tid}.yml",
+                base,
+                stem,
+                tid,
+                tid.lower(),
+            ):
+                if key and key not in lookup:
+                    lookup[key] = tid
+        return lookup
+
+    @classmethod
+    def _map_container_template_to_id(
+        cls,
+        tpl_path: str,
+        batch: ExecutionBatchSpec,
+        _lookup: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        clean = (tpl_path or "").strip().replace("\\", "/")
+        if not clean:
+            return None
+        lookup = _lookup if _lookup is not None else cls._build_template_lookup(batch)
+        prefix = f"{_CONTAINER_TEMPLATES_MOUNT}/"
+        rel = clean[len(prefix):] if clean.startswith(prefix) else clean.lstrip("/")
+        base = os.path.basename(clean)
+        stem = os.path.splitext(base)[0]
+        for cand in (clean, rel, base, stem, clean.lower(), stem.lower()):
+            hit = lookup.get(cand)
+            if hit:
+                return hit
         return None
 
     @staticmethod
@@ -2781,6 +3207,7 @@ class ResultEvidenceCollector:
         # 2. Parse individual `-tlog` execution traces
         trace_ok_tids: Set[str] = set()
         trace_err_tids: Set[str] = set()
+        tpl_lookup = self._build_template_lookup(batch)
         if os.path.isfile(trace_path):
             with open(trace_path, "r", encoding="utf-8", errors="replace") as tf:
                 for line in tf:
@@ -2793,9 +3220,11 @@ class ResultEvidenceCollector:
                         continue
                     if not isinstance(t_obj, dict):
                         continue
+                    raw_tpl_ref = str(t_obj.get("template") or t_obj.get("template-id") or "")
                     mapped_tid = self._map_container_template_to_id(
-                        str(t_obj.get("template") or ""),
+                        raw_tpl_ref,
                         batch=batch,
+                        _lookup=tpl_lookup,
                     )
                     if not mapped_tid:
                         continue
@@ -2805,8 +3234,9 @@ class ResultEvidenceCollector:
                     else:
                         trace_err_tids.add(mapped_tid)
 
-        # Findings also constitute cryptographic/output evidence that template executed & matched
-        verified_executed_tids = (trace_ok_tids | matched_tids) - trace_err_tids
+        # Findings constitute confirmed proof that a matched template executed cleanly.
+        trace_err_only = trace_err_tids - matched_tids
+        verified_executed_tids = (trace_ok_tids - trace_err_only) | matched_tids
 
         # 3. Parse `-elog` / stderr error records & aggregate stats
         err_lines: List[str] = []
@@ -2833,14 +3263,19 @@ class ResultEvidenceCollector:
         loaded_agg, reqs_agg = self._parse_stats_json_lines(run_res.stderr)
 
         submitted_set = set(batch.template_ids)
-        unverified_tids = sorted(submitted_set - verified_executed_tids - trace_err_tids)
+        unverified_tids = sorted(submitted_set - verified_executed_tids - trace_err_only)
 
         if run_res.cancelled:
             b_status = BatchExecutionStatus.CANCELLED
         elif run_res.timed_out:
             b_status = BatchExecutionStatus.TIMED_OUT
         elif run_res.returncode == 0:
-            b_status = BatchExecutionStatus.COMPLETED
+            if require_trace_evidence and len(submitted_set) > 0 and len(unverified_tids) > 0 and len(verified_executed_tids) == 0:
+                b_status = BatchExecutionStatus.FAILED
+                if not err_lines:
+                    err_lines.append("zero_verified_executed_templates_no_tlog_proof")
+            else:
+                b_status = BatchExecutionStatus.COMPLETED
         else:
             b_status = BatchExecutionStatus.FAILED
 
@@ -2934,7 +3369,7 @@ class ResultEvidenceCollector:
             submitted_target_count=batch.target_count,
             submitted_pairs_count=batch.planned_pairs_count,
             verified_executed_template_ids=sorted(verified_executed_tids),
-            verified_errored_template_ids=sorted(trace_err_tids),
+            verified_errored_template_ids=sorted(trace_err_only),
             matched_template_ids=sorted(matched_tids),
             unverified_template_ids=unverified_tids,
             loaded_templates_reported=loaded_agg,
@@ -2997,6 +3432,7 @@ class NucleiExecutionEngine:
         eff_policy = policy or ExecutionBatchPolicy()
         eff_policy.validate()
         run_started_mono = time.monotonic()
+        run_started_iso = datetime.now(timezone.utc).isoformat()
         ctx = contract.context
 
         # Ensure cancellation coordinator knows about active DB session for cross-process status checks
@@ -3198,7 +3634,19 @@ class NucleiExecutionEngine:
 
         # 4. Execute batches sequentially with strict budget tracking and guaranteed cleanup
         planned_map = {t.template_id: t for t in contract.planned_templates}
-        work_root = tempfile.mkdtemp(prefix=f"ys_nuc_run_{uuid.uuid4().hex[:8]}_")
+        auto_work_parent: Optional[str] = None
+        created_auto_parent = False
+        if eff_policy.work_base_dir:
+            auto_work_parent = str(eff_policy.work_base_dir)
+            os.makedirs(auto_work_parent, exist_ok=True)
+        elif os.getenv("HOST_PROJECT_DIR", "").strip() and ctx.session_dir:
+            base_norm = os.path.abspath(BASE_DIR).rstrip("/\\")
+            sess_norm = os.path.abspath(ctx.session_dir)
+            if sess_norm == base_norm or sess_norm.startswith(base_norm + os.sep):
+                auto_work_parent = os.path.join(sess_norm, ".nuclei_exec_tmp")
+                created_auto_parent = not os.path.exists(auto_work_parent)
+                os.makedirs(auto_work_parent, exist_ok=True)
+        work_root = tempfile.mkdtemp(prefix=f"ys_nuc_run_{uuid.uuid4().hex[:8]}_", dir=auto_work_parent)
         _restrict_owner_only_acl(work_root, is_dir=True)
 
         try:
@@ -3254,7 +3702,7 @@ class NucleiExecutionEngine:
 
                 b_in_dir = tempfile.mkdtemp(prefix=f"in_{b_idx:03d}_", dir=work_root)
                 b_out_dir = tempfile.mkdtemp(prefix=f"out_{b_idx:03d}_", dir=work_root)
-                _restrict_owner_only_acl(b_in_dir, is_dir=True)
+                _prepare_container_input_path(b_in_dir, is_dir=True)
                 _prepare_container_output_dir(b_out_dir)
 
                 auth_needed = bool(
@@ -3302,6 +3750,8 @@ class NucleiExecutionEngine:
                                 filename="ncfg.yaml",
                                 wipe_secrets_on_exit=False,
                             ) as (host_cfg_path, _):
+                                _prepare_container_input_path(os.path.dirname(host_cfg_path), is_dir=True)
+                                _prepare_container_input_path(host_cfg_path, is_dir=False)
                                 rel_cfg = os.path.relpath(host_cfg_path, b_in_dir).replace(os.sep, "/")
                                 c_cfg_path = f"{_CONTAINER_INPUT_MOUNT}/{rel_cfg}"
                                 req = self._runtime_mgr.build_container_request(
@@ -3411,6 +3861,11 @@ class NucleiExecutionEngine:
         finally:
             _shred_dir_files(work_root)
             shutil.rmtree(work_root, ignore_errors=True)
+            if created_auto_parent and auto_work_parent and os.path.isdir(auto_work_parent):
+                try:
+                    os.rmdir(auto_work_parent)
+                except OSError:
+                    pass
             if ctx.auth_vars_context is not None:
                 ctx.auth_vars_context.cleanup_ephemeral_files()
 
@@ -3513,6 +3968,22 @@ class NucleiExecutionEngine:
         else:
             final_status = ExecutionRunStatus.COMPLETED
 
+        # Fail-closed guard: NEVER report `completed` without verified individual `-tlog`/finding proof.
+        if (
+            eff_policy.require_trace_evidence
+            and len(submitted_ids_all) > 0
+            and not accounting.execution_evidence_complete
+            and final_status not in (
+                ExecutionRunStatus.CANCELLED,
+                ExecutionRunStatus.BLOCKED_PRE_EXECUTION,
+                ExecutionRunStatus.TIMED_OUT,
+            )
+        ):
+            if len(verified_exec_ids_all) == 0 and not all_findings:
+                final_status = ExecutionRunStatus.FAILED
+            elif final_status == ExecutionRunStatus.COMPLETED:
+                final_status = ExecutionRunStatus.PARTIAL_SUCCESS
+
         if eff_policy.retain_unredacted_raw and eff_policy.encrypted_artifact_sink is not None:
             run_art_class = "encrypted_original_raw_and_redacted_derivative" if preserve_dir else "encrypted_original_raw"
         elif preserve_dir:
@@ -3537,6 +4008,7 @@ class NucleiExecutionEngine:
             runtime_blocked_inputs=all_runtime_blocked_inputs,
             planned_pairs_count=planned_pairs_total,
             submitted_pairs_count=submitted_pairs_total,
+            started_at=run_started_iso,
             finished_at=datetime.now(timezone.utc).isoformat(),
             duration_seconds=time.monotonic() - run_started_mono,
             cancelled=cancelled_flag,

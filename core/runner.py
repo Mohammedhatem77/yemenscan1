@@ -254,21 +254,36 @@ def run_docker_tool(
     extra_hosts: Optional[Dict[str, str]] = None,
     retries: int = 0,
     idle_timeout: Optional[int] = None,
+    network_mode: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Executes a security tool inside a temporary Docker container mounting volume_dir to /data
     and any optional extra_volumes specified as (host_path, container_path).
-    Supports scan_id tracking for graceful cancellation, retries for transient errors, and uses globally unique container names.
+    Supports scan_id tracking for graceful cancellation, retries for transient errors,
+    and fail-closed network isolation (`network_mode`).
     """
     if scan_id and is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
 
+    # Fail-closed check when isolated network mode (local_lab or closed none) is required
+    verified_net_mode: Optional[str] = None
+    if network_mode is not None:
+        net_s = str(network_mode).strip()
+        if net_s == "none":
+            verified_net_mode = "none"
+        else:
+            from core.target_validator import verify_lab_network_isolation
+            ok_net, net_msg, _ = verify_lab_network_isolation(net_s)
+            if not ok_net:
+                return False, f"تعذر التحقق من العزل الشبكي للحاوية ({net_s}): {net_msg}"
+            verified_net_mode = net_s
+
     # 1. Primary Execution Mode: Isolated Docker Containers (DooD)
-    # Enforces ephemeral sandbox execution. Local binary is only used if developer explicitly sets PREFER_LOCAL_TOOLS=true.
+    # Enforces ephemeral sandbox execution. Local binary fallback is prohibited whenever network isolation is active.
     tool_binary = image.split("/")[-1].split(":")[0]
     prefer_local = os.getenv("PREFER_LOCAL_TOOLS", "false").lower() in ("true", "1", "yes")
 
-    if prefer_local:
+    if prefer_local and verified_net_mode is None:
         local_bin = shutil.which(tool_binary) or shutil.which(f"{tool_binary}.exe")
         if not local_bin and "kiterunner" in tool_binary:
             local_bin = shutil.which("kr") or shutil.which("kr.exe")
@@ -295,20 +310,24 @@ def run_docker_tool(
 
         vol_path = get_docker_volume_path(volume_dir)
         cmd = [get_docker_cmd(), "run", "--rm"]
-        
+
         # Generate a unique container name with random hex suffix to prevent Docker name collisions
         container_suffix = uuid.uuid4().hex[:6]
         clean_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in scan_id) if scan_id else "tool"
         container_name = f"ys_{clean_name}_{container_suffix}"
         cmd.extend(["--name", container_name])
-            
+
+        if verified_net_mode is not None:
+            cmd.extend(["--network", verified_net_mode])
+
         cmd.extend(["-v", f"{vol_path}:{container_mount}"])
         if extra_volumes:
             for host_p, cont_p in extra_volumes:
                 cmd.extend(["-v", f"{get_docker_volume_path(host_p)}:{cont_p}"])
-        if extra_hosts:
+        if extra_hosts and verified_net_mode is None:
+            from core.target_validator import is_safe_ip_address
             for host_name, host_ip in extra_hosts.items():
-                if host_name and host_ip:
+                if host_name and host_ip and is_safe_ip_address(str(host_ip)):
                     cmd.extend(["--add-host", f"{host_name}:{host_ip}"])
         cmd.append(image)
         

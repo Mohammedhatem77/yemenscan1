@@ -76,8 +76,23 @@ WAPITI_VERIFIED_PASSIVE_MODULES: Set[str] = {
     "unsecure_password"
 }
 
-# Valid scan profiles for validation
+# Unified Comprehensive Sequential Policy (replaces Safe/Deep profile splits in sequential scans)
+UNIFIED_SEQUENTIAL_POLICY: str = "comprehensive"
+WAPITI_COMPREHENSIVE_MODULES: List[str] = list(WAPITI_DEEP_MODULES)
+
+# Valid scan profiles for independent/legacy matrix lookups
 VALID_SCAN_PROFILES: Set[str] = {"safe", "dast_light", "deep"}
+ALL_SCAN_PROFILES: Set[str] = {UNIFIED_SEQUENTIAL_POLICY} | VALID_SCAN_PROFILES
+
+
+def normalize_sequential_scan_policy(scan_profile: Optional[str] = None) -> str:
+    """
+    Enforce one unified comprehensive sequential policy regardless of any
+    legacy safe/deep caller hint, keeping coverage rules identical across
+    authorized local lab and public targets.
+    """
+    _ = scan_profile
+    return UNIFIED_SEQUENTIAL_POLICY
 
 def is_same_origin(seed_url: str, target_orig: str) -> bool:
     """Verifies that seed_url shares the exact same scheme, hostname, and port as target_orig."""
@@ -411,7 +426,11 @@ class SecurityScanPlanner:
         for k, v in capabilities.items():
             if v.get("primary", "").lower() == scanner.lower():
                 if profile is not None:
-                    if v.get("profile") == profile:
+                    cap_prof = v.get("profile")
+                    if profile == UNIFIED_SEQUENTIAL_POLICY:
+                        if cap_prof in ("safe", "dast_light", "deep", UNIFIED_SEQUENTIAL_POLICY):
+                            res.append(k)
+                    elif cap_prof == profile:
                         res.append(k)
                 else:
                     res.append(k)
@@ -439,6 +458,8 @@ class SecurityScanPlanner:
         verify_server_headless: bool = True,
         allow_loopback_for_tests: bool = False,
         save_manifest: bool = True,
+        owner_id: Optional[str] = None,
+        protected_input_store: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Phase 7.3.1 integration hook replacing legacy `generate_nuclei_scan_plan`.
@@ -456,6 +477,8 @@ class SecurityScanPlanner:
             require_active_version=require_active_version,
             verify_server_headless=verify_server_headless,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            protected_input_store=protected_input_store,
+            owner_id=owner_id,
         )
         manifest_meta: Optional[Dict[str, Any]] = None
         if save_manifest:
@@ -486,8 +509,8 @@ class SecurityScanPlanner:
         Builds the unified, non-overlapping Joint Security Scan Plan
         generating joint_scan_plan.json, nuclei_scan_plan.json, and wapiti_scan_plan.json.
         """
-        # Validate profile
-        if wapiti_profile not in VALID_SCAN_PROFILES:
+        # Validate profile (support unified sequential 'comprehensive' plus independent profiles)
+        if wapiti_profile not in ALL_SCAN_PROFILES:
             wapiti_profile = "safe"
 
         is_valid, duplicates = self.validate_capability_ownership()
@@ -530,16 +553,33 @@ class SecurityScanPlanner:
                 pass
 
         # 3. Generate Nuclei Plan
-        # Phase 7.3.1 integration seam: when `use_comprehensive_nuclei_planner=True`,
+        # Phase 7.3.1/7.3.3 integration seam: when `use_comprehensive_nuclei_planner=True`,
         # strictly routes through SequentialExecutionPlanner (NO silent legacy fallback on error).
-        # Default stays False until Phase 7.3.2 activates the shared execution engine.
+        # Also reuses an already-persisted valid `nuclei_execution_manifest.json` so downstream
+        # Wapiti joint planning does not overwrite a comprehensive sequential Nuclei plan.
         is_uncapped = profile_cfg.get("uncapped_templates", True)
+        nuclei_is_comprehensive = bool(use_comprehensive_nuclei_planner)
+        existing_manifest_path = os.path.join(session_dir, "nuclei_execution_manifest.json")
         if use_comprehensive_nuclei_planner:
             nuclei_plan = self.generate_sequential_nuclei_execution_plan(
                 session_dir=session_dir,
                 scan_job_id=scan_job_id,
                 repository_version_id=repository_version_id,
             )
+        elif os.path.isfile(existing_manifest_path):
+            try:
+                loaded_plan = SequentialExecutionPlan.load_manifest(existing_manifest_path)
+                nuclei_plan = loaded_plan.to_manifest_dict()
+                nuclei_is_comprehensive = True
+            except Exception:
+                nuclei_plan = generate_nuclei_scan_plan(
+                    session_dir=session_dir,
+                    origins=origins,
+                    active_urls_json=active_urls_json,
+                    api_endpoints_file=api_endpoints_file,
+                    scan_wide_pair_budget=scan_wide_pair_budget,
+                    uncapped=is_uncapped
+                )
         else:
             nuclei_plan = generate_nuclei_scan_plan(
                 session_dir=session_dir,
@@ -570,9 +610,9 @@ class SecurityScanPlanner:
         ]
         excluded_review = self.matrix.get("wapiti_active_attack_modules_review", [])
 
-        # Select modules according to profile
-        if wapiti_profile == "deep":
-            enabled_modules = list(WAPITI_DEEP_MODULES)
+        # Select modules according to profile (unified comprehensive sequential policy restores the original Deep module set)
+        if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY):
+            enabled_modules = list(WAPITI_DEEP_MODULES) if wapiti_profile == "deep" else list(WAPITI_COMPREHENSIVE_MODULES)
             # In deep profile, active injection modules are intentionally included
             # Remove them from the excluded_review list to allow execution
             excluded_review = [
@@ -615,7 +655,7 @@ class SecurityScanPlanner:
         wapiti_targets = []
         for orig in origins:
             raw_seeds = [s for s in seeds_by_origin.get(orig, []) if is_same_origin(s, orig)]
-            max_seeds = 15 if wapiti_profile == "deep" else 8
+            max_seeds = 15 if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY) else 8
             valid_seeds = deduplicate_seed_url_patterns(raw_seeds, max_seeds=max_seeds)
 
             if orig in redundant_set:
@@ -636,17 +676,18 @@ class SecurityScanPlanner:
                 "seed_count": len(valid_seeds)
             })
 
-        # Determine crawl policy based on profile
-        is_read_only = (wapiti_profile == "safe")
+        # Determine crawl policy based on profile (comprehensive sequential policy restores original Deep standard crawling)
+        is_read_only = wapiti_profile == "safe"
+        _is_deep_like = wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY)
         allowed_methods = (
             ["GET", "HEAD"] if is_read_only
             else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
         )
 
-        default_max_orig = 25 if wapiti_profile == "deep" else (15 if wapiti_profile == "dast_light" else 10)
-        default_max_params = 120 if wapiti_profile == "deep" else (50 if wapiti_profile == "dast_light" else 30)
-        default_max_links = 150 if wapiti_profile == "deep" else (80 if wapiti_profile == "dast_light" else 50)
-        default_max_files = 120 if wapiti_profile == "deep" else (60 if wapiti_profile == "dast_light" else 30)
+        default_max_orig = 25 if _is_deep_like else (15 if wapiti_profile == "dast_light" else 10)
+        default_max_params = 120 if _is_deep_like else (50 if wapiti_profile == "dast_light" else 30)
+        default_max_links = 150 if _is_deep_like else (80 if wapiti_profile == "dast_light" else 50)
+        default_max_files = 120 if _is_deep_like else (60 if wapiti_profile == "dast_light" else 30)
 
         wapiti_plan = {
             "tool": "wapiti",
@@ -669,7 +710,7 @@ class SecurityScanPlanner:
             "excluded_review_modules": excluded_review,
             "target_classification": target_classification,
             "configuration": {
-                "scan_profile": "normal",
+                "scan_profile": UNIFIED_SEQUENTIAL_POLICY if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY else "normal",
                 "max_origins": profile_cfg.get("wapiti_max_origins", default_max_orig),
                 "tasks": profile_cfg.get("wapiti_tasks", 4),
                 "max_depth": profile_cfg.get("wapiti_depth", 3),
@@ -728,19 +769,19 @@ class SecurityScanPlanner:
                     "engine_version": "v3.11.1",
                     "selected_templates_count": (
                         nuclei_plan.get("coverage_statistics", {}).get("unique_planned_templates_count")
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("selected_template_count", 0)
                     ),
                     "estimated_requests": (
                         nuclei_plan.get("coverage_statistics", {}).get("planned_template_target_pairs_count", 0)
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("estimated_request_count", 0)
                     ),
                     "rate_limit": nuclei_plan.get("summary", {}).get("rate_limit", 10),
                     "concurrency": nuclei_plan.get("summary", {}).get("concurrency", 5),
                     "profiles_count": (
                         nuclei_plan.get("coverage_statistics", {}).get("execution_groups_count", 0)
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("profile_count", 0)
                     )
                 },

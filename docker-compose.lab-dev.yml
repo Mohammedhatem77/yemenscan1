@@ -1,0 +1,84 @@
+# Isolated Local Lab Development & Testing Override (YemenScan)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.lab-dev.yml up -d --no-deps --force-recreate web worker flower
+# Security guarantees:
+# - Never modifies production defaults in docker-compose.yml or .env
+# - Restricts Web (8000) and Flower (5555) to 127.0.0.1 loopback only
+# - Enables local_lab ONLY for existing isolated container `juice-shop` (HTTP port 3000) on `yemenscan_lab_net` (Internal=true)
+# - Infrastructure containers (db, redis, web, worker, flower) are NOT attached to `yemenscan_lab_net`
+
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      YEMENSCAN_ENV: "development"
+      YEMENSCAN_ALLOW_LOCAL_LAB: "true"
+      PREFER_LOCAL_TOOLS: "false"
+      YEMENSCAN_LAB_NETWORK: "yemenscan_lab_net"
+      YEMENSCAN_LAB_EGRESS_NETWORK: "yemenscan_lab_egress"
+      YEMENSCAN_EGRESS_CONTROLLER_ID: "yemenscan-lab-egress-controller"
+      YEMENSCAN_EGRESS_CONTROL_ENDPOINT: "http://yemenscan-lab-egress-controller:8899/health"
+      YEMENSCAN_EGRESS_PROBE_IMAGE: "yemenscan1-web:latest"
+      YEMENSCAN_DEV_EXECUTION_OWNER_ID: "1"
+      YEMENSCAN_LAB_TARGETS: '[{"registration_id":"owasp-juice-shop-local","input_aliases":["juice-shop"],"destination_host":"juice-shop","authorized_ports":[3000],"allowed_schemes":["http"],"network_name":"yemenscan_lab_net","allowed_protocols":["http","network"],"description":"Isolated OWASP Juice Shop dev/test container"}]'
+    volumes:
+      - ./storage:/app/storage:ro
+
+  worker:
+    environment:
+      YEMENSCAN_ENV: "development"
+      YEMENSCAN_ALLOW_LOCAL_LAB: "true"
+      PREFER_LOCAL_TOOLS: "false"
+      YEMENSCAN_LAB_NETWORK: "yemenscan_lab_net"
+      YEMENSCAN_LAB_EGRESS_NETWORK: "yemenscan_lab_egress"
+      YEMENSCAN_EGRESS_CONTROLLER_ID: "yemenscan-lab-egress-controller"
+      YEMENSCAN_EGRESS_CONTROL_ENDPOINT: "http://yemenscan-lab-egress-controller:8899/health"
+      YEMENSCAN_EGRESS_PROBE_IMAGE: "yemenscan1-web:latest"
+      YEMENSCAN_DEV_EXECUTION_OWNER_ID: "1"
+      YEMENSCAN_LAB_TARGETS: '[{"registration_id":"owasp-juice-shop-local","input_aliases":["juice-shop"],"destination_host":"juice-shop","authorized_ports":[3000],"allowed_schemes":["http"],"network_name":"yemenscan_lab_net","allowed_protocols":["http","network"],"description":"Isolated OWASP Juice Shop dev/test container"}]'
+    volumes:
+      - ./storage:/app/storage:ro
+
+  flower:
+    ports: !override
+      - "127.0.0.1:5555:5555"
+
+  lab-egress-controller:
+    image: yemenscan1-web:latest
+    pull_policy: never
+    container_name: yemenscan-lab-egress-controller
+    command: ["python", "-m", "core.lab_egress_controller"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      YEMENSCAN_ENV: "development"
+      YEMENSCAN_ALLOW_LOCAL_LAB: "true"
+      YEMENSCAN_LAB_NETWORK: "yemenscan_lab_net"
+      YEMENSCAN_LAB_EGRESS_NETWORK: "yemenscan_lab_egress"
+      YEMENSCAN_EGRESS_CONTROLLER_ID: "yemenscan-lab-egress-controller"
+      YEMENSCAN_EGRESS_CONTROL_PORT: "8899"
+      YEMENSCAN_LAB_TARGETS: '[{"registration_id":"owasp-juice-shop-local","input_aliases":["juice-shop"],"destination_host":"juice-shop","authorized_ports":[3000],"allowed_schemes":["http"],"network_name":"yemenscan_lab_net","allowed_protocols":["http","network"],"description":"Isolated OWASP Juice Shop dev/test container"}]'
+    volumes:
+      - ./core:/app/core:ro
+    networks:
+      yemenscan_lab_net: {}
+      yemenscan_lab_egress:
+        aliases:
+          - juice-shop
+          - yemenscan-lab-egress-controller
+
+networks:
+  yemenscan_lab_net:
+    external: true
+    name: yemenscan_lab_net
+  yemenscan_lab_egress:
+    name: yemenscan_lab_egress
+    driver: bridge
+    internal: true

@@ -393,14 +393,16 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
                     )
                 self.assertIn("Image ID mismatch", str(cm.exception))
 
-    # 27. max-scan-time documentation correctly states 120 seconds = 2 minutes
+    # 27. max-scan-time documentation matches active scan_capability_matrix.json (240 seconds)
     def test_27_max_scan_time_documentation(self):
         planner = SecurityScanPlanner()
         plan = planner.generate_joint_scan_plan(self.test_dir, origins=["https://api.example.com"])
         wapiti_plan_path = os.path.join(self.test_dir, "wapiti_scan_plan.json")
         with open(wapiti_plan_path, "r", encoding="utf-8") as f:
             wp = json.load(f)
-        self.assertEqual(wp["configuration"]["max_scan_time_seconds"], 120)
+        expected_max_time = planner.get_profile_config("safe")["wapiti_max_scan_time"]
+        self.assertEqual(expected_max_time, 240)
+        self.assertEqual(wp["configuration"]["max_scan_time_seconds"], expected_max_time)
 
     # 28. Nuclei -> Wapiti sequential timing passes (nuclei_end_time <= wapiti_start_time)
     def test_28_nuclei_then_wapiti_sequential_timing(self):

@@ -39,7 +39,12 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 import yaml
 
 from core.nuclei_shared import NUCLEI_VERSIONS_DIR
-from core.target_validator import is_safe_host_or_ip
+from core.target_validator import (
+    TargetValidationError,
+    extract_normalized_host,
+    is_host_authorized_for_session_assets,
+    is_safe_host_or_ip,
+)
 
 logger = logging.getLogger("yemenscan.dast_readiness")
 
@@ -274,21 +279,20 @@ def load_dast_template_requirements(
 # ---------------------------------------------------------------------------
 
 def _host_matches_scope(host: str, authorized_scopes: Sequence[str]) -> bool:
-    clean_host = (host or "").strip().lower().rstrip(".")
+    clean_host = extract_normalized_host(host)
     if not clean_host:
         return False
     for raw_pat in authorized_scopes:
-        pat = (raw_pat or "").strip().lower().rstrip(".")
-        if not pat:
+        pat_s = (raw_pat or "").strip().lower().rstrip(".")
+        if not pat_s:
             continue
-        if "://" in pat:
-            pat = pat.split("://", 1)[1].split("/", 1)[0]
-        pat = pat.split(":", 1)[0]
-        if pat.startswith("*."):
-            base = pat[2:]
-            if clean_host == base or clean_host.endswith("." + base):
+        if pat_s.startswith("*."):
+            base = extract_normalized_host(pat_s[2:])
+            if base and (clean_host == base or clean_host.endswith("." + base)):
                 return True
-        elif clean_host == pat:
+            continue
+        pat = extract_normalized_host(pat_s)
+        if pat and clean_host == pat:
             return True
     return False
 
@@ -503,6 +507,10 @@ class DastInputCollector:
         source: str = "user_url",
         authorized_scopes: Sequence[str] = (),
         allow_loopback_for_tests: bool = False,
+        target_domain: str = "",
+        session_dir: Optional[str] = None,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+        verify_lab_network: bool = True,
     ) -> Tuple[Optional[DastInputRecord], Optional[str], Optional[str]]:
         """Returns `(record, rejection_type, rejection_reason)`."""
         raw_u = (url or "").strip()
@@ -514,6 +522,7 @@ class DastInputCollector:
 
         try:
             parsed = urlsplit(raw_u)
+            parsed_port = parsed.port
         except Exception as exc:
             return None, "invalid", f"Unparseable URL {url!r}: {exc}"
 
@@ -525,16 +534,20 @@ class DastInputCollector:
         if not host:
             return None, "invalid", f"Missing hostname in URL {url!r}"
 
-        if authorized_scopes and not _host_matches_scope(host, authorized_scopes):
-            return None, "out_of_scope", f"Host '{host}' is outside authorized_scopes"
+        ok_auth, auth_reason = is_host_authorized_for_session_assets(
+            host,
+            target_domain=target_domain,
+            authorized_scopes=authorized_scopes,
+            session_dir=session_dir,
+            exec_ctx=exec_ctx,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            verify_lab_network=verify_lab_network,
+            ssrf_check_fn=is_safe_host_or_ip,
+        )
+        if not ok_auth:
+            return None, "out_of_scope", auth_reason or f"Blocked unsafe/unauthorized host '{host}'"
 
-        is_loopback = host in ("127.0.0.1", "localhost", "::1")
-        if not (allow_loopback_for_tests and is_loopback):
-            safe, ssrf_reason = is_safe_host_or_ip(host)
-            if not safe:
-                return None, "out_of_scope", f"Blocked unsafe/internal host '{host}': {ssrf_reason}"
-
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = parsed_port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         norm_url = urlunsplit((scheme, parsed.netloc.lower(), path, parsed.query, ""))
 
@@ -590,6 +603,10 @@ class DastInputCollector:
         source: str = "user_url",
         authorized_scopes: Sequence[str] = (),
         allow_loopback_for_tests: bool = False,
+        target_domain: str = "",
+        session_dir: Optional[str] = None,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+        verify_lab_network: bool = True,
     ) -> None:
         rec, rej_type, rej_reason = cls._normalize_record(
             url=url,
@@ -600,6 +617,10 @@ class DastInputCollector:
             source=source,
             authorized_scopes=authorized_scopes,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            target_domain=target_domain,
+            session_dir=session_dir,
+            exec_ctx=exec_ctx,
+            verify_lab_network=verify_lab_network,
         )
         if rec is not None:
             ctx.records.append(rec)
@@ -747,6 +768,8 @@ class DastInputCollector:
         session_dir: str,
         authorized_scopes: Sequence[str] = (),
         allow_loopback_for_tests: bool = False,
+        target_domain: str = "",
+        verify_lab_network: bool = True,
     ) -> DastInputContext:
         """
         Inspect existing HTTPX (`active_urls.json` / `.txt`) and Kiterunner
@@ -755,6 +778,19 @@ class DastInputCollector:
         """
         ctx = DastInputContext(input_source_mode="sequential_discovery")
         seen_keys: Set[Tuple[str, str]] = set()
+
+        from core.session import get_session_execution_context
+        session_exec_ctx: Optional[Dict[str, Any]]
+        try:
+            session_exec_ctx = get_session_execution_context(session_dir)
+        except TargetValidationError as exc:
+            session_exec_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "",
+                "_ctx_error": exc.code,
+            }
+
+        eff_target_domain = target_domain or str((session_exec_ctx or {}).get("effective_host") or "")
 
         # 1. HTTPX active_urls.json (respect scope_tag from Phase/PR #17 hardening)
         active_json = os.path.join(session_dir, "active_urls.json")
@@ -788,6 +824,10 @@ class DastInputCollector:
                                 source="httpx",
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
+                                target_domain=eff_target_domain,
+                                session_dir=session_dir,
+                                exec_ctx=session_exec_ctx,
+                                verify_lab_network=verify_lab_network,
                             )
             except Exception as exc:
                 logger.warning("Failed reading active_urls.json in %s: %s", session_dir, exc)
@@ -808,6 +848,10 @@ class DastInputCollector:
                             source="httpx",
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
+                            target_domain=eff_target_domain,
+                            session_dir=session_dir,
+                            exec_ctx=session_exec_ctx,
+                            verify_lab_network=verify_lab_network,
                         )
 
         # 2. Kiterunner api_endpoints.json
@@ -832,6 +876,10 @@ class DastInputCollector:
                                 source="kiterunner",
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
+                                target_domain=eff_target_domain,
+                                session_dir=session_dir,
+                                exec_ctx=session_exec_ctx,
+                                verify_lab_network=verify_lab_network,
                             )
             except Exception as exc:
                 logger.warning("Failed reading api_endpoints.json in %s: %s", session_dir, exc)
@@ -852,7 +900,38 @@ class DastInputCollector:
                             source="kiterunner",
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
+                            target_domain=eff_target_domain,
+                            session_dir=session_dir,
+                            exec_ctx=session_exec_ctx,
+                            verify_lab_network=verify_lab_network,
                         )
+
+        # 3. Live explicit seed URLs preserved from validated user target (`seed_urls.json`)
+        seed_json = os.path.join(session_dir, "seed_urls.json")
+        if os.path.isfile(seed_json):
+            try:
+                with open(seed_json, "r", encoding="utf-8", errors="replace") as fh:
+                    seed_data = json.load(fh)
+                seed_entries = seed_data.get("seed_urls") if isinstance(seed_data, dict) else (seed_data if isinstance(seed_data, list) else [])
+                for raw_seed in (seed_entries or []):
+                    url = str(raw_seed or "").strip()
+                    key = ("GET", url)
+                    if url and key not in seen_keys:
+                        seen_keys.add(key)
+                        cls._ingest_item(
+                            ctx,
+                            url=url,
+                            method="GET",
+                            source="seed_url",
+                            authorized_scopes=authorized_scopes,
+                            allow_loopback_for_tests=allow_loopback_for_tests,
+                            target_domain=eff_target_domain,
+                            session_dir=session_dir,
+                            exec_ctx=session_exec_ctx,
+                            verify_lab_network=verify_lab_network,
+                        )
+            except Exception as exc:
+                logger.warning("Failed reading seed_urls.json in %s: %s", session_dir, exc)
 
         return ctx
 

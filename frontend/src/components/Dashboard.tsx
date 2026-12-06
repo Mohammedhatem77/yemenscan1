@@ -433,9 +433,9 @@ export const Dashboard: React.FC = () => {
   // ==========================================================================
   const handleStartScan = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const clean = domainInput.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-    if (!clean || clean.length < 3 || !clean.includes('.')) {
-      setErrorMessage('يرجى إدخال نطاق مستهدف صالح (مثال: example.com أو ust.edu.ye)');
+    const clean = domainInput.trim();
+    if (!clean || clean.length < 2) {
+      setErrorMessage('يرجى إدخال هدف مستهدف صالح (مثال: example.com أو example.com:8443 أو IP عام)');
       return;
     }
 

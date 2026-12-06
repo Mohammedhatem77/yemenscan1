@@ -21,6 +21,7 @@ if BASE_DIR not in sys.path:
 
 from sqlalchemy.orm import Session
 from models import (
+    User,
     Targets,
     ScanSessions,
     Assets,
@@ -116,6 +117,60 @@ def create_target_and_session(
         db.rollback()
         logger.error("Failed in create_target_and_session for %s / %s: %s", domain, scan_id, exc)
         raise exc
+
+
+def resolve_execution_owner_id(
+    db: Session,
+    scan_id: Optional[str] = None,
+    authorization_mode: Optional[str] = None,
+    bind_session_if_unset: bool = False,
+) -> Optional[int]:
+    """
+    Resolves a trusted server-side `owner_id` for sequential Nuclei execution:
+      1. If `scan_id` exists in `ScanSessions` with a non-null `owner_id`, ALWAYS verifies
+         and returns that bound active user's ID (never overrides real ownership).
+      2. Strictly in `development` mode with local lab enabled (`YEMENSCAN_ALLOW_LOCAL_LAB=true`)
+         for a `local_lab` scan ONLY, resolves the explicitly configured server-side
+         `YEMENSCAN_DEV_EXECUTION_OWNER_ID` against an active row in `users` (and optionally
+         binds an unowned dev `ScanSessions` row).
+      3. Returns `None` (Fail-Closed) in production or when any check fails.
+    """
+    scan_session = None
+    if scan_id:
+        scan_session = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+        if scan_session is not None and scan_session.owner_id is not None:
+            owner_row = (
+                db.query(User)
+                .filter(User.id == scan_session.owner_id, User.is_active.is_(True))
+                .first()
+            )
+            return int(owner_row.id) if owner_row is not None else None
+
+    env_mode = os.getenv("YEMENSCAN_ENV", "production").strip().lower()
+    allow_lab = os.getenv("YEMENSCAN_ALLOW_LOCAL_LAB", "false").strip().lower() in ("true", "1", "yes")
+    auth_mode_clean = str(authorization_mode or "").strip().lower()
+    if env_mode != "development" or not allow_lab or auth_mode_clean != "local_lab":
+        return None
+
+    raw_dev_owner = os.getenv("YEMENSCAN_DEV_EXECUTION_OWNER_ID", "").strip()
+    if not raw_dev_owner:
+        return None
+    try:
+        dev_uid = int(raw_dev_owner)
+    except ValueError:
+        return None
+    if dev_uid <= 0:
+        return None
+
+    dev_user = db.query(User).filter(User.id == dev_uid, User.is_active.is_(True)).first()
+    if dev_user is None:
+        return None
+
+    if bind_session_if_unset and scan_session is not None and scan_session.owner_id is None:
+        scan_session.owner_id = int(dev_user.id)
+        db.commit()
+
+    return int(dev_user.id)
 
 
 def _extract_port(url_str: str, default_port: Optional[str] = None) -> Optional[str]:
@@ -842,12 +897,12 @@ def ingest_scan_from_directory(
         final_status = "failed"
     elif stage == "blocked_no_targets" or status_val == "blocked_no_targets":
         final_status = "blocked_no_targets"
-    elif stage == "partial" or status_val == "partial":
+    elif stage in ("partial", "blocked", "timed_out") or status_val in ("partial", "blocked", "timed_out"):
         final_status = "partial"
     elif status_data.get("is_completed") and not has_err:
         final_status = "completed"
     elif has_err:
-        final_status = "partial" if (active_urls or api_endpoints) else "failed"
+        final_status = "partial"
     else:
         final_status = status_val or stage or "completed"
 

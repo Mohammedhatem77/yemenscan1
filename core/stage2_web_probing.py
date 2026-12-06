@@ -27,71 +27,23 @@ KITERUNNER_DOCKER_IMAGE = "yemscan/kiterunner:v1.0.2-yemscan1"
 
 def normalize_host_port(entry: str) -> Optional[str]:
     """
-    Normalizes a host:port string:
-    - Strips whitespace
-    - Validates presence of ':' separating host and port
-    - Lowercases host and removes trailing dots
-    - Validates port is an integer between 1 and 65535
+    Normalizes a host:port string, `[ipv6]:port`, or URL via the central parser:
+    - Validates port 1..65535
+    - Preserves IPv6 square brackets
     Returns normalized 'host:port' or None if malformed.
     """
-    if not entry or not isinstance(entry, str):
-        return None
-    clean = entry.strip()
-    if ":" not in clean:
-        return None
-    parts = clean.rsplit(":", 1)
-    host = parts[0].strip().lower().rstrip(".")
-    port_str = parts[1].strip()
-    if not host or not port_str:
-        return None
-    if "://" in host:
-        host = host.split("://", 1)[1]
-    host = host.split("/", 1)[0].rstrip(".")
-    if not host:
-        return None
-    try:
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            return None
-    except ValueError:
-        return None
-    return f"{host}:{port}"
+    from core.target_validator import normalize_host_port_value
+    return normalize_host_port_value(entry, allow_scheme_default_port=True)
+
 
 def normalize_web_url(raw_url: str) -> Optional[str]:
     """
-    Normalizes a web service URL:
+    Normalizes a web service URL via central parser:
     - Scheme must be http or https
-    - Lowercase hostname and strip trailing dots
-    - Remove default ports (:80 for http, :443 for https)
-    - Preserve non-default ports (:8080, :8443, etc.)
-    - Retain path (without trailing slash unless root) and query if present
+    - Preserves IPv6 square brackets, non-default ports, paths, and queries
     """
-    if not raw_url or not isinstance(raw_url, str):
-        return None
-    raw = raw_url.strip()
-    try:
-        parsed = urlsplit(raw)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in ("http", "https"):
-            return None
-        host = (parsed.hostname or "").lower().rstrip(".")
-        if not host:
-            return None
-        port = parsed.port
-        if port:
-            if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
-                port_str = ""
-            else:
-                port_str = f":{port}"
-        else:
-            port_str = ""
-        path = parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else parsed.path
-        if path == "/":
-            path = ""
-        query = f"?{parsed.query}" if parsed.query else ""
-        return f"{scheme}://{host}{port_str}{path}{query}"
-    except Exception:
-        return None
+    from core.target_validator import normalize_web_url_value
+    return normalize_web_url_value(raw_url)
 
 def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
     """
@@ -130,20 +82,26 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
         with open(ports_file, "r", encoding="utf-8", errors="replace") as pf:
             raw_ports = [line.strip() for line in pf if line.strip()]
 
-    # Load Stage 0 WAF bypass / Origin metadata if present
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
+    # Load session execution context & Stage 0 WAF bypass metadata (skip origin recon in local_lab)
+    from core.session import get_session_execution_context
+    exec_ctx = get_session_execution_context(session_dir)
+    is_lab = exec_ctx.get("authorization_mode") == "local_lab"
+    eff_network_mode = exec_ctx.get("network_mode")
+
     origin_ip = None
     target_root_domain = None
-    if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
-        candidate = waf_info["verified_origins"][0].get("origin_ip")
-        from core.target_validator import is_safe_ip_address
-        if candidate and is_safe_ip_address(candidate):
-            origin_ip = candidate
-            target_root_domain = waf_info.get("domain")
-        else:
-            origin_ip = None
-            target_root_domain = None
+    if not is_lab:
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
+        if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
+            candidate = waf_info["verified_origins"][0].get("origin_ip")
+            from core.target_validator import is_safe_ip_address
+            if candidate and is_safe_ip_address(candidate):
+                origin_ip = candidate
+                target_root_domain = waf_info.get("domain")
+            else:
+                origin_ip = None
+                target_root_domain = None
 
     seen_inputs: Set[str] = set()
     valid_inputs: List[str] = []
@@ -154,7 +112,7 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
             seen_inputs.add(norm)
             valid_inputs.append(norm)
             h_part, p_part = norm.rsplit(":", 1)
-            valid_input_endpoints.add((h_part.lower().rstrip("."), int(p_part)))
+            valid_input_endpoints.add((h_part.strip("[]").lower().rstrip("."), int(p_part)))
 
     if not valid_inputs:
         metadata = {
@@ -227,13 +185,17 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
     if httpx_evasion_args:
         args.extend(httpx_evasion_args)
 
-    ok, output = run_docker_tool(
-        image="projectdiscovery/httpx:v1.12.0",
-        args=args,
-        volume_dir=session_dir,
-        timeout=calc_timeout,
-        scan_id=scan_id
-    )
+    docker_kwargs: Dict[str, Any] = {
+        "image": "projectdiscovery/httpx:v1.12.0",
+        "args": args,
+        "volume_dir": session_dir,
+        "timeout": calc_timeout,
+        "scan_id": scan_id,
+    }
+    if eff_network_mode is not None:
+        docker_kwargs["network_mode"] = eff_network_mode
+
+    ok, output = run_docker_tool(**docker_kwargs)
 
     if not ok:
         err_msg = output.strip() if output else "HTTPX tool execution failed"
@@ -394,10 +356,8 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
                     continue
             else:
                 # If input does not contain a port (e.g. host only or scheme://host)
-                clean_inp_h = str(raw_input).strip().lower().rstrip(".")
-                if "://" in clean_inp_h:
-                    clean_inp_h = clean_inp_h.split("://", 1)[1]
-                clean_inp_h = clean_inp_h.split("/", 1)[0].rstrip(".")
+                from core.target_validator import extract_normalized_host
+                clean_inp_h = extract_normalized_host(str(raw_input))
                 if clean_inp_h != host:
                     invalid_count += 1
                     continue
@@ -525,6 +485,28 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
         for u in active_urls:
             f.write(f"{u}\n")
 
+    # Preserve original explicit URL path/query seed safely (only when matching live origin verified by HTTPX)
+    # Strip sensitive query parameters completely so neither raw secrets nor literal '***REDACTED***'
+    # are ever injected into live HTTP tool inputs.
+    seed_url = exec_ctx.get("executable_seed_url") or exec_ctx.get("seed_url")
+    if seed_url and active_urls:
+        from core.target_validator import normalize_origin_value, strip_sensitive_query_for_execution
+        seed_origin = normalize_origin_value(seed_url)
+        active_origins = {normalize_origin_value(au) for au in active_urls}
+        if seed_origin and seed_origin in active_origins:
+            seed_to_save = seed_url
+            if "?" in seed_url:
+                base_s, q_s = seed_url.split("?", 1)
+                clean_q, _ = strip_sensitive_query_for_execution(q_s)
+                if clean_q and "***REDACTED***" in clean_q:
+                    clean_q = "&".join(part for part in clean_q.split("&") if "***REDACTED***" not in part)
+                seed_to_save = f"{base_s}?{clean_q}" if clean_q else base_s
+            try:
+                with open(os.path.join(session_dir, "seed_urls.json"), "w", encoding="utf-8") as sf:
+                    json.dump({"seed_urls": [seed_to_save]}, sf, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
     metadata = {
         "tool": "httpx",
         "status": "completed",
@@ -576,9 +558,8 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
 
 def normalize_kiterunner_input(raw_url: str) -> Optional[Tuple[str, Tuple[str, str, int]]]:
     """
-    Normalizes an active URL for Kiterunner input.
-    Validates scheme (http/https), resolves lowercase hostname and effective port.
-    Returns (clean_target_url, (scheme, host, effective_port)) or None if invalid.
+    Normalizes an active URL for Kiterunner input via central target parser
+    (preserves IPv6 brackets and explicit non-default ports cleanly).
     """
     if not raw_url or not isinstance(raw_url, str):
         return None
@@ -587,30 +568,20 @@ def normalize_kiterunner_input(raw_url: str) -> Optional[Tuple[str, Tuple[str, s
         return None
     if "://" not in clean:
         clean = f"https://{clean}"
+    from core.target_validator import parse_and_normalize_target, TargetValidationError
     try:
-        p = urlsplit(clean)
-        scheme = p.scheme.lower()
-        if scheme not in ("http", "https"):
-            return None
-        host = p.hostname
-        if not host:
-            return None
-        host = host.lower().rstrip(".")
-        if not host:
-            return None
-        effective_port = p.port or (443 if scheme == "https" else 80)
-        if (scheme == "http" and effective_port == 80) or (scheme == "https" and effective_port == 443):
-            netloc = host
-        else:
-            netloc = f"{host}:{effective_port}"
-        clean_target = f"{scheme}://{netloc}"
-        return clean_target, (scheme, host, effective_port)
-    except Exception:
+        parsed = parse_and_normalize_target(clean)
+    except TargetValidationError:
         return None
+    if not parsed.scheme or parsed.scheme not in ("http", "https") or not parsed.origin:
+        return None
+    eff_port = parsed.effective_port or (443 if parsed.scheme == "https" else 80)
+    return parsed.origin, (parsed.scheme, parsed.normalized_host, eff_port)
+
 
 def normalize_endpoint_url(raw_url: str) -> Optional[Tuple[str, str, Tuple[str, str, int]]]:
     """
-    Normalizes a discovered endpoint URL candidate.
+    Normalizes a discovered endpoint URL candidate via central target parser.
     Returns (normalized_full_url, clean_path, (scheme, host, effective_port)) or None.
     """
     if not raw_url or not isinstance(raw_url, str):
@@ -620,34 +591,23 @@ def normalize_endpoint_url(raw_url: str) -> Optional[Tuple[str, str, Tuple[str, 
         return None
     if "://" not in clean:
         clean = f"https://{clean}"
+    from core.target_validator import parse_and_normalize_target, TargetValidationError
     try:
-        p = urlsplit(clean)
-        scheme = p.scheme.lower()
-        if scheme not in ("http", "https"):
-            return None
-        host = p.hostname
-        if not host:
-            return None
-        host = host.lower().rstrip(".")
-        if not host:
-            return None
-        effective_port = p.port or (443 if scheme == "https" else 80)
-        if (scheme == "http" and effective_port == 80) or (scheme == "https" and effective_port == 443):
-            netloc = host
-        else:
-            netloc = f"{host}:{effective_port}"
-
-        raw_path = p.path or "/"
-        parts = [seg for seg in raw_path.split("/") if seg]
-        clean_path = "/" + "/".join(parts)
-        if raw_path.endswith("/") and clean_path != "/":
-            clean_path += "/"
-
-        query = f"?{p.query}" if p.query else ""
-        norm_url = f"{scheme}://{netloc}{clean_path}{query}"
-        return norm_url, clean_path, (scheme, host, effective_port)
-    except Exception:
+        parsed = parse_and_normalize_target(clean)
+    except TargetValidationError:
         return None
+    if not parsed.scheme or parsed.scheme not in ("http", "https") or not parsed.origin:
+        return None
+    eff_port = parsed.effective_port or (443 if parsed.scheme == "https" else 80)
+    p = urlsplit(clean)
+    raw_path = p.path or "/"
+    parts = [seg for seg in raw_path.split("/") if seg]
+    clean_path = "/" + "/".join(parts)
+    if raw_path.endswith("/") and clean_path != "/":
+        clean_path += "/"
+    query = f"?{p.query}" if p.query else ""
+    norm_url = f"{parsed.origin}{clean_path}{query}"
+    return norm_url, clean_path, (parsed.scheme, parsed.normalized_host, eff_port)
 
 _PRESERVED_REAL_API_HINTS = (
     "/wp-json",
@@ -1215,7 +1175,8 @@ def run_kiterunner_or_api_probing(
                     dom = json.load(sf).get("target_domain", "")
             except Exception:
                 pass
-        clean_dom = dom.split(":")[0].strip().lower() if dom else ""
+        from core.target_validator import extract_normalized_host
+        clean_dom = extract_normalized_host(dom)
 
         # 1. Deduplicate by hostname, preferring HTTPS on standard port 443 over redundant HTTP/alternate ports
         by_host: Dict[str, str] = {}
@@ -1311,29 +1272,40 @@ def run_kiterunner_or_api_probing(
     # Calculate realistic timeout based on target count (min 300s, max 1200s)
     exec_timeout = max(300, min(1200, len(targets_for_scan) * 60))
 
-    # Check for confirmed Origin IP & WAF Bypass
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
-    origin_extra_hosts: Optional[Dict[str, str]] = None
-    if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
-        origin_ip = waf_info["verified_origins"][0]["origin_ip"]
-        root_dom = waf_info.get("domain") or ""
-        if root_dom and origin_ip:
-            origin_extra_hosts = {
-                root_dom: origin_ip,
-                f"www.{root_dom}": origin_ip
-            }
-            print(f"[*] تفعيل تجاوز WAF في Kiterunner: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
+    # Check execution context for isolated local lab network & WAF Bypass (never runs origin bypass in lab)
+    from core.session import get_session_execution_context
+    exec_ctx = get_session_execution_context(session_dir)
+    eff_network_mode = exec_ctx.get("network_mode")
 
-    success, output = run_docker_tool(
-        image=KITERUNNER_DOCKER_IMAGE,
-        args=args,
-        volume_dir=session_dir,
-        timeout=exec_timeout,
-        scan_id=scan_id,
-        extra_hosts=origin_extra_hosts,
-        retries=1
-    )
+    origin_extra_hosts: Optional[Dict[str, str]] = None
+    waf_info: Dict[str, Any] = {}
+    origin_ip: Optional[str] = None
+    if exec_ctx.get("authorization_mode") != "local_lab":
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
+        if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
+            origin_ip = waf_info["verified_origins"][0]["origin_ip"]
+            root_dom = waf_info.get("domain") or ""
+            if root_dom and origin_ip:
+                origin_extra_hosts = {
+                    root_dom: origin_ip,
+                    f"www.{root_dom}": origin_ip
+                }
+                print(f"[*] تفعيل تجاوز WAF في Kiterunner: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
+
+    kr_docker_kwargs: Dict[str, Any] = {
+        "image": KITERUNNER_DOCKER_IMAGE,
+        "args": args,
+        "volume_dir": session_dir,
+        "timeout": exec_timeout,
+        "scan_id": scan_id,
+        "extra_hosts": origin_extra_hosts,
+        "retries": 1,
+    }
+    if eff_network_mode is not None:
+        kr_docker_kwargs["network_mode"] = eff_network_mode
+
+    success, output = run_docker_tool(**kr_docker_kwargs)
 
     if is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")

@@ -16,13 +16,33 @@ def ensure_scans_dir() -> str:
     os.makedirs(SCANS_DIR, exist_ok=True)
     return SCANS_DIR
 
-def create_scan_session(domain: str) -> str:
+def _bind_scan_job_to_target_spec(
+    target_spec: Optional[Dict[str, Any]],
+    scan_id: str,
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(target_spec, dict):
+        return None
+    spec_copy = dict(target_spec)
+    auth = spec_copy.get("authorization")
+    if isinstance(auth, dict):
+        auth_copy = dict(auth)
+        if not auth_copy.get("scan_job_id"):
+            auth_copy["scan_job_id"] = scan_id
+        spec_copy["authorization"] = auth_copy
+    return spec_copy
+
+
+def create_scan_session(domain: str, target_spec: Optional[Dict[str, Any]] = None) -> str:
     """
     Creates a new scan session with a unique ID and initialized status file.
     Format: scan_YYYYMMDD_HHMMSS_<rand_suffix>_<clean_domain>
+    Preserves full redacted `target_spec` metadata (scheme, explicit port, path, auth mode).
     """
+    from core.target_validator import redact_target_string
+
     ensure_scans_dir()
-    clean_domain = "".join(c if c.isalnum() or c in ".-_" else "_" for c in domain)
+    safe_domain = redact_target_string(domain)
+    clean_domain = "".join(c if c.isalnum() or c in ".-_" else "_" for c in safe_domain)[:120].strip("._-") or "target"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     rand_suffix = uuid.uuid4().hex[:6]
     scan_id = f"scan_{timestamp}_{rand_suffix}_{clean_domain}"
@@ -35,7 +55,8 @@ def create_scan_session(domain: str) -> str:
     
     initial_status = {
         "scan_id": scan_id,
-        "target_domain": domain,
+        "target_domain": safe_domain,
+        "target_spec": _bind_scan_job_to_target_spec(target_spec, scan_id),
         "created_at": datetime.now().isoformat(),
         "updated_at": datetime.now().isoformat(),
         "status": "queued",
@@ -63,7 +84,7 @@ def create_scan_session(domain: str) -> str:
             }
         },
         "logs": [
-            f"[{datetime.now().strftime('%H:%M:%S')}] تم إنشاء جلسة الفحص للنطاق: {domain}"
+            f"[{datetime.now().strftime('%H:%M:%S')}] تم إنشاء جلسة الفحص للنطاق: {safe_domain}"
         ],
         "is_completed": False,
         "has_error": False,
@@ -272,16 +293,25 @@ def resume_scan_session(scan_id: str) -> bool:
 def create_standalone_session(
     tool_name: str,
     target: Any,
-    options: Optional[Dict[str, Any]] = None
+    options: Optional[Dict[str, Any]] = None,
+    target_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Initializes a tracked standalone tool scan session directory under SCANS_DIR
     with a fully standardized status.json.
     Format: standalone_<tool>_<YYYYMMDD_HHMMSS>_<rand>_<clean_target>
     """
+    from core.target_validator import redact_target_string
+
     ensure_scans_dir()
     tool_clean = tool_name.strip().lower()
-    target_str = ", ".join(target) if isinstance(target, list) else str(target or "")
+    if isinstance(target, list):
+        safe_target_val: Any = [redact_target_string(x) for x in target]
+        target_str = ", ".join(safe_target_val)
+    else:
+        safe_target_val = redact_target_string(target)
+        target_str = str(safe_target_val or "")
+
     clean_target = "".join(c if c.isalnum() or c in ".-_" else "_" for c in target_str)[:30].strip("._-") or "target"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     rand_suffix = uuid.uuid4().hex[:6]
@@ -297,8 +327,9 @@ def create_standalone_session(
         "scan_id": scan_id,
         "session_type": "standalone",
         "tool": tool_clean,
-        "target": target,
+        "target": safe_target_val,
         "target_domain": target_str,
+        "target_spec": _bind_scan_job_to_target_spec(target_spec, scan_id),
         "options": options or {},
         "created_at": datetime.now().isoformat(),
         "updated_at": datetime.now().isoformat(),
@@ -323,4 +354,95 @@ def create_standalone_session(
             json.dump(initial_status, f, ensure_ascii=False, indent=2)
 
     return scan_id
+
+
+def get_session_execution_context(session_dir: str) -> Dict[str, Any]:
+    """
+    Extract verified execution metadata (target_spec, authorization_mode, lab_network_name,
+    explicit_port, seed_url, executable_seed_url) from `session_dir/status.json` while re-checking
+    server `get_lab_environment_config().is_local_lab_active` so status.json tampering never unlocks lab mode.
+    """
+    out: Dict[str, Any] = {
+        "authorization_mode": "public",
+        "network_mode": None,
+        "explicit_port": None,
+        "authorized_ports": [],
+        "authorized_hosts": [],
+        "seed_url": None,
+        "executable_seed_url": None,
+        "sensitive_query_omitted_for_execution": False,
+        "omitted_sensitive_params": [],
+        "target_kind": "domain",
+        "effective_host": None,
+    }
+    status_file = os.path.join(session_dir, "status.json") if session_dir else ""
+    if not status_file or not os.path.isfile(status_file):
+        return out
+    try:
+        with open(status_file, "r", encoding="utf-8", errors="replace") as sf:
+            st = json.load(sf)
+    except Exception:
+        return out
+
+    spec = st.get("target_spec")
+    if not isinstance(spec, dict):
+        return out
+
+    parsed = spec.get("parsed") or {}
+    auth = spec.get("authorization") or {}
+    auth_mode = str(auth.get("authorization_mode") or "public").strip().lower()
+
+    out["target_kind"] = str(parsed.get("target_kind") or "domain")
+    out["explicit_port"] = parsed.get("explicit_port") or spec.get("effective_port")
+    out["authorized_ports"] = list(auth.get("authorized_ports") or [])
+    out["authorized_hosts"] = list(auth.get("authorized_hosts") or [])
+    out["effective_host"] = spec.get("effective_host") or parsed.get("normalized_host")
+    out["sensitive_query_omitted_for_execution"] = bool(spec.get("sensitive_query_omitted_for_execution"))
+    out["omitted_sensitive_params"] = list(spec.get("omitted_sensitive_params") or [])
+
+    exec_seed = spec.get("executable_seed_url")
+    if isinstance(exec_seed, str) and (exec_seed.startswith("http://") or exec_seed.startswith("https://")):
+        out["executable_seed_url"] = exec_seed
+        out["seed_url"] = exec_seed
+    else:
+        eff_dest = spec.get("effective_destination")
+        if isinstance(eff_dest, str) and (eff_dest.startswith("http://") or eff_dest.startswith("https://")):
+            if "?" in eff_dest:
+                from core.target_validator import strip_sensitive_query_for_execution
+                base_s, q_s = eff_dest.split("?", 1)
+                clean_q, omitted = strip_sensitive_query_for_execution(q_s)
+                if omitted or "***REDACTED***" in q_s:
+                    safe_q_parts = [
+                        p for p in (clean_q.split("&") if clean_q else [])
+                        if "***REDACTED***" not in p
+                    ]
+                    clean_q = "&".join(safe_q_parts)
+                sanitized = f"{base_s}?{clean_q}" if clean_q else base_s
+            else:
+                sanitized = eff_dest
+            out["executable_seed_url"] = sanitized
+            out["seed_url"] = sanitized
+
+    if auth_mode == "local_lab":
+        from core.target_validator import get_lab_environment_config, TargetValidationError, TargetErrorCode
+        lab_cfg = get_lab_environment_config()
+        if not lab_cfg.is_local_lab_active:
+            raise TargetValidationError(
+                "تم رفض تنفيذ الجلسة المختبرية لأن وضع المختبر غير مفعّل في إعدادات الخادم الحالية.",
+                status_code=403,
+                code=TargetErrorCode.LOCAL_TARGET_NOT_ALLOWED_IN_PRODUCTION,
+                stage="worker_execution",
+            )
+        lab_net = str(spec.get("lab_network_name") or auth.get("lab_network_name") or "").strip()
+        if not lab_net:
+            raise TargetValidationError(
+                "الجلسة المختبرية تفتقد شبكة العزل المعتمدة.",
+                status_code=403,
+                code=TargetErrorCode.LABORATORY_NETWORK_NOT_VERIFIED,
+                stage="network_isolation",
+            )
+        out["authorization_mode"] = "local_lab"
+        out["network_mode"] = lab_net
+
+    return out
 
