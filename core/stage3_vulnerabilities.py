@@ -1441,7 +1441,7 @@ def run_comprehensive_sequential_nuclei(
             from sqlalchemy import inspect as sa_inspect
             enrich_db = None
             try:
-                if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog"):
+                if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog") is True:
                     enrich_db = active_db
             except Exception:
                 enrich_db = None
