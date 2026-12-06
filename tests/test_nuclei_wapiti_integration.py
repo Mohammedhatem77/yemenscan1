@@ -293,7 +293,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
 
         families = {f["coverage_family"] for f in findings}
         expected_families = {
-            "web_headers", "csp_posture", "cookie_security",
+            "web_headers", "csp_posture", "cookie_secure",
             "stacktrace_disclosure", "runtime_information_disclosure",
             "https_redirection", "inconsistent_redirection",
             "cleartext_password_submission"
@@ -303,7 +303,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
         # Verify cleartext password submission finding attributes
         pwd_finding = [f for f in findings if f["coverage_family"] == "cleartext_password_submission"][0]
         self.assertEqual(pwd_finding["title"], "Cleartext Submission of Password")
-        self.assertEqual(pwd_finding["category"], "OWASP A02:2021-Cryptographic Failures")
+        self.assertEqual(pwd_finding["category"], "A04:2025-Cryptographic Failures")
         self.assertEqual(pwd_finding["source_severity"], "HIGH")
         self.assertIn("password", pwd_finding["source_evidence"]["parameter"])
 
@@ -612,7 +612,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
         f = findings[0]
         self.assertEqual(f["coverage_family"], "cleartext_password_submission")
         self.assertEqual(f["severity"], "HIGH")
-        self.assertEqual(f["category"], "OWASP A02:2021-Cryptographic Failures")
+        self.assertEqual(f["category"], "A04:2025-Cryptographic Failures")
         self.assertIn("password", f["description"])
 
         unified = unify_and_save_vulnerabilities(self.test_dir, self.scan_id, [], findings)

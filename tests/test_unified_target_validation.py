@@ -477,6 +477,21 @@ class TestPipelineAndToolIntegration:
 
 class TestApiAndWorkerBypassResistance:
 
+    @pytest.fixture(autouse=True)
+    def _auth_override(self):
+        from types import SimpleNamespace
+        from core.dependencies import get_current_user
+        from database import get_db
+
+        fake_user = SimpleNamespace(id=77, username="sec_tester", role="admin", is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: fake_user
+        app.dependency_overrides[get_db] = lambda: MagicMock()
+        try:
+            yield
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+            app.dependency_overrides.pop(get_db, None)
+
     def test_client_cannot_enable_local_lab_via_request_body_query_or_headers(self, clean_env):
         client = TestClient(app)
         resp = client.post(
@@ -499,7 +514,8 @@ class TestApiAndWorkerBypassResistance:
 
     def test_stage1_endpoint_blocks_target_swap(self, clean_env):
         client = TestClient(app)
-        with patch("main.get_status", return_value={"scan_id": "s1", "target_domain": "example.com"}):
+        with patch("main.authorize_scan_access"), \
+             patch("main.get_status", return_value={"scan_id": "s1", "target_domain": "example.com"}):
             resp = client.post(
                 "/api/scans/s1/stages/stage1",
                 json={"domain": "127.0.0.1"},
@@ -515,7 +531,8 @@ class TestApiAndWorkerBypassResistance:
     def test_session_tool_endpoint_blocks_out_of_scope_override(self, clean_env, tmp_path):
         client = TestClient(app)
         (tmp_path / "status.json").write_text(json.dumps({"target_domain": "example.com"}), encoding="utf-8")
-        with patch("main.get_status", return_value={"scan_id": "s2", "target_domain": "example.com"}), \
+        with patch("main.authorize_scan_access"), \
+             patch("main.get_status", return_value={"scan_id": "s2", "target_domain": "example.com"}), \
              patch("main.get_session_dir", return_value=str(tmp_path)):
             resp = client.post(
                 "/api/scans/s2/tools/naabu",

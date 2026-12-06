@@ -1361,3 +1361,178 @@ def test_10_javascript_tlog_mapping_and_no_false_success_status():
             eng.dispose()
 
 
+def test_11_phase733_enrichment_and_authenticated_owner_id_propagation(monkeypatch):
+    """
+    Verifies two critical upstream integration invariants offline (without SQLite DDL):
+      1) Authenticated `/api/scans/start` propagates `current_user.id` into BOTH `create_scan_session`
+         (`owner_id` + `target_spec.authorization.owner_id`) and `create_target_and_session`, and
+         `run_comprehensive_sequential_nuclei` passes that bound `owner_id` through to `nuclei_metadata.json`.
+      2) Phase 7.3.3 `run_comprehensive_sequential_nuclei` enriches raw findings directly through
+         `core.vuln_normalizer.normalize_vulnerability` (not only legacy Safe/Deep).
+    """
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from fastapi.testclient import TestClient
+    from core.dependencies import get_current_user
+    from core.nuclei_execution_engine import (
+        ExecutionBatchPolicy,
+        ExecutionRunResult,
+        ExecutionRunStatus,
+        ExecutionTemplateAccounting,
+    )
+    from core.stage3_vulnerabilities import run_comprehensive_sequential_nuclei
+    from database import get_db
+    import main as main_mod
+    import core.target_validator as tv
+
+    with tempfile.TemporaryDirectory() as tmp:
+        captured_session_kwargs: Dict[str, Any] = {}
+        orig_create_scan_session = main_mod.create_scan_session
+
+        def _wrapped_create_scan_session(domain_arg, owner_id=None, target_spec=None):
+            captured_session_kwargs["owner_id"] = owner_id
+            captured_session_kwargs["target_spec"] = target_spec
+            return orig_create_scan_session(domain_arg, owner_id=owner_id, target_spec=target_spec)
+
+        client = TestClient(main_mod.app)
+        fake_user = SimpleNamespace(id=42, username="auth_owner_42", role="admin", is_active=True)
+        fake_db = MagicMock()
+        main_mod.app.dependency_overrides[get_current_user] = lambda: fake_user
+        main_mod.app.dependency_overrides[get_db] = lambda: fake_db
+        try:
+            monkeypatch.setattr("core.session.SCANS_DIR", tmp)
+            with patch.object(tv, "resolve_and_validate_dns", return_value=["93.184.216.34"]), \
+                 patch.object(main_mod, "create_scan_session", side_effect=_wrapped_create_scan_session), \
+                 patch.object(main_mod, "create_target_and_session") as mock_cts, \
+                 patch.object(main_mod, "dispatch_scan_pipeline", return_value="background_tasks"):
+                resp = client.post("/api/scans/start", json={"domain": "example.com"})
+            assert resp.status_code == 200
+            created_scan_id = resp.json()["scan_id"]
+            assert mock_cts.call_args.kwargs.get("owner_id") == 42
+        finally:
+            main_mod.app.dependency_overrides.pop(get_current_user, None)
+            main_mod.app.dependency_overrides.pop(get_db, None)
+
+        assert captured_session_kwargs["owner_id"] == 42
+        assert str(captured_session_kwargs["target_spec"]["authorization"]["owner_id"]) == "42"
+
+        scan_sdir = os.path.join(tmp, created_scan_id)
+        with open(os.path.join(scan_sdir, "nuclei_targets.txt"), "w", encoding="utf-8") as tf:
+            tf.write("https://example.com\n")
+        st_data = json.loads(open(os.path.join(scan_sdir, "status.json"), encoding="utf-8").read())
+        assert st_data["owner_id"] == 42
+
+        fake_group = SimpleNamespace(batch_specs=[SimpleNamespace(batch_id="b1")])
+        fake_plan = SimpleNamespace(
+            scan_job_id=created_scan_id,
+            repository_version_id="ver-1",
+            upstream_templates_version="v10.5.1",
+            upstream_templates_commit="abc123",
+            classification_policy_version="p1",
+            execution_permitted=True,
+            staging_blocked=False,
+            staging_block_reason=None,
+            authorized_target_scope={"primary_target": "https://example.com", "authorized_scopes": ["example.com"]},
+            planned_templates=[SimpleNamespace(template_id="CVE-2021-41773")],
+            blocked_templates=[],
+            planned_execution_groups=[fake_group],
+            coverage_statistics={"total_sequential_eligible_count": 1, "planned_template_target_pairs_count": 1},
+            execution_requirements={"headless_needed_by_plan": False},
+        )
+        fake_plan.to_manifest_dict = lambda: {"scan_job_id": created_scan_id, "execution_groups": []}
+
+        class _FakeSeqPlanner:
+            def __init__(self, *a, **kw):
+                pass
+
+            def build_execution_plan(self, **_kw):
+                assert str(_kw.get("owner_id")) == "42"
+                return fake_plan
+
+        raw_finding = {
+            "id": "CVE-2021-41773",
+            "template_id": "CVE-2021-41773",
+            "title": "Apache HTTP Server Path Traversal",
+            "name": "Apache HTTP Server Path Traversal",
+            "severity": "HIGH",
+            "scanner_severity": "HIGH",
+            "url": "https://example.com/cgi-bin/.%2e/",
+            "matched_at": "https://example.com/cgi-bin/.%2e/",
+            "source": "nuclei",
+            "cve_id": "CVE-2021-41773",
+            "cve_ids": ["CVE-2021-41773"],
+            "cwe_id": "CWE-22",
+            "cwe_ids": ["CWE-22"],
+            "cvss_score": None,
+            "scanner_cvss_score": 7.5,
+            "tags": ["cve", "apache"],
+        }
+        acct = ExecutionTemplateAccounting(
+            eligible_templates_count=1,
+            planned_templates_count=1,
+            blocked_templates_count=0,
+            submitted_templates_count=1,
+            verified_executed_templates_count=1,
+            verified_errored_templates_count=0,
+            unverified_execution_templates_count=0,
+            matched_templates_count=1,
+            detected_findings_count=1,
+            execution_evidence_complete=True,
+        )
+        fake_res = ExecutionRunResult(
+            scan_job_id=created_scan_id,
+            scan_mode="sequential",
+            owner_id="42",
+            repository_version_id="ver-1",
+            upstream_templates_version="v10.5.1",
+            nuclei_engine_version="v3.11.1",
+            nuclei_image_digest="sha256:test",
+            status=ExecutionRunStatus.COMPLETED,
+            template_accounting=acct,
+            findings=[raw_finding],
+            finding_parser_counts={"raw_count": 1, "valid_count": 1, "invalid_count": 0, "duplicate_count": 0, "out_of_scope_count": 0},
+            planned_pairs_count=1,
+            submitted_pairs_count=1,
+        )
+
+        class _FakeExecEngine:
+            def execute(self, contract, **_kw):
+                assert contract.execution_context.owner_id == "42"
+                return fake_res
+
+        with patch("core.sequential_execution_planner.SequentialExecutionPlanner", _FakeSeqPlanner), \
+             patch("core.sequential_execution_planner.persist_execution_manifest"), \
+             patch("core.nuclei_execution_engine.NucleiExecutionContract.from_sequential_plan", side_effect=lambda p, c: SimpleNamespace(plan=p, execution_context=c)), \
+             patch("core.db_service.resolve_execution_owner_id", return_value=42), \
+             patch("core.stage3_vulnerabilities.update_status"):
+            ok_nuc, nuc_findings = run_comprehensive_sequential_nuclei(
+                session_dir=scan_sdir,
+                scan_id=created_scan_id,
+                db=fake_db,
+                execution_engine=_FakeExecEngine(),
+                batch_policy=ExecutionBatchPolicy(require_egress_isolation=False, require_trace_evidence=True),
+                allow_loopback_for_tests=True,
+                verify_server_headless=False,
+            )
+
+        assert ok_nuc is True
+        assert len(nuc_findings) == 1
+        enriched = nuc_findings[0]
+        assert enriched["cve_id"] == "CVE-2021-41773"
+        assert enriched["cve_ids"] == ["CVE-2021-41773"]
+        assert enriched["scanner_cwe_ids"] == ["CWE-22"]
+        assert enriched["cwe_id"] is None  # Scanner CWE held back until official NVD/MITRE catalog resolution
+        assert enriched["cwe_status"] == "NEEDS_REVIEW"
+        assert enriched["enrichment_status"] == "PENDING"
+        assert enriched["scanner_severity"] == "HIGH"
+        assert enriched["effective_severity"] == "HIGH"
+        assert enriched["cvss_score"] is None
+        assert enriched["scanner_cvss_score"] == 7.5
+        assert enriched["enrichment_snapshot_type"] == "initial_local_normalization"
+        meta_out = json.loads(open(os.path.join(scan_sdir, "nuclei_metadata.json"), encoding="utf-8").read())
+        assert meta_out["owner_id"] == "42"
+        disk_findings = json.loads(open(os.path.join(scan_sdir, "nuclei_findings.json"), encoding="utf-8").read())
+        assert disk_findings[0]["enrichment_snapshot_type"] == "initial_local_normalization"
+
+
+
