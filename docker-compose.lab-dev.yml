@@ -43,7 +43,11 @@ services:
   flower:
     ports: !override
       - "127.0.0.1:5555:5555"
-
+    volumes:
+      - ./models:/app/models:ro
+      - ./models.py:/app/models.py:ro
+      - ./database.py:/app/database.py:ro
+      - ./init_db.py:/app/init_db.py:ro
   lab-egress-controller:
     image: yemenscan1-web:latest
     pull_policy: never
