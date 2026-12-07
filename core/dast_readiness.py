@@ -318,6 +318,9 @@ class DastInputRecord:
     source: str
     in_scope: bool = True
     scope_reason: Optional[str] = None
+    origin: Optional[str] = None
+    classification: Optional[str] = None
+    confidence: Optional[str] = None
 
     def to_raw_http_request(self) -> str:
         """Render canonical HTTP/1.1 raw request string compatible with Nuclei JSONL."""
@@ -511,6 +514,9 @@ class DastInputCollector:
         session_dir: Optional[str] = None,
         exec_ctx: Optional[Dict[str, Any]] = None,
         verify_lab_network: bool = True,
+        origin: Optional[str] = None,
+        classification: Optional[str] = None,
+        confidence: Optional[str] = None,
     ) -> Tuple[Optional[DastInputRecord], Optional[str], Optional[str]]:
         """Returns `(record, rejection_type, rejection_reason)`."""
         raw_u = (url or "").strip()
@@ -570,6 +576,8 @@ class DastInputCollector:
         q_params = parse_qs(parsed.query, keep_blank_values=True)
         body_str = body if isinstance(body, str) else (json.dumps(body) if body is not None else "")
 
+        eff_origin = str(origin or "").strip() or urlunsplit((scheme, parsed.netloc.lower(), "", "", ""))
+
         rec = DastInputRecord(
             url=norm_url,
             method=clean_method,
@@ -588,6 +596,9 @@ class DastInputCollector:
             has_cookies=len(cookie_map) > 0,
             source=source,
             in_scope=True,
+            origin=eff_origin,
+            classification=classification,
+            confidence=confidence,
         )
         return rec, None, None
 
@@ -607,6 +618,9 @@ class DastInputCollector:
         session_dir: Optional[str] = None,
         exec_ctx: Optional[Dict[str, Any]] = None,
         verify_lab_network: bool = True,
+        origin: Optional[str] = None,
+        classification: Optional[str] = None,
+        confidence: Optional[str] = None,
     ) -> None:
         rec, rej_type, rej_reason = cls._normalize_record(
             url=url,
@@ -621,6 +635,9 @@ class DastInputCollector:
             session_dir=session_dir,
             exec_ctx=exec_ctx,
             verify_lab_network=verify_lab_network,
+            origin=origin,
+            classification=classification,
+            confidence=confidence,
         )
         if rec is not None:
             ctx.records.append(rec)
@@ -864,6 +881,9 @@ class DastInputCollector:
                     for ep in data:
                         if not isinstance(ep, dict):
                             continue
+                        ep_cls = ep.get("classification")
+                        if str(ep_cls or "").strip() == "Rejected":
+                            continue
                         url = str(ep.get("url") or "").strip()
                         method = str(ep.get("method") or "GET").upper()
                         key = (method, url)
@@ -873,13 +893,16 @@ class DastInputCollector:
                                 ctx,
                                 url=url,
                                 method=method,
-                                source="kiterunner",
+                                source=str(ep.get("discovery_source") or ep.get("source") or "kiterunner"),
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
                                 target_domain=eff_target_domain,
                                 session_dir=session_dir,
                                 exec_ctx=session_exec_ctx,
                                 verify_lab_network=verify_lab_network,
+                                origin=ep.get("origin"),
+                                classification=ep_cls,
+                                confidence=ep.get("confidence"),
                             )
             except Exception as exc:
                 logger.warning("Failed reading api_endpoints.json in %s: %s", session_dir, exc)

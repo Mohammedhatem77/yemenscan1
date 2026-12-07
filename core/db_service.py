@@ -298,6 +298,7 @@ def save_discovered_assets(
         # 2. Process api_endpoints_data (API endpoints)
         for item in api_endpoints_data:
             status_code = None
+            classification = None
             if isinstance(item, str):
                 url = item.strip()
                 if not url:
@@ -309,6 +310,10 @@ def save_discovered_assets(
                 url = url.strip()
                 if not url:
                     continue
+                raw_cls = item.get("classification")
+                classification = str(raw_cls).strip() if raw_cls is not None else None
+                if classification == "Rejected":
+                    continue
                 port = _extract_port(url, str(item.get("port", "")))
                 raw_sc = item.get("status_code")
                 if raw_sc is not None:
@@ -316,11 +321,19 @@ def save_discovered_assets(
                         status_code = int(raw_sc)
                     except (ValueError, TypeError):
                         status_code = None
+                is_uncertain_api = classification == "Uncertain"
                 tech_stack = {
+                    "origin": item.get("origin"),
+                    "method": item.get("method"),
                     "path": item.get("path"),
                     "status_code": status_code,
                     "content_type": item.get("content_type"),
                     "content_length": item.get("content_length", 0),
+                    "discovery_source": item.get("discovery_source") or item.get("source"),
+                    "classification": classification,
+                    "confirmed_api": False if is_uncertain_api else True,
+                    "confidence": item.get("confidence"),
+                    "classification_reason": item.get("classification_reason"),
                     "is_swagger_or_doc": item.get("is_swagger_or_doc", False),
                     "is_auth_endpoint": item.get("is_auth_endpoint", False),
                     "is_actuator": item.get("is_actuator", False),
@@ -331,11 +344,16 @@ def save_discovered_assets(
 
             # Clamp URL to max 2048 chars
             url = url[:2048]
+            is_confirmed_api = classification != "Uncertain"
+            target_asset_type = "api_endpoint" if is_confirmed_api else "api_candidate_uncertain"
 
             if url in existing_assets:
                 asset = existing_assets[url]
-                asset.is_api = True
-                asset.asset_type = "api_endpoint"
+                if is_confirmed_api:
+                    asset.is_api = True
+                    asset.asset_type = "api_endpoint"
+                elif not asset.is_api:
+                    asset.asset_type = target_asset_type
                 if status_code is not None:
                     asset.status_code = status_code
                 if tech_stack:
@@ -348,8 +366,8 @@ def save_discovered_assets(
                     url=url,
                     open_ports=port,
                     tech_stack=tech_stack,
-                    is_api=True,
-                    asset_type="api_endpoint",
+                    is_api=is_confirmed_api,
+                    asset_type=target_asset_type,
                     status_code=status_code,
                 )
                 db.add(asset)

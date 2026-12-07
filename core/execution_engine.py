@@ -1156,7 +1156,7 @@ def get_tools_readiness_status() -> Dict[str, Any]:
         "kiterunner": {
             "name": "Assetnote Kiterunner",
             "type": "Content-Aware API Route Discovery",
-            "docker_image": "yemscan/kiterunner:v1.0.2-yemscan1",
+            "docker_image": "yemscan/kiterunner:v1.0.2-yemscan2",
             "ready": docker_ready
         },
         "nuclei": {

@@ -4,13 +4,79 @@ import shutil
 import threading
 import uuid
 import atexit
-from typing import List, Tuple, Optional, Dict, Set
+from collections import OrderedDict
+from typing import Any, List, Tuple, Optional, Dict, Set
 
 # Active processes and containers tracking per scan_id (Sets allow concurrent tools per scan without collision)
 _ACTIVE_PROCS: Dict[str, Set[subprocess.Popen]] = {}
 _ACTIVE_CONTAINERS: Dict[str, Set[str]] = {}
 _CANCELLED_SCANS: Set[str] = set()
+_DOCKER_EXECUTION_HISTORY: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
+_THREAD_EXEC_STATE = threading.local()
+_MAX_EXECUTION_HISTORY = 128
+_EXECUTION_HISTORY_TTL_SECONDS = 300.0
 _LOCK = threading.Lock()
+
+
+def _prune_execution_history_locked(now_mono: float) -> None:
+    stale_keys = [
+        k for k, (ts, _) in _DOCKER_EXECUTION_HISTORY.items()
+        if (now_mono - ts) > _EXECUTION_HISTORY_TTL_SECONDS
+    ]
+    for k in stale_keys:
+        _DOCKER_EXECUTION_HISTORY.pop(k, None)
+    while len(_DOCKER_EXECUTION_HISTORY) > _MAX_EXECUTION_HISTORY:
+        _DOCKER_EXECUTION_HISTORY.popitem(last=False)
+
+
+def clear_thread_docker_execution() -> None:
+    """Clears the current thread's last Docker invocation pointer before a new tool call."""
+    _THREAD_EXEC_STATE.last_invocation_id = None
+
+
+def _record_last_docker_execution(
+    invocation_id: str,
+    meta: Dict[str, Any],
+    exec_meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    payload = dict(meta)
+    payload["invocation_id"] = invocation_id
+    if isinstance(exec_meta, dict):
+        exec_meta.clear()
+        exec_meta.update(payload)
+    now_mono = time.monotonic()
+    with _LOCK:
+        _prune_execution_history_locked(now_mono)
+        _DOCKER_EXECUTION_HISTORY[invocation_id] = (now_mono, payload)
+        _DOCKER_EXECUTION_HISTORY.move_to_end(invocation_id)
+        _prune_execution_history_locked(now_mono)
+    _THREAD_EXEC_STATE.last_invocation_id = invocation_id
+
+
+def get_last_docker_execution(
+    invocation_id: Optional[str] = None,
+    clear: bool = True,
+) -> Dict[str, Any]:
+    """
+    Returns per-invocation execution telemetry bound to the specific invocation_id or
+    to the current thread's latest `run_docker_tool` call. Prevents cross-talk across
+    concurrent calls and evicts stale/expired history automatically.
+    """
+    target_id = invocation_id or getattr(_THREAD_EXEC_STATE, "last_invocation_id", None)
+    if not target_id:
+        return {}
+    now_mono = time.monotonic()
+    with _LOCK:
+        _prune_execution_history_locked(now_mono)
+        entry = _DOCKER_EXECUTION_HISTORY.get(target_id)
+        if not entry:
+            return {}
+        _, data = entry
+        if clear:
+            _DOCKER_EXECUTION_HISTORY.pop(target_id, None)
+            if getattr(_THREAD_EXEC_STATE, "last_invocation_id", None) == target_id:
+                _THREAD_EXEC_STATE.last_invocation_id = None
+        return dict(data)
 
 def get_docker_cmd() -> str:
     """Finds the docker executable path, prioritizing native environment CLI."""
@@ -227,14 +293,16 @@ def _communicate_with_idle_watchdog(
 
         if hard_timeout is not None and (now - start_ts) >= hard_timeout:
             partial = "".join(stdout_chunks)
-            raise subprocess.TimeoutExpired(cmd, hard_timeout, output=partial)
+            partial_err = "".join(stderr_chunks)
+            raise subprocess.TimeoutExpired(cmd, hard_timeout, output=partial, stderr=partial_err)
 
         if idle_timeout is not None and idle_timeout > 0:
             with act_lock:
                 idle_elapsed = now - last_activity[0]
             if idle_elapsed >= idle_timeout:
                 partial = "".join(stdout_chunks)
-                raise subprocess.TimeoutExpired(cmd, idle_timeout, output=partial)
+                partial_err = "".join(stderr_chunks)
+                raise subprocess.TimeoutExpired(cmd, idle_timeout, output=partial, stderr=partial_err)
 
         time.sleep(0.05 if (now - start_ts) < 2.0 else 0.5)
 
@@ -281,14 +349,33 @@ def run_docker_tool(
     retries: int = 0,
     idle_timeout: Optional[int] = None,
     network_mode: Optional[str] = None,
+    exec_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """
     Executes a security tool inside a temporary Docker container mounting volume_dir to /data
     and any optional extra_volumes specified as (host_path, container_path).
     Supports scan_id tracking for graceful cancellation, retries for transient errors,
-    and fail-closed network isolation (`network_mode`).
+    fail-closed network isolation (`network_mode`), and isolated per-invocation telemetry (`exec_meta`).
     """
+    invocation_id = uuid.uuid4().hex
+    clear_thread_docker_execution()
+
     if scan_id and is_scan_cancelled(scan_id):
+        _record_last_docker_execution(
+            invocation_id,
+            {
+                "image": image,
+                "scan_id": scan_id,
+                "timed_out": False,
+                "cancelled": True,
+                "partial": False,
+                "return_code": None,
+                "stderr": "",
+                "elapsed_seconds": 0.0,
+                "timeout_seconds": timeout,
+            },
+            exec_meta=exec_meta,
+        )
         raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
 
     # Fail-closed check when isolated network mode (local_lab or closed none) is required
@@ -301,7 +388,24 @@ def run_docker_tool(
             from core.target_validator import verify_lab_network_isolation
             ok_net, net_msg, _ = verify_lab_network_isolation(net_s)
             if not ok_net:
-                return False, f"تعذر التحقق من العزل الشبكي للحاوية ({net_s}): {net_msg}"
+                err_msg = f"تعذر التحقق من العزل الشبكي للحاوية ({net_s}): {net_msg}"
+                _record_last_docker_execution(
+                    invocation_id,
+                    {
+                        "image": image,
+                        "scan_id": scan_id,
+                        "timed_out": False,
+                        "cancelled": False,
+                        "partial": False,
+                        "return_code": None,
+                        "stderr": "",
+                        "error": err_msg,
+                        "elapsed_seconds": 0.0,
+                        "timeout_seconds": timeout,
+                    },
+                    exec_meta=exec_meta,
+                )
+                return False, err_msg
             verified_net_mode = net_s
 
     # 1. Primary Execution Mode: Isolated Docker Containers (DooD)
@@ -322,11 +426,44 @@ def run_docker_tool(
                     for host_p, cont_p in extra_volumes:
                         translated = translated.replace(cont_p, host_p)
                 local_args.append(translated)
-            return run_local_tool([local_bin] + local_args, cwd=volume_dir, timeout=timeout, scan_id=scan_id)
+            ok_loc, out_loc = run_local_tool([local_bin] + local_args, cwd=volume_dir, timeout=timeout, scan_id=scan_id)
+            _record_last_docker_execution(
+                invocation_id,
+                {
+                    "image": image,
+                    "scan_id": scan_id,
+                    "timed_out": (not ok_loc and "timed out after" in (out_loc or "").lower()),
+                    "cancelled": False,
+                    "partial": False,
+                    "return_code": 0 if ok_loc else None,
+                    "stderr": "" if ok_loc else (out_loc or ""),
+                    "elapsed_seconds": None,
+                    "timeout_seconds": timeout,
+                },
+                exec_meta=exec_meta,
+            )
+            return ok_loc, out_loc
 
     # 2. Strict Docker Execution
     if not is_docker_available():
-        return False, "محرك Docker غير متاح أو لا يمتلك صلاحية تشغيل الحاويات المعزولة."
+        err_msg = "محرك Docker غير متاح أو لا يمتلك صلاحية تشغيل الحاويات المعزولة."
+        _record_last_docker_execution(
+            invocation_id,
+            {
+                "image": image,
+                "scan_id": scan_id,
+                "timed_out": False,
+                "cancelled": False,
+                "partial": False,
+                "return_code": None,
+                "stderr": "",
+                "error": err_msg,
+                "elapsed_seconds": 0.0,
+                "timeout_seconds": timeout,
+            },
+            exec_meta=exec_meta,
+        )
+        return False, err_msg
 
     attempts = 1 + max(0, retries)
     last_res: Tuple[bool, str] = (False, "Execution failed.")
@@ -390,6 +527,7 @@ def run_docker_tool(
                 env_idle = int(os.getenv("YEMENSCAN_IDLE_WATCHDOG_SECONDS", "420"))
                 effective_idle = float(env_idle) if env_idle > 0 else None
 
+            attempt_started = time.time()
             stdout, stderr = _communicate_with_idle_watchdog(
                 proc=proc,
                 cmd=cmd,
@@ -402,12 +540,43 @@ def run_docker_tool(
             if scan_id and is_scan_cancelled(scan_id):
                 raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
 
+            elapsed_s = round(time.time() - attempt_started, 3)
             if proc.returncode == 0:
+                _record_last_docker_execution(
+                    invocation_id,
+                    {
+                        "image": image,
+                        "scan_id": scan_id,
+                        "timed_out": False,
+                        "cancelled": False,
+                        "partial": False,
+                        "return_code": 0,
+                        "stderr": stderr or "",
+                        "elapsed_seconds": elapsed_s,
+                        "timeout_seconds": effective_timeout,
+                    },
+                    exec_meta=exec_meta,
+                )
                 return True, stdout
             else:
                 err_msg = (stderr or "").strip()
                 if not err_msg:
                     err_msg = (stdout or "").strip()
+                _record_last_docker_execution(
+                    invocation_id,
+                    {
+                        "image": image,
+                        "scan_id": scan_id,
+                        "timed_out": False,
+                        "cancelled": False,
+                        "partial": False,
+                        "return_code": proc.returncode,
+                        "stderr": stderr or "",
+                        "elapsed_seconds": elapsed_s,
+                        "timeout_seconds": effective_timeout,
+                    },
+                    exec_meta=exec_meta,
+                )
                 last_res = (False, f"Process returned code {proc.returncode}: {err_msg}")
                 if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
                     time.sleep(2)
@@ -426,6 +595,9 @@ def run_docker_tool(
             partial_stdout = getattr(te, "stdout", None) or te.output or ""
             if isinstance(partial_stdout, bytes):
                 partial_stdout = partial_stdout.decode("utf-8", errors="replace")
+            partial_stderr = getattr(te, "stderr", None) or ""
+            if isinstance(partial_stderr, bytes):
+                partial_stderr = partial_stderr.decode("utf-8", errors="replace")
 
             # Check if volume directory produced valid output files before timeout
             has_vol_evidence = False
@@ -437,7 +609,24 @@ def run_docker_tool(
             except Exception:
                 pass
 
-            if (partial_stdout and len(partial_stdout.strip()) > 0) or has_vol_evidence:
+            has_partial = bool((partial_stdout and len(partial_stdout.strip()) > 0) or has_vol_evidence)
+            _record_last_docker_execution(
+                invocation_id,
+                {
+                    "image": image,
+                    "scan_id": scan_id,
+                    "timed_out": True,
+                    "cancelled": False,
+                    "partial": has_partial,
+                    "return_code": None,
+                    "stderr": partial_stderr,
+                    "elapsed_seconds": round(time.time() - attempt_started, 3),
+                    "timeout_seconds": getattr(te, "timeout", timeout),
+                    "error": f"Tool execution timed out after {getattr(te, 'timeout', timeout)} seconds",
+                },
+                exec_meta=exec_meta,
+            )
+            if has_partial:
                 return True, partial_stdout
             last_res = (False, f"Tool execution timed out after {timeout} seconds")
             if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
@@ -454,8 +643,39 @@ def run_docker_tool(
                 subprocess.run([get_docker_cmd(), "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             except Exception:
                 pass
+            _record_last_docker_execution(
+                invocation_id,
+                {
+                    "image": image,
+                    "scan_id": scan_id,
+                    "timed_out": False,
+                    "cancelled": True,
+                    "partial": False,
+                    "return_code": None,
+                    "stderr": "",
+                    "elapsed_seconds": round(time.time() - attempt_started, 3),
+                    "timeout_seconds": timeout,
+                },
+                exec_meta=exec_meta,
+            )
             raise
         except Exception as e:
+            _record_last_docker_execution(
+                invocation_id,
+                {
+                    "image": image,
+                    "scan_id": scan_id,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "partial": False,
+                    "return_code": None,
+                    "stderr": "",
+                    "error": str(e),
+                    "elapsed_seconds": round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None,
+                    "timeout_seconds": timeout,
+                },
+                exec_meta=exec_meta,
+            )
             last_res = (False, f"Exception while running {image}: {str(e)}")
             if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
                 time.sleep(2)

@@ -587,6 +587,9 @@ class SequentialAssetCollector:
                 source=rec.source,
                 in_scope=rec.in_scope,
                 scope_reason=rec.scope_reason,
+                origin=rec.origin,
+                classification=rec.classification,
+                confidence=rec.confidence,
             )
             san_ikey = _dast_input_identity_key(sanitized_rec)
             sensitive_dast_refs[san_ikey] = (ref_id, raw_ikey)
@@ -988,7 +991,17 @@ class SequentialAssetCollector:
         api_txt = os.path.join(session_dir, "api_endpoints.txt")
         has_kiterunner = os.path.isfile(api_json) or os.path.isfile(api_txt)
 
-        def _ingest_api_record(raw_url: str, method: str = "GET", status_code: Optional[int] = None) -> None:
+        def _ingest_api_record(
+            raw_url: str,
+            method: str = "GET",
+            status_code: Optional[int] = None,
+            origin: Optional[str] = None,
+            classification: Optional[str] = None,
+            confidence: Optional[str] = None,
+            classification_reason: Optional[str] = None,
+            content_type: Optional[str] = None,
+            discovery_source: Optional[str] = None,
+        ) -> None:
             url_s = (raw_url or "").strip()
             if not url_s:
                 return
@@ -1012,18 +1025,28 @@ class SequentialAssetCollector:
             _add_web_origin_and_url(norm_full, source="kiterunner", method=m_clean, extra_meta={"status_code": status_code})
             disp_norm, _, _ = _detect_and_redact_sensitive_url(norm_full)
             disp_p = urlsplit(disp_norm)
+            eff_origin = str(origin or "").strip() or normalize_target_origin(norm_full)
             api_key = (m_clean, disp_norm)
             if api_key not in api_ep_seen:
                 api_ep_seen.add(api_key)
-                api_ep_list.append({
+                rec_dict: Dict[str, Any] = {
                     "url": disp_norm,
-                    "origin": normalize_target_origin(norm_full),
+                    "origin": eff_origin,
                     "method": m_clean,
                     "path": disp_p.path or "/",
                     "query": disp_p.query or "",
                     "status_code": status_code,
-                    "source": "kiterunner",
-                })
+                    "source": discovery_source or "kiterunner",
+                }
+                if classification is not None:
+                    rec_dict["classification"] = classification
+                if confidence is not None:
+                    rec_dict["confidence"] = confidence
+                if classification_reason is not None:
+                    rec_dict["classification_reason"] = classification_reason
+                if content_type is not None:
+                    rec_dict["content_type"] = content_type
+                api_ep_list.append(rec_dict)
 
         if os.path.isfile(api_json):
             try:
@@ -1032,10 +1055,19 @@ class SequentialAssetCollector:
                 if isinstance(data, list):
                     for ep in data:
                         if isinstance(ep, dict) and ep.get("url"):
+                            ep_cls = ep.get("classification")
+                            if str(ep_cls or "").strip() == "Rejected":
+                                continue
                             _ingest_api_record(
                                 str(ep["url"]),
                                 method=str(ep.get("method") or "GET"),
                                 status_code=ep.get("status_code"),
+                                origin=ep.get("origin"),
+                                classification=ep_cls,
+                                confidence=ep.get("confidence"),
+                                classification_reason=ep.get("classification_reason"),
+                                content_type=ep.get("content_type"),
+                                discovery_source=ep.get("discovery_source") or ep.get("source"),
                             )
             except Exception as exc:
                 logger.warning("Failed parsing api_endpoints.json in %s: %s", session_dir, exc)

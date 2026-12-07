@@ -3,7 +3,7 @@ import time
 import json
 import shutil
 import inspect
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from core.session import get_session_dir, update_status
 from core.runner import is_scan_cancelled, clear_scan_cancelled, ScanCancelledException
 from core.stage1_discovery import run_subfinder, run_naabu
@@ -140,6 +140,54 @@ def _invoke_tool_with_profile(tool_func, *args, **kwargs):
         return tool_func(*args, **filtered)
     except (ValueError, TypeError):
         return tool_func(*args, **kwargs)
+
+def _try_resume_kiterunner_stage(
+    session_dir: str,
+    scan_id: str,
+    kiterunner_meta_path: str,
+    api_endpoints_json_path: str,
+) -> Tuple[bool, bool, List[Dict[str, Any]], Optional[str]]:
+    """
+    Evaluates whether a previous Kiterunner run is genuinely complete and safe to resume.
+    Partial or timed-out runs are never treated as complete.
+    Returns `(resumed_done, ok_api, api_endpoints, tool_status)`.
+    """
+    if not (os.path.exists(kiterunner_meta_path) and os.path.exists(api_endpoints_json_path)):
+        return False, False, [], None
+    try:
+        with open(kiterunner_meta_path, "r", encoding="utf-8") as kmf:
+            kmeta = json.load(kmf)
+        eff_exec_status = str(kmeta.get("execution_status") or kmeta.get("status") or "").strip().lower()
+        is_complete_kr = (
+            eff_exec_status in ("completed", "success")
+            and not bool(kmeta.get("partial_execution"))
+            and not bool(kmeta.get("timed_out"))
+        )
+        if not is_complete_kr:
+            print(
+                f"[*] [Resume] إعادة تشغيل Kiterunner: الفحص السابق غير مكتمل "
+                f"(execution_status={eff_exec_status or 'unknown'}, partial={bool(kmeta.get('partial_execution'))}, timed_out={bool(kmeta.get('timed_out'))}).",
+                flush=True,
+            )
+            return False, False, [], None
+
+        with open(api_endpoints_json_path, "r", encoding="utf-8") as aef:
+            loaded_eps = json.load(aef)
+        if not isinstance(loaded_eps, list):
+            return False, False, [], None
+        tool_st = "success" if loaded_eps else "empty"
+        print(f"[+] [Resume] ✅ تم تخطي Kiterunner: تم العثور على {len(loaded_eps)} مسار API من الفحص السابق.", flush=True)
+        update_status(
+            scan_id,
+            tool_status={"kiterunner": tool_st},
+            stats_update={"api_endpoints_count": len(loaded_eps)},
+            log_message=f"استرجاع نتائج Kiterunner المسبقة ({len(loaded_eps)} مسار API)."
+        )
+        return True, True, loaded_eps, tool_st
+    except Exception as ex:
+        print(f"[-] [Resume] تعذر قراءة نتائج Kiterunner السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+        return False, False, [], None
+
 
 def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehensive", resume: bool = False) -> None:
     """
@@ -533,33 +581,33 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehens
             if is_scan_cancelled(scan_id):
                 raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
 
-            if resume and os.path.exists(kiterunner_meta) and os.path.exists(api_endpoints_json):
-                try:
-                    with open(kiterunner_meta, "r", encoding="utf-8") as kmf:
-                        kmeta = json.load(kmf)
-                    if kmeta.get("status") in ("completed", "success"):
-                        with open(api_endpoints_json, "r", encoding="utf-8") as aef:
-                            api_endpoints = json.load(aef)
-                        kiterunner_done = True
-                        ok_api = True
-                        tool_statuses["kiterunner"] = "success" if api_endpoints else "empty"
-                        print(f"[+] [Resume] ✅ تم تخطي Kiterunner: تم العثور على {len(api_endpoints)} مسار API من الفحص السابق.", flush=True)
-                        update_status(
-                            scan_id,
-                            tool_status={"kiterunner": tool_statuses["kiterunner"]},
-                            stats_update={"api_endpoints_count": len(api_endpoints)},
-                            log_message=f"استرجاع نتائج Kiterunner المسبقة ({len(api_endpoints)} مسار API)."
-                        )
-                except Exception as ex:
-                    print(f"[-] [Resume] تعذر قراءة نتائج Kiterunner السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
-                    kiterunner_done = False
+            if resume:
+                resumed_done, resumed_ok, resumed_eps, resumed_st = _try_resume_kiterunner_stage(
+                    session_dir, scan_id, kiterunner_meta, api_endpoints_json
+                )
+                if resumed_done:
+                    kiterunner_done = True
+                    ok_api = resumed_ok
+                    api_endpoints = resumed_eps
+                    if resumed_st:
+                        tool_statuses["kiterunner"] = resumed_st
 
             if not kiterunner_done:
                 ok_api, api_endpoints = run_kiterunner_or_api_probing(in_scope_urls, session_dir, scan_id)
-                if ok_api:
+                kr_meta_status = None
+                if os.path.exists(kiterunner_meta):
+                    try:
+                        with open(kiterunner_meta, "r", encoding="utf-8") as kmf:
+                            kmeta_after = json.load(kmf)
+                        kr_meta_status = kmeta_after.get("execution_status") or kmeta_after.get("status")
+                    except Exception:
+                        kr_meta_status = None
+                if kr_meta_status in ("partial", "timed_out"):
+                    tool_statuses["kiterunner"] = kr_meta_status
+                elif ok_api:
                     tool_statuses["kiterunner"] = "success" if api_endpoints else "empty"
                 else:
-                    tool_statuses["kiterunner"] = "failed"
+                    tool_statuses["kiterunner"] = kr_meta_status or "failed"
         else:
             print("[Scope Guard] Kiterunner: تخطي الفحص — لا توجد أصول داخلية مؤهلة لفحص واجهات البرمجة.", flush=True)
             tool_statuses["kiterunner"] = "skipped"

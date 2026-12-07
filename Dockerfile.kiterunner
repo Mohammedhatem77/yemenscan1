@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for Assetnote Kiterunner v1.0.2-yemscan1
+# Multi-stage Dockerfile for Assetnote Kiterunner v1.0.2-yemscan2
 # - Pinned official Go 1.19 Alpine builder with exact sha256 digest
 # - Pinned official Alpine 3.18 runtime with exact sha256 digest
 # - Eliminates default 'X-Forwarded-For: 127.0.0.1' header injection
@@ -11,7 +11,7 @@ WORKDIR /go/src/github.com/assetnote/kiterunner
 COPY kiterunner-src/kiterunner-1.0.2/ ./
 
 RUN GO111MODULE=off CGO_ENABLED=0 GOOS=linux go build \
-    -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan1' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -s -w" \
+    -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan2' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -s -w" \
     -o /kr ./cmd/kiterunner
 
 # Final minimal runtime image with pinned alpine version and digest
