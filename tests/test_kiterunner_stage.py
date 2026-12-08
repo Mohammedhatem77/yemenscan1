@@ -111,23 +111,23 @@ class TestKiterunnerStage(unittest.TestCase):
             self.assertEqual(len(lines), 12)
 
     def test_07_docker_executes_kr(self):
-        """7. Docker execution uses pinned yemscan/kiterunner:v1.0.2-yemscan1 and calls 'scan'."""
+        """7. Docker execution uses pinned yemscan/kiterunner:v1.0.2-yemscan2 and calls 'scan'."""
         active = ["https://api.example.com"]
         with patch("core.stage2_web_probing.run_docker_tool") as mock_dock:
             mock_dock.return_value = (True, "")
             run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
             mock_dock.assert_called_once()
             call_kwargs = mock_dock.call_args[1]
-            self.assertEqual(call_kwargs["image"], "yemscan/kiterunner:v1.0.2-yemscan1")
+            self.assertEqual(call_kwargs["image"], "yemscan/kiterunner:v1.0.2-yemscan2")
             self.assertEqual(call_kwargs["args"][0], "scan")
             self.assertEqual(call_kwargs["args"][1], "/data/kiterunner_input.txt")
 
     def test_08_version_and_metadata_distinguishes_variant(self):
-        """8. Engine variant is distinctly tracked (v1.0.2-yemscan1 with e7a7fa6 upstream)."""
+        """8. Engine variant is distinctly tracked (v1.0.2-yemscan2 with e7a7fa6 upstream)."""
         self.assertEqual(KITERUNNER_UPSTREAM_VERSION, "v1.0.2")
         self.assertEqual(KITERUNNER_UPSTREAM_COMMIT, "e7a7fa6")
-        self.assertEqual(KITERUNNER_BUILD_VARIANT, "yemscan1")
-        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan1")
+        self.assertEqual(KITERUNNER_BUILD_VARIANT, "yemscan2")
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
         self.assertIn("remove-default-x-forwarded-for", KITERUNNER_PATCHES)
 
     def test_09_wordlist_bundled_and_verified(self):
@@ -150,18 +150,22 @@ class TestKiterunnerStage(unittest.TestCase):
             self.assertIn('&headers, "header", "H", []string{}', content)
 
     def test_11_wildcard_detection_enabled(self):
-        """11. Wildcard detection is enabled with --quarantine-threshold 10 and -d 1."""
+        """11. Wildcard preflight detection is enabled with --quarantine-threshold 10, -d 0, and bounded concurrency."""
         active = ["https://api.example.com"]
         with patch("core.stage2_web_probing.run_docker_tool") as mock_dock:
             mock_dock.return_value = (True, "")
             run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
             args = mock_dock.call_args[1]["args"]
+            self.assertNotIn("--disable-precheck", args)
             self.assertIn("--quarantine-threshold", args)
             idx = args.index("--quarantine-threshold")
             self.assertEqual(args[idx + 1], "10")
             self.assertIn("-d", args)
             d_idx = args.index("-d")
-            self.assertEqual(args[d_idx + 1], "1")
+            self.assertEqual(args[d_idx + 1], "0")
+            self.assertEqual(args[args.index("-x") + 1], "5")
+            self.assertEqual(args[args.index("-t") + 1], "8s")
+            self.assertEqual(args[args.index("--fail-status-codes") + 1], "404,500,502,503,504")
 
     def test_12_max_redirects_zero(self):
         """12. Execution uses --max-redirects 0 to prevent expanding outside target scope."""
@@ -197,7 +201,13 @@ class TestKiterunnerStage(unittest.TestCase):
     def test_14_zero_results_handling(self):
         """14. Zero results -> status empty/completed without synthesizing any API routes."""
         active = ["https://api.example.com"]
-        with patch("core.stage2_web_probing.run_docker_tool") as mock_dock:
+        complete_zero_stderr = "\n".join([
+            '{"level":"info","delay":"0s","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 210 it/s)",
+            '{"level":"info","duration":9000.0,"message":"no results found; quick scan complete"}',
+        ])
+        with patch("core.stage2_web_probing.run_docker_tool") as mock_dock, \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": complete_zero_stderr}):
             mock_dock.return_value = (True, "")
             ok, endpoints = run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
             self.assertTrue(ok)
@@ -349,25 +359,40 @@ class TestKiterunnerStage(unittest.TestCase):
     def test_22_dashboard_status_transitions(self):
         """22. Dashboard status correctly updates for success, empty, and failed."""
         active = ["https://api.example.com"]
+        complete_hit_stderr = "\n".join([
+            '{"level":"info","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 200 it/s)",
+            '{"level":"info","routes":1,"targets":1,"message":"finished quick scan"}',
+            " 100% |█████| (12/12, 180 it/s)",
+            '{"level":"info","results":1,"duration":1000.0,"message":"scan complete"}',
+        ])
+        complete_zero_stderr = "\n".join([
+            '{"level":"info","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 200 it/s)",
+            '{"level":"info","duration":1000.0,"message":"no results found; quick scan complete"}',
+        ])
         with patch("core.stage2_web_probing.update_status") as mock_stat:
             with patch("core.stage2_web_probing.run_docker_tool") as mock_dock:
                 # 1. Success case
                 mock_dock.return_value = (True, '{"level":"info","method":"GET","target":"https://api.example.com","path":"/api","responses":[{"uri":"https://api.example.com/api","sc":200,"len":10}]}')
-                run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
+                with patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": complete_hit_stderr}):
+                    run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
                 last_call_kwargs = mock_stat.call_args[1]
                 self.assertEqual(last_call_kwargs["tool_status"], {"kiterunner": "success"})
                 self.assertEqual(last_call_kwargs["stats_update"], {"api_endpoints_count": 1})
 
                 # 2. Empty case
                 mock_dock.return_value = (True, '')
-                run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
+                with patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": complete_zero_stderr}):
+                    run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
                 last_call_kwargs = mock_stat.call_args[1]
                 self.assertEqual(last_call_kwargs["tool_status"], {"kiterunner": "empty"})
                 self.assertEqual(last_call_kwargs["stats_update"], {"api_endpoints_count": 0})
 
                 # 3. Failed case
                 mock_dock.return_value = (False, 'error')
-                run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
+                with patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 1, "stderr": "error"}):
+                    run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
                 last_call_kwargs = mock_stat.call_args[1]
                 self.assertEqual(last_call_kwargs["tool_status"], {"kiterunner": "failed"})
                 self.assertEqual(last_call_kwargs["stats_update"], {"api_endpoints_count": 0})

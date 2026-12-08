@@ -1,0 +1,77 @@
+diff --git a/pkg/kiterunner/kiterunner.go b/pkg/kiterunner/kiterunner.go
+index 79a820a..693e852 100644
+--- a/pkg/kiterunner/kiterunner.go
++++ b/pkg/kiterunner/kiterunner.go
+@@ -74,8 +74,10 @@ func handleTarget(ctx context.Context, target *http.Target, reqChan chan *ReqMsg
+ 			Int("diff", totalExpectedRequests-requestsSent).
+ 			Bytes("target", target.Bytes()).
+ 			Msg("requests count")
+-		// decrement the progress bar by the amount of requests we missed by
+-		config.ProgressBar.AddTotal(int64(requestsSent - totalExpectedRequests))
++		// decrement the progress bar by the amount of requests we missed by (preserve uncompleted total if quarantined)
++		if !target.Quarantined() {
++			config.ProgressBar.AddTotal(int64(requestsSent - totalExpectedRequests))
++		}
+ 	}()
+ 
+ 	// some random number for a buffer
+@@ -290,10 +292,16 @@ routeloop:
+ 			// If the request fails, also consider it for quarantine. The host might be down or we're getting blocked
+ 			v := j.t.QuarantineIncr()
+ 			if v > config.QuarantineThreshold {
+-				// log.Trace().Bytes("target", j.t.Bytes()).Msg("quarantining host")
++				wasQ := j.t.Quarantined()
+ 				j.t.Quarantine()
++				if !wasQ {
++					log.Warn().Bytes("target", j.t.Bytes()).Str("reason", "request_failures").Msg("Target quarantined")
++				}
++				if config.QuarantineThreshold > 0 {
++					break routeloop
++				}
+ 			}
+-			break
++			continue routeloop
+ 		} else {
+ 			// we have to pass all validators before we can consider it a valid request
+ 			for _, v := range config.RequestValidators {
+@@ -320,8 +328,14 @@ routeloop:
+ 			// so we can just skip over it
+ 			v := j.t.QuarantineIncr()
+ 			if v > config.QuarantineThreshold {
+-				// log.Trace().Bytes("target", j.t.Bytes()).Msg("quarantining host")
++				wasQ := j.t.Quarantined()
+ 				j.t.Quarantine()
++				if !wasQ {
++					log.Warn().Bytes("target", j.t.Bytes()).Str("reason", "consecutive_hits").Msg("Target quarantined")
++				}
++				if config.QuarantineThreshold > 0 {
++					break routeloop
++				}
+ 			}
+ 
+ 			// We don't expect the result to be deallocated for us. We make a copy of the resp so we never accidentally
+diff --git a/pkg/kiterunner/validator.go b/pkg/kiterunner/validator.go
+index 8a4b5ea..d5f5d25 100644
+--- a/pkg/kiterunner/validator.go
++++ b/pkg/kiterunner/validator.go
+@@ -106,8 +106,7 @@ func (v *WildcardResponseValidator) Validate(r http.Response, wildcardResponses
+ 	for _, wr := range wildcardResponses {
+ 		// perform our wildcard detection check
+ 		if r.StatusCode == wr.DefaultStatusCode ||
+-			(r.StatusCode-wr.DefaultStatusCode < 50) { // handle an edge case where we get load balanced. and
+-			// the load balanced servers respond on different statuscodes but with the same body
++			(r.StatusCode/100 == wr.DefaultStatusCode/100 && r.StatusCode >= wr.DefaultStatusCode && r.StatusCode-wr.DefaultStatusCode < 50) { // same HTTP status class LB tolerance; prevents negative subtraction (e.g. 200-404 < 50)
+ 
+ 			expectedAdjustedLength := wr.AdjustedContentLength + (wr.AdjustmentScale * basePathLen)
+ 
+@@ -124,7 +123,9 @@ func (v *WildcardResponseValidator) Validate(r http.Response, wildcardResponses
+ 				return ErrScaledLengthMatch
+ 			}
+ 			// TODO: benchmark whether this is an effective mechanism
+-			if r.Words == wr.DefaultWordCount &&
++			// Guard compact single-line JSON/text baselines (<=3 words, <=1 line) against false collisions
++			if (wr.DefaultWordCount > 3 || wr.DefaultLineCount > 1) &&
++				r.Words == wr.DefaultWordCount &&
+ 				r.Lines == wr.DefaultLineCount {
+ 				log.Trace().
+ 					Int("words", r.Words).

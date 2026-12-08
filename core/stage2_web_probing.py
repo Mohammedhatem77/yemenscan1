@@ -837,6 +837,29 @@ def _is_generic_json_error_payload(parsed_obj: Any) -> bool:
     return False
 
 
+def _compute_normalized_body_hash(body_bytes: bytes, url: str) -> str:
+    """
+    Hashes HTTP response body after normalizing reflected request path occurrences in memory.
+    Used only for structural template matching; zero raw body text is ever persisted.
+    """
+    req_path = urlsplit(url or "").path or "/"
+    if len(req_path) <= 1:
+        return hashlib.sha256(body_bytes).hexdigest()[:16]
+    norm_text = body_bytes.decode("utf-8", errors="replace")
+    variants = {req_path, req_path.rstrip("/"), req_path.lstrip("/")}
+    for variant in sorted((v for v in variants if len(v) > 1), key=len, reverse=True):
+        norm_text = re.sub(re.escape(variant), "/__YS_PATH__", norm_text, flags=re.IGNORECASE)
+    return hashlib.sha256(norm_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _extract_top_path_prefix(path_val: str) -> str:
+    """Returns canonical depth-1 prefix (e.g. '/api') or '' for root."""
+    stripped = (path_val or "").strip().strip("/")
+    if not stripped:
+        return ""
+    return "/" + stripped.split("/", 1)[0].lower()
+
+
 def _analyze_http_probe_payload(
     sc: int,
     hdrs: Dict[str, str],
@@ -864,6 +887,7 @@ def _analyze_http_probe_payload(
     text_stripped = text_body.lstrip()
     text_low = text_body.lower()
     body_hash = hashlib.sha256(body_bytes).hexdigest()[:16]
+    normalized_body_hash = _compute_normalized_body_hash(body_bytes, url)
 
     is_json = False
     is_generic_json_error = False
@@ -893,11 +917,29 @@ def _analyze_http_probe_payload(
         and not is_json
         and not is_xml_api
     )
-    is_spa_shell = is_html and any(
-        m in text_low for m in ("<div id=\"root\"", "<div id='root'", "<div id=root", "<div id=\"app\"", "<div id='app'", "<div id=app", "loading spa")
+    is_spa_shell = is_html and not is_api_doc_ui and any(
+        m in text_low for m in (
+            "<div id=\"root\"", "<div id='root'", "<div id=root",
+            "<div id=\"app\"", "<div id='app'", "<div id=app",
+            "<app-root", "ng-version=", "<div id=\"__next\"", "__next_data__",
+            "loading spa", "please enable javascript",
+        )
     )
     is_challenge = any(m in text_low for m in _CHALLENGE_BODY_MARKERS)
     is_soft_404 = any(m in text_low for m in _SOFT_404_BODY_MARKERS)
+    is_auth_error = sc in (401, 403) and any(
+        m in text_low for m in (
+            "unauthorizederror",
+            "no authorization header",
+            "authorization header",
+            "invalid token",
+            "jwt",
+            "token expired",
+            "missing authentication",
+            "authentication required",
+            "unauthenticated",
+        )
+    )
     is_yaml_openapi = (
         raw_ct in ("application/yaml", "text/yaml", "application/x-yaml", "application/openapi+yaml")
         or ("openapi:" in text_low and "paths:" in text_low)
@@ -915,6 +957,7 @@ def _analyze_http_probe_payload(
         "probe_www_authenticate": www_auth_safe,
         "probe_body_length": body_len,
         "probe_body_hash": body_hash,
+        "probe_normalized_body_hash": normalized_body_hash,
         "is_json": is_json,
         "is_generic_json_error": is_generic_json_error,
         "is_xml_api": is_xml_api,
@@ -925,6 +968,7 @@ def _analyze_http_probe_payload(
         "is_spa_shell": is_spa_shell,
         "is_challenge": is_challenge,
         "is_soft_404": is_soft_404,
+        "is_auth_error": is_auth_error,
     }
     if verified_via:
         out["verified_via"] = verified_via
@@ -959,6 +1003,16 @@ def allowed_target(u):
         return False, "outside_session_authorized_ports"
     return True, None
 
+def norm_body_hash(body, u):
+    rp = urlsplit(u or "").path or "/"
+    if len(rp) <= 1:
+        return hashlib.sha256(body).hexdigest()[:16]
+    nt = body.decode("utf-8", errors="replace")
+    variants = sorted({v for v in (rp, rp.rstrip("/"), rp.lstrip("/")) if len(v) > 1}, key=len, reverse=True)
+    for v in variants:
+        nt = re.sub(re.escape(v), "/__YS_PATH__", nt, flags=re.IGNORECASE)
+    return hashlib.sha256(nt.encode("utf-8", errors="replace")).hexdigest()[:16]
+
 def fetch_get(u):
     ok, err = allowed_target(u)
     if not ok:
@@ -989,6 +1043,7 @@ def fetch_get(u):
     cl_hdr = hdrs.get("content-length")
     body_len = int(cl_hdr) if (cl_hdr and str(cl_hdr).isdigit()) else len(body)
     body_hash = hashlib.sha256(body).hexdigest()[:16]
+    normalized_body_hash = norm_body_hash(body, u)
     gen_keys = {"error", "err", "message", "msg", "detail", "details", "code", "status", "statuscode", "path", "timestamp"}
     is_json = False; is_generic_json_error = False
     if "json" in raw_ct or text_stripped.startswith("{") or text_stripped.startswith("["):
@@ -1010,9 +1065,10 @@ def fetch_get(u):
                 is_generic_xml_error = True
     is_api_doc_ui = any(m in text_low for m in ("swagger-ui", "swaggerui", "graphiql", "redoc", "\"openapi\":", "\"swagger\":", "openapi:", "swagger:"))
     is_html = ("html" in raw_ct or text_stripped[:32].lower().startswith(("<!doctype html", "<html"))) and not is_json and not is_xml_api
-    is_spa_shell = is_html and any(m in text_low for m in ("<div id=\"root\"", "<div id='root'", "<div id=root", "<div id=\"app\"", "<div id='app'", "<div id=app", "loading spa"))
+    is_spa_shell = is_html and not is_api_doc_ui and any(m in text_low for m in ("<div id=\"root\"", "<div id='root'", "<div id=root", "<div id=\"app\"", "<div id='app'", "<div id=app", "<app-root", "ng-version=", "<div id=\"__next\"", "__next_data__", "loading spa", "please enable javascript"))
     is_challenge = any(m in text_low for m in ("cf-browser-verification", "just a moment...", "attention required! | cloudflare", "enable javascript and cookies to continue", "g-recaptcha", "h-captcha"))
     is_soft_404 = any(m in text_low for m in ("404 not found", "page not found", "not found</title>", "the requested url was not found", "no route found", "no route matched", "cannot get /", "error 404"))
+    is_auth_error = sc in (401, 403) and any(m in text_low for m in ("unauthorizederror", "no authorization header", "authorization header", "invalid token", "jwt", "token expired", "missing authentication", "authentication required", "unauthenticated"))
     is_yaml_openapi = raw_ct in ("application/yaml", "text/yaml", "application/x-yaml", "application/openapi+yaml") or ("openapi:" in text_low and "paths:" in text_low) or ("swagger:" in text_low and "paths:" in text_low)
     return {
         "ok": True,
@@ -1023,6 +1079,7 @@ def fetch_get(u):
         "www_authenticate": (hdrs.get("www-authenticate") or "").strip(),
         "body_length": body_len,
         "body_hash": body_hash,
+        "normalized_body_hash": normalized_body_hash,
         "is_json": is_json,
         "is_generic_json_error": is_generic_json_error,
         "is_xml_api": is_xml_api,
@@ -1033,11 +1090,12 @@ def fetch_get(u):
         "is_spa_shell": is_spa_shell,
         "is_challenge": is_challenge,
         "is_soft_404": is_soft_404,
+        "is_auth_error": is_auth_error,
     }
 
 for item in (cfg.get("canaries") or []):
     res = fetch_get(item["canary_url"])
-    res.update({"kind": "canary", "origin": item["origin"]})
+    res.update({"kind": "canary", "origin": item["origin"], "key": item.get("key"), "prefix": item.get("prefix")})
     print(json.dumps(res, ensure_ascii=False))
 for item in (cfg.get("probes") or []):
     res = fetch_get(item["url"])
@@ -1123,10 +1181,11 @@ def _run_docker_lab_verification_batch(
             kind = row.get("kind")
             if kind == "canary":
                 orig = str(row.get("origin") or "")
-                if not orig:
+                ckey = str(row.get("key") or orig)
+                if not ckey:
                     continue
                 if not row.get("ok"):
-                    canary_out[orig] = {"performed": False, "skip_reason": row.get("skip_reason") or "docker_lab_canary_failed"}
+                    canary_out[ckey] = {"performed": False, "skip_reason": row.get("skip_reason") or "docker_lab_canary_failed"}
                     continue
                 sc = row.get("status_code")
                 resp_len = row.get("body_length") or 0
@@ -1135,11 +1194,19 @@ def _run_docker_lab_verification_batch(
                 bounds = {k_sc: (min(vs), max(vs)) for k_sc, vs in len_map.items() if vs}
                 is_wildcard = False
                 if isinstance(sc, int) and sc in sc_s:
-                    min_l, max_l = bounds.get(sc, (resp_len, resp_len))
-                    lo = max(0, min_l - max(400, int(0.08 * min_l)))
-                    hi = max_l + max(400, int(0.08 * max_l))
-                    if lo <= resp_len <= hi:
-                        is_wildcard = True
+                    # Compare against actual observed lengths for this status code (avoid min..max bracketing gap)
+                    len_candidates = (len_map.get(sc) if isinstance(len_map, dict) else None) or []
+                    if len_candidates:
+                        is_wildcard = any(
+                            max(0, l_val - max(60, int(0.10 * l_val))) <= resp_len <= (l_val + max(60, int(0.10 * l_val)))
+                            for l_val in len_candidates
+                        )
+                    else:
+                        min_l, max_l = bounds.get(sc, (resp_len, resp_len))
+                        lo = max(0, min_l - max(60, int(0.10 * min_l)))
+                        hi = max_l + max(60, int(0.10 * max_l))
+                        if lo <= resp_len <= hi:
+                            is_wildcard = True
                 c_res: Dict[str, Any] = {
                     "performed": True,
                     "skip_reason": None,
@@ -1150,6 +1217,13 @@ def _run_docker_lab_verification_batch(
                     "body_length": resp_len,
                     "content_type": row.get("content_type"),
                     "body_hash": row.get("body_hash"),
+                    "normalized_body_hash": row.get("normalized_body_hash"),
+                    "is_html": bool(row.get("is_html")),
+                    "is_spa_shell": bool(row.get("is_spa_shell")),
+                    "is_soft_404": bool(row.get("is_soft_404")),
+                    "is_generic_json_error": bool(row.get("is_generic_json_error")),
+                    "is_generic_xml_error": bool(row.get("is_generic_xml_error")),
+                    "prefix": row.get("prefix"),
                     "matched_status_codes": set(),
                     "verified_via": "docker_lab_network",
                 }
@@ -1158,7 +1232,7 @@ def _run_docker_lab_verification_batch(
                         c_res["matched_status_codes"] = {sc}
                     elif is_challenge:
                         c_res["matched_status_codes"] = set(sc_s)
-                canary_out[orig] = c_res
+                canary_out[ckey] = c_res
             elif kind == "probe":
                 u = str(row.get("url") or "")
                 if not u:
@@ -1181,6 +1255,7 @@ def _run_docker_lab_verification_batch(
                     "probe_www_authenticate": _redact_sensitive_text(row.get("www_authenticate") or "") or None,
                     "probe_body_length": row.get("body_length"),
                     "probe_body_hash": row.get("body_hash"),
+                    "probe_normalized_body_hash": row.get("normalized_body_hash"),
                     "is_json": bool(row.get("is_json")),
                     "is_generic_json_error": bool(row.get("is_generic_json_error")),
                     "is_xml_api": bool(row.get("is_xml_api")),
@@ -1191,6 +1266,7 @@ def _run_docker_lab_verification_batch(
                     "is_spa_shell": bool(row.get("is_spa_shell")),
                     "is_challenge": bool(row.get("is_challenge")),
                     "is_soft_404": bool(row.get("is_soft_404")),
+                    "is_auth_error": bool(row.get("is_auth_error")),
                     "verified_via": "docker_lab_network",
                 }
         if parsed_rows == 0:
@@ -1234,10 +1310,14 @@ def _probe_endpoint_evidence(
         }
 
     ctx = ssl._create_unverified_context()
-    opener = urllib.request.build_opener(
+    probe_host = (urlsplit(url).hostname or "").strip().lower()
+    opener_handlers = [
         urllib.request.HTTPSHandler(context=ctx),
         _NoRedirectHandler(),
-    )
+    ]
+    if probe_host in ("127.0.0.1", "localhost", "::1") or (exec_ctx or {}).get("authorization_mode") == "local_lab":
+        opener_handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*opener_handlers)
     req = urllib.request.Request(
         url,
         method="GET",
@@ -1282,29 +1362,318 @@ def _probe_endpoint_evidence(
     )
 
 
+_PROGRESS_FRACTION_RE = re.compile(r"\((\d+)\s*/\s*(\d+)(?:,|\))")
+_QUICK_SCAN_ROUTES_RE = re.compile(r'"routes"\s*:\s*(\d+).*?"finished quick scan"', re.IGNORECASE)
+_SCAN_COMPLETE_RESULTS_RE = re.compile(r'"results"\s*:\s*(\d+).*?"scan complete"', re.IGNORECASE)
+_QUARANTINED_TRUE_RE = re.compile(r'"quarantined"\s*:\s*true\b', re.IGNORECASE)
+_QUARANTINED_FALSE_RE = re.compile(r'"quarantined"\s*:\s*false\b', re.IGNORECASE)
+_EMBEDDED_JSON_OBJ_RE = re.compile(r"\{[^{}]*\}")
+_TLS_ERR_RE = re.compile(r"\btls\b", re.IGNORECASE)
+
+
+def _extract_kiterunner_json_records(segment: str) -> List[Dict[str, Any]]:
+    """Extracts JSON log objects from a stderr chunk (handles progress bar text glued before JSON)."""
+    records: List[Dict[str, Any]] = []
+    s = segment.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return [obj]
+        except Exception:
+            pass
+    for match in _EMBEDDED_JSON_OBJ_RE.finditer(s):
+        try:
+            obj = json.loads(match.group(0))
+            if isinstance(obj, dict):
+                records.append(obj)
+        except Exception:
+            continue
+    return records
+
+
 def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
-    """Extracts sanitized operational telemetry from Kiterunner stderr logs."""
+    """
+    Extracts sanitized operational telemetry and request accounting from Kiterunner stderr logs.
+    - Never treats missing/empty stderr or standalone 'scan complete' messages as proof of completeness.
+    - Distinguishes explicit `"quarantined": true` vs `"quarantined": false` and config echoes.
+    - Accounts for planned, executed, skipped, and failed requests across phases.
+    """
     txt = _redact_sensitive_text(stderr_text or "")
+    telemetry_present = bool(txt.strip())
+
     quarantined_targets: List[str] = []
     timeout_warnings = 0
     connection_errors = 0
+    failed_request_logs = 0
+    failed_requests = 0
     prompt_blocked = False
-    for line in txt.splitlines():
-        low = line.lower()
-        if "quarantin" in low:
-            quarantined_targets.append(line.strip()[:240])
-        if "timeout" in low or "deadline exceeded" in low or "i/o timeout" in low:
-            timeout_warnings += 1
-        if "connection refused" in low or "eof" in low or "tls" in low or "dial tcp" in low:
-            connection_errors += 1
-        if "continue scanning with full wordlist" in low:
-            prompt_blocked = True
+    failed_preflight = False
+    has_kr_structured_log = False
+    finished_quick_scan = False
+    quick_scan_routes: Optional[int] = None
+    no_results_quick_scan = False
+    scan_complete = False
+    scan_complete_results: Optional[int] = None
+
+    phases: List[Dict[str, Any]] = []
+    cur_done: Optional[int] = None
+    cur_total: Optional[int] = None
+
+    def _flush_phase(phase_name: str):
+        nonlocal cur_done, cur_total
+        if cur_total is not None and cur_total > 0 and cur_done is not None:
+            bounded_done = min(cur_done, cur_total)
+            pct = round(min(100.0, (100.0 * bounded_done) / cur_total), 2)
+            phases.append({
+                "phase": phase_name,
+                "done": cur_done,
+                "total": cur_total,
+                "progress_pct": pct,
+                "complete": cur_done >= cur_total,
+            })
+        cur_done, cur_total = None, None
+
+    # Split on both \r and \n because progressbar uses \r updates
+    raw_chunks = txt.replace("\r", "\n").splitlines()
+    for line in raw_chunks:
+        ls = line.strip()
+        if not ls:
+            continue
+
+        # Progress bar snapshots e.g. "(1578/2090, 17 it/s)" (even when JSON log is glued on the same line)
+        if "% |" in ls or "it/s)" in ls.lower():
+            m_prog = _PROGRESS_FRACTION_RE.search(ls)
+            if m_prog:
+                d_val, t_val = int(m_prog.group(1)), int(m_prog.group(2))
+                if t_val > 0 and 0 <= d_val <= t_val:
+                    cur_done, cur_total = d_val, t_val
+
+        # Evaluate embedded/whole JSON records cleanly (handles whitespace & progress-bar concatenation)
+        json_recs = _extract_kiterunner_json_records(ls)
+        non_json_text = _EMBEDDED_JSON_OBJ_RE.sub(" ", ls).strip() if json_recs else ls
+
+        for rec in json_recs:
+            has_kr_structured_log = True
+            msg_val = str(rec.get("message") or rec.get("msg") or "").strip().lower()
+            err_val = str(rec.get("error") or "").strip().lower()
+            lvl_val = str(rec.get("level") or "").strip().lower()
+
+            rec_is_config = (
+                msg_val == "scan options"
+                or "quarantine-threshold" in rec
+                or "max-timeout" in rec
+            )
+            if msg_val == "finished quick scan":
+                finished_quick_scan = True
+                if isinstance(rec.get("routes"), int):
+                    quick_scan_routes = rec["routes"]
+                _flush_phase("phase1_quick_scan")
+            elif "no results found; quick scan complete" in msg_val:
+                no_results_quick_scan = True
+                finished_quick_scan = True
+                _flush_phase("phase1_quick_scan")
+            elif msg_val == "scan complete":
+                scan_complete = True
+                if isinstance(rec.get("results"), int):
+                    scan_complete_results = rec["results"]
+                _flush_phase("phase2_or_full_scan")
+
+            if "errfailedpreflight" in err_val or ("failed preflight" in msg_val and lvl_val != "debug"):
+                failed_preflight = True
+
+            if rec_is_config:
+                continue
+
+            q_flag = rec.get("quarantined")
+            if q_flag is True:
+                quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+            elif q_flag is False:
+                # Explicit quarantined=false is NOT a quarantine stop unless message separately confirms quarantine
+                if msg_val in ("target quarantined", "quarantining host", "quarantining target"):
+                    quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+            elif (
+                msg_val in ("target quarantined", "quarantining host", "quarantining target")
+                or "target quarantined" in msg_val
+                or "quarantining" in msg_val
+                or "errtargetquarantined" in err_val
+            ):
+                quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+
+            combined_err = f"{msg_val} {err_val}".strip()
+            is_discard = msg_val == "request was not valid. discarding"
+            rec_failed = False
+            if msg_val == "failed request":
+                failed_request_logs += 1
+                rec_failed = True
+            if not is_discard and ("timeout" in combined_err or "deadline exceeded" in combined_err or "i/o timeout" in combined_err):
+                timeout_warnings += 1
+                rec_failed = True
+            if not is_discard and (
+                "connection refused" in combined_err
+                or "connection reset" in combined_err
+                or "unexpected eof" in combined_err
+                or re.search(r"\beof\b", combined_err)
+                or _TLS_ERR_RE.search(combined_err)
+                or "dial tcp" in combined_err
+            ):
+                connection_errors += 1
+                rec_failed = True
+            if rec_failed:
+                failed_requests += 1
+
+        if non_json_text:
+            low = non_json_text.lower()
+            is_config_echo = (
+                '"message":"scan options"' in low
+                or '"message": "scan options"' in low
+                or '"quarantine-threshold"' in low
+                or '"max-timeout"' in low
+                or "options loaded:" in low
+            )
+            if is_config_echo:
+                has_kr_structured_log = True
+
+            if "beginning quick scan" in low or "beginning scan" in low or "performing preflight" in low:
+                has_kr_structured_log = True
+
+            if "finished quick scan" in low and not json_recs:
+                has_kr_structured_log = True
+                finished_quick_scan = True
+                mq = _QUICK_SCAN_ROUTES_RE.search(non_json_text)
+                if mq:
+                    quick_scan_routes = int(mq.group(1))
+                _flush_phase("phase1_quick_scan")
+
+            if "no results found; quick scan complete" in low and not json_recs:
+                has_kr_structured_log = True
+                no_results_quick_scan = True
+                finished_quick_scan = True
+                _flush_phase("phase1_quick_scan")
+
+            if ('"message":"scan complete"' in low or '"message": "scan complete"' in low or re.search(r"\bscan complete\b", low)) and not json_recs:
+                has_kr_structured_log = True
+                scan_complete = True
+                ms = _SCAN_COMPLETE_RESULTS_RE.search(non_json_text)
+                if ms:
+                    scan_complete_results = int(ms.group(1))
+                _flush_phase("phase2_or_full_scan")
+
+            if "continue scanning with full wordlist" in low:
+                prompt_blocked = True
+
+            if "errfailedpreflight" in low or ("failed preflight" in low and '"level":"debug"' not in low):
+                failed_preflight = True
+
+            if not is_config_echo:
+                has_explicit_q_true = bool(_QUARANTINED_TRUE_RE.search(non_json_text))
+                has_explicit_q_false = bool(_QUARANTINED_FALSE_RE.search(non_json_text))
+                if (
+                    has_explicit_q_true
+                    or "target quarantined" in low
+                    or "quarantining" in low
+                    or ("quarantin" in low and not has_explicit_q_false)
+                ):
+                    quarantined_targets.append(ls[:240])
+                line_failed = False
+                if (
+                    "timeout" in low
+                    or "deadline exceeded" in low
+                    or "i/o timeout" in low
+                ) and '"message":"request was not valid. discarding"' not in low:
+                    timeout_warnings += 1
+                    line_failed = True
+                if (
+                    "connection refused" in low
+                    or "connection reset" in low
+                    or "unexpected eof" in low
+                    or re.search(r"\beof\b", low)
+                    or _TLS_ERR_RE.search(low)
+                    or "dial tcp" in low
+                ):
+                    connection_errors += 1
+                    line_failed = True
+                if line_failed:
+                    failed_requests += 1
+
+    # Flush any unclosed phase progress (e.g. abrupt timeout or crash mid-phase)
+    _flush_phase("phase_active_or_aborted")
+
+    planned_requests = sum(int(p["total"]) for p in phases)
+    executed_requests = sum(int(min(p["done"], p["total"])) for p in phases)
+    skipped_requests = sum(int(max(0, p["total"] - p["done"])) for p in phases)
+    request_accounting_available = bool(phases)
+
+    incomplete_reasons: List[str] = []
+    if not telemetry_present:
+        incomplete_reasons.append("missing_execution_logs")
+    else:
+        if quarantined_targets:
+            incomplete_reasons.append("target_quarantined")
+        if prompt_blocked:
+            incomplete_reasons.append("interactive_prompt_blocked")
+        if failed_preflight:
+            incomplete_reasons.append("preflight_failed")
+        if connection_errors > 0:
+            incomplete_reasons.append("connection_errors")
+        if not has_kr_structured_log:
+            incomplete_reasons.append("missing_structured_telemetry")
+        else:
+            if not phases:
+                incomplete_reasons.append("missing_phase_progress")
+            elif any(not p["complete"] for p in phases) or skipped_requests > 0:
+                incomplete_reasons.append("phase_progress_incomplete")
+            if finished_quick_scan and not no_results_quick_scan and len(phases) < 2 and "phase_progress_incomplete" not in incomplete_reasons:
+                incomplete_reasons.append("phase2_not_completed")
+            if not (scan_complete or no_results_quick_scan):
+                incomplete_reasons.append("missing_completion_marker")
+
+    execution_incomplete = bool(incomplete_reasons)
+    completion_evidence_sufficient = bool(
+        telemetry_present
+        and has_kr_structured_log
+        and bool(phases)
+        and planned_requests > 0
+        and executed_requests >= planned_requests
+        and skipped_requests == 0
+        and (scan_complete or no_results_quick_scan)
+        and not execution_incomplete
+    )
+    last_phase_pct = phases[-1]["progress_pct"] if phases else None
+
+    request_accounting = {
+        "planned_requests": planned_requests,
+        "executed_requests": executed_requests,
+        "skipped_requests": skipped_requests,
+        "failed_requests": failed_requests,
+        "available": request_accounting_available,
+    }
+
     return {
+        "telemetry_present": telemetry_present,
+        "has_structured_logs": has_kr_structured_log,
+        "completion_evidence_sufficient": completion_evidence_sufficient,
         "quarantined_targets": quarantined_targets,
         "quarantined_count": len(quarantined_targets),
         "timeout_warnings": timeout_warnings,
         "connection_errors": connection_errors,
+        "failed_request_logs": failed_request_logs,
         "prompt_blocked_phase2": prompt_blocked,
+        "failed_preflight": failed_preflight,
+        "finished_quick_scan": finished_quick_scan,
+        "quick_scan_routes": quick_scan_routes,
+        "no_results_quick_scan": no_results_quick_scan,
+        "scan_complete": scan_complete,
+        "scan_complete_results": scan_complete_results,
+        "progress_phases": phases,
+        "last_phase_progress_pct": last_phase_pct,
+        "planned_requests": planned_requests,
+        "executed_requests": executed_requests,
+        "skipped_requests": skipped_requests,
+        "failed_requests": failed_requests,
+        "request_accounting": request_accounting,
+        "execution_incomplete": execution_incomplete,
+        "incomplete_reasons": incomplete_reasons,
     }
 
 
@@ -1467,10 +1836,14 @@ def _check_origin_negative_canary_baseline(
 
         canary_url = f"{origin.rstrip('/')}/__ys_api_canary_{secrets.token_hex(6)}__"
         ctx = ssl._create_unverified_context()
-        opener = urllib.request.build_opener(
+        canary_host = (urlsplit(origin).hostname or "").strip().lower()
+        canary_handlers = [
             urllib.request.HTTPSHandler(context=ctx),
             _NoRedirectHandler(),
-        )
+        ]
+        if canary_host in ("127.0.0.1", "localhost", "::1") or (exec_ctx or {}).get("authorization_mode") == "local_lab":
+            canary_handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*canary_handlers)
         req = urllib.request.Request(
             canary_url,
             method="GET",
@@ -1523,8 +1896,8 @@ def _check_origin_negative_canary_baseline(
         is_wildcard = False
         if sc in candidate_status_codes:
             min_l, max_l = len_bounds_by_sc.get(sc, (resp_len, resp_len))
-            lo = max(0, min_l - max(400, int(0.08 * min_l)))
-            hi = max_l + max(400, int(0.08 * max_l))
+            lo = max(0, min_l - max(60, int(0.10 * min_l)))
+            hi = max_l + max(60, int(0.10 * max_l))
             if lo <= resp_len <= hi:
                 is_wildcard = True
 
@@ -1565,6 +1938,7 @@ def _classify_endpoint_candidate(
     probe: Optional[Dict[str, Any]],
     canary_reason: Optional[str] = None,
     canary_info: Optional[Dict[str, Any]] = None,
+    prefix_canary_info: Optional[Dict[str, Any]] = None,
     in_exact_wildcard: bool = False,
     in_fuzzy_wildcard: bool = False,
     in_mass_redirect: bool = False,
@@ -1619,6 +1993,19 @@ def _classify_endpoint_candidate(
         "evidence_conflict": evidence_conflict,
         "probe_skipped_reason": probe_info.get("probe_skipped_reason"),
     }
+    probe_hash = probe_info.get("probe_body_hash")
+    probe_norm_hash = probe_info.get("probe_normalized_body_hash")
+    top_prefix = _extract_top_path_prefix(path)
+    pcanary = prefix_canary_info if isinstance(prefix_canary_info, dict) else {}
+    pcanary_performed = bool(pcanary.get("probe_performed") or pcanary.get("performed"))
+    pcanary_sc = pcanary.get("probe_status_code") if pcanary.get("probe_status_code") is not None else pcanary.get("status_code")
+    pcanary_hash = pcanary.get("probe_body_hash") or pcanary.get("body_hash")
+    pcanary_norm_hash = pcanary.get("probe_normalized_body_hash") or pcanary.get("normalized_body_hash")
+    pcanary_challenge = bool(pcanary.get("is_challenge"))
+    if pcanary_performed:
+        evidence["prefix_canary_performed"] = True
+        if pcanary_sc is not None:
+            evidence["prefix_canary_status_code"] = pcanary_sc
     evidence = {k: v for k, v in evidence.items() if v is not None}
 
     classification = "Uncertain"
@@ -1627,7 +2014,6 @@ def _classify_endpoint_candidate(
     reason = "status_code_only_no_content_evidence"
 
     canary_hash = canary_dict.get("body_hash")
-    probe_hash = probe_info.get("probe_body_hash")
     canary_exact_hash_match = bool(
         canary_performed
         and canary_hash
@@ -1654,23 +2040,51 @@ def _classify_endpoint_candidate(
     is_spa = bool(probe_info.get("is_spa_shell"))
     is_challenge = bool(probe_info.get("is_challenge"))
     is_soft_404 = bool(probe_info.get("is_soft_404"))
+    is_auth_error = bool(probe_info.get("is_auth_error"))
     probe_has_api_signal = bool(
-        ((is_json and not is_generic_json_err) or (is_xml_api and not is_generic_xml_err) or is_yaml_openapi or is_api_doc_ui)
-        and not is_html
+        (((is_json and not is_generic_json_err) or (is_xml_api and not is_generic_xml_err) or is_yaml_openapi) and not is_html)
+        or (is_api_doc_ui and not is_spa and not is_soft_404)
     )
+
+    is_exact_doc_mount = bool(is_api_doc_ui and top_prefix and path.rstrip("/").lower() == top_prefix)
+    prefix_canary_exact_or_template_match = bool(
+        probe_performed
+        and pcanary_performed
+        and not is_exact_doc_mount
+        and pcanary_sc == eff_sc
+        and (
+            (pcanary_hash and probe_hash and pcanary_hash == probe_hash)
+            or (
+                pcanary_norm_hash
+                and probe_norm_hash
+                and pcanary_norm_hash == probe_norm_hash
+                and (eff_len or 0) > 0
+                and (is_html or is_soft_404 or is_spa or is_generic_json_err or is_generic_xml_err or (isinstance(eff_sc, int) and eff_sc >= 400))
+            )
+        )
+    )
+    if prefix_canary_exact_or_template_match or (probe_performed and pcanary_challenge and is_challenge):
+        evidence["prefix_canary_matched"] = True
 
     # 1. Explicit status conflict between Kiterunner and GET probe MUST stay Uncertain
     if probe_performed and evidence_conflict:
         classification, confidence, confidence_score, reason = (
             "Uncertain", "low", 0.3, "conflicting_evidence_status_mismatch"
         )
-    # 2. Exact byte-for-byte baseline match with negative canary -> Rejected
+    # 2. Exact byte-for-byte or normalized prefix-template baseline match with negative canary -> Rejected
     elif canary_exact_hash_match:
         classification, confidence, confidence_score, reason = (
             "Rejected",
             "high",
             0.05,
             "anti_bot_challenge_canary_match" if canary_reason == "challenge" else "canary_wildcard_baseline_match",
+        )
+    elif prefix_canary_exact_or_template_match:
+        classification, confidence, confidence_score, reason = (
+            "Rejected",
+            "high",
+            0.05,
+            "anti_bot_challenge_canary_match" if pcanary_challenge else "prefix_canary_template_match",
         )
     # 3. Conflict or corroboration with coarse canary signals
     elif canary_reason:
@@ -1761,9 +2175,13 @@ def _classify_endpoint_candidate(
                     "Rejected", "high", 0.1, "generic_html_405_error"
                 )
         elif eff_sc in (401, 403):
-            if is_json or is_xml_api or "bearer" in www_auth or "basic" in www_auth:
+            if is_json or is_xml_api or "bearer" in www_auth or "basic" in www_auth or is_auth_error:
                 classification, confidence, confidence_score, reason = (
                     "Uncertain", "medium", 0.6, "protected_api_auth_required"
+                )
+            elif eff_sc == 401:
+                classification, confidence, confidence_score, reason = (
+                    "Uncertain", "low", 0.45, "protected_api_auth_required"
                 )
             elif is_html:
                 classification, confidence, confidence_score, reason = (
@@ -1912,6 +2330,7 @@ def classify_and_filter_api_endpoints(
     confirmed_canary_origins: Optional[Dict[Tuple[str, int], str]] = None,
     probe_results: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
     canary_results_by_origin: Optional[Dict[str, Dict[str, Any]]] = None,
+    prefix_canary_results: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, Dict[str, Any]]:
     """
     Evidence-first classifier for discovered Kiterunner API candidates into
@@ -1946,6 +2365,7 @@ def classify_and_filter_api_endpoints(
     rejected_endpoints: List[Dict[str, Any]] = []
     probes_map = probe_results or {}
     canary_origins_meta = canary_results_by_origin or {}
+    prefix_canary_map = prefix_canary_results or {}
     canary_map = confirmed_canary_origins or {}
 
     origin_groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -2001,12 +2421,15 @@ def classify_and_filter_api_endpoints(
             pr = probes_map.get(pkey)
             is_probed = isinstance(pr, dict) and bool(pr.get("probe_performed"))
             canary_reason = canary_map.get((orig, sc))
+            ep_top_prefix = _extract_top_path_prefix(str(e.get("path") or ""))
+            pcanary_info = prefix_canary_map.get((orig, ep_top_prefix)) if ep_top_prefix else None
 
             classified = _classify_endpoint_candidate(
                 e,
                 probe=pr,
                 canary_reason=canary_reason,
                 canary_info=canary_info,
+                prefix_canary_info=pcanary_info,
                 in_exact_wildcard=(not is_probed and k in exact_wildcard_keys and isinstance(e.get("content_length"), int) and e.get("content_length") >= 300),
                 in_fuzzy_wildcard=(not is_probed and idx in fuzzy_drop_indices),
                 in_mass_redirect=(not is_probed and sc in mass_redirect),
@@ -2019,7 +2442,7 @@ def classify_and_filter_api_endpoints(
                 if cls_reason == "root_path_html_landing_page":
                     root_filtered += 1
                     html_spa_filtered += 1
-                elif canary_reason or cls_reason in ("anti_bot_challenge_canary_match", "anti_bot_challenge_body", "canary_wildcard_baseline_match"):
+                elif canary_reason or cls_reason in ("anti_bot_challenge_canary_match", "anti_bot_challenge_body", "canary_wildcard_baseline_match", "prefix_canary_template_match"):
                     wildcard_filtered += 1
                     canary_filtered += 1
                     if "challenge" in cls_reason:
@@ -2096,6 +2519,95 @@ def filter_spurious_api_endpoints(
         canary_results_by_origin=canary_results_by_origin,
     )
     return kept, diagnostic_reason, stats
+
+
+_ALLOWED_KITERUNNER_IMAGES = frozenset({
+    "yemscan/kiterunner:v1.0.2-yemscan1",
+    "yemscan/kiterunner:v1.0.2-yemscan2",
+    "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
+})
+
+
+def _resolve_kiterunner_docker_image() -> str:
+    """Returns default yemscan2 image or explicitly allowlisted candidate tag for controlled testing."""
+    override = (os.getenv("YEMENSCAN_KITERUNNER_IMAGE") or "").strip()
+    if override and override in _ALLOWED_KITERUNNER_IMAGES:
+        return override
+    return KITERUNNER_DOCKER_IMAGE
+
+
+def _should_apply_legacy_yemscan_404_guard(
+    selected_image: str,
+    targets_for_scan: List[str],
+    exec_ctx: Dict[str, Any],
+    authorized_hosts_for_probe: List[str],
+    session_dir: str,
+    scan_id: str,
+    eff_network_mode: Optional[str],
+) -> bool:
+    """
+    Workaround guard strictly for legacy yemscan1/yemscan2 images whose WildcardResponseValidator
+    has the Go 404-vs-200 subtraction & compact single-word/line collision bugs:
+    runs a single read-only GET negative canary per origin (max 3 origins, <=5s) and disables KR
+    preflight ONLY if all checked origins definitively return HTTP 404 on random nonexistent paths.
+    Never triggers on SPA/wildcard targets (200/3xx/403) or yemscan3-candidate.
+    """
+    if "yemscan3" in (selected_image or "").lower() or not targets_for_scan:
+        return False
+
+    probe_origins = targets_for_scan[:3]
+    direct_statuses: List[int] = []
+    docker_canaries: List[Dict[str, Any]] = []
+
+    for orig in probe_origins:
+        allowed_o, skip_o = _validate_probe_scope_and_isolation(
+            orig, exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe
+        )
+        if allowed_o:
+            pre_url = f"{orig.rstrip('/')}/__ys_kr_pre_{secrets.token_hex(5)}__"
+            res = _probe_endpoint_evidence(
+                pre_url, "GET", exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe, timeout=2.0
+            )
+            if not res.get("probe_performed") or res.get("probe_status_code") != 404:
+                return False
+            direct_statuses.append(404)
+        elif (
+            skip_o == "verification_unavailable_isolated_docker_network"
+            and exec_ctx.get("authorization_mode") == "local_lab"
+            and eff_network_mode
+            and eff_network_mode != "none"
+        ):
+            docker_canaries.append({
+                "origin": orig,
+                "key": orig,
+                "canary_url": f"{orig.rstrip('/')}/__ys_kr_pre_{secrets.token_hex(5)}__",
+            })
+        else:
+            return False
+
+    if docker_canaries:
+        if direct_statuses:
+            return False
+        dl_canaries, _, dl_err = _run_docker_lab_verification_batch(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            network_mode=eff_network_mode or "",
+            canary_requests=docker_canaries,
+            probe_urls=[],
+            exec_ctx=exec_ctx,
+            authorized_hosts_fallback=authorized_hosts_for_probe,
+            budget_seconds=5.0,
+            orig_sc_bounds={},
+        )
+        if dl_err or len(dl_canaries) != len(docker_canaries):
+            return False
+        return all(
+            c.get("performed") and c.get("status_code") == 404 and not c.get("is_challenge")
+            for c in dl_canaries.values()
+        )
+
+    return bool(direct_statuses) and all(sc == 404 for sc in direct_statuses)
+
 
 def run_kiterunner_or_api_probing(
     active_urls: List[str],
@@ -2404,23 +2916,41 @@ def run_kiterunner_or_api_probing(
     if is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
+    selected_kr_image = _resolve_kiterunner_docker_image()
+
+    # Check execution context for isolated local lab network & WAF Bypass (never runs origin bypass in lab)
+    from core.session import get_session_execution_context
+    exec_ctx = get_session_execution_context(session_dir)
+    eff_network_mode = exec_ctx.get("network_mode")
+
     # Kiterunner CLI arguments inside Docker
-    # Candidate image: yemscan/kiterunner:v1.0.2-yemscan2; behavioral patches pending verification.
     args = [
         "scan",
         "/data/kiterunner_input.txt",
         "-w", wordlist_param,
-        "-x", "10",
+        "-x", "5",
         "-j", "20",
         "--max-redirects", "0",
-        "-d", "1",
+        "-d", "0",
         "--quarantine-threshold", "10",
-        "--disable-precheck",
-        "--fail-status-codes", "404",
-        "-t", "3s",
+        "--fail-status-codes", "404,500,502,503,504",
+        "-t", "8s",
         "-o", "json",
         "-q"
     ]
+
+    authorized_hosts_for_probe = [urlsplit(u).hostname for u in targets_for_scan if urlsplit(u).hostname]
+    legacy_precheck_guard_applied = _should_apply_legacy_yemscan_404_guard(
+        selected_image=selected_kr_image,
+        targets_for_scan=targets_for_scan,
+        exec_ctx=exec_ctx,
+        authorized_hosts_for_probe=authorized_hosts_for_probe,
+        session_dir=session_dir,
+        scan_id=scan_id,
+        eff_network_mode=eff_network_mode,
+    )
+    if legacy_precheck_guard_applied:
+        args.append("--disable-precheck")
 
     from core.waf_evasion import WAFEvasionEngine
     evasion_cfg = WAFEvasionEngine.resolve_evasion_config(session_dir)
@@ -2430,11 +2960,6 @@ def run_kiterunner_or_api_probing(
 
     # Calculate realistic timeout based on target count (min 300s, max 1200s)
     exec_timeout = max(300, min(1200, len(targets_for_scan) * 60))
-
-    # Check execution context for isolated local lab network & WAF Bypass (never runs origin bypass in lab)
-    from core.session import get_session_execution_context
-    exec_ctx = get_session_execution_context(session_dir)
-    eff_network_mode = exec_ctx.get("network_mode")
 
     origin_extra_hosts: Optional[Dict[str, str]] = None
     waf_info: Dict[str, Any] = {}
@@ -2454,7 +2979,7 @@ def run_kiterunner_or_api_probing(
 
     call_exec_meta: Dict[str, Any] = {}
     kr_docker_kwargs: Dict[str, Any] = {
-        "image": KITERUNNER_DOCKER_IMAGE,
+        "image": selected_kr_image,
         "args": args,
         "volume_dir": session_dir,
         "timeout": exec_timeout,
@@ -2473,12 +2998,10 @@ def run_kiterunner_or_api_probing(
     clear_thread_docker_execution()
     success, output = run_docker_tool(**kr_docker_kwargs)
 
-    if is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
-
     exec_meta = call_exec_meta if call_exec_meta else (get_last_docker_execution(clear=True) or {})
     captured_stderr = _redact_sensitive_text(str(exec_meta.get("stderr") or ""))
     out_low = (output or "").lower()
+    cancelled_exec = bool(exec_meta.get("cancelled")) or is_scan_cancelled(scan_id) or (not success and "cancelled" in out_low)
     timed_out = bool(exec_meta.get("timed_out")) or (not success and "timed out after" in out_low)
     stderr_summary = _parse_kiterunner_stderr_summary(captured_stderr)
     build_verification_status = (
@@ -2486,6 +3009,27 @@ def run_kiterunner_or_api_probing(
         if stderr_summary.get("prompt_blocked_phase2")
         else "unverified_in_current_image"
     )
+
+    if is_scan_cancelled(scan_id):
+        try:
+            cancel_metadata = {
+                "tool": "kiterunner",
+                "status": "cancelled",
+                "execution_status": "cancelled",
+                "asset_coverage_status": "partial_excluded",
+                "verification_status": "skipped",
+                "partial_execution": True,
+                "timed_out": timed_out,
+                "cancelled": True,
+                "coverage_complete": False,
+                "stderr_summary": stderr_summary,
+                "request_accounting": stderr_summary.get("request_accounting", {}),
+            }
+            with open(kiterunner_metadata_file, "w", encoding="utf-8") as cf:
+                json.dump(cancel_metadata, cf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
     excluded_targets_sanitized = [
         {
@@ -2527,21 +3071,23 @@ def run_kiterunner_or_api_probing(
         with open(api_endpoints_file, "w", encoding="utf-8") as f:
             pass
 
-        fail_status = "timed_out" if timed_out else "failed"
+        fail_status = "cancelled" if cancelled_exec else ("timed_out" if timed_out else "failed")
         fail_metadata = {
             "tool": "kiterunner",
             "status": fail_status,
             "execution_status": fail_status,
             "asset_coverage_status": "none",
             "verification_status": "skipped",
-            "partial_execution": timed_out,
+            "partial_execution": bool(timed_out or cancelled_exec),
             "timed_out": timed_out,
+            "cancelled": cancelled_exec,
             "coverage_complete": False,
             "elapsed_seconds": exec_meta.get("elapsed_seconds"),
             "timeout_seconds": exec_meta.get("timeout_seconds", exec_timeout),
             "return_code": exec_meta.get("return_code"),
             "error_detail": _redact_sensitive_text((output or "")[:500]) if output else None,
             "stderr_summary": stderr_summary,
+            "request_accounting": stderr_summary.get("request_accounting", {}),
             "input_coverage": input_coverage,
             "input_count": len(valid_inputs),
             "raw_event_count": 0,
@@ -2776,21 +3322,31 @@ def run_kiterunner_or_api_probing(
     # 1. Negative Canary Baseline per origin with valid endpoints (scope/isolation & cancellation checked)
     confirmed_canary_map: Dict[Tuple[str, int], str] = {}
     canary_results_by_origin: Dict[str, Dict[str, Any]] = {}
+    prefix_canary_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
     canary_skip_reasons: Dict[str, int] = {}
     probe_results_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
     probe_skip_reasons: Dict[str, int] = {}
     probed_count = 0
-    max_verify_probes = 60
+    try:
+        max_verify_probes = max(1, int(os.getenv("YEMENSCAN_KR_MAX_VERIFY_PROBES", "100")))
+    except Exception:
+        max_verify_probes = 100
 
     docker_lab_canaries: List[Dict[str, Any]] = []
+    docker_lab_prefix_canaries: List[Dict[str, Any]] = []
     docker_lab_origins_set: Set[str] = set()
     orig_sc_bounds: Dict[str, Tuple[Set[int], Dict[int, List[int]]]] = {}
+    orig_prefix_counts: Dict[str, Dict[str, int]] = {}
 
     if valid_endpoints:
         for ep in valid_endpoints:
             orig = ep.get("origin")
             sc = ep.get("status_code")
             clen = ep.get("content_length")
+            ep_p1 = _extract_top_path_prefix(str(ep.get("path") or ""))
+            if orig and ep_p1:
+                pmap = orig_prefix_counts.setdefault(orig, {})
+                pmap[ep_p1] = pmap.get(ep_p1, 0) + 1
             if orig and isinstance(sc, int):
                 sc_s, len_map = orig_sc_bounds.setdefault(orig, (set(), {}))
                 sc_s.add(sc)
@@ -2806,6 +3362,11 @@ def run_kiterunner_or_api_probing(
                 canary_skip_reasons["verification_time_budget_exceeded"] = canary_skip_reasons.get("verification_time_budget_exceeded", 0) + 1
                 continue
 
+            top_prefixes_for_orig = [
+                p1 for p1, cnt in sorted((orig_prefix_counts.get(orig) or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+                if cnt >= 2
+            ][:4]
+
             allowed_o, skip_o = _validate_probe_scope_and_isolation(
                 orig, exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe
             )
@@ -2819,8 +3380,17 @@ def run_kiterunner_or_api_probing(
                 docker_lab_origins_set.add(orig)
                 docker_lab_canaries.append({
                     "origin": orig,
+                    "key": orig,
                     "canary_url": f"{orig.rstrip('/')}/__ys_api_canary_{secrets.token_hex(6)}__",
                 })
+                for p1 in top_prefixes_for_orig:
+                    ckey = f"{orig}|{p1}"
+                    docker_lab_prefix_canaries.append({
+                        "origin": orig,
+                        "prefix": p1,
+                        "key": ckey,
+                        "canary_url": f"{orig.rstrip('/')}{p1}/__ys_api_canary_{secrets.token_hex(6)}__",
+                    })
                 continue
 
             bounds = {k_sc: (min(vs), max(vs)) for k_sc, vs in len_map.items() if vs}
@@ -2836,11 +3406,49 @@ def run_kiterunner_or_api_probing(
                 for m_sc in canary_res.get("matched_status_codes") or sc_s:
                     confirmed_canary_map[(orig, m_sc)] = reason_tag
 
-    # 2. Bounded Read-only GET Evidence Verification (direct host or isolated Docker Lab network; non-GET never replayed)
+            if canary_res.get("performed") and top_prefixes_for_orig:
+                for p1 in top_prefixes_for_orig:
+                    if (time.monotonic() - verify_started) >= verification_budget_seconds:
+                        break
+                    p_url = f"{orig.rstrip('/')}{p1}/__ys_api_canary_{secrets.token_hex(6)}__"
+                    p_res = _probe_endpoint_evidence(
+                        p_url, "GET", exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe
+                    )
+                    if p_res.get("probe_performed"):
+                        prefix_canary_results[(orig, p1)] = p_res
+
+    # 2. Priority-sorted bounded Read-only GET Evidence Verification
+    # Prioritize 2xx/401/403/405 & distinct (origin, prefix, status, length) before 5xx so error floods never starve real APIs
+    sig_occ_counts: Dict[Tuple[str, str, Optional[int], Optional[int]], int] = {}
+    prioritized_endpoints: List[Tuple[Tuple[int, int, str, int], Dict[str, Any]]] = []
+    for idx_ep, ep in enumerate(valid_endpoints):
+        m_up = str(ep.get("method") or "GET").upper()
+        if m_up != "GET":
+            prioritized_endpoints.append(((9, 0, str(ep.get("origin") or ""), idx_ep), ep))
+            continue
+        ep_sc = ep.get("status_code")
+        ep_orig = str(ep.get("origin") or "")
+        ep_p1 = _extract_top_path_prefix(str(ep.get("path") or ""))
+        ep_clen = ep.get("content_length")
+        if ep_sc in (200, 201, 202, 204, 206, 401, 403, 405):
+            sc_bucket = 0
+        elif ep_sc in (301, 302, 303, 307, 308, 400, 422):
+            sc_bucket = 1
+        elif isinstance(ep_sc, int) and ep_sc >= 500:
+            sc_bucket = 3
+        else:
+            sc_bucket = 2
+        sig = (ep_orig, ep_p1, ep_sc, ep_clen)
+        occ_idx = sig_occ_counts.get(sig, 0)
+        sig_occ_counts[sig] = occ_idx + 1
+        prioritized_endpoints.append(((sc_bucket, occ_idx, ep_orig, idx_ep), ep))
+
+    prioritized_endpoints.sort(key=lambda pair: pair[0])
+
     docker_lab_probe_urls: List[str] = []
     docker_lab_seen_urls: Set[str] = set()
 
-    for ep in valid_endpoints:
+    for _, ep in prioritized_endpoints:
         if is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} cancelled during Kiterunner endpoint verification.")
         m_up = str(ep.get("method") or "GET").upper()
@@ -2856,7 +3464,7 @@ def run_kiterunner_or_api_probing(
             sr = pr.get("probe_skipped_reason") or "non_get_mutating_safety"
             probe_skip_reasons[sr] = probe_skip_reasons.get(sr, 0) + 1
             continue
-        if probed_count >= max_verify_probes:
+        if probed_count >= max_verify_probes or (probed_count + len(docker_lab_probe_urls)) >= max_verify_probes:
             pr = {"probe_performed": False, "probe_skipped_reason": "verification_probe_cap_reached"}
             probe_results_map[(m_up, u_str)] = pr
             probe_skip_reasons["verification_probe_cap_reached"] = probe_skip_reasons.get("verification_probe_cap_reached", 0) + 1
@@ -2868,7 +3476,7 @@ def run_kiterunner_or_api_probing(
             probe_skip_reasons["verification_time_budget_exceeded"] = probe_skip_reasons.get("verification_time_budget_exceeded", 0) + 1
             continue
         if ep_orig in docker_lab_origins_set:
-            if u_str not in docker_lab_seen_urls and (probed_count + len(docker_lab_probe_urls)) < max_verify_probes:
+            if u_str not in docker_lab_seen_urls:
                 docker_lab_seen_urls.add(u_str)
                 docker_lab_probe_urls.append(u_str)
             continue
@@ -2884,13 +3492,14 @@ def run_kiterunner_or_api_probing(
             probe_skip_reasons[sr] = probe_skip_reasons.get(sr, 0) + 1
 
     # 2b. Execute batched GET verification inside isolated Docker Lab network for container targets
-    if docker_lab_canaries or docker_lab_probe_urls:
+    all_dl_canaries = docker_lab_canaries + docker_lab_prefix_canaries
+    if all_dl_canaries or docker_lab_probe_urls:
         rem_budget = max(1.0, verification_budget_seconds - (time.monotonic() - verify_started))
         dl_canaries, dl_probes, dl_batch_err = _run_docker_lab_verification_batch(
             session_dir=session_dir,
             scan_id=scan_id,
             network_mode=eff_network_mode,
-            canary_requests=docker_lab_canaries,
+            canary_requests=all_dl_canaries,
             probe_urls=docker_lab_probe_urls,
             exec_ctx=exec_ctx,
             authorized_hosts_fallback=authorized_hosts_for_probe,
@@ -2909,6 +3518,11 @@ def run_kiterunner_or_api_probing(
                 reason_tag = "challenge" if c_res.get("is_challenge") else "wildcard"
                 for m_sc in c_res.get("matched_status_codes") or sc_s:
                     confirmed_canary_map[(orig, m_sc)] = reason_tag
+
+        for pc_req in docker_lab_prefix_canaries:
+            pc_res = dl_canaries.get(pc_req["key"])
+            if pc_res and pc_res.get("performed"):
+                prefix_canary_results[(pc_req["origin"], pc_req["prefix"])] = pc_res
 
         for u_str in docker_lab_probe_urls:
             pr = dl_probes.get(("GET", u_str)) or {
@@ -2930,6 +3544,7 @@ def run_kiterunner_or_api_probing(
         confirmed_canary_origins=confirmed_canary_map or None,
         probe_results=probe_results_map or None,
         canary_results_by_origin=canary_results_by_origin or None,
+        prefix_canary_results=prefix_canary_results or None,
     )
 
     for rec_list in (filtered_endpoints, rejected_endpoints):
@@ -2982,11 +3597,20 @@ def run_kiterunner_or_api_probing(
     origins_with_evidence = observed_hit_origins | observed_verified_origins
     targets_with_response_evidence = [t for t in targets_for_scan if t in origins_with_evidence]
     targets_without_response_evidence = [t for t in targets_for_scan if t not in origins_with_evidence]
+    raw_rc = exec_meta.get("return_code")
+    non_zero_exit = (raw_rc is not None and int(raw_rc) != 0)
+    telemetry_missing = not bool(stderr_summary.get("telemetry_present", False))
+    evidence_sufficient = bool(stderr_summary.get("completion_evidence_sufficient", False))
+
     exec_confirmed_all = bool(
         success
+        and not non_zero_exit
+        and not cancelled_exec
         and not timed_out
         and not stderr_summary.get("quarantined_count")
         and not stderr_summary.get("prompt_blocked_phase2")
+        and not stderr_summary.get("execution_incomplete")
+        and evidence_sufficient
         and targets_for_scan
         and len(targets_without_response_evidence) == 0
     )
@@ -2999,10 +3623,18 @@ def run_kiterunner_or_api_probing(
     # Separate: execution_status vs asset_coverage_status vs verification_status
     partial_execution = bool(
         timed_out
+        or cancelled_exec
+        or non_zero_exit
+        or telemetry_missing
+        or not evidence_sufficient
         or stderr_summary.get("quarantined_count", 0) > 0
+        or stderr_summary.get("connection_errors", 0) > 0
         or stderr_summary.get("prompt_blocked_phase2", False)
+        or stderr_summary.get("execution_incomplete", False)
     )
-    if timed_out:
+    if cancelled_exec:
+        execution_status = "cancelled"
+    elif timed_out:
         execution_status = "partial" if (raw_event_count > 0 or valid_count > 0) else "timed_out"
     elif partial_execution:
         execution_status = "partial"
@@ -3011,6 +3643,8 @@ def run_kiterunner_or_api_probing(
 
     if target_cap_applied:
         asset_coverage_status = "capped"
+    elif telemetry_missing and not (excluded_operational or excluded_scope_or_dedup):
+        asset_coverage_status = "unconfirmed"
     elif excluded_operational or excluded_scope_or_dedup or execution_status != "completed":
         asset_coverage_status = "partial_excluded"
     elif targets_for_scan and not exec_confirmed_all:
@@ -3036,6 +3670,7 @@ def run_kiterunner_or_api_probing(
         "verified_get_probes_count": probed_count,
         "unverified_count": unverified_count,
         "canary_origins_checked": sum(1 for v in canary_results_by_origin.values() if v.get("performed")),
+        "prefix_canaries_checked": sum(1 for v in prefix_canary_results.values() if v.get("probe_performed") or v.get("performed")),
         "canary_skip_reasons": canary_skip_reasons,
         "probe_skip_reasons": probe_skip_reasons,
         "verification_budget_seconds": verification_budget_seconds,
@@ -3049,6 +3684,7 @@ def run_kiterunner_or_api_probing(
         execution_status == "completed"
         and asset_coverage_status == "full"
         and exec_confirmed_all
+        and evidence_sufficient
     )
     classification_summary = {
         "Confirmed": filter_stats.get("confirmed_count", 0),
@@ -3065,11 +3701,13 @@ def run_kiterunner_or_api_probing(
         "verification_status": verification_status,
         "partial_execution": partial_execution,
         "timed_out": timed_out,
+        "cancelled": cancelled_exec,
         "coverage_complete": coverage_complete,
         "elapsed_seconds": exec_meta.get("elapsed_seconds"),
         "timeout_seconds": exec_meta.get("timeout_seconds", exec_timeout),
         "return_code": exec_meta.get("return_code", 0 if not timed_out else None),
         "stderr_summary": stderr_summary,
+        "request_accounting": stderr_summary.get("request_accounting", {}),
         "input_coverage": input_coverage,
         "verification_summary": verification_summary,
         "input_count": len(valid_inputs),
@@ -3097,7 +3735,10 @@ def run_kiterunner_or_api_probing(
         "resolved_to_origin": bool(origin_extra_hosts),
         "upstream_version": KITERUNNER_UPSTREAM_VERSION,
         "upstream_commit": KITERUNNER_UPSTREAM_COMMIT,
-        "build_variant": KITERUNNER_BUILD_VARIANT,
+        "build_variant": "yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT,
+        "docker_image": selected_kr_image,
+        "preflight_enabled": ("--disable-precheck" not in args),
+        "legacy_yemscan2_404_preflight_guard_applied": legacy_precheck_guard_applied,
         "expected_source_patches": list(KITERUNNER_PATCHES),
         "verified_image_patches": [],
         "build_verification_status": build_verification_status,
@@ -3116,7 +3757,7 @@ def run_kiterunner_or_api_probing(
     if filtered_endpoints:
         print("", flush=True)
 
-    if execution_status in ("partial", "timed_out"):
+    if execution_status in ("partial", "timed_out", "cancelled"):
         tool_status = execution_status
         log_msg = (
             f"اكتمل استكشاف مسارات الـ APIs جزئياً ({execution_status}): "

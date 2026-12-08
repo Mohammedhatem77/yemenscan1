@@ -598,8 +598,16 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
             for i in range(4)
         ]
         # Set verification budget to 0.0 so GET probing stops before executing probes and records budget exhaustion cleanly
+        complete_stderr = "\n".join([
+            '{"level":"info","delay":"0s","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 200 it/s)",
+            '{"level":"info","routes":4,"targets":1,"message":"finished quick scan"}',
+            " 100% |█████| (15/15, 180 it/s)",
+            '{"level":"info","results":4,"duration":1000.0,"message":"scan complete"}',
+        ])
         with patch.dict(os.environ, {"YEMENSCAN_KR_VERIFY_BUDGET_SECONDS": "0.0"}, clear=False), \
              patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "\n".join(lines))), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": complete_stderr, "elapsed_seconds": 1.0}), \
              patch("core.stage2_web_probing.update_status"):
             ok, endpoints = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
 
@@ -1077,6 +1085,647 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_19_stderr_telemetry_ignores_scan_options_and_detects_incomplete_phases(self):
+        """Config echo lines MUST NOT inflate quarantine/timeout counts; aborted phase progress MUST mark execution partial."""
+        from core.stage2_web_probing import _parse_kiterunner_stderr_summary
+
+        clean_stderr = "\n".join([
+            '{"level":"info","delay":"0s","full-scan":false,"max-timeout":8000,"preflight-routes":11,"quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 220 it/s)",
+            '{"level":"info","routes":2,"targets":1,"message":"finished quick scan"}',
+            " 100% |█████| (13/13, 150 it/s)",
+            '{"level":"info","results":2,"duration":1050.0,"message":"scan complete"}',
+        ])
+        s_clean = _parse_kiterunner_stderr_summary(clean_stderr)
+        self.assertEqual(s_clean["quarantined_count"], 0)
+        self.assertEqual(s_clean["timeout_warnings"], 0)
+        self.assertFalse(s_clean["execution_incomplete"])
+
+        aborted_stderr = "\n".join([
+            '{"level":"info","delay":"0s","max-timeout":8000,"quarantine-threshold":10,"message":"scan options"}',
+            " 75% |███  | (1578/2090, 17 it/s)",
+            " 100% |█████| (1578/2090, 17 it/s)",
+            '{"level":"info","routes":252,"targets":1,"message":"finished quick scan"}',
+            '{"level":"warn","target":"http://target.example:3000","reason":"consecutive_hits","message":"Target quarantined"}',
+            " 100% |█████| (253/275, 14 it/s)",
+            '{"level":"info","results":65,"duration":10500.0,"message":"scan complete"}',
+        ])
+        s_abort = _parse_kiterunner_stderr_summary(aborted_stderr)
+        self.assertEqual(s_abort["quarantined_count"], 1)
+        self.assertTrue(s_abort["execution_incomplete"])
+        self.assertIn("phase_progress_incomplete", s_abort["incomplete_reasons"])
+
+        # End-to-end partial status even when exit_code == 0 if progress phase stopped early (e.g. chunk break without log)
+        silent_abort_stderr = "\n".join([
+            '{"level":"info","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (1578/2090, 17 it/s)",
+            '{"level":"info","duration":10500.0,"message":"no results found; quick scan complete"}',
+        ])
+        active = ["https://partial.example.com"]
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")) as mock_dock, \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "return_code": 0, "stderr": silent_abort_stderr, "elapsed_seconds": 12.0}), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, eps = run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
+        self.assertTrue(ok)
+        self.assertEqual(eps, [])
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta["execution_status"], "partial")
+        self.assertEqual(meta["asset_coverage_status"], "partial_excluded")
+        self.assertFalse(meta["coverage_complete"])
+
+    def test_20_express_html_401_auth_and_prefix_canary_reflected_error_classification(self):
+        """
+        Verify:
+        1) Express-style 401 HTML (<title>UnauthorizedError...) stays Uncertain (protected_api_auth_required), NOT Rejected.
+        2) WAF 403 HTML without auth markers stays Rejected.
+        3) Reflected-path 500 error pages under /api/* match /api/__ys_api_canary_* via normalized_body_hash -> Rejected.
+        4) Exact /api-docs/ mount stays Confirmed while /api-docs/bogus matching /api-docs/__ys_api_canary_* is Rejected.
+        5) Unprobed POST stays Uncertain without mutating replay.
+        """
+        class _MixedSpaApiHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            post_calls = []
+
+            def log_message(self, format, *args):
+                pass
+
+            def _rep(self, sc, ct, body, hdrs=None):
+                b = body.encode("utf-8")
+                self.send_response(sc)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(b)))
+                for k, v in (hdrs or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/api/products":
+                    return self._rep(200, "application/json", '{"products":[{"id":1,"name":"Juice"}]}')
+                if p == "/api/users":
+                    return self._rep(
+                        401,
+                        "text/html; charset=utf-8",
+                        "<!DOCTYPE html><html><head><title>UnauthorizedError: No Authorization header was found</title></head><body>UnauthorizedError</body></html>",
+                    )
+                if p == "/api/waf-block":
+                    return self._rep(403, "text/html; charset=utf-8", "<html><body><h1>403 Forbidden</h1><p>Firewall blocked request</p></body></html>")
+                if p == "/api-docs/" or p.startswith("/api-docs/"):
+                    return self._rep(200, "text/html; charset=utf-8", "<html><head><title>Swagger UI</title></head><body><div id='swagger-ui'></div></body></html>")
+                if p.startswith("/api/"):
+                    return self._rep(
+                        500,
+                        "text/html; charset=utf-8",
+                        f"<!DOCTYPE html><html><body><h1>Error</h1><p>Unexpected path: {p}</p><p>Again: {p}</p></body></html>",
+                    )
+                return self._rep(
+                    200,
+                    "text/html; charset=utf-8",
+                    '<!doctype html><html><head><title>WebApp</title></head><body><app-root></app-root>'
+                    + ('<script src="/chunk-vendor-bundle.js"></script>' * 16)
+                    + '</body></html>',
+                )
+
+            def do_POST(self):
+                self.__class__.post_calls.append(self.path)
+                return self._rep(200, "application/json", '{"ok":true}')
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MixedSpaApiHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            origin = f"http://127.0.0.1:{port}"
+            local_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "yemenscan_lab_net",
+                "target_kind": "localhost",
+                "authorized_ports": [port],
+                "authorized_hosts": ["127.0.0.1"],
+            }
+            kr_lines = "\n".join([
+                json.dumps({"method": "GET", "target": origin, "path": "/api/products", "responses": [{"uri": "", "sc": 200, "len": 40}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/users", "responses": [{"uri": "", "sc": 401, "len": 140}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/waf-block", "responses": [{"uri": "", "sc": 403, "len": 80}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/nonexistent-a", "responses": [{"uri": "", "sc": 500, "len": 120}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/nonexistent-b-longer-name", "responses": [{"uri": "", "sc": 500, "len": 142}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api-docs/", "responses": [{"uri": "", "sc": 200, "len": 90}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api-docs/bogus-subpath", "responses": [{"uri": "", "sc": 200, "len": 90}]}),
+                json.dumps({"method": "POST", "target": origin, "path": "/api/orders", "responses": [{"uri": "", "sc": 200, "len": 11}]}),
+            ])
+            with patch.dict(os.environ, {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true"}, clear=False), \
+                 patch("core.target_validator.validate_target_decision", return_value=None), \
+                 patch("core.target_validator.verify_lab_network_isolation", return_value=(True, "yemenscan_lab_net", "isolated")), \
+                 patch("core.session.get_session_execution_context", return_value=local_ctx), \
+                 patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_lines)), \
+                 patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
+
+            self.assertTrue(ok)
+            self.assertEqual(_MixedSpaApiHandler.post_calls, [])
+            by_key = {(e["method"], e["path"]): e for e in eps}
+            self.assertEqual(by_key[("GET", "/api/products")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("GET", "/api-docs/")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("GET", "/api/users")]["classification"], "Uncertain")
+            self.assertEqual(by_key[("GET", "/api/users")]["classification_reason"], "protected_api_auth_required")
+            self.assertEqual(by_key[("POST", "/api/orders")]["classification"], "Uncertain")
+
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            rej_by_key = {(e["method"], e["path"]): e for e in meta["excluded_endpoints"]}
+            self.assertEqual(rej_by_key[("GET", "/api/waf-block")]["classification_reason"], "generic_html_401_403_or_waf_page")
+            self.assertEqual(rej_by_key[("GET", "/api/nonexistent-a")]["classification_reason"], "prefix_canary_template_match")
+            self.assertEqual(rej_by_key[("GET", "/api/nonexistent-b-longer-name")]["classification_reason"], "prefix_canary_template_match")
+            self.assertEqual(rej_by_key[("GET", "/api-docs/bogus-subpath")]["classification_reason"], "prefix_canary_template_match")
+            self.assertGreaterEqual(meta["verification_summary"]["prefix_canaries_checked"], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_21_probe_prioritization_prevents_500_spam_from_starving_real_apis(self):
+        """Real 2xx/401 API candidates MUST be probed before bulk 5xx errors under tight verify cap."""
+        class _StarvationHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def _rep(self, sc, ct, body):
+                b = body.encode("utf-8")
+                self.send_response(sc)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(b)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/api/real-json":
+                    return self._rep(200, "application/json", '{"items":[1,2,3]}')
+                if p == "/api/auth-gate":
+                    return self._rep(401, "text/html", "<title>UnauthorizedError</title>")
+                if p.startswith("/err/"):
+                    return self._rep(500, "text/html", f"<html>500 Error {p}</html>")
+                return self._rep(404, "application/json", '{"error":"Not Found"}')
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _StarvationHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            origin = f"http://127.0.0.1:{port}"
+            local_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "yemenscan_lab_net",
+                "target_kind": "localhost",
+                "authorized_ports": [port],
+                "authorized_hosts": ["127.0.0.1"],
+            }
+            # Put 30 noisy 500s BEFORE the 200 and 401 endpoints
+            raw_items = [
+                json.dumps({"method": "GET", "target": origin, "path": f"/err/item_{i}", "responses": [{"uri": "", "sc": 500, "len": 40 + i}]})
+                for i in range(30)
+            ] + [
+                json.dumps({"method": "GET", "target": origin, "path": "/api/real-json", "responses": [{"uri": "", "sc": 200, "len": 17}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/auth-gate", "responses": [{"uri": "", "sc": 401, "len": 32}]}),
+            ]
+            with patch.dict(
+                os.environ,
+                {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true", "YEMENSCAN_KR_MAX_VERIFY_PROBES": "10"},
+                clear=False,
+            ), \
+                 patch("core.target_validator.validate_target_decision", return_value=None), \
+                 patch("core.target_validator.verify_lab_network_isolation", return_value=(True, "yemenscan_lab_net", "isolated")), \
+                 patch("core.session.get_session_execution_context", return_value=local_ctx), \
+                 patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "\n".join(raw_items))), \
+                 patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
+
+            self.assertTrue(ok)
+            by_path = {e["path"]: e for e in eps}
+            self.assertEqual(by_path["/api/real-json"]["classification"], "Confirmed")
+            self.assertEqual(by_path["/api/auth-gate"]["classification"], "Uncertain")
+            self.assertEqual(by_path["/api/auth-gate"]["classification_reason"], "protected_api_auth_required")
+            self.assertTrue(by_path["/api/real-json"]["evidence"]["probe_performed"])
+            self.assertTrue(by_path["/api/auth-gate"]["evidence"]["probe_performed"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_22_candidate_image_real_docker_lab_preflight_on_compact_json(self):
+        """When candidate image yemscan3-candidate is present, verify preflight ON preserves compact 1-word JSON APIs."""
+        from core.runner import is_docker_available
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        cand_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan3-candidate"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if cand_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("Candidate image or lab network not present")
+
+        ctr_name = f"ys-kr-cand-srv-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, socketserver\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _rep(self, sc, ct, body):\n"
+            "        b = body.encode('utf-8')\n"
+            "        self.send_response(sc); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(b)))\n"
+            "        self.end_headers(); self.wfile.write(b)\n"
+            "    def do_GET(self):\n"
+            "        p = self.path.split('?', 1)[0]\n"
+            "        if p == '/api/health': return self._rep(200, 'application/json', '{\"status\":\"ok\",\"svc\":\"cand_lab\"}')\n"
+            "        if p == '/api/users': return self._rep(200, 'application/json', '{\"users\":[{\"id\":1}]}')\n"
+            "        if p == '/random': return self._rep(200, 'text/html; charset=utf-8', '<html><body><div id=\"root\"></div></body></html>')\n"
+            "        return self._rep(404, 'application/json', '{\"error\":\"Not Found\"}')\n"
+            "    def do_POST(self):\n"
+            "        return self._rep(200, 'application/json', '{\"created\":true}')\n"
+            "class S(socketserver.ThreadingMixIn, http.server.HTTPServer): allow_reuse_address = True\n"
+            "S(('0.0.0.0', 8080), H).serve_forever()\n"
+        )
+        run_ctr = subprocess.run(
+            ["docker", "run", "-d", "--rm", "--name", ctr_name, "--network", "yemenscan_lab_net",
+             "yemenscan1-web:latest", "python", "-c", srv_script],
+            capture_output=True, text=True,
+        )
+        if run_ctr.returncode != 0:
+            self.fail(f"Failed starting Docker lab target: {run_ctr.stderr}")
+        try:
+            import time as _t
+            _t.sleep(1.5)
+            origin = f"http://{ctr_name}:8080"
+            status_json = {
+                "scan_id": self.scan_id,
+                "target_domain": ctr_name,
+                "target_spec": {
+                    "effective_host": ctr_name,
+                    "effective_port": 8080,
+                    "effective_destination": origin,
+                    "lab_network_name": "yemenscan_lab_net",
+                    "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8080},
+                    "authorization": {
+                        "authorization_mode": "local_lab",
+                        "lab_network_name": "yemenscan_lab_net",
+                        "authorized_hosts": [ctr_name],
+                        "authorized_ports": [8080],
+                    },
+                },
+            }
+            with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump(status_json, sf)
+            wl_path = os.path.join(BASE_DIR, "tests", "fixtures", "routes-test.kite")
+            with patch.dict(
+                os.environ,
+                {
+                    "YEMENSCAN_ENV": "development",
+                    "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                    "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                    "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
+                },
+                clear=False,
+            ), patch("core.stage2_web_probing.update_status"):
+                ok, endpoints = run_kiterunner_or_api_probing(
+                    [origin], self.test_dir, self.scan_id, custom_wordlist=wl_path
+                )
+            self.assertTrue(ok)
+            by_key = {(ep["method"], ep["path"]): ep for ep in endpoints}
+            self.assertEqual(by_key[("GET", "/api/health")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("GET", "/api/users")]["classification"], "Confirmed")
+            self.assertNotIn(("GET", "/random"), by_key)
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertEqual(meta["docker_image"], "yemscan/kiterunner:v1.0.2-yemscan3-candidate")
+            self.assertTrue(meta["preflight_enabled"])
+            self.assertFalse(meta["legacy_yemscan2_404_preflight_guard_applied"])
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+
+    def test_23_req6_normal_complete_execution_and_quarantined_false_handling(self):
+        """
+        Scenario 1: Normal complete execution with structured logs & complete phase progress -> completed / full.
+        Also verifies `"quarantined": false` (with or without whitespace) is NOT treated as quarantined.
+        """
+        from core.stage2_web_probing import _parse_kiterunner_stderr_summary
+
+        complete_stderr = "\n".join([
+            '{"level":"info","delay":"0s","quarantine-threshold":10,"max-timeout":8000,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 210 it/s)",
+            '{"level":"info","routes":5,"targets":1,"message":"finished quick scan"}',
+            '{"level":"info","target":"https://api.example.com","quarantined": false,"message":"target health check"}',
+            '{"level":"info","target":"https://api.example.com","quarantined":false,"message":"progress status"}',
+            " 100% |█████| (16/16, 200 it/s)",
+            '{"level":"info","results":1,"duration":1200.0,"message":"scan complete"}',
+        ])
+        s_ok = _parse_kiterunner_stderr_summary(complete_stderr)
+        self.assertTrue(s_ok["telemetry_present"])
+        self.assertTrue(s_ok["completion_evidence_sufficient"])
+        self.assertEqual(s_ok["quarantined_count"], 0)
+        self.assertFalse(s_ok["execution_incomplete"])
+        self.assertEqual(s_ok["planned_requests"], 2106)
+        self.assertEqual(s_ok["executed_requests"], 2106)
+        self.assertEqual(s_ok["skipped_requests"], 0)
+        self.assertEqual(s_ok["failed_requests"], 0)
+
+        kr_line = json.dumps({"method": "POST", "target": "https://api.example.com", "path": "/v1/orders", "responses": [{"uri": "", "sc": 201, "len": 32}]})
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_line)), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": complete_stderr, "elapsed_seconds": 2.1}), \
+             patch("core.stage2_web_probing.update_status") as mock_upd:
+            ok, eps = run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(mock_upd.call_args[1]["tool_status"], {"kiterunner": "success"})
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta["execution_status"], "completed")
+        self.assertEqual(meta["asset_coverage_status"], "full")
+        self.assertTrue(meta["coverage_complete"])
+        self.assertEqual(meta["request_accounting"], {"planned_requests": 2106, "executed_requests": 2106, "skipped_requests": 0, "failed_requests": 0, "available": True})
+
+    def test_24_req6_connection_error_abort_and_quarantine_true_never_completed(self):
+        """
+        Scenario 2 & 3: Connection error abort and Target Quarantine (`"quarantined": true` / glued warning)
+        MUST mark execution partial and coverage_complete=False with accurate request accounting.
+        """
+        conn_err_stderr = "\n".join([
+            '{"level":"info","quarantine-threshold":10,"message":"scan options"}',
+            " 10% |█    | (210/2090, 50 it/s)",
+            '{"level":"error","message":"failed request","error":"dial tcp 10.0.0.5:8080: connection refused"}',
+            " 100% |█████| (210/2090, 50 it/s)",
+            '{"level":"info","results":0,"message":"scan complete"}',
+        ])
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": conn_err_stderr, "elapsed_seconds": 3.0}), \
+             patch("core.stage2_web_probing.update_status") as mock_upd:
+            ok, _ = run_kiterunner_or_api_probing(["https://connerr.example.com"], self.test_dir, self.scan_id)
+
+        self.assertTrue(ok)
+        self.assertEqual(mock_upd.call_args[1]["tool_status"], {"kiterunner": "partial"})
+        meta_c = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_c["execution_status"], "partial")
+        self.assertFalse(meta_c["coverage_complete"])
+        self.assertGreaterEqual(meta_c["stderr_summary"]["connection_errors"], 1)
+        self.assertEqual(meta_c["request_accounting"]["planned_requests"], 2090)
+        self.assertEqual(meta_c["request_accounting"]["executed_requests"], 210)
+        self.assertEqual(meta_c["request_accounting"]["skipped_requests"], 1880)
+        self.assertEqual(meta_c["request_accounting"]["failed_requests"], 1)
+
+        # Scenario 3: explicit `"quarantined": true` and glued progress-bar + Target quarantined
+        q_stderr = "\n".join([
+            '{"level":"info","quarantine-threshold":10,"message":"scan options"}',
+            " 100% |█████| (2090/2090, 210 it/s)",
+            '{"level":"info","routes":154,"targets":1,"message":"finished quick scan"}',
+            '13% |     | (22/165, 226 it/s) [0s:0s]{"level":"warn","target":"https://q.example.com","quarantined": true,"reason":"consecutive_hits","message":"Target quarantined"}',
+            " 100% |█████| (42/165, 289 it/s)",
+            '{"level":"info","results":10,"duration":16000.0,"message":"scan complete"}',
+        ])
+        kr_q = json.dumps({"method": "POST", "target": "https://q.example.com", "path": "/api-docs/account", "responses": [{"uri": "", "sc": 200, "len": 3106}]})
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_q)), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": q_stderr, "elapsed_seconds": 16.0}), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://q.example.com"], self.test_dir, self.scan_id)
+
+        meta_q = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_q["stderr_summary"]["quarantined_count"], 1)
+        self.assertEqual(meta_q["execution_status"], "partial")
+        self.assertFalse(meta_q["coverage_complete"])
+        self.assertEqual(meta_q["request_accounting"]["planned_requests"], 2255)
+        self.assertEqual(meta_q["request_accounting"]["executed_requests"], 2132)
+        self.assertEqual(meta_q["request_accounting"]["skipped_requests"], 123)
+
+    def test_25_req6_missing_empty_logs_and_scan_complete_only_with_rc0(self):
+        """
+        Scenario 4 & 5:
+        - Missing/empty execution logs MUST NOT mark execution completed or coverage_complete=True.
+        - `scan complete` alone without progress phases (or rc!=0 despite stdout) MUST NOT mark coverage complete.
+        """
+        from core.pipeline import _try_resume_kiterunner_stage
+
+        kr_line = json.dumps({"method": "POST", "target": "https://nologs.example.com", "path": "/v1/ping", "responses": [{"uri": "", "sc": 200, "len": 25}]})
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_line)), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": "", "elapsed_seconds": 1.0}), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, eps = run_kiterunner_or_api_probing(["https://nologs.example.com"], self.test_dir, self.scan_id)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(eps), 1)
+        meta_empty = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_empty["execution_status"], "partial")
+        self.assertEqual(meta_empty["asset_coverage_status"], "unconfirmed")
+        self.assertFalse(meta_empty["coverage_complete"])
+        self.assertFalse(meta_empty["stderr_summary"]["telemetry_present"])
+        self.assertFalse(meta_empty["stderr_summary"]["completion_evidence_sufficient"])
+        self.assertIn("missing_execution_logs", meta_empty["stderr_summary"]["incomplete_reasons"])
+
+        # Resume must reject missing-log runs
+        resumed, _, _, _ = _try_resume_kiterunner_stage(
+            self.test_dir,
+            self.scan_id,
+            os.path.join(self.test_dir, "kiterunner_metadata.json"),
+            os.path.join(self.test_dir, "api_endpoints.json"),
+        )
+        self.assertFalse(resumed)
+
+        # Scenario 5a: rc=0 + `scan complete` string WITHOUT progress bars -> incomplete & unconfirmed
+        sub_sc = os.path.join(self.test_dir, "scan_complete_only")
+        os.makedirs(sub_sc, exist_ok=True)
+        scan_only_stderr = '{"level":"info","results":1,"duration":10.0,"message":"scan complete"}'
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_line.replace("nologs.example.com", "scanonly.example.com"))), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 0, "stderr": scan_only_stderr, "elapsed_seconds": 1.0}), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://scanonly.example.com"], sub_sc, self.scan_id)
+
+        meta_sc = json.load(open(os.path.join(sub_sc, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_sc["execution_status"], "partial")
+        self.assertFalse(meta_sc["coverage_complete"])
+        self.assertFalse(meta_sc["stderr_summary"]["completion_evidence_sufficient"])
+        self.assertIn("missing_phase_progress", meta_sc["stderr_summary"]["incomplete_reasons"])
+
+        # Scenario 5b: rc=137 despite (True, kr_line) and complete stderr -> MUST still be partial
+        sub_rc = os.path.join(self.test_dir, "nonzero_rc")
+        os.makedirs(sub_rc, exist_ok=True)
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_line.replace("nologs.example.com", "rcbad.example.com"))), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": False, "return_code": 137, "stderr": scan_only_stderr, "elapsed_seconds": 1.0}), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://rcbad.example.com"], sub_rc, self.scan_id)
+
+        meta_rc = json.load(open(os.path.join(sub_rc, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_rc["execution_status"], "partial")
+        self.assertFalse(meta_rc["coverage_complete"])
+
+    def test_26_req6_cancellation_and_timeout_handling(self):
+        """Scenario 6: Verify global cancellation, cancelled exec_meta, and timeout never claim complete coverage."""
+        from core.runner import clear_scan_cancelled, mark_scan_cancelled, ScanCancelledException
+
+        cancel_id = "test_kr_cancel_006"
+        try:
+            with patch("core.stage2_web_probing.run_docker_tool", side_effect=lambda **kw: (mark_scan_cancelled(cancel_id) or (True, ""))), \
+                 patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": True, "return_code": -15, "stderr": " 15% |██ | (300/2090, 40 it/s)"}), \
+                 patch("core.stage2_web_probing.update_status"):
+                with self.assertRaises(ScanCancelledException):
+                    run_kiterunner_or_api_probing(["https://cancel.example.com"], self.test_dir, cancel_id)
+            meta_can = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertEqual(meta_can["execution_status"], "cancelled")
+            self.assertFalse(meta_can["coverage_complete"])
+            self.assertTrue(meta_can["cancelled"])
+        finally:
+            clear_scan_cancelled(cancel_id)
+
+        # Cancelled reported via exec_meta on non-success return without global flag
+        sub_em = os.path.join(self.test_dir, "cancel_meta")
+        os.makedirs(sub_em, exist_ok=True)
+        with patch("core.stage2_web_probing.run_docker_tool", return_value=(False, "Scan cancelled by user.")), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"timed_out": False, "cancelled": True, "return_code": None, "stderr": " 10% |█ | (200/2090, 20 it/s)"}), \
+             patch("core.stage2_web_probing.update_status") as mock_upd:
+            ok, eps = run_kiterunner_or_api_probing(["https://cancel2.example.com"], sub_em, self.scan_id)
+        self.assertFalse(ok)
+        self.assertEqual(eps, [])
+        self.assertEqual(mock_upd.call_args[1]["tool_status"], {"kiterunner": "cancelled"})
+        meta_em = json.load(open(os.path.join(sub_em, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta_em["execution_status"], "cancelled")
+        self.assertFalse(meta_em["coverage_complete"])
+
+    def test_27_req5_reproducible_candidate_dockerfile_and_default_unchanged(self):
+        """Verify tracked Dockerfile.kiterunner.candidate + candidate patch build reproducibly and default image stays yemscan2."""
+        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE
+
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        df_cand = os.path.join(BASE_DIR, "Dockerfile.kiterunner.candidate")
+        patch_cand = os.path.join(BASE_DIR, "patches", "kiterunner-v1.0.2-yemscan3-candidate.patch")
+        self.assertTrue(os.path.isfile(df_cand))
+        self.assertTrue(os.path.isfile(patch_cand))
+        with open(df_cand, "r", encoding="utf-8") as df:
+            df_txt = df.read()
+        self.assertIn("kiterunner-v1.0.2-yemscan3-candidate.patch", df_txt)
+        self.assertIn("Version=v1.0.2-yemscan3-candidate", df_txt)
+        self.assertIn("sha256:0ec0646e208ea58e5d29e558e39f2e59fccf39b7bda306cb53bbaff91919eca5", df_txt)
+        self.assertIn("sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f", df_txt)
+
+    def test_28_req8_controlled_docker_lab_completion_vs_phase2_quarantine(self):
+        """
+        Real isolated Docker lab acceptance test (yemenscan_lab_net):
+        1) Clean controlled target completes 100% planned==executed -> completed/full/coverage_complete=True,
+           SPA rejected, POST never replayed during GET verification.
+        2) Subpath catch-all (/api-docs/*) triggers Phase 2 Quarantine with Quarantine preserved ->
+           execution_status=partial, quarantined_count>=1, skipped_requests>0, coverage_complete=False.
+        """
+        from core.runner import is_docker_available
+
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        cand_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan3-candidate"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if cand_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("Candidate image, lab network, or web helper image not present")
+
+        ctr_name = f"ys-kr-accept-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, socketserver, threading, time\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _rep(self, sc, ct, body):\n"
+            "        b = body.encode('utf-8')\n"
+            "        self.send_response(sc); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(b)))\n"
+            "        self.end_headers(); self.wfile.write(b)\n"
+            "    def do_HEAD(self): self._route('HEAD')\n"
+            "    def do_GET(self): self._route('GET')\n"
+            "    def do_POST(self): self._route('POST')\n"
+            "    def do_PUT(self): self._route('PUT')\n"
+            "    def do_DELETE(self): self._route('DELETE')\n"
+            "    def do_PATCH(self): self._route('PATCH')\n"
+            "    def do_OPTIONS(self): self._route('OPTIONS')\n"
+            "    def _route(self, method):\n"
+            "        p = self.path.split('?', 1)[0]\n"
+            "        pt = self.server.server_address[1]\n"
+            "        if pt == 8080:\n"
+            "            if p == '/api/health' and method == 'GET': return self._rep(200, 'application/json', '{\"status\":\"ok\",\"svc\":\"accept\"}')\n"
+            "            if p == '/api/users' and method == 'GET': return self._rep(200, 'application/json', '{\"users\":[{\"id\":1}]}')\n"
+            "            if p == '/random': return self._rep(200, 'text/html; charset=utf-8', '<html><body><div id=\"root\"></div></body></html>')\n"
+            "            if method == 'POST': return self._rep(200, 'application/json', '{\"created\":true}')\n"
+            "            return self._rep(404, 'application/json', '{\"error\":\"Not Found\"}')\n"
+            "        else:\n"
+            "            if p == '/' or p == '': return self._rep(200, 'text/html; charset=utf-8', '<html><body><div id=\"app\">SPA Home</div></body></html>')\n"
+            "            if p.startswith('/api-docs'): return self._rep(200, 'text/html; charset=utf-8', '<html><title>Swagger UI</title><body>' + ('A'*3040) + '</body></html>')\n"
+            "            if p == '/api/users' and method == 'GET': return self._rep(200, 'application/json', '{\"users\":[{\"id\":1}]}')\n"
+            "            return self._rep(404, 'application/json', '{\"error\":\"Not Found\"}')\n"
+            "class S(socketserver.ThreadingMixIn, http.server.HTTPServer): allow_reuse_address = True\n"
+            "for pt in (8080, 8081):\n"
+            "    threading.Thread(target=lambda p=pt: S(('0.0.0.0', p), H).serve_forever(), daemon=True).start()\n"
+            "while True: time.sleep(10)\n"
+        )
+        run_ctr = subprocess.run(
+            ["docker", "run", "-d", "--rm", "--name", ctr_name, "--network", "yemenscan_lab_net",
+             "yemenscan1-web:latest", "python", "-c", srv_script],
+            capture_output=True, text=True,
+        )
+        if run_ctr.returncode != 0:
+            self.fail(f"Failed starting Docker acceptance server: {run_ctr.stderr}")
+        try:
+            import time as _t
+            _t.sleep(1.5)
+            # Part 1: clean complete run with routes-test.kite
+            origin1 = f"http://{ctr_name}:8080"
+            status_1 = {
+                "scan_id": self.scan_id,
+                "target_domain": ctr_name,
+                "target_spec": {
+                    "effective_host": ctr_name, "effective_port": 8080, "effective_destination": origin1,
+                    "lab_network_name": "yemenscan_lab_net",
+                    "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8080},
+                    "authorization": {"authorization_mode": "local_lab", "lab_network_name": "yemenscan_lab_net", "authorized_hosts": [ctr_name], "authorized_ports": [8080]},
+                },
+            }
+            with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump(status_1, sf)
+            wl_path = os.path.join(BASE_DIR, "tests", "fixtures", "routes-test.kite")
+            env_lab = {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
+            }
+            with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                ok1, eps1 = run_kiterunner_or_api_probing([origin1], self.test_dir, self.scan_id, custom_wordlist=wl_path)
+            self.assertTrue(ok1)
+            meta1 = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertEqual(meta1["execution_status"], "completed")
+            self.assertEqual(meta1["asset_coverage_status"], "full")
+            self.assertTrue(meta1["coverage_complete"])
+            self.assertTrue(meta1["request_accounting"]["available"])
+            self.assertGreater(meta1["request_accounting"]["planned_requests"], 0)
+            self.assertEqual(meta1["request_accounting"]["planned_requests"], meta1["request_accounting"]["executed_requests"])
+            self.assertEqual(meta1["request_accounting"]["skipped_requests"], 0)
+            self.assertEqual(meta1["stderr_summary"]["quarantined_count"], 0)
+
+            # Part 2: subpath catch-all Phase 2 Quarantine with real routes-small.kite -> honest partial
+            sub_q = os.path.join(self.test_dir, "lab_p2_quarantine")
+            os.makedirs(sub_q, exist_ok=True)
+            origin2 = f"http://{ctr_name}:8081"
+            status_2 = {
+                "scan_id": self.scan_id,
+                "target_domain": ctr_name,
+                "target_spec": {
+                    "effective_host": ctr_name, "effective_port": 8081, "effective_destination": origin2,
+                    "lab_network_name": "yemenscan_lab_net",
+                    "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8081},
+                    "authorization": {"authorization_mode": "local_lab", "lab_network_name": "yemenscan_lab_net", "authorized_hosts": [ctr_name], "authorized_ports": [8081]},
+                },
+            }
+            with open(os.path.join(sub_q, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump(status_2, sf)
+            with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                ok2, _ = run_kiterunner_or_api_probing([origin2], sub_q, self.scan_id)
+            self.assertTrue(ok2)
+            meta2 = json.load(open(os.path.join(sub_q, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertGreaterEqual(meta2["stderr_summary"]["quarantined_count"], 1)
+            self.assertEqual(meta2["execution_status"], "partial")
+            self.assertFalse(meta2["coverage_complete"])
+            self.assertGreater(meta2["request_accounting"]["skipped_requests"], 0)
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
 
 
 if __name__ == "__main__":
