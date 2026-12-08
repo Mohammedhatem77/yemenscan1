@@ -1,0 +1,47 @@
+# Multi-stage Dockerfile for Assetnote Kiterunner v1.0.2-yemscan4-candidate
+# - Builds reproducibly from tracked repository source (kiterunner-src/kiterunner-1.0.2/)
+#   which already includes remove-xff and headless-prompt-elimination patches
+# - Applies tracked v4 candidate patch (patches/kiterunner-v1.0.2-yemscan4-candidate.patch)
+# - Preserves Quarantine protection & yemscan3 WildcardResponseValidator fixes
+# - Adds Phase 2 bounded subpath preflighting, accurate multi-phase result totals,
+#   elimination of duplicate docroot preflights, and secret-free structural metadata on original responses
+# - Uses pinned official Go 1.19 Alpine builder and Alpine 3.18 runtime with exact sha256 digests
+# - Bundles official verified routes-small.kite wordlist in /opt/kiterunner/
+
+FROM golang:1.19-alpine@sha256:0ec0646e208ea58e5d29e558e39f2e59fccf39b7bda306cb53bbaff91919eca5 AS builder
+
+RUN apk add --no-cache patch
+
+WORKDIR /go/src/github.com/assetnote/kiterunner
+COPY kiterunner-src/kiterunner-1.0.2/ ./
+COPY patches/kiterunner-v1.0.2-yemscan4-candidate.patch /tmp/yemscan4-candidate.patch
+
+RUN sed -i 's/\r$//' \
+        internal/scan/scan.go \
+        pkg/http/client.go \
+        pkg/http/response.go \
+        pkg/kiterunner/kiterunner.go \
+        pkg/kiterunner/validator.go \
+        /tmp/yemscan4-candidate.patch \
+    && patch -p1 < /tmp/yemscan4-candidate.patch \
+    && rm -f /tmp/yemscan4-candidate.patch
+
+RUN GO111MODULE=off CGO_ENABLED=0 GOOS=linux go build \
+    -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan4-candidate' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -s -w" \
+    -o /kr ./cmd/kiterunner
+
+# Final minimal runtime image with pinned alpine version and digest
+FROM alpine:3.18@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f
+
+RUN apk add --no-cache ca-certificates bind-tools
+
+COPY --from=builder /kr /usr/local/bin/kr
+
+# Bundle official routes-small.kite
+RUN mkdir -p /opt/kiterunner /data
+COPY routes-small.kite /opt/kiterunner/routes-small.kite
+
+WORKDIR /data
+
+ENTRYPOINT ["kr"]
+CMD ["--help"]

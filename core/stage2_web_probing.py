@@ -860,6 +860,15 @@ def _extract_top_path_prefix(path_val: str) -> str:
     return "/" + stripped.split("/", 1)[0].lower()
 
 
+def _extract_two_segment_prefix(path_val: str) -> str:
+    """Returns canonical depth-2 prefix (e.g. '/api/users') when path has >=2 segments, else ''."""
+    stripped = (path_val or "").strip().strip("/")
+    parts = [seg for seg in stripped.split("/") if seg]
+    if len(parts) < 2:
+        return ""
+    return "/" + "/".join(parts[:2]).lower()
+
+
 def _analyze_http_probe_payload(
     sc: int,
     hdrs: Dict[str, str],
@@ -1026,11 +1035,11 @@ def fetch_get(u):
         with opener.open(req, timeout=3.0) as r:
             sc = getattr(r, "status", None) or r.getcode()
             if r.headers: hdrs = {k.lower(): v for k, v in r.headers.items()}
-            body = r.read(16384) or b""
+            body = r.read(131072) or b""
     except urllib.error.HTTPError as he:
         sc = he.code
         if he.headers: hdrs = {k.lower(): v for k, v in he.headers.items()}
-        try: body = he.read(16384) or b""
+        try: body = he.read(131072) or b""
         except Exception: body = b""
     except Exception as exc:
         return {"ok": False, "skip_reason": f"docker_lab_io_error:{type(exc).__name__}"}
@@ -1221,6 +1230,7 @@ def _run_docker_lab_verification_batch(
                     "is_html": bool(row.get("is_html")),
                     "is_spa_shell": bool(row.get("is_spa_shell")),
                     "is_soft_404": bool(row.get("is_soft_404")),
+                    "is_api_doc_ui": bool(row.get("is_api_doc_ui")),
                     "is_generic_json_error": bool(row.get("is_generic_json_error")),
                     "is_generic_xml_error": bool(row.get("is_generic_xml_error")),
                     "prefix": row.get("prefix"),
@@ -1334,13 +1344,13 @@ def _probe_endpoint_evidence(
             sc = getattr(resp, "status", None) or resp.getcode()
             if resp.headers:
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            body_bytes = resp.read(16384) or b""
+            body_bytes = resp.read(131072) or b""
     except urllib.error.HTTPError as herr:
         sc = herr.code
         if herr.headers:
             hdrs = {k.lower(): v for k, v in herr.headers.items()}
         try:
-            body_bytes = herr.read(16384) or b""
+            body_bytes = herr.read(131072) or b""
         except Exception:
             body_bytes = b""
     except Exception as exc:
@@ -1412,9 +1422,12 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
     has_kr_structured_log = False
     finished_quick_scan = False
     quick_scan_routes: Optional[int] = None
+    phase2_scan_depth: Optional[int] = None
     no_results_quick_scan = False
     scan_complete = False
     scan_complete_results: Optional[int] = None
+    phase1_results: Optional[int] = None
+    phase2_results: Optional[int] = None
 
     phases: List[Dict[str, Any]] = []
     cur_done: Optional[int] = None
@@ -1468,6 +1481,8 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
                 finished_quick_scan = True
                 if isinstance(rec.get("routes"), int):
                     quick_scan_routes = rec["routes"]
+                if isinstance(rec.get("phase2-scan-depth"), int):
+                    phase2_scan_depth = rec["phase2-scan-depth"]
                 _flush_phase("phase1_quick_scan")
             elif "no results found; quick scan complete" in msg_val:
                 no_results_quick_scan = True
@@ -1477,6 +1492,10 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
                 scan_complete = True
                 if isinstance(rec.get("results"), int):
                     scan_complete_results = rec["results"]
+                if isinstance(rec.get("phase1_results"), int):
+                    phase1_results = rec["phase1_results"]
+                if isinstance(rec.get("phase2_results"), int):
+                    phase2_results = rec["phase2_results"]
                 _flush_phase("phase2_or_full_scan")
 
             if "errfailedpreflight" in err_val or ("failed preflight" in msg_val and lvl_val != "debug"):
@@ -1662,9 +1681,12 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
         "failed_preflight": failed_preflight,
         "finished_quick_scan": finished_quick_scan,
         "quick_scan_routes": quick_scan_routes,
+        "phase2_scan_depth": phase2_scan_depth,
         "no_results_quick_scan": no_results_quick_scan,
         "scan_complete": scan_complete,
         "scan_complete_results": scan_complete_results,
+        "phase1_results": phase1_results,
+        "phase2_results": phase2_results,
         "progress_phases": phases,
         "last_phase_progress_pct": last_phase_pct,
         "planned_requests": planned_requests,
@@ -1939,6 +1961,7 @@ def _classify_endpoint_candidate(
     canary_reason: Optional[str] = None,
     canary_info: Optional[Dict[str, Any]] = None,
     prefix_canary_info: Optional[Dict[str, Any]] = None,
+    subprefix_canary_info: Optional[Dict[str, Any]] = None,
     in_exact_wildcard: bool = False,
     in_fuzzy_wildcard: bool = False,
     in_mass_redirect: bool = False,
@@ -1949,6 +1972,8 @@ def _classify_endpoint_candidate(
     - HTTP status code alone NEVER yields Confirmed.
     - Path name or raw JSON alone NEVER yields Confirmed without negative baseline corroboration.
     - Similarity in (status_code, content_length) alone never drops probed real APIs or compact (<300B) responses.
+    - Uses safe original-response structural evidence when available (without replaying mutating methods).
+    - Never rejects mutating HTTP operations based solely on GET probe behavior.
     - Evidence conflicts or unverified isolation boundaries always produce Uncertain.
     """
     sc = ep.get("status_code")
@@ -1957,11 +1982,21 @@ def _classify_endpoint_candidate(
     origin = str(ep.get("origin") or "")
     path = str(ep.get("path") or "").strip()
 
+    orig_ev = ep.get("original_evidence") if isinstance(ep.get("original_evidence"), dict) else {}
+    has_orig_ev = bool(orig_ev and (orig_ev.get("kind") or orig_ev.get("ct") or orig_ev.get("bh")))
+    orig_ct = orig_ev.get("ct")
+    orig_bh = orig_ev.get("bh")
+    orig_nbh = orig_ev.get("nbh")
+    orig_kind = str(orig_ev.get("kind") or "").lower()
+    orig_allow = orig_ev.get("allow")
+    orig_auth_scheme = str(orig_ev.get("auth_scheme") or "").lower()
+    orig_loc = _redact_sensitive_text(str(orig_ev.get("loc") or "")) if orig_ev.get("loc") else ""
+
     probe_info = dict(probe) if isinstance(probe, dict) else {"probe_performed": False}
     probe_performed = bool(probe_info.get("probe_performed"))
     eff_sc = probe_info.get("probe_status_code") if probe_performed else sc
     eff_len = probe_info.get("probe_body_length") if probe_performed and probe_info.get("probe_body_length") is not None else clen
-    ct = probe_info.get("probe_content_type")
+    ct = probe_info.get("probe_content_type") if probe_performed else orig_ct
     canary_dict = canary_info if isinstance(canary_info, dict) else {}
     canary_performed = bool(canary_dict.get("performed"))
 
@@ -1977,12 +2012,18 @@ def _classify_endpoint_candidate(
         "kr_content_length": clen,
         "kr_method": method,
         "kr_path": path,
+        "kr_content_type": orig_ct,
+        "kr_struct_kind": orig_kind or None,
+        "kr_body_hash": orig_bh,
+        "kr_normalized_body_hash": orig_nbh,
+        "kr_allow": orig_allow,
+        "kr_auth_scheme": orig_auth_scheme or None,
         "probe_performed": probe_performed,
         "probe_status_code": probe_info.get("probe_status_code"),
-        "probe_content_type": ct,
-        "probe_location": probe_info.get("probe_location"),
-        "probe_allow": probe_info.get("probe_allow"),
-        "probe_www_authenticate": probe_info.get("probe_www_authenticate"),
+        "probe_content_type": probe_info.get("probe_content_type"),
+        "probe_location": probe_info.get("probe_location") or (orig_loc if orig_loc else None),
+        "probe_allow": probe_info.get("probe_allow") or orig_allow,
+        "probe_www_authenticate": probe_info.get("probe_www_authenticate") or (orig_auth_scheme if orig_auth_scheme else None),
         "probe_body_length": probe_info.get("probe_body_length"),
         "probe_body_hash": probe_info.get("probe_body_hash"),
         "verified_via": probe_info.get("verified_via"),
@@ -1993,12 +2034,16 @@ def _classify_endpoint_candidate(
         "evidence_conflict": evidence_conflict,
         "probe_skipped_reason": probe_info.get("probe_skipped_reason"),
     }
+    active_bh = probe_info.get("probe_body_hash") if probe_performed else orig_bh
+    active_nbh = probe_info.get("probe_normalized_body_hash") if probe_performed else orig_nbh
+    active_ct = probe_info.get("probe_content_type") if probe_performed else orig_ct
     probe_hash = probe_info.get("probe_body_hash")
     probe_norm_hash = probe_info.get("probe_normalized_body_hash")
     top_prefix = _extract_top_path_prefix(path)
     pcanary = prefix_canary_info if isinstance(prefix_canary_info, dict) else {}
     pcanary_performed = bool(pcanary.get("probe_performed") or pcanary.get("performed"))
     pcanary_sc = pcanary.get("probe_status_code") if pcanary.get("probe_status_code") is not None else pcanary.get("status_code")
+    pcanary_len = pcanary.get("probe_body_length") if pcanary.get("probe_body_length") is not None else pcanary.get("body_length")
     pcanary_hash = pcanary.get("probe_body_hash") or pcanary.get("body_hash")
     pcanary_norm_hash = pcanary.get("probe_normalized_body_hash") or pcanary.get("normalized_body_hash")
     pcanary_challenge = bool(pcanary.get("is_challenge"))
@@ -2006,6 +2051,17 @@ def _classify_endpoint_candidate(
         evidence["prefix_canary_performed"] = True
         if pcanary_sc is not None:
             evidence["prefix_canary_status_code"] = pcanary_sc
+
+    spcanary = subprefix_canary_info if isinstance(subprefix_canary_info, dict) else {}
+    spcanary_performed = bool(spcanary.get("probe_performed") or spcanary.get("performed"))
+    spcanary_sc = spcanary.get("probe_status_code") if spcanary.get("probe_status_code") is not None else spcanary.get("status_code")
+    spcanary_hash = spcanary.get("probe_body_hash") or spcanary.get("body_hash")
+    spcanary_norm_hash = spcanary.get("probe_normalized_body_hash") or spcanary.get("normalized_body_hash")
+    if spcanary_performed:
+        evidence["subprefix_auth_canary_performed"] = True
+        if spcanary_sc is not None:
+            evidence["subprefix_auth_canary_status_code"] = spcanary_sc
+
     evidence = {k: v for k, v in evidence.items() if v is not None}
 
     classification = "Uncertain"
@@ -2017,54 +2073,79 @@ def _classify_endpoint_candidate(
     canary_exact_hash_match = bool(
         canary_performed
         and canary_hash
-        and probe_hash
-        and canary_hash == probe_hash
+        and active_bh
+        and canary_hash == active_bh
         and canary_dict.get("status_code") == eff_sc
     )
     canary_differs_from_probe = bool(
         canary_performed
         and (
             canary_dict.get("status_code") != eff_sc
-            or (canary_hash and probe_hash and canary_hash != probe_hash)
-            or (canary_dict.get("content_type") and ct and canary_dict.get("content_type") != ct)
+            or (canary_hash and active_bh and canary_hash != active_bh)
+            or (canary_dict.get("content_type") and active_ct and canary_dict.get("content_type") != active_ct)
         )
     )
 
-    is_json = bool(probe_info.get("is_json"))
-    is_generic_json_err = bool(probe_info.get("is_generic_json_error"))
-    is_xml_api = bool(probe_info.get("is_xml_api"))
-    is_generic_xml_err = bool(probe_info.get("is_generic_xml_error"))
-    is_yaml_openapi = bool(probe_info.get("is_yaml_openapi"))
-    is_api_doc_ui = bool(probe_info.get("is_api_doc_ui"))
-    is_html = bool(probe_info.get("is_html"))
-    is_spa = bool(probe_info.get("is_spa_shell"))
-    is_challenge = bool(probe_info.get("is_challenge"))
-    is_soft_404 = bool(probe_info.get("is_soft_404"))
-    is_auth_error = bool(probe_info.get("is_auth_error"))
+    is_json = bool(probe_info.get("is_json") or (orig_kind == "json" and "json" in str(eff_ct or "").lower())) if probe_performed else orig_kind in ("json", "json_err")
+    is_generic_json_err = bool(probe_info.get("is_generic_json_error")) if probe_performed else orig_kind == "json_err"
+    is_xml_api = bool(probe_info.get("is_xml_api")) if probe_performed else orig_kind in ("xml", "xml_err")
+    is_generic_xml_err = bool(probe_info.get("is_generic_xml_error")) if probe_performed else orig_kind == "xml_err"
+    is_yaml_openapi = bool(probe_info.get("is_yaml_openapi")) if probe_performed else orig_kind == "yaml_openapi"
+    is_api_doc_ui = bool(probe_info.get("is_api_doc_ui")) if probe_performed else orig_kind == "doc_ui"
+    is_html = bool(probe_info.get("is_html")) if probe_performed else orig_kind in ("html", "spa_shell", "doc_ui", "soft_404", "challenge")
+    is_spa = bool(probe_info.get("is_spa_shell")) if probe_performed else orig_kind == "spa_shell"
+    is_challenge = bool(probe_info.get("is_challenge")) if probe_performed else orig_kind == "challenge"
+    is_soft_404 = bool(probe_info.get("is_soft_404")) if probe_performed else orig_kind == "soft_404"
+    is_auth_error = bool(probe_info.get("is_auth_error")) if probe_performed else bool(eff_sc in (401, 403) and (orig_auth_scheme or is_json))
     probe_has_api_signal = bool(
         (((is_json and not is_generic_json_err) or (is_xml_api and not is_generic_xml_err) or is_yaml_openapi) and not is_html)
         or (is_api_doc_ui and not is_spa and not is_soft_404)
     )
 
     is_exact_doc_mount = bool(is_api_doc_ui and top_prefix and path.rstrip("/").lower() == top_prefix)
+    has_content_evidence = probe_performed or has_orig_ev
     prefix_canary_exact_or_template_match = bool(
-        probe_performed
+        has_content_evidence
         and pcanary_performed
         and not is_exact_doc_mount
         and pcanary_sc == eff_sc
         and (
-            (pcanary_hash and probe_hash and pcanary_hash == probe_hash)
+            (pcanary_hash and active_bh and pcanary_hash == active_bh)
             or (
                 pcanary_norm_hash
-                and probe_norm_hash
-                and pcanary_norm_hash == probe_norm_hash
+                and active_nbh
+                and pcanary_norm_hash == active_nbh
                 and (eff_len or 0) > 0
-                and (is_html or is_soft_404 or is_spa or is_generic_json_err or is_generic_xml_err or (isinstance(eff_sc, int) and eff_sc >= 400))
+                and (is_html or is_soft_404 or is_spa or is_api_doc_ui or is_generic_json_err or is_generic_xml_err or (isinstance(eff_sc, int) and eff_sc >= 400))
             )
         )
     )
-    if prefix_canary_exact_or_template_match or (probe_performed and pcanary_challenge and is_challenge):
+    if prefix_canary_exact_or_template_match or (has_content_evidence and pcanary_challenge and is_challenge):
         evidence["prefix_canary_matched"] = True
+
+    blanket_auth_middleware_match = bool(
+        eff_sc in (401, 403)
+        and (
+            (
+                spcanary_performed
+                and spcanary_sc == eff_sc
+                and (
+                    (spcanary_hash and active_bh and spcanary_hash == active_bh)
+                    or (spcanary_norm_hash and active_nbh and spcanary_norm_hash == active_nbh)
+                )
+            )
+            or (
+                pcanary_performed
+                and pcanary_sc == eff_sc
+                and (
+                    (pcanary_hash and active_bh and pcanary_hash == active_bh)
+                    or (pcanary_norm_hash and active_nbh and pcanary_norm_hash == active_nbh)
+                )
+            )
+        )
+    )
+    if blanket_auth_middleware_match:
+        evidence["blanket_auth_middleware_matched"] = True
 
     # 1. Explicit status conflict between Kiterunner and GET probe MUST stay Uncertain
     if probe_performed and evidence_conflict:
@@ -2080,15 +2161,20 @@ def _classify_endpoint_candidate(
             "anti_bot_challenge_canary_match" if canary_reason == "challenge" else "canary_wildcard_baseline_match",
         )
     elif prefix_canary_exact_or_template_match:
+        rej_r = (
+            "anti_bot_challenge_canary_match"
+            if pcanary_challenge
+            else ("documentation_fallback_response" if (is_api_doc_ui and not probe_performed) else "prefix_canary_template_match")
+        )
         classification, confidence, confidence_score, reason = (
             "Rejected",
             "high",
             0.05,
-            "anti_bot_challenge_canary_match" if pcanary_challenge else "prefix_canary_template_match",
+            rej_r,
         )
     # 3. Conflict or corroboration with coarse canary signals
     elif canary_reason:
-        if probe_performed:
+        if has_content_evidence:
             if probe_has_api_signal or (
                 canary_reason == "wildcard"
                 and canary_differs_from_probe
@@ -2115,19 +2201,20 @@ def _classify_endpoint_candidate(
             classification, confidence, confidence_score, reason = (
                 "Uncertain", "low", 0.35, "unverified_generic_canary_conflict"
             )
-    elif probe_performed:
-        loc = probe_info.get("probe_location") or ""
-        redir_oos = bool(probe_info.get("redirect_out_of_scope"))
+    elif has_content_evidence:
+        loc = probe_info.get("probe_location") if probe_performed else orig_loc
+        loc = loc or ""
+        redir_oos = bool(probe_info.get("redirect_out_of_scope")) if probe_performed else bool(loc and _is_login_or_generic_redirect(loc, origin))
         redir_scope_reason = probe_info.get("redirect_scope_reason")
-        www_auth = (probe_info.get("probe_www_authenticate") or "").lower()
-        allow_hdr = probe_info.get("probe_allow")
+        www_auth = (probe_info.get("probe_www_authenticate") or "").lower() if probe_performed else orig_auth_scheme
+        allow_hdr = probe_info.get("probe_allow") if probe_performed else orig_allow
 
         if is_challenge:
             classification, confidence, confidence_score, reason = (
                 "Rejected", "high", 0.05, "anti_bot_challenge_body"
             )
         elif eff_sc in (301, 302, 303, 307, 308):
-            if redir_oos:
+            if redir_oos and probe_performed and redir_scope_reason:
                 classification, confidence, confidence_score, reason = (
                     "Rejected", "high", 0.05, redir_scope_reason or "unauthorized_external_redirect"
                 )
@@ -2175,7 +2262,11 @@ def _classify_endpoint_candidate(
                     "Rejected", "high", 0.1, "generic_html_405_error"
                 )
         elif eff_sc in (401, 403):
-            if is_json or is_xml_api or "bearer" in www_auth or "basic" in www_auth or is_auth_error:
+            if blanket_auth_middleware_match:
+                classification, confidence, confidence_score, reason = (
+                    "Uncertain", "low", 0.25, "generic_auth_response_shared_middleware"
+                )
+            elif is_json or is_xml_api or "bearer" in www_auth or "basic" in www_auth or is_auth_error:
                 classification, confidence, confidence_score, reason = (
                     "Uncertain", "medium", 0.6, "protected_api_auth_required"
                 )
@@ -2198,6 +2289,14 @@ def _classify_endpoint_candidate(
                 0.05,
                 "root_path_html_landing_page" if path in ("/", "") else "html_spa_or_non_api_page",
             )
+        elif is_api_doc_ui and not is_exact_doc_mount and in_exact_wildcard:
+            classification, confidence, confidence_score, reason = (
+                "Rejected", "high", 0.08, "documentation_fallback_response"
+            )
+        elif is_api_doc_ui and not is_exact_doc_mount and not pcanary_performed:
+            classification, confidence, confidence_score, reason = (
+                "Uncertain", "low", 0.25, "documentation_ui_subpath_unverified"
+            )
         elif (is_json and is_generic_json_err) or (is_xml_api and is_generic_xml_err):
             classification, confidence, confidence_score, reason = (
                 "Uncertain", "low", 0.25, "generic_json_or_xml_error_ambiguous"
@@ -2215,17 +2314,22 @@ def _classify_endpoint_candidate(
                 canary_performed
                 and (
                     canary_dict.get("status_code") != eff_sc
-                    or (canary_hash and probe_hash and canary_hash != probe_hash)
-                    or (canary_dict.get("content_type") and ct and canary_dict.get("content_type") != ct)
+                    or (canary_hash and active_bh and canary_hash != active_bh)
+                    or (canary_dict.get("content_type") and active_ct and canary_dict.get("content_type") != active_ct)
                 )
             )
             if has_structured_api or is_api_doc_ui:
                 if canary_distinct:
+                    conf_reason = (
+                        ("verified_api_payload_and_negative_baseline" if probe_performed else "verified_original_api_payload_and_negative_baseline")
+                        if has_structured_api
+                        else "verified_api_documentation_ui"
+                    )
                     classification, confidence, confidence_score, reason = (
                         "Confirmed",
                         "high",
                         0.92 if has_structured_api else 0.88,
-                        "verified_api_payload_and_negative_baseline" if has_structured_api else "verified_api_documentation_ui",
+                        conf_reason,
                     )
                 else:
                     classification, confidence, confidence_score, reason = (
@@ -2248,10 +2352,29 @@ def _classify_endpoint_candidate(
             )
     else:
         skip_r = probe_info.get("probe_skipped_reason")
+        legacy_prefix_fallback_cluster = bool(
+            skip_r == "non_get_mutating_safety"
+            and not is_exact_doc_mount
+            and in_exact_wildcard
+            and pcanary_performed
+            and pcanary_sc == sc
+            and isinstance(clen, int)
+            and clen >= 300
+            and isinstance(pcanary_len, int)
+            and abs(clen - pcanary_len) <= max(60, int(0.05 * clen))
+            and (pcanary.get("is_html") or pcanary.get("is_spa_shell") or pcanary.get("is_api_doc_ui") or pcanary.get("is_soft_404"))
+        )
         if skip_r and skip_r != "non_get_mutating_safety":
             # Verification failed, timed out, or was isolated/skipped -> never issue definitive Rejected/Confirmed
             classification, confidence, confidence_score, reason = (
                 "Uncertain", "low", 0.35, f"unverified_verification_unavailable:{skip_r}"
+            )
+        elif legacy_prefix_fallback_cluster:
+            classification, confidence, confidence_score, reason = (
+                "Rejected",
+                "high",
+                0.08,
+                "documentation_fallback_response" if pcanary.get("is_api_doc_ui") else "prefix_canary_fallback_cluster",
             )
         elif skip_r == "non_get_mutating_safety":
             classification, confidence, confidence_score, reason = (
@@ -2314,12 +2437,57 @@ def _classify_endpoint_candidate(
                 "Uncertain", "low", 0.25, "unverified_status_code_only"
             )
 
+    if classification == "Confirmed":
+        endpoint_kind = "documentation_ui" if reason == "verified_api_documentation_ui" else "confirmed_api"
+        downstream_suitability = "medium_documentation_ui" if endpoint_kind == "documentation_ui" else "high_confirmed"
+    elif classification == "Rejected":
+        if "doc" in reason or ((is_api_doc_ui or pcanary.get("is_api_doc_ui")) and not is_exact_doc_mount):
+            endpoint_kind = "documentation_fallback"
+        elif "spa" in reason or reason == "root_path_html_landing_page":
+            endpoint_kind = "spa_fallback"
+        elif "challenge" in reason:
+            endpoint_kind = "anti_bot_challenge"
+        elif "redirect" in reason:
+            endpoint_kind = "redirect_noise"
+        else:
+            endpoint_kind = "wildcard_or_error_fallback"
+        downstream_suitability = "exclude_rejected"
+    else:
+        if reason == "generic_auth_response_shared_middleware":
+            endpoint_kind = "generic_auth_response"
+            downstream_suitability = "low_generic_auth_middleware"
+        elif reason in ("protected_api_auth_required", "unverified_auth_status_code_only"):
+            endpoint_kind = "protected_api_candidate"
+            downstream_suitability = "medium_protected_auth"
+        elif "documentation" in reason:
+            endpoint_kind = "documentation_fallback"
+            downstream_suitability = "low_unverified_doc_subpath"
+        elif reason in ("api_validation_error_400_422", "method_not_allowed_405_alternate_method_hint", "api_5xx_error_ambiguous", "structured_payload_canary_unverified"):
+            endpoint_kind = "api_candidate_needs_context"
+            downstream_suitability = "medium_needs_context"
+        else:
+            endpoint_kind = "unverified_candidate"
+            downstream_suitability = "low_unverified_status_only"
+
+    if probe_performed and has_orig_ev:
+        evidence_basis = "read_only_get_probe_and_original_response"
+    elif probe_performed:
+        evidence_basis = "read_only_get_probe_and_canary"
+    elif has_orig_ev:
+        evidence_basis = "original_kiterunner_response"
+    else:
+        evidence_basis = "status_code_only"
+
     annotated = dict(ep)
+    annotated.pop("original_evidence", None)
     annotated["discovery_source"] = "kiterunner"
     annotated["classification"] = classification
     annotated["confidence"] = confidence
     annotated["confidence_score"] = confidence_score
     annotated["classification_reason"] = reason
+    annotated["endpoint_kind"] = endpoint_kind
+    annotated["downstream_suitability"] = downstream_suitability
+    annotated["evidence_basis"] = evidence_basis
     annotated["content_type"] = ct
     annotated["evidence"] = evidence
     return annotated
@@ -2331,6 +2499,7 @@ def classify_and_filter_api_endpoints(
     probe_results: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
     canary_results_by_origin: Optional[Dict[str, Dict[str, Any]]] = None,
     prefix_canary_results: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
+    subprefix_canary_results: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, Dict[str, Any]]:
     """
     Evidence-first classifier for discovered Kiterunner API candidates into
@@ -2366,6 +2535,7 @@ def classify_and_filter_api_endpoints(
     probes_map = probe_results or {}
     canary_origins_meta = canary_results_by_origin or {}
     prefix_canary_map = prefix_canary_results or {}
+    subprefix_canary_map = subprefix_canary_results or {}
     canary_map = confirmed_canary_origins or {}
 
     origin_groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -2399,9 +2569,12 @@ def classify_and_filter_api_endpoints(
         for idx, e in enumerate(eps):
             pkey = (str(e.get("method") or "GET").upper(), str(e.get("url") or ""))
             pr = probes_map.get(pkey)
+            oe = e.get("original_evidence") if isinstance(e.get("original_evidence"), dict) else {}
             if isinstance(pr, dict) and pr.get("probe_performed"):
                 if ((pr.get("is_json") and not pr.get("is_generic_json_error")) or (pr.get("is_xml_api") and not pr.get("is_generic_xml_error")) or pr.get("is_yaml_openapi") or pr.get("is_api_doc_ui")) and not pr.get("is_html"):
                     verified_api_paths.add((e.get("path") or "").strip())
+            elif oe and oe.get("kind") in ("json", "xml", "yaml_openapi"):
+                verified_api_paths.add((e.get("path") or "").strip())
             else:
                 cl = e.get("content_length")
                 if isinstance(cl, int) and cl >= 300:
@@ -2422,7 +2595,9 @@ def classify_and_filter_api_endpoints(
             is_probed = isinstance(pr, dict) and bool(pr.get("probe_performed"))
             canary_reason = canary_map.get((orig, sc))
             ep_top_prefix = _extract_top_path_prefix(str(e.get("path") or ""))
+            ep_two_prefix = _extract_two_segment_prefix(str(e.get("path") or ""))
             pcanary_info = prefix_canary_map.get((orig, ep_top_prefix)) if ep_top_prefix else None
+            spcanary_info = subprefix_canary_map.get((orig, ep_two_prefix)) if ep_two_prefix else None
 
             classified = _classify_endpoint_candidate(
                 e,
@@ -2430,6 +2605,7 @@ def classify_and_filter_api_endpoints(
                 canary_reason=canary_reason,
                 canary_info=canary_info,
                 prefix_canary_info=pcanary_info,
+                subprefix_canary_info=spcanary_info,
                 in_exact_wildcard=(not is_probed and k in exact_wildcard_keys and isinstance(e.get("content_length"), int) and e.get("content_length") >= 300),
                 in_fuzzy_wildcard=(not is_probed and idx in fuzzy_drop_indices),
                 in_mass_redirect=(not is_probed and sc in mass_redirect),
@@ -2442,7 +2618,14 @@ def classify_and_filter_api_endpoints(
                 if cls_reason == "root_path_html_landing_page":
                     root_filtered += 1
                     html_spa_filtered += 1
-                elif canary_reason or cls_reason in ("anti_bot_challenge_canary_match", "anti_bot_challenge_body", "canary_wildcard_baseline_match", "prefix_canary_template_match"):
+                elif canary_reason or cls_reason in (
+                    "anti_bot_challenge_canary_match",
+                    "anti_bot_challenge_body",
+                    "canary_wildcard_baseline_match",
+                    "prefix_canary_template_match",
+                    "documentation_fallback_response",
+                    "prefix_canary_fallback_cluster",
+                ):
                     wildcard_filtered += 1
                     canary_filtered += 1
                     if "challenge" in cls_reason:
@@ -2525,6 +2708,7 @@ _ALLOWED_KITERUNNER_IMAGES = frozenset({
     "yemscan/kiterunner:v1.0.2-yemscan1",
     "yemscan/kiterunner:v1.0.2-yemscan2",
     "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
+    "yemscan/kiterunner:v1.0.2-yemscan4-candidate",
 })
 
 
@@ -2552,7 +2736,7 @@ def _should_apply_legacy_yemscan_404_guard(
     preflight ONLY if all checked origins definitively return HTTP 404 on random nonexistent paths.
     Never triggers on SPA/wildcard targets (200/3xx/403) or yemscan3-candidate.
     """
-    if "yemscan3" in (selected_image or "").lower() or not targets_for_scan:
+    if any(tag in (selected_image or "").lower() for tag in ("yemscan3", "yemscan4")) or not targets_for_scan:
         return False
 
     probe_origins = targets_for_scan[:3]
@@ -3288,6 +3472,24 @@ def run_kiterunner_or_api_probing(
             else:
                 origin_str = f"{scheme}://{host}:{port}"
 
+            orig_ev_payload: Dict[str, Any] = {}
+            for k_src, k_dst in (
+                ("ct", "ct"),
+                ("bh", "bh"),
+                ("nbh", "nbh"),
+                ("kind", "kind"),
+                ("allow", "allow"),
+                ("auth_scheme", "auth_scheme"),
+                ("words", "words"),
+                ("lines", "lines"),
+            ):
+                val = resp.get(k_src)
+                if val is not None and val != "":
+                    orig_ev_payload[k_dst] = val
+            loc_ev = resp.get("loc")
+            if isinstance(loc_ev, str) and loc_ev.strip():
+                orig_ev_payload["loc"] = _redact_sensitive_text(loc_ev.strip())
+
             endpoint_record = {
                 "url": norm_url,
                 "origin": origin_str,
@@ -3297,6 +3499,8 @@ def run_kiterunner_or_api_probing(
                 "content_length": content_length,
                 "source": "kiterunner"
             }
+            if orig_ev_payload:
+                endpoint_record["original_evidence"] = orig_ev_payload
             valid_endpoints.append(endpoint_record)
 
             methods_count[method] = methods_count.get(method, 0) + 1
@@ -3323,6 +3527,7 @@ def run_kiterunner_or_api_probing(
     confirmed_canary_map: Dict[Tuple[str, int], str] = {}
     canary_results_by_origin: Dict[str, Dict[str, Any]] = {}
     prefix_canary_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    subprefix_canary_results: Dict[Tuple[str, str], Dict[str, Any]] = {}
     canary_skip_reasons: Dict[str, int] = {}
     probe_results_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
     probe_skip_reasons: Dict[str, int] = {}
@@ -3334,19 +3539,26 @@ def run_kiterunner_or_api_probing(
 
     docker_lab_canaries: List[Dict[str, Any]] = []
     docker_lab_prefix_canaries: List[Dict[str, Any]] = []
+    docker_lab_subprefix_canaries: List[Dict[str, Any]] = []
     docker_lab_origins_set: Set[str] = set()
     orig_sc_bounds: Dict[str, Tuple[Set[int], Dict[int, List[int]]]] = {}
     orig_prefix_counts: Dict[str, Dict[str, int]] = {}
+    orig_auth_subprefix_counts: Dict[str, Dict[str, int]] = {}
 
     if valid_endpoints:
         for ep in valid_endpoints:
             orig = ep.get("origin")
             sc = ep.get("status_code")
             clen = ep.get("content_length")
-            ep_p1 = _extract_top_path_prefix(str(ep.get("path") or ""))
+            ep_path_str = str(ep.get("path") or "")
+            ep_p1 = _extract_top_path_prefix(ep_path_str)
+            ep_p2 = _extract_two_segment_prefix(ep_path_str)
             if orig and ep_p1:
                 pmap = orig_prefix_counts.setdefault(orig, {})
                 pmap[ep_p1] = pmap.get(ep_p1, 0) + 1
+            if orig and ep_p2 and sc in (401, 403):
+                smap = orig_auth_subprefix_counts.setdefault(orig, {})
+                smap[ep_p2] = smap.get(ep_p2, 0) + 1
             if orig and isinstance(sc, int):
                 sc_s, len_map = orig_sc_bounds.setdefault(orig, (set(), {}))
                 sc_s.add(sc)
@@ -3364,8 +3576,12 @@ def run_kiterunner_or_api_probing(
 
             top_prefixes_for_orig = [
                 p1 for p1, cnt in sorted((orig_prefix_counts.get(orig) or {}).items(), key=lambda kv: (-kv[1], kv[0]))
-                if cnt >= 2
-            ][:4]
+                if cnt >= 1
+            ][:6]
+            auth_subprefixes_for_orig = [
+                p2 for p2, cnt in sorted((orig_auth_subprefix_counts.get(orig) or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+                if cnt >= 1
+            ][:3]
 
             allowed_o, skip_o = _validate_probe_scope_and_isolation(
                 orig, exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe
@@ -3390,6 +3606,14 @@ def run_kiterunner_or_api_probing(
                         "prefix": p1,
                         "key": ckey,
                         "canary_url": f"{orig.rstrip('/')}{p1}/__ys_api_canary_{secrets.token_hex(6)}__",
+                    })
+                for p2 in auth_subprefixes_for_orig:
+                    skey = f"{orig}|sub|{p2}"
+                    docker_lab_subprefix_canaries.append({
+                        "origin": orig,
+                        "subprefix": p2,
+                        "key": skey,
+                        "canary_url": f"{orig.rstrip('/')}{p2}/__ys_api_canary_{secrets.token_hex(6)}__",
                     })
                 continue
 
@@ -3416,6 +3640,17 @@ def run_kiterunner_or_api_probing(
                     )
                     if p_res.get("probe_performed"):
                         prefix_canary_results[(orig, p1)] = p_res
+
+            if canary_res.get("performed") and auth_subprefixes_for_orig:
+                for p2 in auth_subprefixes_for_orig:
+                    if (time.monotonic() - verify_started) >= verification_budget_seconds:
+                        break
+                    sp_url = f"{orig.rstrip('/')}{p2}/__ys_api_canary_{secrets.token_hex(6)}__"
+                    sp_res = _probe_endpoint_evidence(
+                        sp_url, "GET", exec_ctx=exec_ctx, authorized_hosts_fallback=authorized_hosts_for_probe
+                    )
+                    if sp_res.get("probe_performed"):
+                        subprefix_canary_results[(orig, p2)] = sp_res
 
     # 2. Priority-sorted bounded Read-only GET Evidence Verification
     # Prioritize 2xx/401/403/405 & distinct (origin, prefix, status, length) before 5xx so error floods never starve real APIs
@@ -3492,7 +3727,7 @@ def run_kiterunner_or_api_probing(
             probe_skip_reasons[sr] = probe_skip_reasons.get(sr, 0) + 1
 
     # 2b. Execute batched GET verification inside isolated Docker Lab network for container targets
-    all_dl_canaries = docker_lab_canaries + docker_lab_prefix_canaries
+    all_dl_canaries = docker_lab_canaries + docker_lab_prefix_canaries + docker_lab_subprefix_canaries
     if all_dl_canaries or docker_lab_probe_urls:
         rem_budget = max(1.0, verification_budget_seconds - (time.monotonic() - verify_started))
         dl_canaries, dl_probes, dl_batch_err = _run_docker_lab_verification_batch(
@@ -3524,6 +3759,11 @@ def run_kiterunner_or_api_probing(
             if pc_res and pc_res.get("performed"):
                 prefix_canary_results[(pc_req["origin"], pc_req["prefix"])] = pc_res
 
+        for spc_req in docker_lab_subprefix_canaries:
+            spc_res = dl_canaries.get(spc_req["key"])
+            if spc_res and spc_res.get("performed"):
+                subprefix_canary_results[(spc_req["origin"], spc_req["subprefix"])] = spc_res
+
         for u_str in docker_lab_probe_urls:
             pr = dl_probes.get(("GET", u_str)) or {
                 "probe_performed": False,
@@ -3545,6 +3785,7 @@ def run_kiterunner_or_api_probing(
         probe_results=probe_results_map or None,
         canary_results_by_origin=canary_results_by_origin or None,
         prefix_canary_results=prefix_canary_results or None,
+        subprefix_canary_results=subprefix_canary_results or None,
     )
 
     for rec_list in (filtered_endpoints, rejected_endpoints):
@@ -3735,7 +3976,11 @@ def run_kiterunner_or_api_probing(
         "resolved_to_origin": bool(origin_extra_hosts),
         "upstream_version": KITERUNNER_UPSTREAM_VERSION,
         "upstream_commit": KITERUNNER_UPSTREAM_COMMIT,
-        "build_variant": "yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT,
+        "build_variant": (
+            "yemscan4-candidate"
+            if "yemscan4-candidate" in selected_kr_image
+            else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT)
+        ),
         "docker_image": selected_kr_image,
         "preflight_enabled": ("--disable-precheck" not in args),
         "legacy_yemscan2_404_preflight_guard_applied": legacy_precheck_guard_applied,

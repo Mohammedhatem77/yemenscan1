@@ -1727,6 +1727,445 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         finally:
             subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
 
+    def test_29_phase2_stderr_telemetry_and_preflight_accounting(self):
+        """Phase 2 telemetry parses phase2-scan-depth, split results, and legacy guard flags."""
+        from core.stage2_web_probing import (
+            _parse_kiterunner_stderr_summary,
+            _should_apply_legacy_yemscan_404_guard,
+        )
+
+        self.assertFalse(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan4-candidate", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
+        self.assertFalse(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan3-candidate", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
+        with patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": True, "probe_status_code": 404}), \
+             patch("core.stage2_web_probing._validate_probe_scope_and_isolation", return_value=(True, None)):
+            self.assertTrue(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan2", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
+
+        stderr_ok = "\n".join([
+            '100% |█████| (2090/2090, 20 it/s)',
+            '{"level":"info","routes":264,"targets":1,"phase2-scan-depth":1,"phase2-prefixes":2,"message":"finished quick scan"}',
+            '100% |█████| (297/297, 25 it/s)',
+            '{"level":"info","phase1_results":9,"phase2_results":12,"results":21,"duration":98500.0,"message":"scan complete"}',
+        ])
+        parsed = _parse_kiterunner_stderr_summary(stderr_ok)
+        self.assertTrue(parsed["scan_complete"])
+        self.assertFalse(parsed["execution_incomplete"])
+        self.assertEqual(parsed["quarantined_count"], 0)
+        self.assertEqual(parsed["phase2_scan_depth"], 1)
+        self.assertEqual(parsed["phase1_results"], 9)
+        self.assertEqual(parsed["phase2_results"], 12)
+        self.assertEqual(parsed["scan_complete_results"], 21)
+        self.assertEqual(parsed["planned_requests"], 2387)
+        self.assertEqual(parsed["executed_requests"], 2387)
+        self.assertEqual(parsed["skipped_requests"], 0)
+
+    def test_30_original_response_structural_evidence_without_mutating_replay(self):
+        """Original Kiterunner metadata confirms safe mutating APIs and rejects doc fallbacks without POST/DELETE replay."""
+        import hashlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _OrigEvidenceHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            mutating_calls = []
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _rep(self, sc, ct, body):
+                b = body.encode("utf-8")
+                self.send_response(sc)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path == "/api/orders":
+                    return self._rep(404, "application/json", '{"error":"GET disabled"}')
+                if self.path == "/api-docs/":
+                    return self._rep(200, "text/html", "<html><head><title>Swagger UI</title></head><body><div id='swagger-ui'></div></body></html>")
+                if self.path.startswith("/api-docs/"):
+                    return self._rep(200, "text/html", "<html><head><title>Swagger UI</title></head><body><div id='swagger-ui'></div></body></html>")
+                return self._rep(404, "text/plain", "not found")
+
+            def do_POST(self):
+                self.__class__.mutating_calls.append(("POST", self.path))
+                return self._rep(201, "application/json", '{"created":true}')
+
+            def do_DELETE(self):
+                self.__class__.mutating_calls.append(("DELETE", self.path))
+                return self._rep(200, "text/plain", "ok")
+
+        _OrigEvidenceHandler.mutating_calls = []
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _OrigEvidenceHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            origin = f"http://127.0.0.1:{port}"
+            local_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "yemenscan_lab_net",
+                "target_kind": "localhost",
+                "authorized_ports": [port],
+                "authorized_hosts": ["127.0.0.1"],
+            }
+            doc_body = b"<html><head><title>Swagger UI</title></head><body><div id='swagger-ui'></div></body></html>"
+            doc_bh = hashlib.sha256(doc_body).hexdigest()[:16]
+            kr_lines = "\n".join([
+                json.dumps({
+                    "method": "POST", "target": origin, "path": "/api/orders",
+                    "responses": [{"uri": "", "sc": 201, "len": 16, "ct": "application/json", "bh": "1111222233334444", "nbh": "1111222233334444", "kind": "json"}],
+                }),
+                json.dumps({
+                    "method": "POST", "target": origin, "path": "/api-docs/resource/card/42",
+                    "responses": [{"uri": "", "sc": 200, "len": len(doc_body), "ct": "text/html", "bh": doc_bh, "nbh": doc_bh, "kind": "doc_ui"}],
+                }),
+                json.dumps({
+                    "method": "DELETE", "target": origin, "path": "/api-docs/resource/card/42",
+                    "responses": [{"uri": "", "sc": 200, "len": len(doc_body), "ct": "text/html", "bh": doc_bh, "nbh": doc_bh, "kind": "doc_ui"}],
+                }),
+                json.dumps({
+                    "method": "POST", "target": origin, "path": "/api/validate-input",
+                    "responses": [{"uri": "", "sc": 400, "len": 42, "ct": "application/json", "bh": "5555666677778888", "nbh": "5555666677778888", "kind": "json"}],
+                }),
+                json.dumps({
+                    "method": "POST", "target": origin, "path": "/api/crash-html",
+                    "responses": [{"uri": "", "sc": 500, "len": 120, "ct": "text/html", "bh": "9999aaaabbbbcccc", "nbh": "9999aaaabbbbcccc", "kind": "html"}],
+                }),
+                json.dumps({
+                    "method": "GET", "target": origin, "path": "/api-docs/",
+                    "responses": [{"uri": "", "sc": 200, "len": len(doc_body), "ct": "text/html", "bh": doc_bh, "nbh": doc_bh, "kind": "doc_ui"}],
+                }),
+            ])
+            with patch.dict(os.environ, {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true"}, clear=False), \
+                 patch("core.target_validator.validate_target_decision", return_value=None), \
+                 patch("core.target_validator.verify_lab_network_isolation", return_value=(True, "yemenscan_lab_net", "isolated")), \
+                 patch("core.session.get_session_execution_context", return_value=local_ctx), \
+                 patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_lines)), \
+                 patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
+
+            self.assertTrue(ok)
+            self.assertEqual(_OrigEvidenceHandler.mutating_calls, [])
+            by_key = {(e["method"], e["path"]): e for e in eps}
+            # POST /api/orders Confirmed strictly from original JSON evidence without replay, despite GET 404
+            self.assertEqual(by_key[("POST", "/api/orders")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("POST", "/api/orders")]["evidence_basis"], "original_kiterunner_response")
+            self.assertEqual(by_key[("POST", "/api/orders")]["endpoint_kind"], "confirmed_api")
+            # Validation error 400 stays Uncertain (needs context)
+            self.assertEqual(by_key[("POST", "/api/validate-input")]["classification"], "Uncertain")
+            self.assertEqual(by_key[("POST", "/api/validate-input")]["classification_reason"], "api_validation_error_400_422")
+            self.assertEqual(by_key[("POST", "/api/validate-input")]["endpoint_kind"], "api_candidate_needs_context")
+
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            rej_by_key = {(e["method"], e["path"]): e for e in meta["excluded_endpoints"]}
+            self.assertEqual(rej_by_key[("POST", "/api-docs/resource/card/42")]["classification_reason"], "documentation_fallback_response")
+            self.assertEqual(rej_by_key[("POST", "/api-docs/resource/card/42")]["endpoint_kind"], "documentation_fallback")
+            self.assertEqual(rej_by_key[("DELETE", "/api-docs/resource/card/42")]["classification_reason"], "documentation_fallback_response")
+            self.assertEqual(rej_by_key[("POST", "/api/crash-html")]["classification"], "Rejected")
+            self.assertEqual(rej_by_key[("POST", "/api/crash-html")]["classification_reason"], "generic_5xx_error_page")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_31_subprefix_auth_canary_separates_shared_middleware_from_endpoint_auth(self):
+        """Sub-prefix 401 canary isolates blanket auth middleware from endpoint-specific 401 routes."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _AuthDistinctionHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _rep(self, sc, ct, body):
+                b = body.encode("utf-8")
+                self.send_response(sc)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path.startswith("/api/users"):
+                    # Blanket Express auth middleware under /api/users* returns identical 401
+                    return self._rep(401, "application/json", '{"error":"UnauthorizedError","message":"No authorization header was found"}')
+                if self.path == "/rest/basket/1":
+                    return self._rep(401, "application/json", '{"error":"basket_owner_required"}')
+                return self._rep(404, "application/json", '{"error":"route_not_found"}')
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _AuthDistinctionHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            origin = f"http://127.0.0.1:{port}"
+            local_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "yemenscan_lab_net",
+                "target_kind": "localhost",
+                "authorized_ports": [port],
+                "authorized_hosts": ["127.0.0.1"],
+            }
+            kr_lines = "\n".join([
+                json.dumps({"method": "GET", "target": origin, "path": "/api/users", "responses": [{"uri": "", "sc": 401, "len": 78}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/users/42", "responses": [{"uri": "", "sc": 401, "len": 78}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/api/users/current", "responses": [{"uri": "", "sc": 401, "len": 78}]}),
+                json.dumps({"method": "GET", "target": origin, "path": "/rest/basket/1", "responses": [{"uri": "", "sc": 401, "len": 35}]}),
+            ])
+            with patch.dict(os.environ, {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true"}, clear=False), \
+                 patch("core.target_validator.validate_target_decision", return_value=None), \
+                 patch("core.target_validator.verify_lab_network_isolation", return_value=(True, "yemenscan_lab_net", "isolated")), \
+                 patch("core.session.get_session_execution_context", return_value=local_ctx), \
+                 patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_lines)), \
+                 patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
+
+            self.assertTrue(ok)
+            by_key = {(e["method"], e["path"]): e for e in eps}
+            for p in ("/api/users", "/api/users/42", "/api/users/current"):
+                self.assertEqual(by_key[("GET", p)]["classification"], "Uncertain")
+                self.assertEqual(by_key[("GET", p)]["classification_reason"], "generic_auth_response_shared_middleware")
+                self.assertEqual(by_key[("GET", p)]["endpoint_kind"], "generic_auth_response")
+                self.assertEqual(by_key[("GET", p)]["downstream_suitability"], "low_generic_auth_middleware")
+                self.assertEqual(by_key[("GET", p)]["confidence"], "low")
+            self.assertEqual(by_key[("GET", "/rest/basket/1")]["classification"], "Uncertain")
+            self.assertEqual(by_key[("GET", "/rest/basket/1")]["classification_reason"], "protected_api_auth_required")
+            self.assertEqual(by_key[("GET", "/rest/basket/1")]["endpoint_kind"], "protected_api_candidate")
+            self.assertEqual(by_key[("GET", "/rest/basket/1")]["downstream_suitability"], "medium_protected_auth")
+            self.assertEqual(by_key[("GET", "/rest/basket/1")]["confidence"], "medium")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_32_enriched_output_contract_redaction_and_downstream_compatibility(self):
+        """Enriched endpoint_kind/downstream_suitability/evidence_basis keep downstream collectors working and redact secrets."""
+        from core.stage2_web_probing import classify_and_filter_api_endpoints
+        from core.dast_readiness import DastInputCollector
+        from core.sequential_execution_planner import SequentialAssetCollector
+
+        raw_eps = [
+            {
+                "method": "POST", "origin": "https://api.example.com", "target": "https://api.example.com", "path": "/api/orders",
+                "url": "https://api.example.com/api/orders", "status_code": 201, "content_length": 44,
+                "original_evidence": {
+                    "ct": "application/json", "bh": "aaaabbbbccccdddd", "nbh": "aaaabbbbccccdddd",
+                    "kind": "json", "loc": "https://api.example.com/cb?token=TOP_SECRET_TOKEN_99",
+                },
+            },
+            {
+                "method": "DELETE", "origin": "https://api.example.com", "target": "https://api.example.com", "path": "/api-docs/resource/card/42",
+                "url": "https://api.example.com/api-docs/resource/card/42", "status_code": 200, "content_length": 3106,
+                "original_evidence": {
+                    "ct": "text/html", "bh": "ddddccccbbbbaaaa", "nbh": "ddddccccbbbbaaaa",
+                    "kind": "doc_ui",
+                },
+            },
+        ]
+        probe_res = {
+            ("POST", "https://api.example.com/api/orders"): {"probe_performed": False, "probe_skipped_reason": "non_get_mutating_safety"},
+            ("DELETE", "https://api.example.com/api-docs/resource/card/42"): {"probe_performed": False, "probe_skipped_reason": "non_get_mutating_safety"},
+        }
+        pcan = {
+            ("https://api.example.com", "/api-docs"): {
+                "probe_performed": True, "probe_status_code": 200, "probe_body_length": 3106,
+                "probe_body_hash": "ddddccccbbbbaaaa", "probe_normalized_body_hash": "ddddccccbbbbaaaa",
+                "is_api_doc_ui": True, "is_html": True,
+            }
+        }
+        can = {
+            "https://api.example.com": {
+                "performed": True, "status_code": 404, "body_length": 90, "body_hash": "0000111122223333",
+            }
+        }
+        kept, excluded, _, _ = classify_and_filter_api_endpoints(
+            raw_eps, probe_results=probe_res, canary_results_by_origin=can, prefix_canary_results=pcan,
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(len(excluded), 1)
+        self.assertEqual(kept[0]["classification"], "Confirmed")
+        self.assertEqual(kept[0]["endpoint_kind"], "confirmed_api")
+        self.assertEqual(kept[0]["downstream_suitability"], "high_confirmed")
+        self.assertEqual(kept[0]["evidence_basis"], "original_kiterunner_response")
+        self.assertNotIn("original_evidence", kept[0])
+        serialized = json.dumps({"kept": kept, "excluded": excluded})
+        self.assertNotIn("TOP_SECRET_TOKEN_99", serialized)
+
+        with open(os.path.join(self.test_dir, "api_endpoints.json"), "w", encoding="utf-8") as f:
+            json.dump(kept + excluded, f)
+        ctx = DastInputCollector.from_sequential_session(
+            session_dir=self.test_dir,
+            authorized_scopes=["api.example.com"],
+            target_domain="example.com",
+            verify_lab_network=False,
+        )
+        self.assertEqual(len(ctx.records), 1)
+        self.assertEqual(ctx.records[0].path, "/api/orders")
+        inv = SequentialAssetCollector.from_session_dir(
+            session_dir=self.test_dir,
+            target="example.com",
+            authorized_scopes=["api.example.com"],
+            verify_lab_network=False,
+        )
+        self.assertEqual(len(inv.api_endpoints), 1)
+        self.assertEqual(inv.api_endpoints[0]["path"], "/api/orders")
+
+    def test_33_yemscan4_candidate_reproducible_patch_dockerfile_and_default_image_preserved(self):
+        """yemscan4-candidate Dockerfile & patch are tracked and KITERUNNER_DOCKER_IMAGE default stays yemscan2."""
+        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _ALLOWED_KITERUNNER_IMAGES
+
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan4-candidate", _ALLOWED_KITERUNNER_IMAGES)
+
+        df_path = os.path.join(BASE_DIR, "Dockerfile.kiterunner.yemscan4-candidate")
+        patch_path = os.path.join(BASE_DIR, "patches", "kiterunner-v1.0.2-yemscan4-candidate.patch")
+        self.assertTrue(os.path.exists(df_path))
+        self.assertTrue(os.path.exists(patch_path))
+
+        df_txt = open(df_path, "r", encoding="utf-8").read()
+        self.assertIn("kiterunner-v1.0.2-yemscan4-candidate.patch", df_txt)
+        self.assertIn("v1.0.2-yemscan4-candidate", df_txt)
+
+        patch_txt = open(patch_path, "r", encoding="utf-8").read()
+        self.assertIn("phase2-scan-depth", patch_txt)
+        self.assertIn("phase1_results", patch_txt)
+        self.assertIn("pkg/http/response.go", patch_txt)
+
+    def test_34_yemscan4_real_docker_lab_multi_subpath_no_quarantine_and_zero_doc_noise(self):
+        """Real yemscan4-candidate Docker Lab run avoids Phase 2 Quarantine, eliminates doc catch-alls, and confirms POST without replay."""
+        import time
+        from core.runner import is_docker_available
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        cand4_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan4-candidate"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if cand4_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("yemscan4-candidate, lab network, or web helper image not present")
+
+        # Build compact multi-schema .kite wordlist featuring 16 /api-docs/* routes + real APIs + shared-401 auth routes
+        wl_tmp = os.path.join(self.test_dir, "wl4")
+        os.makedirs(wl_tmp, exist_ok=True)
+        schemas = [
+            {"ksuid": "0bb000010000000000000000001", "url": "", "securityDefinitions": {}, "paths": {
+                "/api-docs/": {"get": {}},
+                **{f"/api-docs/subroute/{i}": {"post": {}, "delete": {}} for i in range(1, 16)},
+            }},
+            {"ksuid": "0bb000010000000000000000002", "url": "", "securityDefinitions": {}, "paths": {
+                "/api/items": {"get": {}},
+                "/api/orders": {"post": {}},
+            }},
+            {"ksuid": "0bb000010000000000000000003", "url": "", "securityDefinitions": {}, "paths": {
+                "/api/users": {"get": {}},
+                "/api/users/42": {"get": {}},
+            }},
+        ]
+        json_wl = os.path.join(wl_tmp, "lab4.json")
+        kite_wl = os.path.join(wl_tmp, "lab4.kite")
+        with open(json_wl, "w", encoding="utf-8", newline="\n") as wf:
+            json.dump(schemas, wf)
+        conv = subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{wl_tmp}:/w", "yemscan/kiterunner:v1.0.2-yemscan4-candidate", "kb", "convert", "/w/lab4.json", "/w/lab4.kite"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(conv.returncode, 0, msg=conv.stderr)
+
+        ctr_name = f"ys-kr-y4lab-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, json, socketserver, sys\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        ua = self.headers.get('User-Agent', '')\n"
+            "        sys.stdout.write(json.dumps({'m': self.command, 'p': self.path, 'ua': ua}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    def _rep(self, sc, ct, body):\n"
+            "        b = body.encode('utf-8')\n"
+            "        self.send_response(sc)\n"
+            "        self.send_header('Content-Type', ct)\n"
+            "        self.send_header('Content-Length', str(len(b)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(b)\n"
+            "    def do_GET(self):\n"
+            "        if self.path.startswith('/api-docs'):\n"
+            "            return self._rep(200, 'text/html', '<html><title>Swagger UI</title><body><div id=\"swagger-ui\">' + ('x'*400) + '</div></body></html>')\n"
+            "        if self.path == '/api/items':\n"
+            "            return self._rep(200, 'application/json', '{\"items\":[1,2,3]}')\n"
+            "        if self.path.startswith('/api/users'):\n"
+            "            return self._rep(401, 'application/json', '{\"error\":\"UnauthorizedError\",\"message\":\"No authorization header\"}')\n"
+            "        return self._rep(404, 'text/plain', 'not found')\n"
+            "    def do_POST(self):\n"
+            "        if self.path == '/api/orders':\n"
+            "            return self._rep(201, 'application/json', '{\"order_id\":42,\"status\":\"created\"}')\n"
+            "        if self.path.startswith('/api-docs'):\n"
+            "            return self._rep(200, 'text/html', '<html><title>Swagger UI</title><body><div id=\"swagger-ui\">' + ('x'*400) + '</div></body></html>')\n"
+            "        return self._rep(404, 'text/plain', 'not found')\n"
+            "    def do_DELETE(self):\n"
+            "        if self.path.startswith('/api-docs'):\n"
+            "            return self._rep(200, 'text/html', '<html><title>Swagger UI</title><body><div id=\"swagger-ui\">' + ('x'*400) + '</div></body></html>')\n"
+            "        return self._rep(404, 'text/plain', 'not found')\n"
+            "socketserver.ThreadingTCPServer.allow_reuse_address = True\n"
+            "socketserver.ThreadingTCPServer(('0.0.0.0', 8080), H).serve_forever()\n"
+        )
+        subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+        run_c = subprocess.run(
+            ["docker", "run", "-d", "--name", ctr_name, "--network", "yemenscan_lab_net", "yemenscan1-web:latest", "python3", "-c", srv_script],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_c.returncode, 0, msg=run_c.stderr)
+        try:
+            time.sleep(1.5)
+            origin = f"http://{ctr_name}:8080"
+            with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump({
+                    "scan_id": self.scan_id,
+                    "target_domain": ctr_name,
+                    "target_spec": {
+                        "effective_host": ctr_name, "effective_port": 8080, "effective_destination": origin,
+                        "lab_network_name": "yemenscan_lab_net",
+                        "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8080},
+                        "authorization": {"authorization_mode": "local_lab", "lab_network_name": "yemenscan_lab_net", "authorized_hosts": [ctr_name], "authorized_ports": [8080]},
+                    },
+                }, sf)
+            env_lab = {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan4-candidate",
+            }
+            with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id, custom_wordlist=kite_wl)
+            self.assertTrue(ok)
+
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertEqual(meta["execution_status"], "completed")
+            self.assertEqual(meta["asset_coverage_status"], "full")
+            self.assertTrue(meta["coverage_complete"])
+            self.assertEqual(meta["stderr_summary"]["quarantined_count"], 0)
+            self.assertEqual(meta["request_accounting"]["planned_requests"], meta["request_accounting"]["executed_requests"])
+            self.assertEqual(meta["request_accounting"]["skipped_requests"], 0)
+
+            by_key = {(e["method"], e["path"]): e for e in eps}
+            # Zero /api-docs/subroute/* noise survived into api_endpoints.json
+            fake_doc_kept = [e for e in eps if str(e.get("path", "")).startswith("/api-docs/subroute")]
+            self.assertEqual(fake_doc_kept, [])
+            # Confirmed GET /api/items and POST /api/orders without replaying POST
+            self.assertEqual(by_key[("GET", "/api/items")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("POST", "/api/orders")]["classification"], "Confirmed")
+            self.assertEqual(by_key[("POST", "/api/orders")]["evidence_basis"], "original_kiterunner_response")
+            # Shared 401 middleware recognized
+            self.assertEqual(by_key[("GET", "/api/users")]["classification_reason"], "generic_auth_response_shared_middleware")
+            self.assertEqual(by_key[("GET", "/api/users/42")]["classification_reason"], "generic_auth_response_shared_middleware")
+
+            # Verify YemScan-Verify NEVER sent a POST or DELETE request to the lab server
+            logs_out = subprocess.run(["docker", "logs", ctr_name], capture_output=True, text=True).stdout
+            for line in logs_out.splitlines():
+                if line.strip().startswith("{"):
+                    rec = json.loads(line)
+                    if "YemScan-Verify" in rec.get("ua", ""):
+                        self.assertEqual(rec["m"], "GET")
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+
 
 if __name__ == "__main__":
     unittest.main()
