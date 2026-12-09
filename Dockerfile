@@ -5,13 +5,32 @@ FROM projectdiscovery/naabu:v2.6.1 AS naabu_bin
 FROM projectdiscovery/httpx:v1.12.0 AS httpx_bin
 FROM projectdiscovery/nuclei:v3.11.1 AS nuclei_bin
 
-# Multi-stage builder for Assetnote Kiterunner v1.0.2-yemscan1
+# Multi-stage builder for Assetnote Kiterunner v1.0.2-yemscan6 (matches production Docker image)
 FROM golang:1.19-alpine@sha256:0ec0646e208ea58e5d29e558e39f2e59fccf39b7bda306cb53bbaff91919eca5 AS kiterunner_builder
-WORKDIR /src
+RUN apk add --no-cache patch
+WORKDIR /go/src/github.com/assetnote/kiterunner
 COPY kiterunner-src/kiterunner-1.0.2/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -mod=mod \
-    -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan1' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -s -w" \
-    -o /usr/local/bin/kr ./cmd/kiterunner
+COPY patches/kiterunner-v1.0.2-yemscan6.patch /tmp/yemscan6.patch
+COPY wordlists/yemscan-modern-rest.json /tmp/yemscan-modern-rest.json
+RUN sed -i 's/\r$//' \
+        cmd/kiterunner/cmd/version.go \
+        internal/scan/scan.go \
+        pkg/http/client.go \
+        pkg/http/response.go \
+        pkg/http/target.go \
+        pkg/kiterunner/kiterunner.go \
+        pkg/kiterunner/validator.go \
+        pkg/proute/kitebuilder.go \
+        /tmp/yemscan6.patch \
+    && PATCH_SHA=$(sha256sum /tmp/yemscan6.patch | awk '{print $1}') \
+    && patch -p1 < /tmp/yemscan6.patch \
+    && rm -f /tmp/yemscan6.patch \
+    && GO111MODULE=off CGO_ENABLED=0 GOOS=linux go build \
+        -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Patches=remove-default-x-forwarded-for,headless-prompt-elimination,yemscan3-wildcard-validator-fixes,yemscan4-phase2-depth-and-original-evidence,yemscan5-quarantine-diversity-and-build-provenance,yemscan6-deterministic-kb-convert' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.PatchSHA256=${PATCH_SHA}' -s -w" \
+        -o /usr/local/bin/kr ./cmd/kiterunner \
+    && mkdir -p /opt/kiterunner \
+    && /usr/local/bin/kr kb convert /tmp/yemscan-modern-rest.json /opt/kiterunner/yemscan-modern-rest.kite \
+    && rm -f /tmp/yemscan-modern-rest.json
 
 # Main Python environment
 FROM python:3.11-slim
@@ -33,9 +52,10 @@ COPY --from=nuclei_bin /usr/local/bin/nuclei /usr/local/bin/nuclei
 COPY --from=kiterunner_builder /usr/local/bin/kr /usr/local/bin/kr
 RUN ln -s /usr/local/bin/kr /usr/local/bin/kiterunner
 
-# Bundle official verified routes-small.kite wordlist
+# Bundle verified primary and modern REST companion wordlists
 RUN mkdir -p /opt/kiterunner
 COPY routes-small.kite /opt/kiterunner/routes-small.kite
+COPY --from=kiterunner_builder /opt/kiterunner/yemscan-modern-rest.kite /opt/kiterunner/yemscan-modern-rest.kite
 
 # Copy Docker CLI into web container to control host Docker daemon via /var/run/docker.sock
 COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker

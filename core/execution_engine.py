@@ -554,6 +554,16 @@ def _validate_session_override_items(
     return validated
 
 
+def _resolve_kiterunner_task_status(ok: bool, meta: Dict[str, Any]) -> str:
+    """Propagates Kiterunner partial/cancelled/failed states cleanly without masking partial runs as success."""
+    kr_exec_st = str((meta or {}).get("execution_status") or "").strip().lower()
+    if not ok or kr_exec_st in ("failed", "timed_out"):
+        return "failed"
+    if kr_exec_st in ("partial", "cancelled"):
+        return kr_exec_st
+    return "success"
+
+
 def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Runs a single tool inside an active or existing scan session directory.
@@ -640,9 +650,11 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
                     kr_meta = json.load(mf)
             except Exception:
                 pass
+        kr_status = _resolve_kiterunner_task_status(ok, kr_meta)
         return {
             "tool": "kiterunner",
-            "status": "success" if ok else "failed",
+            "status": kr_status,
+            "partial_execution": bool(kr_meta.get("partial_execution")),
             "execution_status": kr_meta.get("execution_status"),
             "coverage_complete": kr_meta.get("coverage_complete", False),
             "asset_coverage_status": kr_meta.get("asset_coverage_status"),
@@ -995,9 +1007,12 @@ def run_standalone_kiterunner(
         except Exception:
             pass
 
+    kr_status = _resolve_kiterunner_task_status(ok, meta)
+
     return {
         "tool": "kiterunner",
-        "status": "success" if ok else "failed",
+        "status": kr_status,
+        "partial_execution": bool(meta.get("partial_execution")),
         "execution_status": meta.get("execution_status"),
         "coverage_complete": meta.get("coverage_complete", False),
         "asset_coverage_status": meta.get("asset_coverage_status"),

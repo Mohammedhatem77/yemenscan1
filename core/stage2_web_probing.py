@@ -29,9 +29,16 @@ KITERUNNER_WORDLIST_NAME = "routes-small.kite"
 KITERUNNER_WORDLIST_SHA256 = "2b1bcac8666580c15cc763dd41a2360553439b729b6234679f5f05bdd10cb514"
 KITERUNNER_UPSTREAM_VERSION = "v1.0.2"
 KITERUNNER_UPSTREAM_COMMIT = "e7a7fa6"
-KITERUNNER_BUILD_VARIANT = "yemscan2"
-KITERUNNER_PATCHES = ["remove-default-x-forwarded-for", "headless-prompt-elimination"]
-KITERUNNER_DOCKER_IMAGE = "yemscan/kiterunner:v1.0.2-yemscan2"
+KITERUNNER_BUILD_VARIANT = "yemscan6"
+KITERUNNER_PATCHES = [
+    "remove-default-x-forwarded-for",
+    "headless-prompt-elimination",
+    "yemscan3-wildcard-validator-fixes",
+    "yemscan4-phase2-depth-and-original-evidence",
+    "yemscan5-quarantine-diversity-and-build-provenance",
+    "yemscan6-deterministic-kb-convert",
+]
+KITERUNNER_DOCKER_IMAGE = "yemscan/kiterunner:v1.0.2-yemscan6"
 
 def normalize_host_port(entry: str) -> Optional[str]:
     """
@@ -2724,11 +2731,13 @@ _ALLOWED_KITERUNNER_IMAGES = frozenset({
     "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
     "yemscan/kiterunner:v1.0.2-yemscan4-candidate",
     "yemscan/kiterunner:v1.0.2-yemscan5-candidate",
+    "yemscan/kiterunner:v1.0.2-yemscan6",
 })
 
 _KITERUNNER_COMPANION_WORDLIST = "/opt/kiterunner/yemscan-modern-rest.kite"
 _PINNED_KITERUNNER_PATCH_SHA256 = {
     "yemscan5-candidate": "55f2dbe12845e21074ac086d8142d26162dbf29ca55d5608f564f6ebcefe7a6d",
+    "yemscan6": "9fbdae271716af6b92c7a86956c9777bbee0b92afce21d062d8bab569d5b4afc",
 }
 
 
@@ -2773,14 +2782,18 @@ def _build_execution_accounting(
         "incomplete_phases": incomplete_phases,
         "transport_degraded": bool(failed > 0 or timeout_warnings > 0 or connection_errors > 0),
         "available": bool(ra.get("available")),
+        "partial_available": bool(ra.get("partial_available")),
+        "missing_passes": list(ra.get("missing_passes") or []),
     }
 
 
 def _resolve_kiterunner_docker_image() -> str:
-    """Returns default yemscan2 image or explicitly allowlisted candidate tag for controlled testing."""
+    """Returns final adopted yemscan6 image or explicitly allowlisted override/rollback tag."""
     override = (os.getenv("YEMENSCAN_KITERUNNER_IMAGE") or "").strip()
-    if override and override in _ALLOWED_KITERUNNER_IMAGES:
-        return override
+    if override:
+        if override in _ALLOWED_KITERUNNER_IMAGES:
+            return override
+        print(f"[!] Warning: ignoring non-allowlisted YEMENSCAN_KITERUNNER_IMAGE='{override}'; using '{KITERUNNER_DOCKER_IMAGE}'.", flush=True)
     return KITERUNNER_DOCKER_IMAGE
 
 
@@ -2996,7 +3009,7 @@ def _should_apply_legacy_yemscan_404_guard(
     preflight ONLY if all checked origins definitively return HTTP 404 on random nonexistent paths.
     Never triggers on SPA/wildcard targets (200/3xx/403) or yemscan3-candidate.
     """
-    if any(tag in (selected_image or "").lower() for tag in ("yemscan3", "yemscan4", "yemscan5")) or not targets_for_scan:
+    if any(tag in (selected_image or "").lower() for tag in ("yemscan3", "yemscan4", "yemscan5", "yemscan6")) or not targets_for_scan:
         return False
 
     probe_origins = targets_for_scan[:3]
@@ -3579,9 +3592,13 @@ def run_kiterunner_or_api_probing(
             "build_variant": (
                 build_provenance.get("verified_build_variant")
                 or (
-                    "yemscan5-candidate"
-                    if "yemscan5-candidate" in selected_kr_image
-                    else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT))
+                    "yemscan6"
+                    if "yemscan6" in selected_kr_image
+                    else (
+                        "yemscan5-candidate"
+                        if "yemscan5-candidate" in selected_kr_image
+                        else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else ("yemscan2" if "yemscan2" in selected_kr_image else KITERUNNER_BUILD_VARIANT)))
+                    )
                 )
             ),
             "expected_source_patches": list(KITERUNNER_PATCHES),
@@ -3612,16 +3629,39 @@ def run_kiterunner_or_api_probing(
         )
         return False, []
 
-    # Companion generic modern REST pass (runs only when cryptographically verified inside image)
-    if (
-        success
-        and not cancelled_exec
-        and not timed_out
-        and not custom_wordlist
-        and bool(build_info.get("companion_wordlist_verified"))
-        and not stderr_summary.get("failed_preflight")
-        and int(stderr_summary.get("connection_errors", 0) or 0) == 0
-    ):
+    # Determine companion modern REST pass eligibility (enforces quarantine & primary health continuity)
+    companion_verified = bool(build_info.get("companion_wordlist_verified"))
+    companion_expected = bool(not custom_wordlist and companion_verified)
+    companion_skip_reason: Optional[str] = None
+    if custom_wordlist:
+        companion_skip_reason = "custom_wordlist_specified"
+    elif cancelled_exec:
+        companion_skip_reason = "scan_cancelled"
+    elif timed_out:
+        companion_skip_reason = "primary_timed_out"
+    elif not success:
+        companion_skip_reason = "primary_execution_failed"
+    elif int(stderr_summary.get("quarantined_count", 0) or 0) > 0:
+        companion_skip_reason = "primary_target_quarantined"
+    elif stderr_summary.get("failed_preflight"):
+        companion_skip_reason = "primary_failed_preflight"
+    elif int(stderr_summary.get("connection_errors", 0) or 0) > 0:
+        companion_skip_reason = "primary_connection_errors"
+    elif stderr_summary.get("execution_incomplete"):
+        companion_skip_reason = "primary_execution_incomplete"
+    elif build_verification_status.startswith("verification_failed") or build_verification_status == "runtime_mismatch_detected_prompt_active":
+        companion_skip_reason = "image_verification_failed"
+    elif not companion_verified:
+        companion_skip_reason = "companion_wordlist_unverified"
+
+    companion_pass_status: Dict[str, Any] = {
+        "expected": companion_expected,
+        "executed": False,
+        "skip_reason": companion_skip_reason,
+    }
+
+    if companion_skip_reason is None:
+        companion_pass_status["executed"] = True
         comp_args = [
             "scan",
             "/data/kiterunner_input.txt",
@@ -3697,12 +3737,20 @@ def run_kiterunner_or_api_probing(
         # Aggregate request accounting & completeness across both passes without masking any incomplete pass
         p1_ra = stderr_summary.get("request_accounting") or {}
         p2_ra = comp_summary.get("request_accounting") or {}
+        p1_avail = bool(p1_ra.get("available"))
+        p2_avail = bool(p2_ra.get("available"))
+        all_avail = bool(p1_avail and p2_avail)
+        missing_passes = [
+            pname for pname, av in (("primary", p1_avail), ("companion_modern_rest", p2_avail)) if not av
+        ]
         merged_ra = {
             "planned_requests": int(p1_ra.get("planned_requests", 0) or 0) + int(p2_ra.get("planned_requests", 0) or 0),
             "executed_requests": int(p1_ra.get("executed_requests", 0) or 0) + int(p2_ra.get("executed_requests", 0) or 0),
             "skipped_requests": int(p1_ra.get("skipped_requests", 0) or 0) + int(p2_ra.get("skipped_requests", 0) or 0),
             "failed_requests": int(p1_ra.get("failed_requests", 0) or 0) + int(p2_ra.get("failed_requests", 0) or 0),
-            "available": bool(p1_ra.get("available") or p2_ra.get("available")),
+            "available": all_avail,
+            "partial_available": bool(not all_avail and (p1_avail or p2_avail)),
+            "missing_passes": missing_passes,
         }
         stderr_summary["request_accounting"] = merged_ra
         stderr_summary["planned_requests"] = merged_ra["planned_requests"]
@@ -3720,13 +3768,22 @@ def run_kiterunner_or_api_probing(
         stderr_summary["prompt_blocked_phase2"] = bool(stderr_summary.get("prompt_blocked_phase2") or comp_summary.get("prompt_blocked_phase2"))
         stderr_summary["failed_preflight"] = bool(stderr_summary.get("failed_preflight") or comp_summary.get("failed_preflight"))
         merged_reasons = list(dict.fromkeys(list(stderr_summary.get("incomplete_reasons") or []) + [f"companion:{r}" for r in (comp_summary.get("incomplete_reasons") or [])]))
+        if not all_avail and "missing_pass_request_accounting" not in merged_reasons:
+            merged_reasons.append("missing_pass_request_accounting")
         stderr_summary["incomplete_reasons"] = merged_reasons
-        stderr_summary["execution_incomplete"] = bool(stderr_summary.get("execution_incomplete") or comp_summary.get("execution_incomplete") or companion_non_zero_exit or comp_to)
+        stderr_summary["execution_incomplete"] = bool(
+            stderr_summary.get("execution_incomplete")
+            or comp_summary.get("execution_incomplete")
+            or companion_non_zero_exit
+            or comp_to
+            or not all_avail
+        )
         stderr_summary["completion_evidence_sufficient"] = bool(
             stderr_summary.get("completion_evidence_sufficient")
             and comp_summary.get("completion_evidence_sufficient")
             and not companion_non_zero_exit
             and not comp_to
+            and all_avail
         )
         if isinstance(stderr_summary.get("scan_complete_results"), int) and isinstance(comp_summary.get("scan_complete_results"), int):
             stderr_summary["scan_complete_results"] = int(stderr_summary["scan_complete_results"]) + int(comp_summary["scan_complete_results"])
@@ -3740,6 +3797,15 @@ def run_kiterunner_or_api_probing(
             build_verification_status = "runtime_mismatch_detected_prompt_active"
         if stderr_summary["execution_incomplete"] or companion_non_zero_exit or comp_to:
             companion_partial = True
+    elif companion_expected or companion_skip_reason == "image_verification_failed":
+        companion_partial = True
+        reasons = list(stderr_summary.get("incomplete_reasons") or [])
+        skip_tag = f"companion_skipped:{companion_skip_reason}"
+        if skip_tag not in reasons:
+            reasons.append(skip_tag)
+        stderr_summary["incomplete_reasons"] = reasons
+        stderr_summary["execution_incomplete"] = True
+        stderr_summary["completion_evidence_sufficient"] = False
 
     # Save untouched raw evidence
     raw_content = output or ""
@@ -4410,12 +4476,17 @@ def run_kiterunner_or_api_probing(
         "build_variant": (
             build_provenance.get("verified_build_variant")
             or (
-                "yemscan5-candidate"
-                if "yemscan5-candidate" in selected_kr_image
-                else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT))
+                "yemscan6"
+                if "yemscan6" in selected_kr_image
+                else (
+                    "yemscan5-candidate"
+                    if "yemscan5-candidate" in selected_kr_image
+                    else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else ("yemscan2" if "yemscan2" in selected_kr_image else KITERUNNER_BUILD_VARIANT)))
+                )
             )
         ),
         "docker_image": selected_kr_image,
+        "companion_pass": companion_pass_status,
         "preflight_enabled": ("--disable-precheck" not in args),
         "legacy_yemscan2_404_preflight_guard_applied": legacy_precheck_guard_applied,
         "expected_source_patches": list(KITERUNNER_PATCHES),

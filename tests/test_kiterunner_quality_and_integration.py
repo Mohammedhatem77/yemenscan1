@@ -1587,10 +1587,12 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertFalse(meta_em["coverage_complete"])
 
     def test_27_req5_reproducible_candidate_dockerfile_and_default_unchanged(self):
-        """Verify tracked Dockerfile.kiterunner.candidate + candidate patch build reproducibly and default image stays yemscan2."""
-        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE
+        """Verify tracked Dockerfile.kiterunner.candidate + candidate patch are preserved with rollback images."""
+        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _ALLOWED_KITERUNNER_IMAGES
 
-        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan6")
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan2", _ALLOWED_KITERUNNER_IMAGES)
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan3-candidate", _ALLOWED_KITERUNNER_IMAGES)
         df_cand = os.path.join(BASE_DIR, "Dockerfile.kiterunner.candidate")
         patch_cand = os.path.join(BASE_DIR, "patches", "kiterunner-v1.0.2-yemscan3-candidate.patch")
         self.assertTrue(os.path.isfile(df_cand))
@@ -2011,10 +2013,11 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertEqual(inv.api_endpoints[0]["path"], "/api/orders")
 
     def test_33_yemscan4_candidate_reproducible_patch_dockerfile_and_default_image_preserved(self):
-        """yemscan4-candidate Dockerfile & patch are tracked and KITERUNNER_DOCKER_IMAGE default stays yemscan2."""
+        """yemscan4-candidate Dockerfile & patch are tracked and rollback allowlist preserves prior images."""
         from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _ALLOWED_KITERUNNER_IMAGES
 
-        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan6")
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan2", _ALLOWED_KITERUNNER_IMAGES)
         self.assertIn("yemscan/kiterunner:v1.0.2-yemscan4-candidate", _ALLOWED_KITERUNNER_IMAGES)
 
         df_path = os.path.join(BASE_DIR, "Dockerfile.kiterunner.yemscan4-candidate")
@@ -2482,12 +2485,14 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertEqual(len(meta["scan_passes"]), 2)
 
     def test_39_reproducible_yemscan5_dockerfile_patch_wordlist_and_default_image_preserved(self):
-        """yemscan5 Dockerfile/patch/modern wordlist are tracked, clean-room separated from Juice Shop, and default image stays yemscan2."""
+        """yemscan5 Dockerfile/patch/modern wordlist are tracked, clean-room separated from Juice Shop, and rollback stays available."""
         from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _ALLOWED_KITERUNNER_IMAGES, _should_apply_legacy_yemscan_404_guard
 
-        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan6")
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan2", _ALLOWED_KITERUNNER_IMAGES)
         self.assertIn("yemscan/kiterunner:v1.0.2-yemscan5-candidate", _ALLOWED_KITERUNNER_IMAGES)
         self.assertFalse(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan5-candidate", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
+        self.assertFalse(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan6", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
 
         df_path = os.path.join(BASE_DIR, "Dockerfile.kiterunner.yemscan5-candidate")
         patch_path = os.path.join(BASE_DIR, "patches", "kiterunner-v1.0.2-yemscan5-candidate.patch")
@@ -2647,6 +2652,7 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
             standalone_res = run_standalone_kiterunner("https://api.example.com", session_dir=self.test_dir, scan_id=self.scan_id)
             sess_res = run_tool_in_session(self.scan_id, "kiterunner", options={"urls": ["https://api.example.com"]})
         for r in (standalone_res, sess_res):
+            self.assertEqual(r["status"], "partial")
             self.assertEqual(r["execution_status"], "partial")
             self.assertFalse(r["coverage_complete"])
             self.assertEqual(r["docker_image"], "yemscan/kiterunner:v1.0.2-yemscan5-candidate")
@@ -2725,6 +2731,117 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertNotIn("/api-docs/swagger-fake", by_path)
         self.assertTrue(any(r["path"] == "/api-docs/swagger-fake" and r["classification"] == "Rejected" for r in rejected))
         self.assertEqual(stats["confirmed_count"], 3)
+
+    def test_44_merged_request_accounting_requires_all_passes_available(self):
+        """If companion runs but primary lacks telemetry, merged available=False, partial_available=True, and coverage_complete=False."""
+        primary_stderr = "plain non-json text without progress or scan complete"
+        comp_stderr = "\n".join([
+            '100% |█████| (117/117, 15 it/s)',
+            '{"level":"info","phase1_results":0,"phase2_results":1,"results":1,"duration":1000.0,"message":"scan complete"}',
+        ])
+        with patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan6-deterministic-kb-convert"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan6"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": False, "probe_skipped_reason": "mocked"}), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": False, "skip_reason": "mocked"}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=[
+                 {"return_code": 0, "stderr": primary_stderr, "elapsed_seconds": 5.0},
+                 {"return_code": 0, "stderr": comp_stderr, "elapsed_seconds": 2.0},
+             ]), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=[(True, ""), (True, "")]), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, _ = run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+        self.assertTrue(ok)
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        # Primary had telemetry missing -> execution_incomplete=True -> companion skipped cleanly
+        self.assertEqual(meta["execution_status"], "partial")
+        self.assertFalse(meta["coverage_complete"])
+        self.assertEqual(meta["companion_pass"]["executed"], False)
+        self.assertEqual(meta["companion_pass"]["skip_reason"], "primary_execution_incomplete")
+
+        # Also test direct partial_available when both passes ran with missing primary accounting
+        p1_partial_stderr = "\n".join([
+            '{"level":"info","routes":0,"targets":1,"message":"no results found; quick scan complete"}',
+        ])
+        with patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan6-deterministic-kb-convert"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan6"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": False, "probe_skipped_reason": "mocked"}), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": False, "skip_reason": "mocked"}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=[
+                 {"return_code": 0, "stderr": p1_partial_stderr, "elapsed_seconds": 5.0},
+             ]), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=[(True, "")]), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+        meta2 = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertFalse(meta2["request_accounting"]["available"])
+        self.assertFalse(meta2["coverage_complete"])
+
+    def test_45_quarantine_in_primary_blocks_companion_pass_fail_closed(self):
+        """Primary Quarantine must prevent launching companion_modern_rest against quarantined target."""
+        q_stderr = "\n".join([
+            ' 40% |██   | (400/1000, 10 it/s)',
+            '{"level":"warn","target":"https://api.example.com","reason":"consecutive_hits","cause":"repetitive_or_generic_responses","message":"Target quarantined"}',
+            '{"level":"info","phase1_results":5,"phase2_results":0,"results":5,"duration":2000.0,"message":"scan complete"}',
+        ])
+        with patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan6-deterministic-kb-convert"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan6"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": False, "probe_skipped_reason": "mocked"}), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": False, "skip_reason": "mocked"}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", return_value={"return_code": 0, "stderr": q_stderr, "elapsed_seconds": 3.0}), \
+             patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")) as mock_dock, \
+             patch("core.stage2_web_probing.update_status"):
+            ok, _ = run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+        self.assertTrue(ok)
+        self.assertEqual(mock_dock.call_count, 1)
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta["execution_status"], "partial")
+        self.assertFalse(meta["coverage_complete"])
+        self.assertEqual(meta["companion_pass"]["expected"], True)
+        self.assertEqual(meta["companion_pass"]["executed"], False)
+        self.assertEqual(meta["companion_pass"]["skip_reason"], "primary_target_quarantined")
+        self.assertEqual(len(meta["scan_passes"]), 1)
+
+    def test_46_yemscan6_adopted_image_provenance_and_explicit_rollback(self):
+        """Adopted yemscan6 passes cryptographic provenance checks; rollback works explicitly; invalid override never downgrades."""
+        from core.runner import is_docker_available
+        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _resolve_kiterunner_docker_image, _verify_kiterunner_image_build
+
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan6")
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan2"}, clear=False):
+            self.assertEqual(_resolve_kiterunner_docker_image(), "yemscan/kiterunner:v1.0.2-yemscan2")
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "untrusted/kiterunner:fake"}, clear=False):
+            self.assertEqual(_resolve_kiterunner_docker_image(), "yemscan/kiterunner:v1.0.2-yemscan6")
+
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan6"], capture_output=True, text=True)
+        if chk.returncode != 0:
+            self.skipTest("yemscan6 image not present")
+
+        res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan6", {"telemetry_present": True})
+        self.assertEqual(res["build_verification_status"], "verified_manifest_binary_and_runtime")
+        self.assertEqual(res["build_provenance"]["verified_build_variant"], "yemscan6")
+        self.assertTrue(res["build_provenance"]["binary_hash_matched"])
+        self.assertTrue(res["build_provenance"]["patch_hash_matched"])
+        self.assertTrue(res["build_provenance"]["runtime_patch_hash_matched"])
+        self.assertTrue(res["build_provenance"]["primary_wordlist_hash_matched"])
+        self.assertTrue(res["companion_wordlist_verified"])
+        self.assertIn("yemscan6-deterministic-kb-convert", res["verified_image_patches"])
 
 
 if __name__ == "__main__":

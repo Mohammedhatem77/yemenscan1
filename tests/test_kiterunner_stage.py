@@ -111,24 +111,25 @@ class TestKiterunnerStage(unittest.TestCase):
             self.assertEqual(len(lines), 12)
 
     def test_07_docker_executes_kr(self):
-        """7. Docker execution uses pinned yemscan/kiterunner:v1.0.2-yemscan2 and calls 'scan'."""
+        """7. Docker execution uses adopted yemscan/kiterunner:v1.0.2-yemscan6 and calls 'scan'."""
         active = ["https://api.example.com"]
         with patch("core.stage2_web_probing.run_docker_tool") as mock_dock:
             mock_dock.return_value = (True, "")
             run_kiterunner_or_api_probing(active, self.test_dir, self.scan_id)
             mock_dock.assert_called_once()
             call_kwargs = mock_dock.call_args[1]
-            self.assertEqual(call_kwargs["image"], "yemscan/kiterunner:v1.0.2-yemscan2")
+            self.assertEqual(call_kwargs["image"], "yemscan/kiterunner:v1.0.2-yemscan6")
             self.assertEqual(call_kwargs["args"][0], "scan")
             self.assertEqual(call_kwargs["args"][1], "/data/kiterunner_input.txt")
 
     def test_08_version_and_metadata_distinguishes_variant(self):
-        """8. Engine variant is distinctly tracked (v1.0.2-yemscan2 with e7a7fa6 upstream)."""
+        """8. Engine variant is distinctly tracked (v1.0.2-yemscan6 with e7a7fa6 upstream)."""
         self.assertEqual(KITERUNNER_UPSTREAM_VERSION, "v1.0.2")
         self.assertEqual(KITERUNNER_UPSTREAM_COMMIT, "e7a7fa6")
-        self.assertEqual(KITERUNNER_BUILD_VARIANT, "yemscan2")
-        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertEqual(KITERUNNER_BUILD_VARIANT, "yemscan6")
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan6")
         self.assertIn("remove-default-x-forwarded-for", KITERUNNER_PATCHES)
+        self.assertIn("yemscan6-deterministic-kb-convert", KITERUNNER_PATCHES)
 
     def test_09_wordlist_bundled_and_verified(self):
         """9. Wordlist routes-small.kite exists and matches expected SHA256 checksum."""
