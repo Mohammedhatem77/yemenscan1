@@ -115,6 +115,8 @@ def build_catalog_nuclei_args(
     concurrency: int = 25,
     interactsh_enabled: bool = False,
     isolated_lab_network: bool = False,
+    egress_proxy_url: Optional[str] = None,
+    resolvers_path: Optional[str] = None,
 ) -> List[str]:
     """
     Constructs strict CLI arguments for catalog-selected Nuclei execution inside Docker.
@@ -142,7 +144,7 @@ def build_catalog_nuclei_args(
         "-si", "1",
         "-dut",
     ]
-    if not isolated_lab_network:
+    if not isolated_lab_network and not egress_proxy_url:
         args.append("-lna")
     args.extend([
         "-iv", "4",
@@ -159,6 +161,10 @@ def build_catalog_nuclei_args(
         args.extend(["-pt", ",".join(clean_protos)])
     if not interactsh_enabled:
         args.append("-ni")
+    if egress_proxy_url:
+        args.extend(["-p", str(egress_proxy_url), "-pi"])
+    if resolvers_path:
+        args.extend(["-r", str(resolvers_path)])
 
     return args
 
@@ -465,6 +471,8 @@ def run_catalog_nuclei_scan(
 
         is_lab_mode = pol_decision.authorization.authorization_mode == "local_lab"
         lab_egress_network: Optional[str] = None
+        ext_egress_handle = None
+        ext_egress_result = None
         if is_lab_mode:
             from core.nuclei_execution_engine import EgressControllerSpec, EgressIsolationVerifier
             lab_egress_net = (os.getenv("YEMENSCAN_LAB_EGRESS_NETWORK") or "").strip()
@@ -498,6 +506,40 @@ def run_catalog_nuclei_scan(
                     len(frozen_ready_ids),
                 )
             lab_egress_network = eg_res.network_mode
+        elif run_docker_tool_fn is None:
+            from core.external_egress_controller import (
+                start_external_egress_controller,
+                stop_external_egress_controller,
+            )
+            from core.nuclei_execution_engine import EgressIsolationVerifier
+            try:
+                ext_egress_handle = start_external_egress_controller(
+                    scan_id,
+                    pol_decision.authorization.authorized_scopes,
+                )
+                ext_egress_result = EgressIsolationVerifier().verify_posture(
+                    scan_job_id=scan_id,
+                    all_loopback_contract=False,
+                    allow_loopback_for_tests=False,
+                    require_egress_isolation=True,
+                    isolated_egress_network=ext_egress_handle.spec.network_name,
+                    egress_controller=ext_egress_handle.spec,
+                    contract_protocols=["http"],
+                    authorized_scopes=pol_decision.authorization.authorized_scopes,
+                    is_real_docker_backend=True,
+                )
+                if not ext_egress_result.verified:
+                    stop_external_egress_controller(ext_egress_handle)
+                    return _fail_result(
+                        f"فشل التحقق الحي من العزل الشبكي الخارجي ({ext_egress_result.reason}).",
+                        len(frozen_ready_ids),
+                    )
+            except Exception as eg_exc:
+                stop_external_egress_controller(ext_egress_handle)
+                return _fail_result(
+                    f"فشل تشغيل وحدة التحكم بالخروج الشبكي الخارجي ({eg_exc}).",
+                    len(frozen_ready_ids),
+                )
 
         # 2. Re-validate repository version state (never execute staging)
         svc = TemplateSelectionService(session=db)
@@ -587,6 +629,19 @@ def run_catalog_nuclei_scan(
                 for tgt in targets_list:
                     tf.write(f"{tgt}\n")
 
+            egress_proxy_url = None
+            resolvers_container_path = None
+            if ext_egress_result is not None and ext_egress_result.verified:
+                if proto_set & {"network", "ssl", "javascript", "websocket", "whois"}:
+                    egress_proxy_url = ext_egress_result.socks5_proxy_endpoint or ext_egress_result.http_proxy_endpoint
+                else:
+                    egress_proxy_url = ext_egress_result.http_proxy_endpoint or ext_egress_result.socks5_proxy_endpoint
+                if "dns" in proto_set and ext_egress_result.dns_resolver_endpoint:
+                    res_local = os.path.join(temp_dir, "resolvers.txt")
+                    with open(res_local, "w", encoding="utf-8", newline="\n") as rf:
+                        rf.write(f"{ext_egress_result.dns_resolver_endpoint}\n")
+                    resolvers_container_path = "/data/resolvers.txt"
+
             args = build_catalog_nuclei_args(
                 targets_path="/data/nuclei_targets.txt",
                 bundle_dir="/data/nuclei_bundle",
@@ -596,6 +651,8 @@ def run_catalog_nuclei_scan(
                 concurrency=concurrency,
                 interactsh_enabled=caps.interactsh_available,
                 isolated_lab_network=bool(is_lab_mode and lab_egress_network),
+                egress_proxy_url=egress_proxy_url,
+                resolvers_path=resolvers_container_path,
             )
 
             lifecycle["dispatched"] = len(verified_ids)
@@ -618,6 +675,11 @@ def run_catalog_nuclei_scan(
                 }
                 if is_lab_mode and lab_egress_network:
                     run_kwargs["network_mode"] = lab_egress_network
+                elif ext_egress_result is not None and ext_egress_result.verified:
+                    run_kwargs["network_mode"] = ext_egress_result.network_mode
+                if run_docker_tool_fn is None:
+                    run_kwargs["enforce_timeout"] = True
+                    run_kwargs["total_budget_seconds"] = 600.0
                 success, proc_output = runner_fn(**run_kwargs)
             except ScanCancelledException as ce:
                 cancelled = True
@@ -743,6 +805,9 @@ def run_catalog_nuclei_scan(
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
     finally:
+        if ext_egress_handle is not None:
+            from core.external_egress_controller import stop_external_egress_controller
+            stop_external_egress_controller(ext_egress_handle)
         if owns_db:
             db.close()
 
@@ -782,7 +847,7 @@ def build_standalone_nuclei_args(
         "-dut",
         "-ni",
     ]
-    if not isolated_lab_network:
+    if not isolated_lab_network and not egress_proxy_url:
         args.append("-lna")
     args.extend([
         "-iv", "4",

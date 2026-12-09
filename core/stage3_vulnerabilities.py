@@ -1036,6 +1036,7 @@ def _build_comprehensive_batch_policy(
     is_lab: bool,
     eff_network_mode: Optional[str],
     batch_policy: Optional[Any] = None,
+    external_egress_ctrl: Optional[Any] = None,
 ):
     """Build bounded `ExecutionBatchPolicy` for sequential Nuclei execution."""
     if batch_policy is not None:
@@ -1056,15 +1057,16 @@ def _build_comprehensive_batch_policy(
     rl = max(1, min(MAX_SAFE_RATE_LIMIT, int(profile_cfg.get("nuclei_rate_limit", 50))))
     conc = max(1, min(MAX_SAFE_CONCURRENCY, int(profile_cfg.get("nuclei_concurrency", 20))))
     bulk = max(1, min(MAX_SAFE_BULK_SIZE, int(profile_cfg.get("nuclei_bulk_size", conc))))
-    req_to = max(1, min(MAX_SAFE_REQUEST_TIMEOUT_SECONDS, int(profile_cfg.get("nuclei_timeout", 5))))
-    retries = max(0, min(3, int(profile_cfg.get("nuclei_retries", 0))))
+    req_to = max(1, min(MAX_SAFE_REQUEST_TIMEOUT_SECONDS, int(profile_cfg.get("nuclei_timeout", 10))))
+    retries = max(0, min(3, int(profile_cfg.get("nuclei_retries", 1))))
     batch_to = max(
-        60,
+        int(profile_cfg.get("container_timeout_nuclei_min", 600)),
         min(
             MAX_SAFE_BATCH_TIMEOUT_SECONDS,
-            int(profile_cfg.get("container_timeout_nuclei_min", 600)),
+            int(profile_cfg.get("container_timeout_nuclei_max", 1800)),
         ),
     )
+    batch_to = max(60, min(MAX_SAFE_BATCH_TIMEOUT_SECONDS, batch_to))
     total_to = max(
         batch_to,
         min(
@@ -1087,6 +1089,9 @@ def _build_comprehensive_batch_policy(
                 controller_id=ctrl_id,
             )
             iso_net = egress_net
+    elif external_egress_ctrl is not None:
+        egress_ctrl = external_egress_ctrl
+        iso_net = external_egress_ctrl.network_name
 
     return ExecutionBatchPolicy(
         max_templates_per_batch=MAX_SAFE_TEMPLATES_PER_BATCH,
@@ -1413,21 +1418,63 @@ def run_comprehensive_sequential_nuclei(
             authorization_mode=auth_mode,
         )
         contract = NucleiExecutionContract.from_sequential_plan(plan, exec_ctx)
-        eff_policy = _build_comprehensive_batch_policy(
-            profile_cfg=profile_cfg,
-            session_dir=session_dir,
-            is_lab=is_lab,
-            eff_network_mode=eff_network_mode,
-            batch_policy=batch_policy,
-        )
-        engine = execution_engine or NucleiExecutionEngine()
-        run_res = engine.execute(
-            contract,
-            policy=eff_policy,
-            db=active_db,
-            verify_template_hashes=True,
-            verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
-        )
+        ext_egress_handle = None
+        ext_egress_spec = None
+        try:
+            if not is_lab and batch_policy is None and not allow_loopback_for_tests and execution_engine is None:
+                from core.external_egress_controller import (
+                    start_external_egress_controller,
+                    stop_external_egress_controller,
+                )
+                try:
+                    ext_egress_handle = start_external_egress_controller(plan.scan_job_id, auth_scopes)
+                    ext_egress_spec = ext_egress_handle.spec
+                except Exception as eg_exc:
+                    err_msg = f"external_egress_controller_startup_failed:{eg_exc}"
+                    _write_comprehensive_nuclei_outputs(
+                        session_dir,
+                        [],
+                        {
+                            "tool": "nuclei",
+                            "selection_strategy": "comprehensive_sequential",
+                            "authorization_mode": auth_mode,
+                            "owner_id": owner_str,
+                            "repository_version_id": plan.repository_version_id,
+                            "status": "blocked_pre_execution",
+                            "error": err_msg,
+                            "egress_isolation_mode": "external_egress_controller_unavailable",
+                            "egress_isolation_enforced": False,
+                            "execution_evidence_complete": False,
+                            "verified_executed_templates_count": 0,
+                            "coverage_statistics": cov,
+                            "execution_requirements": exec_reqs,
+                            "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                        },
+                    )
+                    if scan_id:
+                        update_status(scan_id, progress=85, log_message=f"تعذر تشغيل وحدة التحكم بالخروج الشبكي الخارجي: {str(eg_exc)[:160]}")
+                    return False, []
+
+            eff_policy = _build_comprehensive_batch_policy(
+                profile_cfg=profile_cfg,
+                session_dir=session_dir,
+                is_lab=is_lab,
+                eff_network_mode=eff_network_mode,
+                batch_policy=batch_policy,
+                external_egress_ctrl=ext_egress_spec,
+            )
+            engine = execution_engine or NucleiExecutionEngine()
+            run_res = engine.execute(
+                contract,
+                policy=eff_policy,
+                db=active_db,
+                verify_template_hashes=True,
+                verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
+            )
+        finally:
+            if ext_egress_handle is not None:
+                from core.external_egress_controller import stop_external_egress_controller
+                stop_external_egress_controller(ext_egress_handle)
 
         if run_res.status == ExecutionRunStatus.CANCELLED:
             raise ScanCancelledException(run_res.cancellation_reason or f"Scan {effective_scan_id} cancelled.")
@@ -1526,6 +1573,8 @@ def run_comprehensive_sequential_nuclei(
             "egress_isolation_mode": run_res.egress_isolation_mode,
             "egress_isolation_enforced": run_res.egress_isolation_enforced,
             "egress_verification_detail": run_res.egress_verification_detail,
+            "oast_status": exec_reqs.get("oast_status", "unavailable_no_self_hosted_server"),
+            "oast_blocked_templates_count": int(exec_reqs.get("oast_blocked_templates_count", 0) or 0),
             "artifact_classification": run_res.artifact_classification,
             "unencrypted_raw_retention_supported": run_res.unencrypted_raw_retention_supported,
             "redacted_artifacts_dir": run_res.redacted_artifacts_dir,

@@ -374,6 +374,7 @@ class DastInputContext:
     records: List[DastInputRecord] = field(default_factory=list)
     rejected_out_of_scope: List[Dict[str, str]] = field(default_factory=list)
     rejected_invalid: List[Dict[str, str]] = field(default_factory=list)
+    rejected_mutating_methods: List[Dict[str, str]] = field(default_factory=list)
     input_source_mode: str = "independent_user_supplied"
 
     @property
@@ -433,6 +434,7 @@ class DastInputContext:
             "total_valid_in_scope": len(self.records),
             "rejected_out_of_scope_count": len(self.rejected_out_of_scope),
             "rejected_invalid_count": len(self.rejected_invalid),
+            "rejected_mutating_methods_count": len(self.rejected_mutating_methods),
             "available_methods": sorted(self.available_methods),
             "has_query_params": self.has_query_params,
             "has_non_root_path": self.has_non_root_path,
@@ -787,6 +789,7 @@ class DastInputCollector:
         allow_loopback_for_tests: bool = False,
         target_domain: str = "",
         verify_lab_network: bool = True,
+        allow_mutating_methods: bool = False,
     ) -> DastInputContext:
         """
         Inspect existing HTTPX (`active_urls.json` / `.txt`) and Kiterunner
@@ -871,14 +874,29 @@ class DastInputCollector:
                             verify_lab_network=verify_lab_network,
                         )
 
-        # 2. Kiterunner api_endpoints.json
+        # 2. Kiterunner api_endpoints.json (Confirmed prioritized ahead of Uncertain; mutating methods guarded)
+        _MUTATING_DAST_METHODS = frozenset({
+            "DELETE", "PUT", "PATCH", "MKCOL", "PROPPATCH", "COPY", "MOVE", "LOCK", "UNLOCK",
+        })
         api_json = os.path.join(session_dir, "api_endpoints.json")
         if os.path.isfile(api_json):
             try:
                 with open(api_json, "r", encoding="utf-8", errors="replace") as fh:
                     data = json.load(fh)
                 if isinstance(data, list):
-                    for ep in data:
+                    def _kr_sort_key(ep_item: Any) -> Tuple[int, float]:
+                        if not isinstance(ep_item, dict):
+                            return (2, 0.0)
+                        c_s = str(ep_item.get("classification") or "").strip().lower()
+                        rank = 0 if c_s == "confirmed" else (1 if c_s == "uncertain" else 2)
+                        try:
+                            conf = float(ep_item.get("confidence") or 0.0)
+                        except (TypeError, ValueError):
+                            conf = 0.0
+                        return (rank, -conf)
+
+                    sorted_eps = sorted(data, key=_kr_sort_key)
+                    for ep in sorted_eps:
                         if not isinstance(ep, dict):
                             continue
                         ep_cls = ep.get("classification")
@@ -886,6 +904,13 @@ class DastInputCollector:
                             continue
                         url = str(ep.get("url") or "").strip()
                         method = str(ep.get("method") or "GET").upper()
+                        if (not allow_mutating_methods) and method in _MUTATING_DAST_METHODS:
+                            ctx.rejected_mutating_methods.append({
+                                "url": url,
+                                "method": method,
+                                "reason": "mutating_http_method_excluded_for_safe_dast",
+                            })
+                            continue
                         key = (method, url)
                         if url and key not in seen_keys:
                             seen_keys.add(key)
@@ -1037,8 +1062,9 @@ def evaluate_dast_template_inputs(
     if not method_candidates:
         return False, ["dast_incompatible_http_method"]
 
-    # 2. Check explicit `query_params` pre-condition if present on compatible methods
-    if req.checks_non_empty_query:
+    # 2. Check explicit `query_params` pre-condition or headless-only DAST query requirement
+    headless_only_dast = bool(req.requires_headless and req.is_dast and "http" not in {str(p).lower() for p in (req.protocols or [])})
+    if req.checks_non_empty_query or headless_only_dast:
         query_candidates = [r for r in method_candidates if r.has_query_params]
         if not query_candidates:
             return False, ["dast_missing_query_parameters"]

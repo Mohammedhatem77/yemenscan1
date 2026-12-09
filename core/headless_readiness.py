@@ -209,6 +209,7 @@ def build_chromium_launch_args(
     config: Optional[HeadlessEnvironmentConfig] = None,
     authorized_scopes: Sequence[str] = (),
     user_data_dir: str = "/tmp/chrome-profile",
+    proxy_server: Optional[str] = None,
 ) -> List[str]:
     """
     Construct hardened Chromium flags preserving the Renderer/Zygote/Utility
@@ -244,6 +245,11 @@ def build_chromium_launch_args(
         f"--remote-debugging-port={cfg.cdp_port}",
         f"--user-data-dir={user_data_dir}",
     ]
+    if proxy_server:
+        args.extend([
+            f"--proxy-server={proxy_server}",
+            "--proxy-bypass-list=127.0.0.1;localhost",
+        ])
     if "--no-sandbox" in args:
         raise HeadlessConfigurationError("Refusing to emit --no-sandbox flag")
     return args
@@ -276,6 +282,7 @@ def build_hardened_docker_run_args(
         args.extend(["--name", safe_name])
 
     args.extend([
+        "-w", "/tmp",
         "--user", cfg.container_user,
         "--cap-drop=ALL",
         "--security-opt", "no-new-privileges:true",
@@ -312,6 +319,7 @@ def build_cdp_container_entrypoint_script(
     config: Optional[HeadlessEnvironmentConfig] = None,
     authorized_scopes: Sequence[str] = (),
     user_data_dir: str = "/tmp/chrome-profile",
+    proxy_server: Optional[str] = None,
 ) -> str:
     """
     Build container shell script that:
@@ -334,6 +342,7 @@ def build_cdp_container_entrypoint_script(
         config=cfg,
         authorized_scopes=authorized_scopes,
         user_data_dir=user_data_dir,
+        proxy_server=proxy_server,
     )
     quoted_chr = " ".join(shlex.quote(a) for a in chr_args)
     quoted_nuc = " ".join(shlex.quote(a) for a in nuclei_args)
@@ -342,6 +351,7 @@ def build_cdp_container_entrypoint_script(
     return "\n".join([
         "set -u",
         f"mkdir -p /tmp/h /tmp/cfg /tmp/cache {shlex.quote(user_data_dir)}",
+        "cd /tmp || true",
         "cleanup() {",
         '  if [ -n "${CHR_PID:-}" ]; then',
         '    kill "$CHR_PID" 2>/dev/null || true',

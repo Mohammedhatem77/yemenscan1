@@ -1524,7 +1524,8 @@ class SequentialExecutionPlanner:
                 continue
             if dast_req.accepted_methods and rec.method not in dast_req.accepted_methods:
                 continue
-            if dast_req.checks_non_empty_query and not rec.has_query_params:
+            headless_only_dast = bool(dast_req.requires_headless and dast_req.is_dast and "http" not in {str(p).lower() for p in (dast_req.protocols or [])})
+            if (dast_req.checks_non_empty_query or headless_only_dast) and not rec.has_query_params:
                 continue
             if not any(_record_matches_template_part(rec, part) for part in dast_req.required_fuzz_parts):
                 continue
@@ -1665,6 +1666,10 @@ class SequentialExecutionPlanner:
                     pv = int(m_js_p.group(1))
                     if 1 <= pv <= 65535:
                         explicit_ports.add(pv)
+                for m_js_tern in re.finditer(r"""\bport\b\s*=\s*[^;\n?]*\?[^;\n:]*:\s*["']?(\d{1,5})["']?""", code_str):
+                    pv = int(m_js_tern.group(1))
+                    if 1 <= pv <= 65535:
+                        explicit_ports.add(pv)
                 for m_js_addr in re.finditer(r"""\+\s*["']:(\d{1,5})["']""", code_str):
                     pv = int(m_js_addr.group(1))
                     if 1 <= pv <= 65535:
@@ -1772,16 +1777,79 @@ class SequentialExecutionPlanner:
                 })
             return "https_origin_list", items, None
 
+        if protos in ({"websocket"}, {"http", "websocket"}):
+            proto_slug = "_".join(sorted(protos))
+            if not inventory.web_origins:
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
+            return "web_origin_list", [
+                {"input": o, "input_key": f"ws|{proto_slug}|{o}", "url": o}
+                for o in inventory.web_origins
+            ], None
+
+        if protos == {"whois"}:
+            if not inventory.domain_targets:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_whois_not_applicable"
+                return None, [], "incompatible_protocol_no_matching_assets:whois"
+            return "domain_list", [
+                {"input": d, "input_key": f"domain|whois|{d}", "domain": d}
+                for d in inventory.domain_targets
+            ], None
+
+        if protos == {"workflow"}:
+            return None, [], "incompatible_protocol_workflow_requires_workflow_runner"
+
+        if protos in ({"dns", "ssl"}, {"dns", "http", "ssl"}):
+            proto_slug = "_".join(sorted(protos))
+            https_domain_origins = [
+                o for o in inventory.domain_web_origins
+                if str(o).lower().startswith("https://")
+            ]
+            if not https_domain_origins:
+                if inventory.is_local_lab:
+                    return None, [], f"incompatible_protocol_local_lab_{proto_slug}_not_applicable"
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
+            return "domain_web_origin_list", [
+                {
+                    "input": o,
+                    "input_key": f"domain_ssl|{proto_slug}|{o}",
+                    "url": o,
+                    "domain": _extract_host(o),
+                }
+                for o in https_domain_origins
+            ], None
+
         compat = proto_compat or {}
         js_needs_net = bool(compat.get("js_requires_network", "network" in protos or protos == {"javascript"}))
         port_mode = str(compat.get("port_mode") or "unresolved_port_or_service")
         req_ports: Set[int] = set(compat.get("required_ports") or set())
 
-        if protos == {"http", "javascript"} and not js_needs_net:
+        if protos == {"network", "ssl"}:
+            if port_mode == "unresolved_port_or_service":
+                return None, [], "unresolved_protocol_compatibility:network_ssl_unresolved_port_or_service"
+            if not inventory.tls_endpoints:
+                return None, [], "incompatible_protocol_no_matching_assets:network_ssl"
+            if port_mode == "explicit_ports":
+                matched_tls = [
+                    ep for ep in inventory.tls_endpoints
+                    if (_normalize_host_port_value(ep) or ("", -1, ""))[1] in req_ports
+                ]
+                if not matched_tls:
+                    ports_str = ",".join(str(p) for p in sorted(req_ports))
+                    return None, [], f"incompatible_protocol_port_mismatch:network_ssl:required_ports={ports_str}"
+            else:
+                matched_tls = list(inventory.tls_endpoints)
+            return "tls_endpoint_list", [
+                {"input": ep, "input_key": f"tls|net_ssl|{ep}", "address": ep}
+                for ep in matched_tls
+            ], None
+
+        if protos in ({"http", "javascript"}, {"headless", "javascript"}, {"headless", "http", "javascript"}) and not js_needs_net:
+            proto_slug = "_".join(sorted(protos))
             if not inventory.web_origins:
-                return None, [], "incompatible_protocol_no_matching_assets:http_javascript"
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
             return "web_origin_list", [
-                {"input": o, "input_key": f"origin_js|{o}", "url": o}
+                {"input": o, "input_key": f"origin_js|{proto_slug}|{o}", "url": o}
                 for o in inventory.web_origins
             ], None
 
@@ -1806,14 +1874,22 @@ class SequentialExecutionPlanner:
                 for ep in matched_eps
             ], None
 
-        if protos in ({"http", "network"}, {"http", "javascript"}):
+        if protos in (
+            {"http", "network"},
+            {"http", "javascript"},
+            {"http", "network", "ssl"},
+            {"http", "javascript", "ssl"},
+            {"headless", "javascript"},
+            {"headless", "http", "javascript"},
+        ):
             proto_slug = "_".join(sorted(protos))
             if port_mode == "unresolved_port_or_service":
                 return None, [], f"unresolved_protocol_compatibility:{proto_slug}_unresolved_port_or_service"
-            if not inventory.web_origins or not inventory.network_endpoints:
+            origins_pool = inventory.https_origins if "ssl" in protos else inventory.web_origins
+            if not origins_pool or not inventory.network_endpoints:
                 return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
             paired_items: List[Dict[str, Any]] = []
-            for o in inventory.web_origins:
+            for o in origins_pool:
                 host = _extract_host(o)
                 host_eps = inventory.endpoints_by_host.get(host, [])
                 if not host_eps:
@@ -2347,13 +2423,15 @@ class SequentialExecutionPlanner:
                 "wapiti_used_as_nuclei_substitute": False,
             }
 
+            oast_blocked_cnt = int(blocking_reason_counts.get("interactsh_oast_unavailable", 0) or 0)
             exec_reqs = {
                 "headless_available": headless_available,
                 "headless_blocking_reasons": headless_block_reasons,
                 "headless_needed_by_plan": headless_planned > 0,
                 "dast_needed_by_plan": dast_planned > 0,
                 "oast_available": False,
-                "oast_status": "deferred",
+                "oast_status": "unavailable_no_self_hosted_server",
+                "oast_blocked_templates_count": oast_blocked_cnt,
                 "operational_excluded_tags": sorted(OPERATIONAL_RESTRICTED_TAGS),
                 "allow_intrusive": False,
                 "user_input_required_in_sequential": "target_only",

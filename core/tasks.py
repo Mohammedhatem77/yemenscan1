@@ -407,8 +407,11 @@ def _compute_dynamic_celery_limits(
                 pass
 
     # Allocate headroom for Stage 1/2 + Nuclei + Wapiti per-origin budget (capped at 6 hours)
-    scaled_soft = min(21600, max(base_soft, origin_count * per_origin_scan + 1800))
-    scaled_hard = min(23400, max(base_hard, scaled_soft + 900))
+    nuc_budget = int(profile_cfg.get("nuclei_total_timeout", 0) or 0)
+    wap_budget = int(profile_cfg.get("container_timeout_wapiti", 0) or 0)
+    stage_sum_budget = (nuc_budget + wap_budget + 1800) if nuc_budget > 0 else 0
+    scaled_soft = min(21600, max(base_soft, origin_count * per_origin_scan + 1800, stage_sum_budget))
+    scaled_hard = min(23400, max(base_hard, scaled_soft + 1800))
     return scaled_soft, scaled_hard
 
 

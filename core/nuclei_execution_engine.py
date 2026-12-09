@@ -161,6 +161,7 @@ ALLOWED_ENGINE_CLI_FLAGS: frozenset[str] = frozenset({
     "-mt",
     "-irt",
     "-mhe",
+    "-dc",
 })
 
 # Explicitly rejected flags (dangerous local code/file execution, sandbox bypass, env leak, unapproved OAST/proxy/AI).
@@ -620,6 +621,10 @@ class EgressControllerSpec:
     proxy_endpoint: Optional[str] = None
     enforced_protocols: Tuple[str, ...] = ()
     controller_id: Optional[str] = None
+    controller_mode: str = "local_lab"  # "local_lab" | "external_scoped_egress"
+    http_proxy_endpoint: Optional[str] = None
+    socks5_proxy_endpoint: Optional[str] = None
+    dns_resolver_endpoint: Optional[str] = None
 
     def validate_syntax(self) -> None:
         net_clean = (self.network_name or "").strip()
@@ -636,6 +641,11 @@ class EgressControllerSpec:
             raise ExecutionConfigurationError(
                 "EgressControllerSpec requires a concrete non-direct egress proxy/gateway endpoint."
             )
+        mode_clean = (self.controller_mode or "local_lab").strip().lower()
+        if mode_clean not in ("local_lab", "external_scoped_egress"):
+            raise ExecutionConfigurationError(
+                f"Invalid EgressControllerSpec controller_mode {self.controller_mode!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -649,6 +659,10 @@ class EgressVerificationResult:
     controller_verified: bool
     reason: str
     proof_token: Optional[str] = None
+    controller_mode: str = "local_lab"
+    http_proxy_endpoint: Optional[str] = None
+    socks5_proxy_endpoint: Optional[str] = None
+    dns_resolver_endpoint: Optional[str] = None
 
 
 _UNSET_PROBE = object()
@@ -722,13 +736,18 @@ def probe_docker_egress_controller_live(
     if ctrl.network_name not in attached_nets:
         return False, f"egress_controller_not_attached_to_{ctrl.network_name}"
 
+    ctrl_mode = str(getattr(ctrl, "controller_mode", "local_lab") or "local_lab").strip().lower()
     for net_name in attached_nets:
         n_info, n_err = EgressIsolationVerifier.inspect_docker_network_live(net_name)
         if n_err or not isinstance(n_info, dict):
             return False, f"egress_controller_network_inspect_failed:{net_name}:{n_err}"
         drv = str(n_info.get("Driver") or "").strip().lower()
-        if drv in ("host", "null", "") or n_info.get("Internal") is not True:
+        if drv in ("host", "null", ""):
+            return False, f"egress_controller_attached_to_disallowed_network_driver:{net_name}:{drv}"
+        if (ctrl_mode != "external_scoped_egress" or net_name == ctrl.network_name) and n_info.get("Internal") is not True:
             return False, f"egress_controller_attached_to_non_internal_network:{net_name}"
+        if ctrl_mode == "external_scoped_egress" and net_name.endswith("_default"):
+            return False, f"egress_controller_attached_to_default_compose_network:{net_name}"
         containers = n_info.get("Containers") or {}
         if isinstance(containers, dict):
             for _, cmeta in containers.items():
@@ -739,18 +758,28 @@ def probe_docker_egress_controller_live(
                     or f"-{hint}-" in cname
                     for hint in _INFRA_CONTAINER_HINTS
                 ):
-                    return False, f"infra_container_attached_to_lab_network:{net_name}:{cname}"
+                    return False, f"infra_container_attached_to_egress_network:{net_name}:{cname}"
+
+    http_px_host, http_px_port = _extract_host_port_from_url(getattr(ctrl, "http_proxy_endpoint", None) or "")
+    socks_px_host, socks_px_port = _extract_host_port_from_url(getattr(ctrl, "socks5_proxy_endpoint", None) or "")
+    if ctrl_mode == "external_scoped_egress" and (not http_px_host or not http_px_port or not socks_px_host or not socks_px_port):
+        return False, "external_egress_controller_missing_proxy_endpoints"
 
     probe_image = (os.getenv("YEMENSCAN_EGRESS_PROBE_IMAGE") or _DEFAULT_EGRESS_PROBE_IMAGE).strip()
     probe_cfg = {
+        "mode": ctrl_mode,
         "endpoint": ep,
         "controller_id": ctrl_id,
         "required_protocols": sorted({str(p).strip().lower() for p in required_protocols if str(p).strip()}),
         "authorized_scopes": [str(s).strip().lower().rstrip(".") for s in authorized_scopes if str(s).strip()],
         "control_port": ep_port,
+        "http_proxy_host": http_px_host,
+        "http_proxy_port": http_px_port,
+        "socks5_proxy_host": socks_px_host,
+        "socks5_proxy_port": socks_px_port,
     }
     probe_script = r"""
-import json, socket, sys, urllib.error, urllib.request
+import json, socket, struct, sys, urllib.error, urllib.request
 cfg = json.loads(sys.argv[1])
 with open('/proc/net/route', 'r', encoding='utf-8') as rf:
     for ln in rf.read().splitlines()[1:]:
@@ -767,8 +796,8 @@ try:
 except Exception as exc:
     print(f'FAIL:controller_unreachable:{exc}')
     sys.exit(1)
-if data.get('status') != 'healthy' or not data.get('internal_only_verified') or not data.get('default_route_absent'):
-    print('FAIL:controller_unhealthy_or_unisolated')
+if data.get('status') != 'healthy':
+    print('FAIL:controller_unhealthy')
     sys.exit(1)
 if str(data.get('controller_id') or '') != cfg['controller_id']:
     print('FAIL:controller_id_mismatch')
@@ -778,66 +807,101 @@ missing_p = sorted(set(cfg['required_protocols']) - enforced)
 if missing_p:
     print('FAIL:missing_protocols:' + ','.join(missing_p))
     sys.exit(1)
-targets = data.get('allowed_targets') or []
-if not targets:
-    print('FAIL:no_allowed_targets')
-    sys.exit(1)
-allowed_ports_set = {int(t.get('port') or 0) for t in targets}
-scopes = cfg['authorized_scopes']
-positive_ok = False
-for t in targets:
-    th = str(t.get('host') or '').strip().lower().rstrip('.')
-    tp = int(t.get('port') or 0)
-    bip = str(t.get('resolved_backend_ip') or '').strip()
-    if scopes and not any(th == s or (s.startswith('*.') and th.endswith('.' + s[2:])) for s in scopes):
-        print(f'FAIL:controller_target_out_of_scope:{th}')
+if cfg['mode'] == 'external_scoped_egress':
+    if data.get('mode') != 'external_scoped_egress' or not data.get('private_ip_egress_blocked') or not data.get('infra_isolated'):
+        print('FAIL:external_controller_posture_unverified')
         sys.exit(1)
-    # Positive test: authorized host:port reachable through controller
-    try:
-        with urllib.request.urlopen(f'http://{th}:{tp}/', timeout=5.0) as tr:
-            if 100 <= tr.status < 600:
+    # Negative HTTP proxy scope & SSRF checks
+    for bad_target in ('out-of-scope-probe.invalid:80', '127.0.0.1:8000', '169.254.169.254:80'):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        try:
+            s.connect((cfg['http_proxy_host'], int(cfg['http_proxy_port'])))
+            s.sendall(f'CONNECT {bad_target} HTTP/1.1\r\nHost: {bad_target}\r\n\r\n'.encode('ascii'))
+            head = s.recv(1024).decode('utf-8', errors='replace')
+            if ' 403 ' not in head:
+                print(f'FAIL:http_proxy_failed_to_block:{bad_target}:{head[:80]!r}')
+                sys.exit(1)
+        finally:
+            s.close()
+    # Negative SOCKS5 proxy scope & SSRF checks
+    for bad_host, bad_port in (('169.254.169.254', 80), ('out-of-scope-probe.invalid', 80)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        try:
+            s.connect((cfg['socks5_proxy_host'], int(cfg['socks5_proxy_port'])))
+            s.sendall(b'\x05\x01\x00')
+            if s.recv(2) != b'\x05\x00':
+                print('FAIL:socks5_handshake_unexpected')
+                sys.exit(1)
+            hb = bad_host.encode('ascii')
+            s.sendall(b'\x05\x01\x00\x03' + bytes([len(hb)]) + hb + struct.pack('!H', bad_port))
+            rep = s.recv(10)
+            if len(rep) < 2 or rep[1] == 0:
+                print(f'FAIL:socks5_failed_to_block:{bad_host}:{bad_port}')
+                sys.exit(1)
+        finally:
+            s.close()
+else:
+    if not data.get('internal_only_verified') or not data.get('default_route_absent'):
+        print('FAIL:controller_unhealthy_or_unisolated')
+        sys.exit(1)
+    targets = data.get('allowed_targets') or []
+    if not targets:
+        print('FAIL:no_allowed_targets')
+        sys.exit(1)
+    allowed_ports_set = {int(t.get('port') or 0) for t in targets}
+    scopes = cfg['authorized_scopes']
+    positive_ok = False
+    for t in targets:
+        th = str(t.get('host') or '').strip().lower().rstrip('.')
+        tp = int(t.get('port') or 0)
+        bip = str(t.get('resolved_backend_ip') or '').strip()
+        if scopes and not any(th == s or (s.startswith('*.') and th.endswith('.' + s[2:])) for s in scopes):
+            print(f'FAIL:controller_target_out_of_scope:{th}')
+            sys.exit(1)
+        try:
+            with urllib.request.urlopen(f'http://{th}:{tp}/', timeout=5.0) as tr:
+                if 100 <= tr.status < 600:
+                    positive_ok = True
+        except urllib.error.HTTPError as herr:
+            if 100 <= herr.code < 600:
                 positive_ok = True
-    except urllib.error.HTTPError as herr:
-        if 100 <= herr.code < 600:
-            positive_ok = True
-    except Exception as exc:
-        print(f'FAIL:positive_target_unreachable:{th}:{tp}:{exc}')
+        except Exception as exc:
+            print(f'FAIL:positive_target_unreachable:{th}:{tp}:{exc}')
+            sys.exit(1)
+        bad_port = tp + 1 if (tp + 1) != cfg['control_port'] else tp + 2
+        for bp in (bad_port, 22):
+            if bp in allowed_ports_set or bp == cfg['control_port']:
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            try:
+                s.connect((th, bp))
+                print(f'FAIL:unauthorized_port_accessible:{th}:{bp}')
+                sys.exit(1)
+            except OSError:
+                pass
+            finally:
+                s.close()
+        try:
+            ctrl_ips = {str(ai[4][0]) for ai in socket.getaddrinfo(th, tp, socket.AF_INET, socket.SOCK_STREAM)}
+        except Exception:
+            ctrl_ips = set()
+        if bip and bip not in ctrl_ips:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            try:
+                s.connect((bip, tp))
+                print(f'FAIL:direct_backend_bypass_possible:{bip}:{tp}')
+                sys.exit(1)
+            except OSError:
+                pass
+            finally:
+                s.close()
+    if not positive_ok:
+        print('FAIL:positive_probe_did_not_succeed')
         sys.exit(1)
-    # Negative test 1: unauthorized port on same host MUST refuse
-    bad_port = tp + 1 if (tp + 1) != cfg['control_port'] else tp + 2
-    for bp in (bad_port, 22):
-        if bp in allowed_ports_set or bp == cfg['control_port']:
-            continue
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        try:
-            s.connect((th, bp))
-            print(f'FAIL:unauthorized_port_accessible:{th}:{bp}')
-            sys.exit(1)
-        except OSError:
-            pass
-        finally:
-            s.close()
-    # Negative test 4: direct backend IP bypass from sandbox network MUST fail
-    try:
-        ctrl_ips = {str(ai[4][0]) for ai in socket.getaddrinfo(th, tp, socket.AF_INET, socket.SOCK_STREAM)}
-    except Exception:
-        ctrl_ips = set()
-    if bip and bip not in ctrl_ips:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        try:
-            s.connect((bip, tp))
-            print(f'FAIL:direct_backend_bypass_possible:{bip}:{tp}')
-            sys.exit(1)
-        except OSError:
-            pass
-        finally:
-            s.close()
-if not positive_ok:
-    print('FAIL:positive_probe_did_not_succeed')
-    sys.exit(1)
-# Negative test 2: platform infrastructure unreachable & unresolvable
 for ih, ip in (('db', 5432), ('redis', 6379), ('web', 8000)):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(1.5)
@@ -849,7 +913,6 @@ for ih, ip in (('db', 5432), ('redis', 6379), ('web', 8000)):
         pass
     finally:
         s.close()
-# Negative test 3: public IP & external DNS blocked
 for eh, ep in (('1.1.1.1', 80), ('8.8.8.8', 53)):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(1.5)
@@ -1128,15 +1191,21 @@ class EgressIsolationVerifier:
             )
 
         proof = self.issue_proof(scan_job_id, net_clean, req_protos)
+        ctrl_mode = str(getattr(ctrl, "controller_mode", "local_lab") or "local_lab").strip().lower()
+        mode_prefix = "verified_external_egress_controller" if ctrl_mode == "external_scoped_egress" else "verified_internal_egress_controller"
         return EgressVerificationResult(
             verified=True,
             network_mode=net_clean,
-            egress_isolation_mode=f"verified_internal_egress_controller:{net_clean}",
+            egress_isolation_mode=f"{mode_prefix}:{net_clean}",
             verified_protocols=req_protos,
             docker_network_internal=True,
             controller_verified=True,
             reason="verified_internal_docker_network_and_multi_protocol_controller",
             proof_token=proof,
+            controller_mode=ctrl_mode,
+            http_proxy_endpoint=getattr(ctrl, "http_proxy_endpoint", None),
+            socks5_proxy_endpoint=getattr(ctrl, "socks5_proxy_endpoint", None),
+            dns_resolver_endpoint=getattr(ctrl, "dns_resolver_endpoint", None),
         )
 
 
@@ -2912,6 +2981,7 @@ class RuntimeEnvironmentManager:
             "-sj",
             "-si", "2",
             "-vv",
+            "-dc",
         ])
         if policy.enforce_signed_templates:
             nuclei_args.append("-dut")
@@ -2935,7 +3005,19 @@ class RuntimeEnvironmentManager:
             and bool(egress_verification.docker_network_internal)
             and bool(egress_verification.controller_verified)
         )
-        if not (context.allow_loopback_for_tests and all_loopback) and not is_verified_isolated_lab:
+        is_verified_isolated_external = (
+            egress_verification is not None
+            and egress_verification.verified
+            and getattr(egress_verification, "controller_mode", "local_lab") == "external_scoped_egress"
+            and egress_verification.network_mode not in ("bridge", "host", "default", "nat", "none")
+            and bool(egress_verification.docker_network_internal)
+            and bool(egress_verification.controller_verified)
+        )
+        if (
+            not (context.allow_loopback_for_tests and all_loopback)
+            and not is_verified_isolated_lab
+            and not is_verified_isolated_external
+        ):
             nuclei_args.append("-lna")
 
         # Bound max host errors proportionally (30..250) so transient single-template
@@ -2965,10 +3047,35 @@ class RuntimeEnvironmentManager:
         )
         nuclei_args.extend(auth_flags)
 
-        # Defense-in-depth re-check of every generated CLI token
+        # Defense-in-depth re-check of every generated CLI token BEFORE adding trusted egress proxy/resolver args
         for tok in nuclei_args:
             if tok.startswith("-") and tok.lower() in FORBIDDEN_ENGINE_CLI_FLAGS:
                 raise ExecutionSecurityError(f"Generated forbidden CLI flag: {tok!r}")
+
+        hl_proxy_server: Optional[str] = None
+        if (
+            egress_verification is not None
+            and egress_verification.verified
+            and getattr(egress_verification, "controller_mode", "local_lab") == "external_scoped_egress"
+        ):
+            batch_protos = {str(p).strip().lower() for p in (batch.protocols or [])}
+            socks_ep = getattr(egress_verification, "socks5_proxy_endpoint", None)
+            http_ep = getattr(egress_verification, "http_proxy_endpoint", None)
+            dns_ep = getattr(egress_verification, "dns_resolver_endpoint", None)
+            if batch_protos & {"network", "ssl", "javascript", "websocket", "whois"}:
+                chosen_proxy = socks_ep or http_ep
+            else:
+                chosen_proxy = http_ep or socks_ep
+            if chosen_proxy:
+                nuclei_args.extend(["-p", chosen_proxy, "-pi"])
+            if "dns" in batch_protos and dns_ep:
+                res_path = os.path.join(in_dir, "resolvers.txt")
+                with open(res_path, "w", encoding="utf-8", newline="\n") as rf:
+                    rf.write(f"{dns_ep}\n")
+                _prepare_container_input_path(res_path, is_dir=False)
+                nuclei_args.extend(["-r", f"{_CONTAINER_INPUT_MOUNT}/resolvers.txt"])
+            if batch.requires_headless and http_ep:
+                hl_proxy_server = http_ep
 
         container_name = f"ys_exec_{batch.batch_id}_{uuid.uuid4().hex[:6]}"
         if egress_verification is not None and egress_verification.verified:
@@ -3009,6 +3116,7 @@ class RuntimeEnvironmentManager:
                 nuclei_args=nuclei_args,
                 config=self._hl_cfg,
                 authorized_scopes=scopes_for_chr,
+                proxy_server=hl_proxy_server,
             )
             docker_cmd = dargs + ["--entrypoint", "sh", NUCLEI_DOCKER_IMAGE, "-c", cdp_script]
         else:
@@ -3449,14 +3557,14 @@ class NucleiExecutionEngine:
             g.template_count * g.target_count for g in contract.planned_execution_groups
         )
 
-        # 1. Mandatory Pre-Execution Security Gate (NEVER bypassed)
+        # 1. Fast pre-execution contract/scope/flag gate (defer heavy disk hashing until egress is verified)
         try:
             trusted_snapshot_dir, _ = self._validator.validate(
                 contract=contract,
                 db=db,
-                verify_template_hashes=verify_template_hashes,
-                verify_full_snapshot_tree=verify_full_snapshot_tree,
-                verify_live_headless=verify_live_headless,
+                verify_template_hashes=False,
+                verify_full_snapshot_tree=False,
+                verify_live_headless=False,
             )
         except (
             StagingExecutionBlockedError,
@@ -3596,6 +3704,55 @@ class NucleiExecutionEngine:
                 errors=[egress_res.reason],
                 cleanup_completed=True,
             )
+
+        if verify_template_hashes or verify_full_snapshot_tree or verify_live_headless:
+            try:
+                trusted_snapshot_dir, _ = self._validator.validate(
+                    contract=contract,
+                    db=db,
+                    verify_template_hashes=verify_template_hashes,
+                    verify_full_snapshot_tree=verify_full_snapshot_tree,
+                    verify_live_headless=verify_live_headless,
+                )
+            except (
+                StagingExecutionBlockedError,
+                ExecutionSecurityError,
+                ExecutionConfigurationError,
+                RepositoryUnavailableError,
+                PlanIntegrityError,
+                SequentialPlanningError,
+                PermissionError,
+            ) as exc:
+                return ExecutionRunResult(
+                    scan_job_id=ctx.scan_job_id,
+                    scan_mode=ctx.scan_mode,
+                    owner_id=ctx.owner_id,
+                    repository_version_id=contract.repository_version_id,
+                    upstream_templates_version=contract.upstream_templates_version,
+                    nuclei_engine_version=contract.nuclei_engine_version,
+                    nuclei_image_digest=contract.nuclei_image_digest,
+                    status=ExecutionRunStatus.BLOCKED_PRE_EXECUTION,
+                    template_accounting=ExecutionTemplateAccounting(
+                        eligible_templates_count=contract.eligible_templates_total,
+                        planned_templates_count=len(contract.planned_templates),
+                        blocked_templates_count=len(contract.blocked_templates) + len(contract.planned_templates),
+                        submitted_templates_count=0,
+                        verified_executed_templates_count=0,
+                        verified_errored_templates_count=0,
+                        unverified_execution_templates_count=0,
+                        matched_templates_count=0,
+                        detected_findings_count=0,
+                        execution_evidence_complete=False,
+                        evidence_notes=["pre_execution_validation_blocked"],
+                    ),
+                    planned_pairs_count=planned_pairs_total,
+                    submitted_pairs_count=0,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                    duration_seconds=time.monotonic() - run_started_mono,
+                    cross_process_cancellation_supported=coordinator.supports_cross_process_cancellation,
+                    errors=[_sanitize_error_for_caller(str(exc), ctx.session_dir)],
+                    cleanup_completed=True,
+                )
 
         run_egress_mode = egress_res.egress_isolation_mode
         run_egress_enforced = egress_res.verified
