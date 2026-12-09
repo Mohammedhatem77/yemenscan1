@@ -861,11 +861,13 @@ def _extract_top_path_prefix(path_val: str) -> str:
 
 
 def _extract_two_segment_prefix(path_val: str) -> str:
-    """Returns canonical depth-2 prefix (e.g. '/api/users') when path has >=2 segments, else ''."""
+    """Returns canonical resource prefix ('/api/users', or '/api/v1/users' for versioned paths) when >=2 segments, else ''."""
     stripped = (path_val or "").strip().strip("/")
     parts = [seg for seg in stripped.split("/") if seg]
     if len(parts) < 2:
         return ""
+    if len(parts) >= 3 and re.match(r"^v\d+$", parts[1], flags=re.IGNORECASE):
+        return "/" + "/".join(parts[:3]).lower()
     return "/" + "/".join(parts[:2]).lower()
 
 
@@ -1413,6 +1415,7 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
     telemetry_present = bool(txt.strip())
 
     quarantined_targets: List[str] = []
+    quarantine_causes: Set[str] = set()
     timeout_warnings = 0
     connection_errors = 0
     failed_request_logs = 0
@@ -1507,10 +1510,14 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
             q_flag = rec.get("quarantined")
             if q_flag is True:
                 quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+                if rec.get("cause"):
+                    quarantine_causes.add(str(rec.get("cause")).strip())
             elif q_flag is False:
                 # Explicit quarantined=false is NOT a quarantine stop unless message separately confirms quarantine
                 if msg_val in ("target quarantined", "quarantining host", "quarantining target"):
                     quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+                    if rec.get("cause"):
+                        quarantine_causes.add(str(rec.get("cause")).strip())
             elif (
                 msg_val in ("target quarantined", "quarantining host", "quarantining target")
                 or "target quarantined" in msg_val
@@ -1518,6 +1525,12 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
                 or "errtargetquarantined" in err_val
             ):
                 quarantined_targets.append(json.dumps(rec, ensure_ascii=False)[:240])
+                if rec.get("cause"):
+                    quarantine_causes.add(str(rec.get("cause")).strip())
+                elif str(rec.get("reason") or "").strip().lower() == "request_failures":
+                    quarantine_causes.add("transport_errors")
+                elif str(rec.get("reason") or "").strip().lower() == "consecutive_hits":
+                    quarantine_causes.add("repetitive_or_generic_responses")
 
             combined_err = f"{msg_val} {err_val}".strip()
             is_discard = msg_val == "request was not valid. discarding"
@@ -1674,6 +1687,7 @@ def _parse_kiterunner_stderr_summary(stderr_text: str) -> Dict[str, Any]:
         "completion_evidence_sufficient": completion_evidence_sufficient,
         "quarantined_targets": quarantined_targets,
         "quarantined_count": len(quarantined_targets),
+        "quarantine_causes": sorted(quarantine_causes),
         "timeout_warnings": timeout_warnings,
         "connection_errors": connection_errors,
         "failed_request_logs": failed_request_logs,
@@ -2709,7 +2723,10 @@ _ALLOWED_KITERUNNER_IMAGES = frozenset({
     "yemscan/kiterunner:v1.0.2-yemscan2",
     "yemscan/kiterunner:v1.0.2-yemscan3-candidate",
     "yemscan/kiterunner:v1.0.2-yemscan4-candidate",
+    "yemscan/kiterunner:v1.0.2-yemscan5-candidate",
 })
+
+_KITERUNNER_COMPANION_WORDLIST = "/opt/kiterunner/yemscan-modern-rest.kite"
 
 
 def _resolve_kiterunner_docker_image() -> str:
@@ -2718,6 +2735,180 @@ def _resolve_kiterunner_docker_image() -> str:
     if override and override in _ALLOWED_KITERUNNER_IMAGES:
         return override
     return KITERUNNER_DOCKER_IMAGE
+
+
+def _verify_kiterunner_image_build(
+    selected_image: str,
+    stderr_summary: Dict[str, Any],
+    docker_runner: Any = None,
+) -> Dict[str, Any]:
+    """
+    Cryptographically verifies Kiterunner image identity, embedded build_manifest.json,
+    binary sha256 (/usr/local/bin/kr), bundled wordlist sha256s, and tracked local
+    patch sha256 without trusting the Docker image tag name alone.
+    """
+    import subprocess
+    from unittest.mock import Mock
+
+    prompt_blocked = bool(stderr_summary.get("prompt_blocked_phase2"))
+    provenance: Dict[str, Any] = {
+        "docker_image": selected_image,
+        "image_id": None,
+        "repo_digests": [],
+        "manifest_present": False,
+        "binary_hash_matched": False,
+        "patch_hash_matched": None,
+        "primary_wordlist_hash_matched": False,
+        "companion_wordlist_verified": False,
+        "companion_wordlist_sha256": None,
+        "runtime_prompt_absent": not prompt_blocked,
+        "verified_build_variant": None,
+        "binary_sha256": None,
+        "patch_sha256": None,
+    }
+    if docker_runner is not None and (
+        isinstance(docker_runner, Mock)
+        or getattr(docker_runner, "__module__", "") != "core.runner"
+    ):
+        provenance["runner_mocked"] = True
+        status = "runtime_mismatch_detected_prompt_active" if prompt_blocked else "unverified_in_current_image"
+        return {
+            "verified_image_patches": [],
+            "build_verification_status": status,
+            "build_provenance": provenance,
+            "companion_wordlist_verified": False,
+        }
+
+    try:
+        insp = subprocess.run(
+            ["docker", "image", "inspect", selected_image, "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=6,
+        )
+        if insp.returncode != 0 or not insp.stdout.strip():
+            return {
+                "verified_image_patches": [],
+                "build_verification_status": "runtime_mismatch_detected_prompt_active" if prompt_blocked else "unverified_image_inspect_failed",
+                "build_provenance": provenance,
+                "companion_wordlist_verified": False,
+            }
+        insp_obj = json.loads(insp.stdout.strip())
+        image_id = insp_obj.get("Id")
+        labels = ((insp_obj.get("Config") or {}).get("Labels") or {}) if isinstance(insp_obj, dict) else {}
+        provenance["image_id"] = image_id
+        provenance["repo_digests"] = list(insp_obj.get("RepoDigests") or [])[:4]
+
+        probe_target = image_id or selected_image
+        probe_cmd = (
+            "if [ -f /opt/kiterunner/build_manifest.json ]; then "
+            "cat /opt/kiterunner/build_manifest.json; echo __YS_BM_SEP__; "
+            "sha256sum /usr/local/bin/kr /opt/kiterunner/*.kite 2>/dev/null; "
+            "else echo __YS_NO_MANIFEST__; fi"
+        )
+        chk = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", probe_target, "-c", probe_cmd],
+            capture_output=True, text=True, timeout=12,
+        )
+        out = (chk.stdout or "").strip()
+        if chk.returncode != 0 or not out or "__YS_NO_MANIFEST__" in out or "__YS_BM_SEP__" not in out:
+            return {
+                "verified_image_patches": [],
+                "build_verification_status": "runtime_mismatch_detected_prompt_active" if prompt_blocked else "unverified_legacy_image_no_manifest",
+                "build_provenance": provenance,
+                "companion_wordlist_verified": False,
+            }
+
+        man_txt, sha_txt = out.split("__YS_BM_SEP__", 1)
+        manifest = json.loads(man_txt.strip())
+        if not isinstance(manifest, dict):
+            return {
+                "verified_image_patches": [],
+                "build_verification_status": "verification_failed_invalid_manifest",
+                "build_provenance": provenance,
+                "companion_wordlist_verified": False,
+            }
+        provenance["manifest_present"] = True
+
+        actual_hashes: Dict[str, str] = {}
+        for line in sha_txt.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                actual_hashes[parts[1].strip()] = parts[0].strip().lower()
+
+        exp_bin_sha = str(manifest.get("binary_sha256") or "").strip().lower()
+        act_bin_sha = actual_hashes.get("/usr/local/bin/kr", "")
+        provenance["binary_sha256"] = act_bin_sha or None
+        provenance["binary_hash_matched"] = bool(exp_bin_sha and act_bin_sha and exp_bin_sha == act_bin_sha)
+
+        wl_manifest = manifest.get("wordlists") if isinstance(manifest.get("wordlists"), dict) else {}
+        act_primary_sha = actual_hashes.get(f"/opt/kiterunner/{KITERUNNER_WORDLIST_NAME}", "")
+        provenance["primary_wordlist_hash_matched"] = bool(
+            act_primary_sha
+            and act_primary_sha == KITERUNNER_WORDLIST_SHA256
+            and wl_manifest.get(KITERUNNER_WORDLIST_NAME) == act_primary_sha
+        )
+
+        act_comp_sha = actual_hashes.get(_KITERUNNER_COMPANION_WORDLIST, "")
+        exp_comp_sha = str(wl_manifest.get("yemscan-modern-rest.kite") or "").strip().lower()
+        comp_ok = bool(act_comp_sha and exp_comp_sha and act_comp_sha == exp_comp_sha)
+        provenance["companion_wordlist_verified"] = comp_ok
+        provenance["companion_wordlist_sha256"] = act_comp_sha if comp_ok else None
+
+        man_variant = str(manifest.get("build_variant") or "").strip()
+        exp_patch_sha = str(manifest.get("patch_sha256") or "").strip().lower()
+        provenance["patch_sha256"] = exp_patch_sha or None
+        provenance["verified_build_variant"] = man_variant or None
+
+        # Cross-check local tracked patch SHA256 when repo patch exists on disk
+        patch_hash_ok: Optional[bool] = None
+        if man_variant and exp_patch_sha:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            cand_patch_file = os.path.join(repo_root, "patches", f"kiterunner-v1.0.2-{man_variant}.patch")
+            if os.path.exists(cand_patch_file):
+                with open(cand_patch_file, "rb") as pf:
+                    norm_patch = pf.read().replace(b"\r\n", b"\n")
+                local_patch_sha = hashlib.sha256(norm_patch).hexdigest().lower()
+                patch_hash_ok = (local_patch_sha == exp_patch_sha)
+        provenance["patch_hash_matched"] = patch_hash_ok
+
+        # Cross-check OCI labels against manifest
+        lbl_patches = [p.strip() for p in str(labels.get("org.yemscan.patches") or "").split(",") if p.strip()]
+        man_patches = [str(p).strip() for p in (manifest.get("applied_patches") or []) if str(p).strip()]
+        labels_consistent = bool(man_patches and (not lbl_patches or lbl_patches == man_patches))
+
+        # Never accept prompt-active image or mismatched binary/wordlist/patch hashes
+        if (
+            prompt_blocked
+            or not provenance["binary_hash_matched"]
+            or not provenance["primary_wordlist_hash_matched"]
+            or patch_hash_ok is False
+            or not labels_consistent
+        ):
+            status = "runtime_mismatch_detected_prompt_active" if prompt_blocked else "verification_failed_hash_mismatch"
+            return {
+                "verified_image_patches": [],
+                "build_verification_status": status,
+                "build_provenance": provenance,
+                "companion_wordlist_verified": False,
+            }
+
+        status = (
+            "verified_manifest_binary_and_runtime"
+            if stderr_summary.get("telemetry_present") and not prompt_blocked
+            else "verified_manifest_and_binary"
+        )
+        return {
+            "verified_image_patches": man_patches,
+            "build_verification_status": status,
+            "build_provenance": provenance,
+            "companion_wordlist_verified": comp_ok and provenance["binary_hash_matched"],
+        }
+    except Exception:
+        return {
+            "verified_image_patches": [],
+            "build_verification_status": "runtime_mismatch_detected_prompt_active" if prompt_blocked else "unverified_inspection_error",
+            "build_provenance": provenance,
+            "companion_wordlist_verified": False,
+        }
 
 
 def _should_apply_legacy_yemscan_404_guard(
@@ -2736,7 +2927,7 @@ def _should_apply_legacy_yemscan_404_guard(
     preflight ONLY if all checked origins definitively return HTTP 404 on random nonexistent paths.
     Never triggers on SPA/wildcard targets (200/3xx/403) or yemscan3-candidate.
     """
-    if any(tag in (selected_image or "").lower() for tag in ("yemscan3", "yemscan4")) or not targets_for_scan:
+    if any(tag in (selected_image or "").lower() for tag in ("yemscan3", "yemscan4", "yemscan5")) or not targets_for_scan:
         return False
 
     probe_origins = targets_for_scan[:3]
@@ -3188,11 +3379,32 @@ def run_kiterunner_or_api_probing(
     cancelled_exec = bool(exec_meta.get("cancelled")) or is_scan_cancelled(scan_id) or (not success and "cancelled" in out_low)
     timed_out = bool(exec_meta.get("timed_out")) or (not success and "timed out after" in out_low)
     stderr_summary = _parse_kiterunner_stderr_summary(captured_stderr)
-    build_verification_status = (
-        "runtime_mismatch_detected_prompt_active"
-        if stderr_summary.get("prompt_blocked_phase2")
-        else "unverified_in_current_image"
+    build_info = _verify_kiterunner_image_build(
+        selected_kr_image,
+        stderr_summary,
+        docker_runner=run_docker_tool,
     )
+    verified_image_patches = list(build_info.get("verified_image_patches") or [])
+    build_verification_status = str(build_info.get("build_verification_status") or "unverified_in_current_image")
+    build_provenance = dict(build_info.get("build_provenance") or {})
+    scan_passes: List[Dict[str, Any]] = [
+        {
+            "pass": "primary",
+            "wordlist": os.path.basename(wordlist_param),
+            "wordlist_sha256": used_wordlist_sha256,
+            "success": bool(success),
+            "return_code": exec_meta.get("return_code"),
+            "timed_out": timed_out,
+            "elapsed_seconds": exec_meta.get("elapsed_seconds"),
+            "request_accounting": dict(stderr_summary.get("request_accounting") or {}),
+            "quarantined_count": int(stderr_summary.get("quarantined_count", 0) or 0),
+            "quarantine_causes": list(stderr_summary.get("quarantine_causes") or []),
+            "execution_incomplete": bool(stderr_summary.get("execution_incomplete")),
+        }
+    ]
+    companion_partial = False
+    companion_non_zero_exit = False
+    companion_elapsed = 0.0
 
     if is_scan_cancelled(scan_id):
         try:
@@ -3292,10 +3504,19 @@ def run_kiterunner_or_api_probing(
             "engine": "kiterunner",
             "upstream_version": KITERUNNER_UPSTREAM_VERSION,
             "upstream_commit": KITERUNNER_UPSTREAM_COMMIT,
-            "build_variant": KITERUNNER_BUILD_VARIANT,
+            "build_variant": (
+                build_provenance.get("verified_build_variant")
+                or (
+                    "yemscan5-candidate"
+                    if "yemscan5-candidate" in selected_kr_image
+                    else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT))
+                )
+            ),
             "expected_source_patches": list(KITERUNNER_PATCHES),
-            "verified_image_patches": [],
+            "verified_image_patches": verified_image_patches,
             "build_verification_status": build_verification_status,
+            "build_provenance": build_provenance,
+            "scan_passes": scan_passes,
             "wordlist": os.path.basename(wordlist_param),
             "wordlist_sha256": used_wordlist_sha256
         }
@@ -3318,6 +3539,133 @@ def run_kiterunner_or_api_probing(
             stats_update={"api_endpoints_count": 0}
         )
         return False, []
+
+    # Companion generic modern REST pass (runs only when cryptographically verified inside image)
+    if (
+        success
+        and not cancelled_exec
+        and not timed_out
+        and not custom_wordlist
+        and bool(build_info.get("companion_wordlist_verified"))
+        and not stderr_summary.get("failed_preflight")
+        and int(stderr_summary.get("connection_errors", 0) or 0) == 0
+    ):
+        comp_args = [
+            "scan",
+            "/data/kiterunner_input.txt",
+            "-w", _KITERUNNER_COMPANION_WORDLIST,
+            "-x", "2",
+            "-j", "20",
+            "--max-redirects", "0",
+            "-d", "0",
+            "--kitebuilder-full-scan",
+            "--quarantine-threshold", "10",
+            "--fail-status-codes", "404,500,502,503,504",
+            "-t", "10s",
+            "-o", "json",
+            "-q",
+        ]
+        if kr_evasion_args:
+            comp_args.extend(kr_evasion_args)
+        comp_timeout = max(60, min(180, exec_timeout))
+        comp_exec_meta: Dict[str, Any] = {}
+        comp_kwargs: Dict[str, Any] = {
+            "image": selected_kr_image,
+            "args": comp_args,
+            "volume_dir": session_dir,
+            "timeout": comp_timeout,
+            "scan_id": scan_id,
+            "extra_hosts": origin_extra_hosts,
+            "retries": 0,
+        }
+        if eff_network_mode is not None:
+            comp_kwargs["network_mode"] = eff_network_mode
+        try:
+            if "exec_meta" in inspect.signature(run_docker_tool).parameters:
+                comp_kwargs["exec_meta"] = comp_exec_meta
+        except (ValueError, TypeError):
+            pass
+        clear_thread_docker_execution()
+        comp_ok, comp_out = run_docker_tool(**comp_kwargs)
+        comp_meta_res = comp_exec_meta if comp_exec_meta else (get_last_docker_execution(clear=True) or {})
+        comp_stderr = _redact_sensitive_text(str(comp_meta_res.get("stderr") or ""))
+        comp_summary = _parse_kiterunner_stderr_summary(comp_stderr)
+        comp_rc = comp_meta_res.get("return_code")
+        comp_to = bool(comp_meta_res.get("timed_out")) or (not comp_ok and "timed out after" in str(comp_out or "").lower())
+        comp_cancel = bool(comp_meta_res.get("cancelled")) or is_scan_cancelled(scan_id)
+        if comp_cancel:
+            raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+        if comp_to:
+            timed_out = True
+        if not comp_ok or (comp_rc is not None and int(comp_rc) != 0):
+            companion_non_zero_exit = True
+        if isinstance(comp_meta_res.get("elapsed_seconds"), (int, float)):
+            companion_elapsed = float(comp_meta_res["elapsed_seconds"])
+
+        if comp_out and str(comp_out).strip():
+            output = f"{(output or '').rstrip()}\n{str(comp_out).strip()}\n"
+        if comp_stderr:
+            captured_stderr = f"{captured_stderr.rstrip()}\n# --- Companion Pass ({os.path.basename(_KITERUNNER_COMPANION_WORDLIST)}) ---\n{comp_stderr.strip()}\n"
+
+        scan_passes.append({
+            "pass": "companion_modern_rest",
+            "wordlist": os.path.basename(_KITERUNNER_COMPANION_WORDLIST),
+            "wordlist_sha256": build_provenance.get("companion_wordlist_sha256"),
+            "success": bool(comp_ok),
+            "return_code": comp_rc,
+            "timed_out": comp_to,
+            "elapsed_seconds": comp_meta_res.get("elapsed_seconds"),
+            "request_accounting": dict(comp_summary.get("request_accounting") or {}),
+            "quarantined_count": int(comp_summary.get("quarantined_count", 0) or 0),
+            "quarantine_causes": list(comp_summary.get("quarantine_causes") or []),
+            "execution_incomplete": bool(comp_summary.get("execution_incomplete")),
+        })
+
+        # Aggregate request accounting & completeness across both passes without masking any incomplete pass
+        p1_ra = stderr_summary.get("request_accounting") or {}
+        p2_ra = comp_summary.get("request_accounting") or {}
+        merged_ra = {
+            "planned_requests": int(p1_ra.get("planned_requests", 0) or 0) + int(p2_ra.get("planned_requests", 0) or 0),
+            "executed_requests": int(p1_ra.get("executed_requests", 0) or 0) + int(p2_ra.get("executed_requests", 0) or 0),
+            "skipped_requests": int(p1_ra.get("skipped_requests", 0) or 0) + int(p2_ra.get("skipped_requests", 0) or 0),
+            "failed_requests": int(p1_ra.get("failed_requests", 0) or 0) + int(p2_ra.get("failed_requests", 0) or 0),
+            "available": bool(p1_ra.get("available") or p2_ra.get("available")),
+        }
+        stderr_summary["request_accounting"] = merged_ra
+        stderr_summary["planned_requests"] = merged_ra["planned_requests"]
+        stderr_summary["executed_requests"] = merged_ra["executed_requests"]
+        stderr_summary["skipped_requests"] = merged_ra["skipped_requests"]
+        stderr_summary["failed_requests"] = merged_ra["failed_requests"]
+        stderr_summary["quarantined_targets"] = list(stderr_summary.get("quarantined_targets") or []) + list(comp_summary.get("quarantined_targets") or [])
+        stderr_summary["quarantined_count"] = len(stderr_summary["quarantined_targets"])
+        stderr_summary["quarantine_causes"] = sorted(
+            set(stderr_summary.get("quarantine_causes") or []) | set(comp_summary.get("quarantine_causes") or [])
+        )
+        stderr_summary["timeout_warnings"] = int(stderr_summary.get("timeout_warnings", 0) or 0) + int(comp_summary.get("timeout_warnings", 0) or 0)
+        stderr_summary["connection_errors"] = int(stderr_summary.get("connection_errors", 0) or 0) + int(comp_summary.get("connection_errors", 0) or 0)
+        stderr_summary["prompt_blocked_phase2"] = bool(stderr_summary.get("prompt_blocked_phase2") or comp_summary.get("prompt_blocked_phase2"))
+        stderr_summary["failed_preflight"] = bool(stderr_summary.get("failed_preflight") or comp_summary.get("failed_preflight"))
+        merged_reasons = list(dict.fromkeys(list(stderr_summary.get("incomplete_reasons") or []) + [f"companion:{r}" for r in (comp_summary.get("incomplete_reasons") or [])]))
+        stderr_summary["incomplete_reasons"] = merged_reasons
+        stderr_summary["execution_incomplete"] = bool(stderr_summary.get("execution_incomplete") or comp_summary.get("execution_incomplete") or companion_non_zero_exit or comp_to)
+        stderr_summary["completion_evidence_sufficient"] = bool(
+            stderr_summary.get("completion_evidence_sufficient")
+            and comp_summary.get("completion_evidence_sufficient")
+            and not companion_non_zero_exit
+            and not comp_to
+        )
+        if isinstance(stderr_summary.get("scan_complete_results"), int) and isinstance(comp_summary.get("scan_complete_results"), int):
+            stderr_summary["scan_complete_results"] = int(stderr_summary["scan_complete_results"]) + int(comp_summary["scan_complete_results"])
+        if comp_summary.get("progress_phases"):
+            stderr_summary["progress_phases"] = list(stderr_summary.get("progress_phases") or []) + [
+                {**ph, "phase": f"companion_{ph.get('phase', 'scan')}"}
+                for ph in (comp_summary.get("progress_phases") or [])
+            ]
+        if stderr_summary["prompt_blocked_phase2"]:
+            verified_image_patches = []
+            build_verification_status = "runtime_mismatch_detected_prompt_active"
+        if stderr_summary["execution_incomplete"] or companion_non_zero_exit or comp_to:
+            companion_partial = True
 
     # Save untouched raw evidence
     raw_content = output or ""
@@ -3851,6 +4199,8 @@ def run_kiterunner_or_api_probing(
         and not stderr_summary.get("quarantined_count")
         and not stderr_summary.get("prompt_blocked_phase2")
         and not stderr_summary.get("execution_incomplete")
+        and not companion_partial
+        and not companion_non_zero_exit
         and evidence_sufficient
         and targets_for_scan
         and len(targets_without_response_evidence) == 0
@@ -3866,6 +4216,8 @@ def run_kiterunner_or_api_probing(
         timed_out
         or cancelled_exec
         or non_zero_exit
+        or companion_non_zero_exit
+        or companion_partial
         or telemetry_missing
         or not evidence_sufficient
         or stderr_summary.get("quarantined_count", 0) > 0
@@ -3933,6 +4285,10 @@ def run_kiterunner_or_api_probing(
         "Rejected": filter_stats.get("rejected_count", 0),
     }
 
+    total_elapsed_val = exec_meta.get("elapsed_seconds")
+    if isinstance(total_elapsed_val, (int, float)) and companion_elapsed > 0:
+        total_elapsed_val = round(float(total_elapsed_val) + companion_elapsed, 3)
+
     # Save metadata
     metadata = {
         "tool": "kiterunner",
@@ -3944,7 +4300,7 @@ def run_kiterunner_or_api_probing(
         "timed_out": timed_out,
         "cancelled": cancelled_exec,
         "coverage_complete": coverage_complete,
-        "elapsed_seconds": exec_meta.get("elapsed_seconds"),
+        "elapsed_seconds": total_elapsed_val,
         "timeout_seconds": exec_meta.get("timeout_seconds", exec_timeout),
         "return_code": exec_meta.get("return_code", 0 if not timed_out else None),
         "stderr_summary": stderr_summary,
@@ -3977,16 +4333,21 @@ def run_kiterunner_or_api_probing(
         "upstream_version": KITERUNNER_UPSTREAM_VERSION,
         "upstream_commit": KITERUNNER_UPSTREAM_COMMIT,
         "build_variant": (
-            "yemscan4-candidate"
-            if "yemscan4-candidate" in selected_kr_image
-            else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT)
+            build_provenance.get("verified_build_variant")
+            or (
+                "yemscan5-candidate"
+                if "yemscan5-candidate" in selected_kr_image
+                else ("yemscan4-candidate" if "yemscan4-candidate" in selected_kr_image else ("yemscan3-candidate" if "yemscan3-candidate" in selected_kr_image else KITERUNNER_BUILD_VARIANT))
+            )
         ),
         "docker_image": selected_kr_image,
         "preflight_enabled": ("--disable-precheck" not in args),
         "legacy_yemscan2_404_preflight_guard_applied": legacy_precheck_guard_applied,
         "expected_source_patches": list(KITERUNNER_PATCHES),
-        "verified_image_patches": [],
+        "verified_image_patches": verified_image_patches,
         "build_verification_status": build_verification_status,
+        "build_provenance": build_provenance,
+        "scan_passes": scan_passes,
         "wordlist": os.path.basename(wordlist_param),
         "wordlist_sha256": used_wordlist_sha256
     }

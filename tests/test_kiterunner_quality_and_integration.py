@@ -2166,6 +2166,340 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         finally:
             subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
 
+    def test_35_task_e_cryptographic_build_verification_rejects_spoofed_and_legacy_images(self):
+        """Task E: Build verification relies on real binary/manifest/patch hashes, never image tag names."""
+        from unittest.mock import MagicMock
+        from core.runner import is_docker_available
+        from core.stage2_web_probing import _verify_kiterunner_image_build
+
+        # 1. Mocked runner never fabricates verified patches
+        mock_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan5-candidate", {"telemetry_present": True}, docker_runner=MagicMock())
+        self.assertEqual(mock_res["verified_image_patches"], [])
+        self.assertEqual(mock_res["build_verification_status"], "unverified_in_current_image")
+        self.assertTrue(mock_res["build_provenance"].get("runner_mocked"))
+
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+
+        # 2. Tampered / forged image tag (mismatched binary sha256) fails verification even if tag says yemscan5-candidate
+        forged_manifest = json.dumps({
+            "build_variant": "yemscan5-candidate",
+            "applied_patches": ["remove-default-x-forwarded-for", "yemscan5-quarantine-diversity-and-build-provenance"],
+            "patch_sha256": "0" * 64,
+            "binary_sha256": "1" * 64,
+            "wordlists": {"routes-small.kite": "2b1bcac8666580c15cc763dd41a2360553439b729b6234679f5f05bdd10cb514"},
+        })
+        fake_insp = MagicMock(returncode=0, stdout=json.dumps({"Id": "sha256:forged", "RepoDigests": [], "Config": {"Labels": {}}}))
+        fake_chk = MagicMock(returncode=0, stdout=f"{forged_manifest}\n__YS_BM_SEP__\n{'9'*64}  /usr/local/bin/kr\n2b1bcac8666580c15cc763dd41a2360553439b729b6234679f5f05bdd10cb514  /opt/kiterunner/routes-small.kite\n")
+        with patch("subprocess.run", side_effect=[fake_insp, fake_chk]):
+            forged_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan5-candidate", {"telemetry_present": True})
+        self.assertEqual(forged_res["verified_image_patches"], [])
+        self.assertEqual(forged_res["build_verification_status"], "verification_failed_hash_mismatch")
+
+        # 3. Legacy yemscan2 / yemscan4 images lack cryptographic manifest -> stay honestly unverified
+        y4_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan4-candidate"], capture_output=True, text=True)
+        if y4_chk.returncode == 0:
+            y4_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan4-candidate", {"telemetry_present": True})
+            self.assertEqual(y4_res["verified_image_patches"], [])
+            self.assertEqual(y4_res["build_verification_status"], "unverified_legacy_image_no_manifest")
+
+        # 4. Authentic yemscan5-candidate passes binary + manifest + wordlist + local patch SHA256 checks
+        y5_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan5-candidate"], capture_output=True, text=True)
+        if y5_chk.returncode != 0:
+            self.skipTest("yemscan5-candidate image not present")
+        y5_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan5-candidate", {"telemetry_present": True})
+        self.assertEqual(y5_res["build_verification_status"], "verified_manifest_binary_and_runtime")
+        self.assertIn("yemscan5-quarantine-diversity-and-build-provenance", y5_res["verified_image_patches"])
+        self.assertTrue(y5_res["build_provenance"]["binary_hash_matched"])
+        self.assertTrue(y5_res["build_provenance"]["patch_hash_matched"])
+        self.assertTrue(y5_res["companion_wordlist_verified"])
+
+    def test_36_task_b_controlled_quarantine_distinguishes_diverse_apis_from_generic_and_transport_failures(self):
+        """Task B: Diverse structured 2xx JSON APIs avoid false Quarantine while repetitive fallbacks and transport resets still trigger Quarantine."""
+        import time
+        from core.runner import is_docker_available
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        cand5_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan5-candidate"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if cand5_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("yemscan5-candidate, lab network, or web helper image not present")
+
+        # Compact 16-route multi-schema wordlist (> --quarantine-threshold 10)
+        wl_tmp = os.path.join(self.test_dir, "wl_q")
+        os.makedirs(wl_tmp, exist_ok=True)
+        schemas = [
+            {"ksuid": f"0qq0000100000000000000000{i:02d}", "url": "", "securityDefinitions": {}, "paths": {f"/ep/{i}": {"get": {}}}}
+            for i in range(1, 17)
+        ]
+        with open(os.path.join(wl_tmp, "q16.json"), "w", encoding="utf-8") as wf:
+            json.dump(schemas, wf)
+        conv = subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{wl_tmp}:/w", "yemscan/kiterunner:v1.0.2-yemscan5-candidate", "kb", "convert", "/w/q16.json", "/w/q16.kite"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(conv.returncode, 0, msg=conv.stderr)
+        kite_wl = os.path.join(wl_tmp, "q16.kite")
+
+        ctr_name = f"ys-kr-q36-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, json, socket, socketserver, threading\n"
+            "class H1(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _rep(self, sc, ct, b):\n"
+            "        raw = b.encode('utf-8')\n"
+            "        self.send_response(sc); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)\n"
+            "    def do_GET(self):\n"
+            "        if self.path.startswith('/ep/'):\n"
+            "            idx = self.path.split('/ep/',1)[1]\n"
+            "            return self._rep(200, 'application/json', json.dumps({'resource_id': idx, 'items': [int(idx)] if idx.isdigit() else []}))\n"
+            "        return self._rep(404, 'text/plain', 'not found')\n"
+            "class H2(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        raw = ('<html><title>Swagger UI</title><body><div id=\"swagger-ui\">generic-' + ('z'*400) + '</div></body></html>').encode('utf-8')\n"
+            "        if self.path.startswith('/ep/'):\n"
+            "            self.send_response(200); self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)\n"
+            "        else:\n"
+            "            self.send_response(404); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'no')\n"
+            "class H3(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if self.path.startswith('/ep/'):\n"
+            "            self.connection.close()\n"
+            "            return\n"
+            "        self.send_response(404); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'no')\n"
+            "socketserver.ThreadingTCPServer.allow_reuse_address = True\n"
+            "s1 = socketserver.ThreadingTCPServer(('0.0.0.0', 8081), H1)\n"
+            "s2 = socketserver.ThreadingTCPServer(('0.0.0.0', 8082), H2)\n"
+            "s3 = socketserver.ThreadingTCPServer(('0.0.0.0', 8083), H3)\n"
+            "for s in (s1, s2, s3): threading.Thread(target=s.serve_forever, daemon=True).start()\n"
+            "threading.Event().wait()\n"
+        )
+        subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+        run_c = subprocess.run(
+            ["docker", "run", "-d", "--name", ctr_name, "--network", "yemenscan_lab_net", "yemenscan1-web:latest", "python3", "-c", srv_script],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_c.returncode, 0, msg=run_c.stderr)
+        try:
+            time.sleep(1.5)
+            for idx_case, (port, expect_q, expect_status, expect_cause) in enumerate([
+                (8081, False, "completed", None),
+                (8082, True, "partial", "repetitive_or_generic_responses"),
+                (8083, True, "partial", "transport_errors"),
+            ], start=1):
+                sub_dir = os.path.join(self.test_dir, f"case_{idx_case}")
+                os.makedirs(sub_dir, exist_ok=True)
+                orig = f"http://{ctr_name}:{port}"
+                with open(os.path.join(sub_dir, "status.json"), "w", encoding="utf-8") as sf:
+                    json.dump({
+                        "scan_id": f"{self.scan_id}_q{idx_case}",
+                        "target_domain": ctr_name,
+                        "target_spec": {
+                            "effective_host": ctr_name, "effective_port": port, "effective_destination": orig,
+                            "lab_network_name": "yemenscan_lab_net",
+                            "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": port},
+                            "authorization": {"authorization_mode": "local_lab", "lab_network_name": "yemenscan_lab_net", "authorized_hosts": [ctr_name], "authorized_ports": [port]},
+                        },
+                    }, sf)
+                env_lab = {
+                    "YEMENSCAN_ENV": "development",
+                    "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                    "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                    "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate",
+                }
+                with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                    ok, eps = run_kiterunner_or_api_probing([orig], sub_dir, f"{self.scan_id}_q{idx_case}", custom_wordlist=kite_wl)
+                self.assertTrue(ok)
+                meta = json.load(open(os.path.join(sub_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+                self.assertEqual(meta["execution_status"], expect_status)
+                if not expect_q:
+                    self.assertEqual(meta["stderr_summary"]["quarantined_count"], 0)
+                    self.assertTrue(meta["coverage_complete"])
+                    self.assertEqual(len(eps), 16)
+                    self.assertTrue(all(e["classification"] == "Confirmed" for e in eps))
+                else:
+                    self.assertGreaterEqual(meta["stderr_summary"]["quarantined_count"], 1)
+                    self.assertFalse(meta["coverage_complete"])
+                    self.assertIn(expect_cause, meta["stderr_summary"]["quarantine_causes"])
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+
+    def test_37_task_a_c_independent_modern_rest_lab_coverage_precision_recall_and_contract(self):
+        """Task A/C/D/E: Independent modern REST Docker Lab (separate from Juice Shop GT) proves coverage, precision/recall, build verification, and output contract."""
+        import time
+        from core.runner import is_docker_available
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        cand5_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan5-candidate"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if cand5_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("yemscan5-candidate, lab network, or web helper image not present")
+
+        ctr_name = f"ys-kr-indep37-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, json, socketserver, sys\n"
+            "SPA = '<!doctype html><html><head><title>App</title></head><body><div id=\"root\">Loading SPA</div><script src=\"/app.js\"></script></body></html>'\n"
+            "DOC = '<!doctype html><html><head><title>Swagger UI</title></head><body><div id=\"swagger-ui\">docs-' + ('d'*350) + '</div></body></html>'\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, fmt, *args):\n"
+            "        ua = self.headers.get('User-Agent', '')\n"
+            "        sys.stdout.write(json.dumps({'m': self.command, 'p': self.path, 'ua': ua}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    def _rep(self, sc, ct, body):\n"
+            "        b = body.encode('utf-8')\n"
+            "        self.send_response(sc); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+            "    def do_GET(self):\n"
+            "        routes = {\n"
+            "            '/healthz': (200, 'application/json', '{\"status\":\"healthy\",\"uptime\":99}'),\n"
+            "            '/actuator/health': (200, 'application/json', '{\"status\":\"UP\"}'),\n"
+            "            '/openapi.json': (200, 'application/json', '{\"openapi\":\"3.0.1\",\"info\":{\"title\":\"IndepLab\",\"version\":\"1\"},\"paths\":{}}'),\n"
+            "            '/api/v1/products': (200, 'application/json', '{\"products\":[{\"id\":1,\"sku\":\"A1\"}]}'),\n"
+            "            '/api/v1/items': (200, 'application/json', '{\"items\":[{\"id\":10}]}'),\n"
+            "            '/api/v2/users': (200, 'application/json', '{\"users\":[{\"id\":1,\"role\":\"member\"}],\"v\":2}'),\n"
+            "            '/rest/products': (200, 'application/json', '{\"rest_products\":[\"x\",\"y\"]}'),\n"
+            "        }\n"
+            "        if self.path in routes:\n"
+            "            return self._rep(*routes[self.path])\n"
+            "        if self.path.startswith('/api/v1/users'):\n"
+            "            return self._rep(401, 'application/json', '{\"error\":\"Unauthorized\",\"msg\":\"Bearer required\"}')\n"
+            "        if self.path.startswith('/api-docs'):\n"
+            "            return self._rep(200, 'text/html', DOC)\n"
+            "        return self._rep(200, 'text/html', SPA)\n"
+            "    def do_POST(self):\n"
+            "        if self.path == '/api/v1/orders':\n"
+            "            return self._rep(201, 'application/json', '{\"order_id\":777,\"accepted\":true}')\n"
+            "        if self.path == '/graphql':\n"
+            "            return self._rep(200, 'application/json', '{\"data\":{\"ping\":\"pong\"}}')\n"
+            "        if self.path.startswith('/api-docs'):\n"
+            "            return self._rep(200, 'text/html', DOC)\n"
+            "        return self._rep(200, 'text/html', SPA)\n"
+            "socketserver.ThreadingTCPServer.allow_reuse_address = True\n"
+            "socketserver.ThreadingTCPServer(('0.0.0.0', 8080), H).serve_forever()\n"
+        )
+        subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+        run_c = subprocess.run(
+            ["docker", "run", "-d", "--name", ctr_name, "--network", "yemenscan_lab_net", "yemenscan1-web:latest", "python3", "-c", srv_script],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run_c.returncode, 0, msg=run_c.stderr)
+        try:
+            time.sleep(1.5)
+            origin = f"http://{ctr_name}:8080"
+            with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump({
+                    "scan_id": self.scan_id,
+                    "target_domain": ctr_name,
+                    "target_spec": {
+                        "effective_host": ctr_name, "effective_port": 8080, "effective_destination": origin,
+                        "lab_network_name": "yemenscan_lab_net",
+                        "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8080},
+                        "authorization": {"authorization_mode": "local_lab", "lab_network_name": "yemenscan_lab_net", "authorized_hosts": [ctr_name], "authorized_ports": [8080]},
+                    },
+                }, sf)
+            env_lab = {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate",
+            }
+            with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing([origin], self.test_dir, self.scan_id)
+            self.assertTrue(ok)
+
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            self.assertEqual(meta["execution_status"], "completed")
+            self.assertTrue(meta["coverage_complete"])
+            self.assertEqual(meta["stderr_summary"]["quarantined_count"], 0)
+            self.assertEqual(meta["build_verification_status"], "verified_manifest_binary_and_runtime")
+            self.assertIn("yemscan5-quarantine-diversity-and-build-provenance", meta["verified_image_patches"])
+            self.assertEqual(len(meta["scan_passes"]), 2)
+
+            by_key = {(e["method"], e["path"]): e for e in eps}
+            # Verify all core independent REST + GraphQL + OpenAPI endpoints were Confirmed without mutating POST replay
+            for exp_key in [
+                ("GET", "/healthz"), ("GET", "/actuator/health"), ("GET", "/openapi.json"),
+                ("GET", "/api/v1/products"), ("GET", "/api/v1/items"), ("GET", "/api/v2/users"),
+                ("GET", "/rest/products"), ("POST", "/api/v1/orders"), ("POST", "/graphql"),
+            ]:
+                self.assertIn(exp_key, by_key, msg=f"Missing discovered route {exp_key}")
+                self.assertEqual(by_key[exp_key]["classification"], "Confirmed")
+                self.assertEqual(by_key[exp_key]["endpoint_kind"], "confirmed_api")
+                self.assertEqual(by_key[exp_key]["downstream_suitability"], "high_confirmed")
+
+            # Shared auth under /api/v1/users* recognized
+            self.assertEqual(by_key[("GET", "/api/v1/users")]["classification_reason"], "generic_auth_response_shared_middleware")
+            # Zero /api-docs/swagger.json fallback noise kept
+            self.assertNotIn(("GET", "/api-docs/swagger.json"), by_key)
+            # Zero YemScan-Verify mutating POST requests
+            logs_out = subprocess.run(["docker", "logs", ctr_name], capture_output=True, text=True).stdout
+            for line in logs_out.splitlines():
+                if line.strip().startswith("{"):
+                    rec = json.loads(line)
+                    if "YemScan-Verify" in rec.get("ua", ""):
+                        self.assertEqual(rec["m"], "GET")
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+
+    def test_38_companion_pass_quarantine_never_masked_as_completed(self):
+        """Even when primary pass succeeds, quarantine or incomplete companion pass forces partial status."""
+        primary_stderr = "\n".join([
+            '100% |█████| (2090/2090, 20 it/s)',
+            '{"level":"info","routes":0,"targets":1,"time":"2026-12-08T00:00:01Z","message":"no results found; quick scan complete"}',
+        ])
+        comp_stderr = "\n".join([
+            ' 40% |██   | (40/100, 10 it/s)',
+            '{"level":"warn","target":"https://api.example.com","reason":"consecutive_hits","cause":"repetitive_or_generic_responses","message":"Target quarantined"}',
+            '{"level":"info","phase1_results":0,"phase2_results":11,"results":11,"duration":1000.0,"message":"scan complete"}',
+        ])
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate"}, clear=False), \
+             patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan5-quarantine-diversity-and-build-provenance"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan5-candidate"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": False, "probe_skipped_reason": "mocked"}), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": False, "skip_reason": "mocked"}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=[
+                 {"return_code": 0, "stderr": primary_stderr, "elapsed_seconds": 12.0},
+                 {"return_code": 0, "stderr": comp_stderr, "elapsed_seconds": 4.0},
+             ]), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=[(True, ""), (True, "")]), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, _ = run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+        self.assertTrue(ok)
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta["execution_status"], "partial")
+        self.assertFalse(meta["coverage_complete"])
+        self.assertTrue(meta["partial_execution"])
+        self.assertEqual(meta["stderr_summary"]["quarantined_count"], 1)
+        self.assertIn("repetitive_or_generic_responses", meta["stderr_summary"]["quarantine_causes"])
+        self.assertEqual(len(meta["scan_passes"]), 2)
+
+    def test_39_reproducible_yemscan5_dockerfile_patch_wordlist_and_default_image_preserved(self):
+        """yemscan5 Dockerfile/patch/modern wordlist are tracked, clean-room separated from Juice Shop, and default image stays yemscan2."""
+        from core.stage2_web_probing import KITERUNNER_DOCKER_IMAGE, _ALLOWED_KITERUNNER_IMAGES, _should_apply_legacy_yemscan_404_guard
+
+        self.assertEqual(KITERUNNER_DOCKER_IMAGE, "yemscan/kiterunner:v1.0.2-yemscan2")
+        self.assertIn("yemscan/kiterunner:v1.0.2-yemscan5-candidate", _ALLOWED_KITERUNNER_IMAGES)
+        self.assertFalse(_should_apply_legacy_yemscan_404_guard("yemscan/kiterunner:v1.0.2-yemscan5-candidate", ["http://127.0.0.1:8080"], {}, ["127.0.0.1"], self.test_dir, self.scan_id, None))
+
+        df_path = os.path.join(BASE_DIR, "Dockerfile.kiterunner.yemscan5-candidate")
+        patch_path = os.path.join(BASE_DIR, "patches", "kiterunner-v1.0.2-yemscan5-candidate.patch")
+        wl_json_path = os.path.join(BASE_DIR, "wordlists", "yemscan-modern-rest.json")
+        self.assertTrue(os.path.exists(df_path))
+        self.assertTrue(os.path.exists(patch_path))
+        self.assertTrue(os.path.exists(wl_json_path))
+
+        wl_raw = open(wl_json_path, "r", encoding="utf-8").read()
+        for bespoke in ("Feedbacks", "Quantitys", "Recycles", "Complaints", "SecurityQuestions", "BasketItems", "application-version", "whoami", "captcha"):
+            self.assertNotIn(bespoke, wl_raw)
+
 
 if __name__ == "__main__":
     unittest.main()
