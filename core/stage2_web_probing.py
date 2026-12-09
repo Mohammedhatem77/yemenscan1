@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import time
 import re
 import ssl
@@ -2741,11 +2742,298 @@ _PINNED_KITERUNNER_PATCH_SHA256 = {
 }
 
 
+_PRIMARY_FULL_SCAN_EST_REQUESTS_PER_HOST = 35895
+_GLOBAL_FAILURE_PATTERNS = (
+    ("docker_daemon_unavailable", (
+        "cannot connect to the docker daemon",
+        "is the docker daemon running",
+        "docker executable not found",
+        "error during connect",
+        "pipe/docker_engine",
+        "docker.sock",
+    )),
+    ("docker_image_or_mount_error", (
+        "unable to find image",
+        "pull access denied",
+        "no such image",
+        "invalid mount config",
+        "bind source path does not exist",
+    )),
+    ("network_isolation_or_scope_failure", (
+        "isolation",
+        "unauthorized",
+        "scope violation",
+        "egress policy",
+        "local lab authorization",
+        "network yemenscan",
+        "not found in target_validator",
+    )),
+    ("docker_permission_denied", (
+        "permission denied while trying to connect",
+        "got permission denied",
+    )),
+)
+
+
+class _StageBudgetTracker:
+    """Enforces a strict stage-wide wall-clock budget across all passes, batches, and retries."""
+
+    def __init__(
+        self,
+        total_budget_seconds: float,
+        reserve_seconds: float = 15.0,
+        start_monotonic: Optional[float] = None,
+    ) -> None:
+        self.total_budget_seconds = max(1.0, float(total_budget_seconds))
+        self.reserve_seconds = min(max(0.0, float(reserve_seconds)), self.total_budget_seconds * 0.25)
+        self.start_monotonic = float(start_monotonic) if start_monotonic is not None else time.monotonic()
+        self.retries_attempted = 0
+        self.retries_skipped_for_budget = 0
+        self.budget_exhausted = False
+
+    def elapsed(self, now_monotonic: Optional[float] = None) -> float:
+        now = float(now_monotonic) if now_monotonic is not None else time.monotonic()
+        return max(0.0, now - self.start_monotonic)
+
+    def remaining_total(self, now_monotonic: Optional[float] = None) -> float:
+        return max(0.0, self.total_budget_seconds - self.elapsed(now_monotonic))
+
+    def remaining_usable(self, now_monotonic: Optional[float] = None) -> float:
+        return max(0.0, self.remaining_total(now_monotonic) - self.reserve_seconds)
+
+    def allocate_timeout(
+        self,
+        desired_timeout: int,
+        *,
+        min_required: int = 1,
+        now_monotonic: Optional[float] = None,
+    ) -> Optional[int]:
+        usable = self.remaining_usable(now_monotonic)
+        avail_int = int(math.floor(usable))
+        if avail_int <= 0 or avail_int < max(1, int(min_required)):
+            self.budget_exhausted = True
+            return None
+        return min(max(1, int(desired_timeout)), avail_int)
+
+    def summary(
+        self,
+        *,
+        unscanned_due_to_budget_count: int = 0,
+        now_monotonic: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        el = round(self.elapsed(now_monotonic), 3)
+        rem_t = round(self.remaining_total(now_monotonic), 3)
+        rem_u = round(self.remaining_usable(now_monotonic), 3)
+        return {
+            "total_budget_seconds": round(self.total_budget_seconds, 2),
+            "reserve_seconds": round(self.reserve_seconds, 2),
+            "elapsed_seconds": el,
+            "remaining_total_seconds": rem_t,
+            "remaining_usable_seconds": rem_u,
+            "budget_exhausted": bool(self.budget_exhausted or rem_u <= 0.0),
+            "retries_attempted": int(self.retries_attempted),
+            "retries_skipped_for_budget": int(self.retries_skipped_for_budget),
+            "unscanned_due_to_budget_count": int(unscanned_due_to_budget_count),
+        }
+
+
+def _normalize_origin_key(url: str) -> str:
+    """Canonical lowercase scheme://host[:port] key matching scope and batch targets."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+        scheme = (sp.scheme or "http").lower()
+        host = (sp.hostname or "").lower()
+        if not host:
+            return raw.rstrip("/").lower()
+        port = sp.port
+        if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            return f"{scheme}://{host}"
+        return f"{scheme}://{host}:{port}"
+    except Exception:
+        return raw.rstrip("/").lower()
+
+
+def _extract_quarantined_origins(
+    summary: Dict[str, Any],
+    batch_targets: List[str],
+) -> Tuple[Set[str], bool]:
+    """Maps Kiterunner quarantine log entries back to exact batch origins, failing closed if unattributed."""
+    q_count = int(summary.get("quarantined_count", 0) or 0)
+    q_entries = summary.get("quarantined_targets") or []
+    batch_keys = {_normalize_origin_key(u): u for u in batch_targets}
+    matched: Set[str] = set()
+    unattributed = False
+
+    for entry in q_entries:
+        candidate_urls: List[str] = []
+        txt = str(entry or "").strip()
+        if txt.startswith("{"):
+            try:
+                rec = json.loads(txt)
+                if isinstance(rec, dict):
+                    for k in ("target", "host", "url", "origin"):
+                        v = rec.get(k)
+                        if isinstance(v, str) and v.strip():
+                            candidate_urls.append(v.strip())
+            except Exception:
+                pass
+        if not candidate_urls:
+            for m in re.findall(r"https?://[^\s\"'\}\],]+", txt):
+                candidate_urls.append(m.strip())
+
+        found_for_entry = False
+        for cu in candidate_urls:
+            nk = _normalize_origin_key(cu)
+            if nk in batch_keys:
+                matched.add(nk)
+                found_for_entry = True
+                break
+            # Fallback match if scheme missing in log entry
+            cu_host = (urlsplit(cu).hostname or cu.split("/")[0].split(":")[0]).lower()
+            for bk in batch_keys:
+                if (urlsplit(bk).hostname or "").lower() == cu_host:
+                    matched.add(bk)
+                    found_for_entry = True
+                    break
+            if found_for_entry:
+                break
+        if not found_for_entry:
+            unattributed = True
+
+    if q_count > 0 and (not matched or unattributed):
+        unattributed = True
+    return matched, unattributed
+
+
+def _classify_kiterunner_batch_failure(
+    b_ok: bool,
+    b_out: str,
+    b_stderr: str,
+    b_meta: Dict[str, Any],
+    b_summary: Dict[str, Any],
+    build_verification_status: str,
+    scan_id: str,
+) -> Tuple[bool, str]:
+    """Distinguishes systemic global failures (must abort stage) from batch-local failures."""
+    if is_scan_cancelled(scan_id) or bool(b_meta.get("cancelled")) or ("cancelled" in (b_out or "").lower()):
+        return True, "scan_cancelled"
+    if (
+        str(build_verification_status or "").startswith("verification_failed")
+        or str(build_verification_status or "") == "runtime_mismatch_detected_prompt_active"
+    ):
+        return True, f"image_verification_failed:{build_verification_status}"
+
+    blob = " ".join([
+        str(b_out or ""),
+        str(b_stderr or ""),
+        str(b_meta.get("error") or ""),
+    ]).lower()
+    for reason, needles in _GLOBAL_FAILURE_PATTERNS:
+        if any(tok in blob for tok in needles):
+            return True, reason
+
+    if re.search(r"network\s+\S+\s+not\s+found", blob):
+        return True, "network_isolation_or_scope_failure"
+    if b_ok:
+        return False, "ok"
+    if bool(b_meta.get("timed_out")) or ("timed out after" in (b_out or "").lower()):
+        return False, "batch_timed_out"
+    if b_summary.get("failed_preflight"):
+        return False, "batch_preflight_failed"
+    if int(b_summary.get("connection_errors", 0) or 0) > 0:
+        return False, "batch_connection_error"
+    return False, "batch_nonzero_exit"
+
+
+def _fold_pass_into_stderr_summary(
+    base_summary: Dict[str, Any],
+    extra_summary: Dict[str, Any],
+    *,
+    extra_label: str,
+    phase_prefix: str,
+    extra_non_zero_exit: bool = False,
+    extra_timed_out: bool = False,
+) -> None:
+    """Folds Companion or Coverage Extension telemetry into base_summary without hiding incomplete passes."""
+    p1_ra = base_summary.get("request_accounting") or {}
+    p2_ra = extra_summary.get("request_accounting") or {}
+    p1_avail = bool(p1_ra.get("available"))
+    p2_avail = bool(p2_ra.get("available"))
+    all_avail = bool(p1_avail and p2_avail)
+    missing_passes = list(p1_ra.get("missing_passes") or [])
+    if not p1_avail and "primary" not in missing_passes:
+        missing_passes.append("primary")
+    if not p2_avail and extra_label not in missing_passes:
+        missing_passes.append(extra_label)
+    for mp in (p2_ra.get("missing_passes") or []):
+        if mp and mp not in missing_passes:
+            missing_passes.append(str(mp))
+
+    merged_ra = {
+        "planned_requests": int(p1_ra.get("planned_requests", 0) or 0) + int(p2_ra.get("planned_requests", 0) or 0),
+        "executed_requests": int(p1_ra.get("executed_requests", 0) or 0) + int(p2_ra.get("executed_requests", 0) or 0),
+        "skipped_requests": int(p1_ra.get("skipped_requests", 0) or 0) + int(p2_ra.get("skipped_requests", 0) or 0),
+        "failed_requests": int(p1_ra.get("failed_requests", 0) or 0) + int(p2_ra.get("failed_requests", 0) or 0),
+        "available": all_avail,
+        "partial_available": bool(p1_ra.get("partial_available") or p2_ra.get("partial_available") or (not all_avail and (p1_avail or p2_avail))),
+        "missing_passes": missing_passes,
+    }
+    base_summary["request_accounting"] = merged_ra
+    base_summary["planned_requests"] = merged_ra["planned_requests"]
+    base_summary["executed_requests"] = merged_ra["executed_requests"]
+    base_summary["skipped_requests"] = merged_ra["skipped_requests"]
+    base_summary["failed_requests"] = merged_ra["failed_requests"]
+    base_summary["quarantined_targets"] = list(base_summary.get("quarantined_targets") or []) + list(extra_summary.get("quarantined_targets") or [])
+    base_summary["quarantined_count"] = max(
+        len(base_summary["quarantined_targets"]),
+        int(base_summary.get("quarantined_count", 0) or 0) + int(extra_summary.get("quarantined_count", 0) or 0),
+    )
+    base_summary["quarantine_causes"] = sorted(
+        set(base_summary.get("quarantine_causes") or []) | set(extra_summary.get("quarantine_causes") or [])
+    )
+    base_summary["timeout_warnings"] = int(base_summary.get("timeout_warnings", 0) or 0) + int(extra_summary.get("timeout_warnings", 0) or 0)
+    base_summary["connection_errors"] = int(base_summary.get("connection_errors", 0) or 0) + int(extra_summary.get("connection_errors", 0) or 0)
+    base_summary["failed_request_logs"] = int(base_summary.get("failed_request_logs", 0) or 0) + int(extra_summary.get("failed_request_logs", 0) or 0)
+    base_summary["prompt_blocked_phase2"] = bool(base_summary.get("prompt_blocked_phase2") or extra_summary.get("prompt_blocked_phase2"))
+    base_summary["failed_preflight"] = bool(base_summary.get("failed_preflight") or extra_summary.get("failed_preflight"))
+    merged_reasons = list(dict.fromkeys(
+        list(base_summary.get("incomplete_reasons") or []) + [f"{extra_label}:{r}" for r in (extra_summary.get("incomplete_reasons") or [])]
+    ))
+    if not all_avail and "missing_pass_request_accounting" not in merged_reasons:
+        merged_reasons.append("missing_pass_request_accounting")
+    base_summary["incomplete_reasons"] = merged_reasons
+    base_summary["execution_incomplete"] = bool(
+        base_summary.get("execution_incomplete")
+        or extra_summary.get("execution_incomplete")
+        or extra_non_zero_exit
+        or extra_timed_out
+        or not all_avail
+    )
+    base_summary["completion_evidence_sufficient"] = bool(
+        base_summary.get("completion_evidence_sufficient")
+        and extra_summary.get("completion_evidence_sufficient")
+        and not extra_non_zero_exit
+        and not extra_timed_out
+        and all_avail
+    )
+    if isinstance(base_summary.get("scan_complete_results"), int) and isinstance(extra_summary.get("scan_complete_results"), int):
+        base_summary["scan_complete_results"] = int(base_summary["scan_complete_results"]) + int(extra_summary["scan_complete_results"])
+    if extra_summary.get("progress_phases"):
+        base_summary["progress_phases"] = list(base_summary.get("progress_phases") or []) + [
+            {**ph, "phase": f"{phase_prefix}{ph.get('phase', 'scan')}"}
+            for ph in (extra_summary.get("progress_phases") or [])
+        ]
+
+
 def _build_execution_accounting(
     summary: Dict[str, Any],
     *,
     scan_passes: Optional[List[Dict[str, Any]]] = None,
     primary_scan_mode: str = "two_phase",
+    estimated_overlap_operations: int = 0,
 ) -> Dict[str, Any]:
     """Builds granular transport and phase accounting without mutating request_accounting contract."""
     ra = summary.get("request_accounting") if isinstance(summary.get("request_accounting"), dict) else {}
@@ -2768,9 +3056,12 @@ def _build_execution_accounting(
                 pname = f"pass:{p_rec.get('pass') or 'unknown'}"
                 if pname not in incomplete_phases:
                     incomplete_phases.append(pname)
+    overlap_ops = max(0, int(estimated_overlap_operations or 0))
     return {
         "primary_scan_mode": primary_scan_mode,
         "planned_operations": planned,
+        "estimated_overlap_operations": overlap_ops,
+        "unique_planned_operations_estimate": max(0, planned - overlap_ops),
         "attempted_operations": attempted,
         "successful_transport_responses": succeeded,
         "failed_transport_requests": failed,
@@ -3585,8 +3876,10 @@ def run_kiterunner_or_api_probing(
     # Kiterunner CLI arguments inside Docker
     eligible_assets_count = len(targets_for_scan) + sum(1 for x in excluded_targets if x.get("stage") == "target_cap")
     scheduled_assets_count = len(targets_for_scan)
-    primary_full_scan = (os.getenv("YEMENSCAN_KR_PRIMARY_FULL_SCAN") or "false").strip().lower() in ("1", "true", "yes", "on")
-    primary_scan_mode = "full_scan" if primary_full_scan else "two_phase"
+    explicit_primary_full_scan = (os.getenv("YEMENSCAN_KR_PRIMARY_FULL_SCAN") or "false").strip().lower() in ("1", "true", "yes", "on")
+    auto_extension_enabled = (os.getenv("YEMENSCAN_KR_AUTO_FULL_SCAN_EXTENSION") or "true").strip().lower() in ("1", "true", "yes", "on")
+    strategy_mode = "custom_wordlist" if custom_wordlist else ("explicit_primary_full_scan" if explicit_primary_full_scan else "auto_progressive")
+    primary_scan_mode = "full_scan" if explicit_primary_full_scan else "two_phase"
 
     args = [
         "scan",
@@ -3597,7 +3890,7 @@ def run_kiterunner_or_api_probing(
         "--max-redirects", "0",
         "-d", "0",
     ]
-    if primary_full_scan:
+    if explicit_primary_full_scan:
         args.append("--kitebuilder-full-scan")
     args.extend([
         "--quarantine-threshold", "10",
@@ -3631,18 +3924,35 @@ def run_kiterunner_or_api_probing(
     except ValueError:
         kr_batch_size = 20
     try:
-        kr_total_budget_seconds = max(30.0, float((os.getenv("YEMENSCAN_KR_TOTAL_BUDGET_SECONDS") or "3600").strip()))
+        kr_total_budget_seconds = max(1.0, float((os.getenv("YEMENSCAN_KR_TOTAL_BUDGET_SECONDS") or "3600").strip()))
     except ValueError:
         kr_total_budget_seconds = 3600.0
+    try:
+        kr_budget_reserve_seconds = max(0.0, float((os.getenv("YEMENSCAN_KR_BUDGET_RESERVE_SECONDS") or "15").strip()))
+    except ValueError:
+        kr_budget_reserve_seconds = 15.0
+    try:
+        ext_min_budget_seconds = max(1.0, float((os.getenv("YEMENSCAN_KR_EXT_MIN_BUDGET_SECONDS") or "120").strip()))
+    except ValueError:
+        ext_min_budget_seconds = 120.0
+    try:
+        ext_max_batch_seconds = max(1.0, float((os.getenv("YEMENSCAN_KR_EXT_MAX_BATCH_SECONDS") or "900").strip()))
+    except ValueError:
+        ext_max_batch_seconds = 900.0
+    try:
+        ext_safety_factor = min(0.95, max(0.1, float((os.getenv("YEMENSCAN_KR_EXT_SAFETY_FACTOR") or "0.75").strip())))
+    except ValueError:
+        ext_safety_factor = 0.75
+
     asset_batches: List[List[str]] = [
         targets_for_scan[i:i + kr_batch_size]
         for i in range(0, len(targets_for_scan), kr_batch_size)
     ] or [list(targets_for_scan)]
 
-    # Calculate realistic timeout based on batch target count (min 300s, max 1200s for two-phase; up to 1800s for full_scan)
+    # Calculate realistic timeout based on target count (min 300s, max 1200s for two-phase; up to 1800s for full_scan)
     exec_timeout = (
         max(600, min(1800, len(targets_for_scan) * 180))
-        if primary_full_scan
+        if explicit_primary_full_scan
         else max(300, min(1200, len(targets_for_scan) * 60))
     )
 
@@ -3663,11 +3973,79 @@ def run_kiterunner_or_api_probing(
                 print(f"[*] تفعيل تجاوز WAF في Kiterunner: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
 
     kr_stage_start = time.monotonic()
+    budget = _StageBudgetTracker(kr_total_budget_seconds, kr_budget_reserve_seconds, start_monotonic=kr_stage_start)
     supports_exec_meta = False
+    supports_budget_kwargs = False
     try:
-        supports_exec_meta = "exec_meta" in inspect.signature(run_docker_tool).parameters
+        sig_params = inspect.signature(run_docker_tool).parameters
+        supports_exec_meta = "exec_meta" in sig_params
+        supports_budget_kwargs = ("total_budget_seconds" in sig_params and "enforce_timeout" in sig_params)
     except (ValueError, TypeError):
         supports_exec_meta = False
+        supports_budget_kwargs = False
+
+    def _invoke_kr_docker(
+        docker_args: List[str],
+        desired_timeout: int,
+        *,
+        allow_retry: bool,
+        min_required: int = 1,
+        now_override: Optional[float] = None,
+    ) -> Tuple[Optional[bool], str, Dict[str, Any], bool]:
+        alloc_timeout = budget.allocate_timeout(desired_timeout, min_required=min_required, now_monotonic=now_override)
+        if alloc_timeout is None:
+            return None, "", {}, True
+
+        def _call_once(t_sec: int) -> Tuple[bool, str, Dict[str, Any]]:
+            c_meta: Dict[str, Any] = {}
+            c_kwargs: Dict[str, Any] = {
+                "image": selected_kr_image,
+                "args": docker_args,
+                "volume_dir": session_dir,
+                "timeout": t_sec,
+                "scan_id": scan_id,
+                "extra_hosts": origin_extra_hosts,
+                "retries": 0,
+            }
+            if eff_network_mode is not None:
+                c_kwargs["network_mode"] = eff_network_mode
+            if supports_exec_meta:
+                c_kwargs["exec_meta"] = c_meta
+            if supports_budget_kwargs:
+                c_kwargs["total_budget_seconds"] = float(t_sec)
+                c_kwargs["enforce_timeout"] = True
+            clear_thread_docker_execution()
+            ok_1, out_1 = run_docker_tool(**c_kwargs)
+            meta_1 = dict(c_meta) if c_meta else dict(get_last_docker_execution(clear=True) or {})
+            return ok_1, out_1, meta_1
+
+        d_ok, d_out, d_meta = _call_once(alloc_timeout)
+        d_out_low = (d_out or "").lower()
+        d_cancelled = bool(d_meta.get("cancelled")) or is_scan_cancelled(scan_id) or (not d_ok and "cancelled" in d_out_low)
+        d_timed_out = bool(d_meta.get("timed_out")) or (not d_ok and "timed out after" in d_out_low)
+
+        if allow_retry and not d_ok and not d_cancelled and not d_timed_out and supports_budget_kwargs:
+            is_glob, _ = _classify_kiterunner_batch_failure(
+                d_ok, d_out or "", str(d_meta.get("stderr") or ""), d_meta, {}, "verified_manifest_binary_and_runtime", scan_id
+            )
+            if not is_glob:
+                retry_alloc = budget.allocate_timeout(desired_timeout, min_required=max(5, min_required))
+                if retry_alloc is None:
+                    budget.retries_skipped_for_budget += 1
+                else:
+                    budget.retries_attempted += 1
+                    e1 = d_meta.get("elapsed_seconds")
+                    d_ok2, d_out2, d_meta2 = _call_once(retry_alloc)
+                    e2 = d_meta2.get("elapsed_seconds")
+                    if isinstance(e1, (int, float)) or isinstance(e2, (int, float)):
+                        d_meta2["elapsed_seconds"] = round(
+                            float(e1 if isinstance(e1, (int, float)) else 0.0)
+                            + float(e2 if isinstance(e2, (int, float)) else 0.0),
+                            3,
+                        )
+                    return d_ok2, d_out2, d_meta2, False
+
+        return d_ok, d_out, d_meta, False
 
     scan_passes: List[Dict[str, Any]] = []
     batch_outputs: List[str] = []
@@ -3676,9 +4054,16 @@ def run_kiterunner_or_api_probing(
     batch_summaries: List[Dict[str, Any]] = []
     batch_labels: List[str] = []
     batch_elapseds: List[float] = []
-    executed_primary_batches: List[Tuple[int, str, List[str]]] = []
+    healthy_primary_batches: List[Dict[str, Any]] = []
+    quarantined_origins: Set[str] = set()
+    batch_failures: List[Dict[str, Any]] = []
+    unscanned_due_to_budget: List[str] = []
+    global_failure = False
+    global_failure_reason: Optional[str] = None
     batches_executed = 0
     any_batch_succeeded = False
+    any_primary_non_zero_exit = False
+    last_non_zero_rc: Optional[int] = None
     batch_partial = False
     batch_incomplete_reasons: List[str] = []
     cancelled_exec = False
@@ -3690,25 +4075,11 @@ def run_kiterunner_or_api_probing(
     build_info: Dict[str, Any] = {}
 
     for batch_idx, batch_targets in enumerate(asset_batches, start=1):
-        if batch_idx > 1:
-            if is_scan_cancelled(scan_id):
-                cancelled_exec = True
-                batch_partial = True
-                batch_incomplete_reasons.append(f"cancelled_before_batch_{batch_idx}")
-                break
-            elapsed_since_stage_start = time.monotonic() - kr_stage_start
-            if elapsed_since_stage_start >= kr_total_budget_seconds:
-                batch_partial = True
-                timed_out = True
-                batch_incomplete_reasons.append(f"total_budget_exhausted_before_batch_{batch_idx}")
-                for rem_batch in asset_batches[batch_idx - 1:]:
-                    for rem_u in rem_batch:
-                        excluded_targets.append({
-                            "url": rem_u,
-                            "reason": "total_budget_exhausted_before_batch",
-                            "stage": "budget_guard",
-                        })
-                break
+        if is_scan_cancelled(scan_id):
+            cancelled_exec = True
+            batch_partial = True
+            batch_incomplete_reasons.append(f"cancelled_before_batch_{batch_idx}")
+            break
 
         if len(asset_batches) == 1:
             batch_container_file = "/data/kiterunner_input.txt"
@@ -3722,43 +4093,45 @@ def run_kiterunner_or_api_probing(
 
         batch_args = list(args)
         batch_args[1] = batch_container_file
-        batch_timeout = (
+        desired_batch_timeout = (
             max(600, min(1800, len(batch_targets) * 180))
-            if primary_full_scan
+            if explicit_primary_full_scan
             else max(300, min(1200, len(batch_targets) * 60))
         )
-        if len(asset_batches) > 1:
-            rem_budget = max(30, int(kr_total_budget_seconds - (time.monotonic() - kr_stage_start)))
-            batch_timeout = min(batch_timeout, rem_budget)
 
-        call_exec_meta: Dict[str, Any] = {}
-        kr_docker_kwargs: Dict[str, Any] = {
-            "image": selected_kr_image,
-            "args": batch_args,
-            "volume_dir": session_dir,
-            "timeout": batch_timeout,
-            "scan_id": scan_id,
-            "extra_hosts": origin_extra_hosts,
-            "retries": 1,
-        }
-        if eff_network_mode is not None:
-            kr_docker_kwargs["network_mode"] = eff_network_mode
-        if supports_exec_meta:
-            kr_docker_kwargs["exec_meta"] = call_exec_meta
+        b_ok_opt, b_out, b_meta, budget_exhausted_before_call = _invoke_kr_docker(
+            batch_args,
+            desired_batch_timeout,
+            allow_retry=True,
+            min_required=1,
+            now_override=(kr_stage_start if batch_idx == 1 else None),
+        )
+        if budget_exhausted_before_call or b_ok_opt is None:
+            batch_partial = True
+            timed_out = True
+            batch_incomplete_reasons.append(f"total_budget_exhausted_before_batch_{batch_idx}")
+            for rem_batch in asset_batches[batch_idx - 1:]:
+                for rem_u in rem_batch:
+                    excluded_targets.append({
+                        "url": rem_u,
+                        "reason": "total_budget_exhausted_before_batch",
+                        "stage": "budget_guard",
+                    })
+                    if rem_u not in unscanned_due_to_budget:
+                        unscanned_due_to_budget.append(rem_u)
+            break
 
-        clear_thread_docker_execution()
-        b_ok, b_out = run_docker_tool(**kr_docker_kwargs)
+        b_ok = bool(b_ok_opt)
         batches_executed += 1
-
-        b_meta = call_exec_meta if call_exec_meta else (get_last_docker_execution(clear=True) or {})
         last_exec_meta = dict(b_meta)
         b_stderr = _redact_sensitive_text(str(b_meta.get("stderr") or ""))
         b_out_low = (b_out or "").lower()
         b_cancelled = bool(b_meta.get("cancelled")) or is_scan_cancelled(scan_id) or (not b_ok and "cancelled" in b_out_low)
         b_timed_out = bool(b_meta.get("timed_out")) or (not b_ok and "timed out after" in b_out_low)
+        b_rc = b_meta.get("return_code")
         b_summary = _parse_kiterunner_stderr_summary(b_stderr)
 
-        if batch_idx == 1:
+        if not build_info:
             build_info = _verify_kiterunner_image_build(
                 selected_kr_image,
                 b_summary,
@@ -3780,6 +4153,13 @@ def run_kiterunner_or_api_probing(
         if isinstance(b_meta.get("elapsed_seconds"), (int, float)):
             batch_elapseds.append(float(b_meta["elapsed_seconds"]))
 
+        q_matched, q_unattr = _extract_quarantined_origins(b_summary, batch_targets)
+        if int(b_summary.get("quarantined_count", 0) or 0) > 0:
+            if q_unattr or not q_matched:
+                quarantined_origins.update(_normalize_origin_key(t) for t in batch_targets if _normalize_origin_key(t))
+            else:
+                quarantined_origins.update(q_matched)
+
         pass_name = "primary" if len(asset_batches) == 1 else f"primary_batch_{batch_idx}"
         batch_labels.append(pass_name)
         batch_summaries.append(b_summary)
@@ -3789,7 +4169,7 @@ def run_kiterunner_or_api_probing(
             "wordlist": os.path.basename(wordlist_param),
             "wordlist_sha256": used_wordlist_sha256,
             "success": bool(b_ok),
-            "return_code": b_meta.get("return_code"),
+            "return_code": b_rc,
             "timed_out": b_timed_out,
             "elapsed_seconds": b_meta.get("elapsed_seconds"),
             "request_accounting": dict(b_summary.get("request_accounting") or {}),
@@ -3807,24 +4187,75 @@ def run_kiterunner_or_api_probing(
             cancelled_exec = True
         if b_timed_out:
             timed_out = True
+        if b_rc is not None and int(b_rc) != 0:
+            any_primary_non_zero_exit = True
+            last_non_zero_rc = int(b_rc)
 
-        if b_ok:
-            any_batch_succeeded = True
-            executed_primary_batches.append((batch_idx, batch_container_file, list(batch_targets)))
-        else:
-            if not any_batch_succeeded:
-                # Batch 1 failed cleanly with no prior batch discoveries
-                break
+        is_global_fail, fail_reason = _classify_kiterunner_batch_failure(
+            b_ok, b_out or "", b_stderr, b_meta, b_summary, build_verification_status, scan_id
+        )
+        if b_cancelled:
+            break
+        if is_global_fail:
+            global_failure = True
+            global_failure_reason = fail_reason
             batch_partial = True
-            batch_incomplete_reasons.append(f"batch_{batch_idx}_{'timed_out' if b_timed_out else 'failed'}")
+            batch_incomplete_reasons.append(f"global_failure:{fail_reason}")
+            batch_failures.append({
+                "pass": pass_name,
+                "batch_index": batch_idx,
+                "targets_count": len(batch_targets),
+                "reason": fail_reason,
+                "global": True,
+                "timed_out": b_timed_out,
+                "return_code": b_rc,
+            })
+            if not b_ok:
+                for failed_u in batch_targets:
+                    excluded_targets.append({
+                        "url": failed_u,
+                        "reason": f"global_failure:{fail_reason}",
+                        "stage": "global_failure_abort",
+                    })
             for rem_batch in asset_batches[batch_idx:]:
                 for rem_u in rem_batch:
                     excluded_targets.append({
                         "url": rem_u,
-                        "reason": f"aborted_after_batch_{batch_idx}_failure",
-                        "stage": "batch_abort",
+                        "reason": f"aborted_due_to_global_failure:{fail_reason}",
+                        "stage": "global_failure_abort",
                     })
             break
+
+        if b_ok:
+            any_batch_succeeded = True
+            healthy_primary_batches.append({
+                "batch_idx": batch_idx,
+                "batch_file": batch_container_file,
+                "targets": list(batch_targets),
+                "summary": b_summary,
+                "elapsed_seconds": b_meta.get("elapsed_seconds"),
+                "ok": True,
+                "timed_out": b_timed_out,
+                "quarantine_unattributed": bool(q_unattr),
+            })
+        else:
+            batch_partial = True
+            batch_incomplete_reasons.append(f"batch_{batch_idx}_{fail_reason}")
+            batch_failures.append({
+                "pass": pass_name,
+                "batch_index": batch_idx,
+                "targets_count": len(batch_targets),
+                "reason": fail_reason,
+                "global": False,
+                "timed_out": b_timed_out,
+                "return_code": b_rc,
+            })
+            for failed_u in batch_targets:
+                excluded_targets.append({
+                    "url": failed_u,
+                    "reason": fail_reason,
+                    "stage": "batch_failure",
+                })
 
     success = bool(any_batch_succeeded)
     if len(asset_batches) == 1:
@@ -3833,7 +4264,7 @@ def run_kiterunner_or_api_probing(
         output = "\n".join(batch_outputs) + ("\n" if batch_outputs else "") if any_batch_succeeded else (batch_outputs_raw[-1] if batch_outputs_raw else "")
     captured_stderr = "\n".join(batch_stderrs) + ("\n" if batch_stderrs else "")
     stderr_summary = _merge_kr_run_telemetry(batch_summaries, pass_labels=batch_labels)
-    if batch_partial:
+    if batch_partial or batch_failures or global_failure:
         stderr_summary["execution_incomplete"] = True
         stderr_summary["completion_evidence_sufficient"] = False
         stderr_summary["scan_complete"] = False
@@ -3841,6 +4272,8 @@ def run_kiterunner_or_api_probing(
             if b_ir not in stderr_summary["incomplete_reasons"]:
                 stderr_summary["incomplete_reasons"].append(b_ir)
     exec_meta = dict(last_exec_meta)
+    if any_primary_non_zero_exit and last_non_zero_rc is not None:
+        exec_meta["return_code"] = last_non_zero_rc
     if batch_elapseds:
         exec_meta["elapsed_seconds"] = round(sum(batch_elapseds), 3)
     if len(asset_batches) == 1:
@@ -3850,6 +4283,7 @@ def run_kiterunner_or_api_probing(
     companion_partial = False
     companion_non_zero_exit = False
     companion_elapsed = 0.0
+    total_estimated_overlap_requests = 0
 
     if is_scan_cancelled(scan_id):
         try:
@@ -3859,6 +4293,9 @@ def run_kiterunner_or_api_probing(
                 "execution_status": "cancelled",
                 "asset_coverage_status": "partial_excluded",
                 "verification_status": "skipped",
+                "strategy_mode": strategy_mode,
+                "base_coverage_complete": False,
+                "extended_coverage_complete": False,
                 "partial_execution": True,
                 "timed_out": timed_out,
                 "cancelled": True,
@@ -3866,6 +4303,16 @@ def run_kiterunner_or_api_probing(
                 "stderr_summary": stderr_summary,
                 "request_accounting": stderr_summary.get("request_accounting", {}),
                 "execution_accounting": _build_execution_accounting(stderr_summary, scan_passes=scan_passes, primary_scan_mode=primary_scan_mode),
+                "budget_summary": budget.summary(unscanned_due_to_budget_count=len(unscanned_due_to_budget)),
+                "batch_execution": {
+                    "total_batches_planned": len(asset_batches),
+                    "batches_executed": batches_executed,
+                    "succeeded_batches": len(healthy_primary_batches),
+                    "failed_batches": len(batch_failures),
+                    "batch_failures": batch_failures,
+                    "global_failure": global_failure,
+                    "global_failure_reason": global_failure_reason,
+                },
             }
             with open(kiterunner_metadata_file, "w", encoding="utf-8") as cf:
                 json.dump(cancel_metadata, cf, ensure_ascii=False, indent=2)
@@ -3928,7 +4375,43 @@ def run_kiterunner_or_api_probing(
             "execution_status": fail_status,
             "asset_coverage_status": "none",
             "verification_status": "skipped",
-            "partial_execution": bool(timed_out or cancelled_exec),
+            "strategy_mode": strategy_mode,
+            "base_coverage_complete": False,
+            "extended_coverage_complete": False,
+            "coverage_extension": {
+                "enabled": bool(auto_extension_enabled and not custom_wordlist and not explicit_primary_full_scan),
+                "eligible": False,
+                "executed": False,
+                "completed": False,
+                "native_incremental_resume_supported": False,
+                "strategy": "telemetry_gated_full_scan_extension",
+                "skip_reason": f"primary_{fail_status}",
+                "batches_planned": len(asset_batches),
+                "batches_eligible": 0,
+                "batches_executed": 0,
+                "batches_skipped": [],
+                "estimated_overlap_requests": 0,
+                "quarantined_excluded_targets": [],
+                "partial": False,
+                "elapsed_seconds": 0.0,
+            },
+            "budget_summary": budget.summary(unscanned_due_to_budget_count=len(unscanned_due_to_budget)),
+            "batch_execution": {
+                "total_batches_planned": len(asset_batches),
+                "batches_executed": batches_executed,
+                "succeeded_batches": len(healthy_primary_batches),
+                "failed_batches": len(batch_failures),
+                "batch_failures": batch_failures,
+                "global_failure": global_failure,
+                "global_failure_reason": global_failure_reason,
+                "quarantined_origins": sorted(quarantined_origins),
+            },
+            "pass_summary": {
+                "planned_passes": ["primary"] + (["companion_modern_rest"] if not custom_wordlist else []) + (["primary_full_scan_extension"] if (auto_extension_enabled and not custom_wordlist and not explicit_primary_full_scan) else []),
+                "executed_passes": [p.get("pass") for p in scan_passes],
+                "remaining_passes": [],
+            },
+            "partial_execution": bool(timed_out or cancelled_exec or batch_partial),
             "timed_out": timed_out,
             "cancelled": cancelled_exec,
             "coverage_complete": False,
@@ -3999,40 +4482,86 @@ def run_kiterunner_or_api_probing(
         )
         return False, []
 
-    # Determine companion modern REST pass eligibility (enforces quarantine & primary health continuity)
+    # Step 2: Determine companion modern REST pass eligibility (enforces quarantine & primary health continuity)
     companion_verified = bool(build_info.get("companion_wordlist_verified"))
     companion_expected = bool(not custom_wordlist and companion_verified)
     companion_skip_reason: Optional[str] = None
+    companion_quarantined_excluded: List[str] = []
+    comp_batches_to_run: List[Tuple[int, str, List[str]]] = []
+
     if custom_wordlist:
         companion_skip_reason = "custom_wordlist_specified"
     elif cancelled_exec:
         companion_skip_reason = "scan_cancelled"
-    elif timed_out:
-        companion_skip_reason = "primary_timed_out"
-    elif not success:
-        companion_skip_reason = "primary_execution_failed"
-    elif int(stderr_summary.get("quarantined_count", 0) or 0) > 0:
-        companion_skip_reason = "primary_target_quarantined"
-    elif stderr_summary.get("failed_preflight"):
-        companion_skip_reason = "primary_failed_preflight"
-    elif int(stderr_summary.get("connection_errors", 0) or 0) > 0:
-        companion_skip_reason = "primary_connection_errors"
-    elif stderr_summary.get("execution_incomplete"):
-        companion_skip_reason = "primary_execution_incomplete"
+    elif global_failure:
+        companion_skip_reason = f"global_failure:{global_failure_reason}"
     elif build_verification_status.startswith("verification_failed") or build_verification_status == "runtime_mismatch_detected_prompt_active":
         companion_skip_reason = "image_verification_failed"
     elif not companion_verified:
         companion_skip_reason = "companion_wordlist_unverified"
+    else:
+        for hb in healthy_primary_batches:
+            hb_sum = hb["summary"]
+            attributed_quarantine_multi = bool(
+                int(hb_sum.get("quarantined_count", 0) or 0) > 0
+                and not hb.get("quarantine_unattributed")
+                and len(hb["targets"]) > 1
+            )
+            if (
+                hb_sum.get("failed_preflight")
+                or int(hb_sum.get("connection_errors", 0) or 0) > 0
+                or hb_sum.get("prompt_blocked_phase2")
+                or hb.get("timed_out")
+                or (hb_sum.get("execution_incomplete") and not attributed_quarantine_multi)
+            ):
+                continue
+            filtered_hb_targets: List[str] = []
+            for t_u in hb["targets"]:
+                if _normalize_origin_key(t_u) in quarantined_origins:
+                    companion_quarantined_excluded.append(_redact_sensitive_text(t_u))
+                else:
+                    filtered_hb_targets.append(t_u)
+            if not filtered_hb_targets:
+                continue
+            if len(filtered_hb_targets) == len(hb["targets"]):
+                comp_batches_to_run.append((hb["batch_idx"], hb["batch_file"], filtered_hb_targets))
+            else:
+                comp_local_name = f"kiterunner_comp_b{hb['batch_idx']}.txt"
+                comp_local_path = os.path.join(session_dir, comp_local_name)
+                with open(comp_local_path, "w", encoding="utf-8", newline="\n") as cf:
+                    for t_u in filtered_hb_targets:
+                        cf.write(f"{t_u}\n")
+                comp_batches_to_run.append((hb["batch_idx"], f"/data/{comp_local_name}", filtered_hb_targets))
+
+        if not comp_batches_to_run:
+            if quarantined_origins:
+                companion_skip_reason = "primary_target_quarantined"
+            elif timed_out:
+                companion_skip_reason = "primary_timed_out"
+            elif not success:
+                companion_skip_reason = "primary_execution_failed"
+            elif stderr_summary.get("failed_preflight"):
+                companion_skip_reason = "primary_failed_preflight"
+            elif int(stderr_summary.get("connection_errors", 0) or 0) > 0:
+                companion_skip_reason = "primary_connection_errors"
+            else:
+                companion_skip_reason = "primary_execution_incomplete"
+        elif budget.remaining_usable() < 1.0:
+            companion_skip_reason = "budget_exhausted"
+            for _, _, c_targs in comp_batches_to_run:
+                for cu in c_targs:
+                    if cu not in unscanned_due_to_budget:
+                        unscanned_due_to_budget.append(cu)
 
     companion_pass_status: Dict[str, Any] = {
         "expected": companion_expected,
         "executed": False,
         "skip_reason": companion_skip_reason,
+        "quarantined_excluded_targets": companion_quarantined_excluded,
     }
 
     if companion_skip_reason is None:
         companion_pass_status["executed"] = True
-        comp_batches_to_run = executed_primary_batches or [(1, "/data/kiterunner_input.txt", list(targets_for_scan))]
         comp_outs: List[str] = []
         comp_stderrs: List[str] = []
         comp_summaries: List[Dict[str, Any]] = []
@@ -4042,15 +4571,11 @@ def run_kiterunner_or_api_probing(
         comp_any_to = False
         comp_last_rc: Optional[int] = 0
         comp_meta_res: Dict[str, Any] = {}
+        comp_batches_executed = 0
 
-        for cb_idx, cb_file, cb_targets in comp_batches_to_run:
-            if cb_idx > 1:
-                if is_scan_cancelled(scan_id):
-                    raise ScanCancelledException(f"Scan {scan_id} cancelled.")
-                if (time.monotonic() - kr_stage_start) >= kr_total_budget_seconds:
-                    companion_partial = True
-                    timed_out = True
-                    break
+        for pos_idx, (cb_idx, cb_file, cb_targets) in enumerate(comp_batches_to_run):
+            if is_scan_cancelled(scan_id):
+                raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
             comp_args = [
                 "scan",
@@ -4069,26 +4594,28 @@ def run_kiterunner_or_api_probing(
             ]
             if kr_evasion_args:
                 comp_args.extend(kr_evasion_args)
-            comp_timeout = max(60, min(180, exec_timeout))
-            if len(comp_batches_to_run) > 1:
-                comp_timeout = min(comp_timeout, max(30, int(kr_total_budget_seconds - (time.monotonic() - kr_stage_start))))
-            comp_exec_meta: Dict[str, Any] = {}
-            comp_kwargs: Dict[str, Any] = {
-                "image": selected_kr_image,
-                "args": comp_args,
-                "volume_dir": session_dir,
-                "timeout": comp_timeout,
-                "scan_id": scan_id,
-                "extra_hosts": origin_extra_hosts,
-                "retries": 0,
-            }
-            if eff_network_mode is not None:
-                comp_kwargs["network_mode"] = eff_network_mode
-            if supports_exec_meta:
-                comp_kwargs["exec_meta"] = comp_exec_meta
-            clear_thread_docker_execution()
-            cb_ok, cb_out = run_docker_tool(**comp_kwargs)
-            cb_meta_res = comp_exec_meta if comp_exec_meta else (get_last_docker_execution(clear=True) or {})
+            desired_comp_timeout = (
+                max(60, min(180, len(cb_targets) * 15))
+                if len(comp_batches_to_run) > 1
+                else max(60, min(180, exec_timeout))
+            )
+            cb_ok_opt, cb_out, cb_meta_res, comp_budget_exhausted = _invoke_kr_docker(
+                comp_args,
+                desired_comp_timeout,
+                allow_retry=False,
+                min_required=1,
+            )
+            if comp_budget_exhausted or cb_ok_opt is None:
+                companion_partial = True
+                timed_out = True
+                for _, _, rem_cb_targs in comp_batches_to_run[pos_idx:]:
+                    for rcu in rem_cb_targs:
+                        if rcu not in unscanned_due_to_budget:
+                            unscanned_due_to_budget.append(rcu)
+                break
+
+            comp_batches_executed += 1
+            cb_ok = bool(cb_ok_opt)
             comp_meta_res = dict(cb_meta_res)
             cb_stderr = _redact_sensitive_text(str(cb_meta_res.get("stderr") or ""))
             cb_summary = _parse_kiterunner_stderr_summary(cb_stderr)
@@ -4097,12 +4624,24 @@ def run_kiterunner_or_api_probing(
             cb_cancel = bool(cb_meta_res.get("cancelled")) or is_scan_cancelled(scan_id)
             if cb_cancel:
                 raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+            cq_matched, cq_unattr = _extract_quarantined_origins(cb_summary, cb_targets)
+            if int(cb_summary.get("quarantined_count", 0) or 0) > 0:
+                if cq_unattr or not cq_matched:
+                    quarantined_origins.update(_normalize_origin_key(t) for t in cb_targets if _normalize_origin_key(t))
+                else:
+                    quarantined_origins.update(cq_matched)
+
+            is_comp_glob, comp_fail_reason = _classify_kiterunner_batch_failure(
+                cb_ok, cb_out or "", cb_stderr, cb_meta_res, cb_summary, build_verification_status, scan_id
+            )
             if cb_to:
                 comp_any_to = True
                 timed_out = True
             if not cb_ok or (cb_rc is not None and int(cb_rc) != 0):
                 comp_all_ok = False
                 companion_non_zero_exit = True
+                companion_partial = True
                 if cb_rc is not None and int(cb_rc) != 0:
                     comp_last_rc = int(cb_rc)
                 elif not cb_ok and comp_last_rc == 0:
@@ -4118,12 +4657,18 @@ def run_kiterunner_or_api_probing(
             comp_summaries.append(cb_summary)
             comp_labels.append("companion_modern_rest" if len(comp_batches_to_run) == 1 else f"companion_batch_{cb_idx}")
 
-        comp_ok = comp_all_ok and not companion_partial
+            if is_comp_glob:
+                global_failure = True
+                global_failure_reason = comp_fail_reason
+                companion_partial = True
+                break
+
+        comp_ok = bool(comp_batches_executed > 0 and comp_all_ok and not companion_partial)
         comp_to = comp_any_to
         comp_rc = comp_last_rc if len(comp_batches_to_run) > 1 else comp_meta_res.get("return_code")
         comp_out = "\n".join(comp_outs)
         comp_stderr = "\n".join(comp_stderrs)
-        comp_summary = _merge_kr_run_telemetry(comp_summaries, pass_labels=comp_labels)
+        comp_summary = _merge_kr_run_telemetry(comp_summaries, pass_labels=comp_labels) if comp_summaries else _parse_kiterunner_stderr_summary("")
         if companion_partial:
             comp_summary["execution_incomplete"] = True
             if "companion_budget_exhausted" not in comp_summary["incomplete_reasons"]:
@@ -4152,64 +4697,14 @@ def run_kiterunner_or_api_probing(
             "execution_incomplete": bool(comp_summary.get("execution_incomplete")),
         })
 
-        # Aggregate request accounting & completeness across both passes without masking any incomplete pass
-        p1_ra = stderr_summary.get("request_accounting") or {}
-        p2_ra = comp_summary.get("request_accounting") or {}
-        p1_avail = bool(p1_ra.get("available"))
-        p2_avail = bool(p2_ra.get("available"))
-        all_avail = bool(p1_avail and p2_avail)
-        missing_passes = [
-            pname for pname, av in (("primary", p1_avail), ("companion_modern_rest", p2_avail)) if not av
-        ]
-        merged_ra = {
-            "planned_requests": int(p1_ra.get("planned_requests", 0) or 0) + int(p2_ra.get("planned_requests", 0) or 0),
-            "executed_requests": int(p1_ra.get("executed_requests", 0) or 0) + int(p2_ra.get("executed_requests", 0) or 0),
-            "skipped_requests": int(p1_ra.get("skipped_requests", 0) or 0) + int(p2_ra.get("skipped_requests", 0) or 0),
-            "failed_requests": int(p1_ra.get("failed_requests", 0) or 0) + int(p2_ra.get("failed_requests", 0) or 0),
-            "available": all_avail,
-            "partial_available": bool(not all_avail and (p1_avail or p2_avail)),
-            "missing_passes": missing_passes,
-        }
-        stderr_summary["request_accounting"] = merged_ra
-        stderr_summary["planned_requests"] = merged_ra["planned_requests"]
-        stderr_summary["executed_requests"] = merged_ra["executed_requests"]
-        stderr_summary["skipped_requests"] = merged_ra["skipped_requests"]
-        stderr_summary["failed_requests"] = merged_ra["failed_requests"]
-        stderr_summary["quarantined_targets"] = list(stderr_summary.get("quarantined_targets") or []) + list(comp_summary.get("quarantined_targets") or [])
-        stderr_summary["quarantined_count"] = len(stderr_summary["quarantined_targets"])
-        stderr_summary["quarantine_causes"] = sorted(
-            set(stderr_summary.get("quarantine_causes") or []) | set(comp_summary.get("quarantine_causes") or [])
+        _fold_pass_into_stderr_summary(
+            stderr_summary,
+            comp_summary,
+            extra_label="companion_modern_rest",
+            phase_prefix="companion_",
+            extra_non_zero_exit=companion_non_zero_exit,
+            extra_timed_out=comp_to,
         )
-        stderr_summary["timeout_warnings"] = int(stderr_summary.get("timeout_warnings", 0) or 0) + int(comp_summary.get("timeout_warnings", 0) or 0)
-        stderr_summary["connection_errors"] = int(stderr_summary.get("connection_errors", 0) or 0) + int(comp_summary.get("connection_errors", 0) or 0)
-        stderr_summary["failed_request_logs"] = int(stderr_summary.get("failed_request_logs", 0) or 0) + int(comp_summary.get("failed_request_logs", 0) or 0)
-        stderr_summary["prompt_blocked_phase2"] = bool(stderr_summary.get("prompt_blocked_phase2") or comp_summary.get("prompt_blocked_phase2"))
-        stderr_summary["failed_preflight"] = bool(stderr_summary.get("failed_preflight") or comp_summary.get("failed_preflight"))
-        merged_reasons = list(dict.fromkeys(list(stderr_summary.get("incomplete_reasons") or []) + [f"companion:{r}" for r in (comp_summary.get("incomplete_reasons") or [])]))
-        if not all_avail and "missing_pass_request_accounting" not in merged_reasons:
-            merged_reasons.append("missing_pass_request_accounting")
-        stderr_summary["incomplete_reasons"] = merged_reasons
-        stderr_summary["execution_incomplete"] = bool(
-            stderr_summary.get("execution_incomplete")
-            or comp_summary.get("execution_incomplete")
-            or companion_non_zero_exit
-            or comp_to
-            or not all_avail
-        )
-        stderr_summary["completion_evidence_sufficient"] = bool(
-            stderr_summary.get("completion_evidence_sufficient")
-            and comp_summary.get("completion_evidence_sufficient")
-            and not companion_non_zero_exit
-            and not comp_to
-            and all_avail
-        )
-        if isinstance(stderr_summary.get("scan_complete_results"), int) and isinstance(comp_summary.get("scan_complete_results"), int):
-            stderr_summary["scan_complete_results"] = int(stderr_summary["scan_complete_results"]) + int(comp_summary["scan_complete_results"])
-        if comp_summary.get("progress_phases"):
-            stderr_summary["progress_phases"] = list(stderr_summary.get("progress_phases") or []) + [
-                {**ph, "phase": f"companion_{ph.get('phase', 'scan')}"}
-                for ph in (comp_summary.get("progress_phases") or [])
-            ]
         if stderr_summary["prompt_blocked_phase2"]:
             verified_image_patches = []
             build_verification_status = "runtime_mismatch_detected_prompt_active"
@@ -4224,6 +4719,281 @@ def run_kiterunner_or_api_probing(
         stderr_summary["incomplete_reasons"] = reasons
         stderr_summary["execution_incomplete"] = True
         stderr_summary["completion_evidence_sufficient"] = False
+
+    # Snapshot Base Plan (Primary + Companion) health before Step 4 Coverage Extension
+    base_execution_incomplete = bool(stderr_summary.get("execution_incomplete"))
+    base_completion_evidence_sufficient = bool(stderr_summary.get("completion_evidence_sufficient"))
+    base_quarantined_count = int(stderr_summary.get("quarantined_count", 0) or 0)
+    base_telemetry_missing = not bool(stderr_summary.get("telemetry_present", False))
+
+    # Step 3 & Step 4: Automatic telemetry-gated Full Scan Coverage Extension after ALL batches received Base Two-Phase + Companion
+    ext_skip_reason: Optional[str] = None
+    ext_batches_skipped: List[Dict[str, Any]] = []
+    ext_quarantined_excluded: List[str] = []
+    ext_batches_executed = 0
+    ext_partial = False
+    ext_all_ok = True
+    ext_elapsed_total = 0.0
+    ext_eligible_batches: List[Tuple[Dict[str, Any], List[str]]] = []
+
+    if custom_wordlist:
+        ext_skip_reason = "custom_wordlist_specified"
+    elif explicit_primary_full_scan:
+        ext_skip_reason = "primary_already_full_scan"
+    elif not auto_extension_enabled:
+        ext_skip_reason = "disabled_by_config"
+    elif cancelled_exec or is_scan_cancelled(scan_id):
+        ext_skip_reason = "scan_cancelled"
+    elif global_failure:
+        ext_skip_reason = f"global_failure:{global_failure_reason}"
+    elif build_verification_status != "verified_manifest_binary_and_runtime":
+        ext_skip_reason = "image_not_cryptographically_verified"
+    else:
+        for hb in healthy_primary_batches:
+            hb_sum = hb["summary"]
+            attributed_quarantine_multi = bool(
+                int(hb_sum.get("quarantined_count", 0) or 0) > 0
+                and not hb.get("quarantine_unattributed")
+                and len(hb["targets"]) > 1
+            )
+            if (
+                not hb["ok"]
+                or hb["timed_out"]
+                or not hb_sum.get("telemetry_present", True)
+                or hb_sum.get("prompt_blocked_phase2")
+                or (hb_sum.get("execution_incomplete") and not attributed_quarantine_multi)
+                or hb_sum.get("failed_preflight")
+                or int(hb_sum.get("connection_errors", 0) or 0) > 0
+                or int(hb_sum.get("timeout_warnings", 0) or 0) > 0
+                or int(hb_sum.get("failed_requests", 0) or 0) > 0
+            ):
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "primary_batch_transport_degraded_or_incomplete",
+                })
+                continue
+            ext_targs: List[str] = []
+            for t_u in hb["targets"]:
+                if _normalize_origin_key(t_u) in quarantined_origins:
+                    ext_quarantined_excluded.append(_redact_sensitive_text(t_u))
+                else:
+                    ext_targs.append(t_u)
+            if not ext_targs:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "all_batch_targets_quarantined",
+                })
+                continue
+            ext_eligible_batches.append((hb, ext_targs))
+
+        if not ext_eligible_batches:
+            if quarantined_origins:
+                ext_skip_reason = "all_targets_quarantined"
+            elif ext_batches_skipped:
+                ext_skip_reason = "primary_transport_degraded"
+            else:
+                ext_skip_reason = "no_healthy_batches_eligible"
+        elif budget.remaining_usable() < ext_min_budget_seconds:
+            ext_skip_reason = "insufficient_remaining_budget"
+            for hb, _ in ext_eligible_batches:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "insufficient_remaining_budget",
+                    "usable_budget_seconds": round(budget.remaining_usable(), 2),
+                })
+
+    if ext_skip_reason is None:
+        for eb_idx, (hb, ext_targs) in enumerate(ext_eligible_batches):
+            if is_scan_cancelled(scan_id):
+                raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+            usable_now = budget.remaining_usable()
+            if usable_now < ext_min_budget_seconds:
+                for rem_hb, _ in ext_eligible_batches[eb_idx:]:
+                    ext_batches_skipped.append({
+                        "batch_index": rem_hb["batch_idx"],
+                        "reason": "insufficient_remaining_budget",
+                        "usable_budget_seconds": round(usable_now, 2),
+                    })
+                break
+
+            hb_exec_reqs = int((hb["summary"].get("request_accounting") or {}).get("executed_requests") or 0)
+            hb_elapsed = float(hb.get("elapsed_seconds") or 0.0)
+            if hb_exec_reqs <= 0 or hb_elapsed <= 0.0:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "insufficient_throughput_telemetry",
+                })
+                continue
+
+            measured_rps = hb_exec_reqs / max(hb_elapsed, 0.05)
+            est_full_reqs = len(ext_targs) * _PRIMARY_FULL_SCAN_EST_REQUESTS_PER_HOST
+            projected_seconds = est_full_reqs / measured_rps
+            max_allowed_seconds = min(ext_max_batch_seconds, usable_now * ext_safety_factor)
+            if projected_seconds > max_allowed_seconds:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "projected_duration_exceeds_safe_budget",
+                    "measured_rps": round(measured_rps, 2),
+                    "projected_seconds": round(projected_seconds, 1),
+                    "max_allowed_seconds": round(max_allowed_seconds, 1),
+                    "usable_budget_seconds": round(usable_now, 2),
+                })
+                continue
+
+            desired_ext_timeout = int(min(ext_max_batch_seconds, max(1, int(math.floor(usable_now)))))
+            ext_timeout_alloc = budget.allocate_timeout(
+                desired_ext_timeout,
+                min_required=int(min(ext_min_budget_seconds, usable_now)),
+            )
+            if ext_timeout_alloc is None:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "insufficient_remaining_budget",
+                })
+                break
+
+            if len(ext_targs) == len(hb["targets"]):
+                ext_container_file = hb["batch_file"]
+            else:
+                ext_local_name = f"kiterunner_ext_b{hb['batch_idx']}.txt"
+                ext_local_path = os.path.join(session_dir, ext_local_name)
+                with open(ext_local_path, "w", encoding="utf-8", newline="\n") as ef:
+                    for t_u in ext_targs:
+                        ef.write(f"{t_u}\n")
+                ext_container_file = f"/data/{ext_local_name}"
+
+            ext_args = list(args)
+            ext_args[1] = ext_container_file
+            if "--kitebuilder-full-scan" not in ext_args:
+                if "-d" in ext_args:
+                    d_pos = ext_args.index("-d") + 2
+                    ext_args.insert(d_pos, "--kitebuilder-full-scan")
+                else:
+                    ext_args.append("--kitebuilder-full-scan")
+
+            e_ok_opt, e_out, e_meta, e_budget_exhausted = _invoke_kr_docker(
+                ext_args,
+                ext_timeout_alloc,
+                allow_retry=False,
+                min_required=1,
+            )
+            if e_budget_exhausted or e_ok_opt is None:
+                ext_batches_skipped.append({
+                    "batch_index": hb["batch_idx"],
+                    "reason": "insufficient_remaining_budget",
+                })
+                break
+
+            ext_batches_executed += 1
+            e_ok = bool(e_ok_opt)
+            e_stderr = _redact_sensitive_text(str(e_meta.get("stderr") or ""))
+            e_summary = _parse_kiterunner_stderr_summary(e_stderr)
+            e_rc = e_meta.get("return_code")
+            e_to = bool(e_meta.get("timed_out")) or (not e_ok and "timed out after" in str(e_out or "").lower())
+            e_cancel = bool(e_meta.get("cancelled")) or is_scan_cancelled(scan_id)
+            if e_cancel:
+                raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+            eq_matched, eq_unattr = _extract_quarantined_origins(e_summary, ext_targs)
+            if int(e_summary.get("quarantined_count", 0) or 0) > 0:
+                if eq_unattr or not eq_matched:
+                    quarantined_origins.update(_normalize_origin_key(t) for t in ext_targs if _normalize_origin_key(t))
+                else:
+                    quarantined_origins.update(eq_matched)
+
+            is_ext_glob, ext_fail_reason = _classify_kiterunner_batch_failure(
+                e_ok, e_out or "", e_stderr, e_meta, e_summary, build_verification_status, scan_id
+            )
+            if e_to:
+                timed_out = True
+            e_non_zero = (not e_ok) or (e_rc is not None and int(e_rc) != 0)
+            if e_non_zero or e_to or bool(e_summary.get("execution_incomplete")) or int(e_summary.get("quarantined_count", 0) or 0) > 0:
+                ext_all_ok = False
+                ext_partial = True
+
+            if isinstance(e_meta.get("elapsed_seconds"), (int, float)):
+                ext_elapsed_total = round(ext_elapsed_total + float(e_meta["elapsed_seconds"]), 3)
+            if e_out and str(e_out).strip():
+                output = f"{(output or '').rstrip()}\n{str(e_out).strip()}\n"
+            if e_stderr.strip():
+                captured_stderr = f"{captured_stderr.rstrip()}\n# --- Coverage Extension Batch {hb['batch_idx']} ({os.path.basename(wordlist_param)}) ---\n{e_stderr.strip()}\n"
+
+            est_overlap_b = hb_exec_reqs
+            total_estimated_overlap_requests += est_overlap_b
+            ext_pass_name = (
+                "primary_full_scan_extension"
+                if len(asset_batches) == 1
+                else f"primary_full_scan_extension_batch_{hb['batch_idx']}"
+            )
+            scan_passes.append({
+                "pass": ext_pass_name,
+                "mode": "full_scan_extension",
+                "wordlist": os.path.basename(wordlist_param),
+                "wordlist_sha256": used_wordlist_sha256,
+                "batch_index": hb["batch_idx"],
+                "batch_targets_count": len(ext_targs),
+                "estimated_overlap_requests": est_overlap_b,
+                "success": bool(e_ok and not e_non_zero),
+                "return_code": e_rc,
+                "timed_out": e_to,
+                "elapsed_seconds": e_meta.get("elapsed_seconds"),
+                "request_accounting": dict(e_summary.get("request_accounting") or {}),
+                "execution_accounting": _build_execution_accounting(
+                    e_summary,
+                    primary_scan_mode="full_scan_extension",
+                    estimated_overlap_operations=est_overlap_b,
+                ),
+                "quarantined_count": int(e_summary.get("quarantined_count", 0) or 0),
+                "quarantine_causes": list(e_summary.get("quarantine_causes") or []),
+                "execution_incomplete": bool(e_summary.get("execution_incomplete") or e_non_zero or e_to),
+            })
+
+            _fold_pass_into_stderr_summary(
+                stderr_summary,
+                e_summary,
+                extra_label=ext_pass_name,
+                phase_prefix="ext_",
+                extra_non_zero_exit=e_non_zero,
+                extra_timed_out=e_to,
+            )
+
+            if is_ext_glob:
+                global_failure = True
+                global_failure_reason = ext_fail_reason
+                ext_partial = True
+                break
+
+        if ext_batches_executed == 0 and ext_batches_skipped and ext_skip_reason is None:
+            ext_skip_reason = str(ext_batches_skipped[0].get("reason") or "skipped_by_safety_gate")
+
+    ext_completed_flag = bool(
+        not custom_wordlist
+        and not explicit_primary_full_scan
+        and auto_extension_enabled
+        and ext_batches_executed == len(asset_batches)
+        and not ext_batches_skipped
+        and not ext_partial
+        and ext_all_ok
+        and len(quarantined_origins) == 0
+    )
+    coverage_extension_info: Dict[str, Any] = {
+        "enabled": bool(auto_extension_enabled and not custom_wordlist and not explicit_primary_full_scan),
+        "eligible": bool(ext_eligible_batches),
+        "executed": ext_batches_executed > 0,
+        "completed": ext_completed_flag,
+        "native_incremental_resume_supported": False,
+        "strategy": "telemetry_gated_full_scan_extension",
+        "skip_reason": ext_skip_reason if ext_batches_executed == 0 else None,
+        "batches_planned": len(asset_batches),
+        "batches_eligible": len(ext_eligible_batches),
+        "batches_executed": ext_batches_executed,
+        "batches_skipped": ext_batches_skipped,
+        "estimated_overlap_requests": total_estimated_overlap_requests,
+        "quarantined_excluded_targets": ext_quarantined_excluded,
+        "partial": ext_partial,
+        "elapsed_seconds": ext_elapsed_total,
+    }
 
     # Save untouched raw evidence
     raw_content = output or ""
@@ -4768,7 +5538,7 @@ def run_kiterunner_or_api_probing(
     input_coverage["targets_without_response_evidence"] = [_redact_sensitive_text(t) for t in targets_without_response_evidence]
     unscanned_assets_list = list(input_coverage["targets_without_response_evidence"])
     for ex_item in excluded_targets_sanitized:
-        if ex_item.get("stage") in ("target_cap", "budget_guard", "batch_abort"):
+        if ex_item.get("stage") in ("target_cap", "budget_guard", "batch_abort", "batch_failure", "global_failure_abort"):
             ex_u = ex_item.get("url")
             if ex_u and ex_u not in unscanned_assets_list:
                 unscanned_assets_list.append(ex_u)
@@ -4783,8 +5553,13 @@ def run_kiterunner_or_api_probing(
         timed_out
         or cancelled_exec
         or non_zero_exit
+        or any_primary_non_zero_exit
+        or batch_partial
+        or bool(batch_failures)
+        or global_failure
         or companion_non_zero_exit
         or companion_partial
+        or ext_partial
         or telemetry_missing
         or not evidence_sufficient
         or stderr_summary.get("quarantined_count", 0) > 0
@@ -4840,15 +5615,84 @@ def run_kiterunner_or_api_probing(
         "docker_lab_verified_probes_count": sum(1 for v in probe_results_map.values() if v.get("verified_via") == "docker_lab_network"),
     }
 
+    has_unscanned_base = any(
+        x.get("stage") in ("target_cap", "budget_guard", "batch_abort", "batch_failure", "global_failure_abort")
+        for x in excluded_targets_sanitized
+    ) or bool(unscanned_due_to_budget) or bool(targets_without_response_evidence)
+
+    base_coverage_complete = bool(
+        any_batch_succeeded
+        and not batch_failures
+        and not global_failure
+        and not cancelled_exec
+        and not any_primary_non_zero_exit
+        and not companion_non_zero_exit
+        and not companion_partial
+        and not base_execution_incomplete
+        and base_completion_evidence_sufficient
+        and not base_telemetry_missing
+        and base_quarantined_count == 0
+        and len(quarantined_origins) == 0
+        and batches_executed == len(asset_batches)
+        and not has_unscanned_base
+        and (not companion_expected or companion_pass_status["executed"])
+        and asset_coverage_status == "full"
+    )
+    extended_coverage_complete = bool(
+        (explicit_primary_full_scan and base_coverage_complete and not custom_wordlist)
+        or (
+            not custom_wordlist
+            and auto_extension_enabled
+            and base_coverage_complete
+            and ext_batches_executed == len(asset_batches)
+            and not ext_batches_skipped
+            and not ext_partial
+            and ext_all_ok
+            and len(quarantined_origins) == 0
+        )
+    )
+
     coverage_complete = bool(
         execution_status == "completed"
         and asset_coverage_status == "full"
         and exec_confirmed_all
         and evidence_sufficient
+        and base_coverage_complete
+        and not ext_partial
         and not batch_partial
         and batches_executed == len(asset_batches)
         and input_coverage.get("remaining_unscanned_assets_count", 0) == 0
     )
+
+    planned_pass_names = ["primary"]
+    if not custom_wordlist:
+        planned_pass_names.append("companion_modern_rest")
+        if auto_extension_enabled and not explicit_primary_full_scan:
+            planned_pass_names.append("primary_full_scan_extension")
+    executed_pass_names = [str(p.get("pass")) for p in scan_passes]
+    remaining_pass_names: List[str] = []
+    if not companion_pass_status["executed"] and "companion_modern_rest" in planned_pass_names:
+        remaining_pass_names.append("companion_modern_rest")
+    if ext_batches_executed < len(asset_batches) and "primary_full_scan_extension" in planned_pass_names:
+        remaining_pass_names.append("primary_full_scan_extension")
+
+    pass_summary = {
+        "planned_passes": planned_pass_names,
+        "executed_passes": executed_pass_names,
+        "remaining_passes": remaining_pass_names,
+    }
+    budget_summary = budget.summary(unscanned_due_to_budget_count=len(unscanned_due_to_budget))
+    batch_execution_summary = {
+        "total_batches_planned": len(asset_batches),
+        "batches_executed": batches_executed,
+        "succeeded_batches": len(healthy_primary_batches),
+        "failed_batches": len(batch_failures),
+        "batch_failures": batch_failures,
+        "global_failure": global_failure,
+        "global_failure_reason": global_failure_reason,
+        "quarantined_origins": sorted(quarantined_origins),
+    }
+
     classification_summary = {
         "Confirmed": filter_stats.get("confirmed_count", 0),
         "Uncertain": filter_stats.get("uncertain_count", 0),
@@ -4856,8 +5700,8 @@ def run_kiterunner_or_api_probing(
     }
 
     total_elapsed_val = exec_meta.get("elapsed_seconds")
-    if isinstance(total_elapsed_val, (int, float)) and companion_elapsed > 0:
-        total_elapsed_val = round(float(total_elapsed_val) + companion_elapsed, 3)
+    if isinstance(total_elapsed_val, (int, float)) and (companion_elapsed > 0 or ext_elapsed_total > 0):
+        total_elapsed_val = round(float(total_elapsed_val) + companion_elapsed + ext_elapsed_total, 3)
 
     # Save metadata
     metadata = {
@@ -4866,6 +5710,13 @@ def run_kiterunner_or_api_probing(
         "execution_status": execution_status,
         "asset_coverage_status": asset_coverage_status,
         "verification_status": verification_status,
+        "strategy_mode": strategy_mode,
+        "base_coverage_complete": base_coverage_complete,
+        "extended_coverage_complete": extended_coverage_complete,
+        "coverage_extension": coverage_extension_info,
+        "pass_summary": pass_summary,
+        "budget_summary": budget_summary,
+        "batch_execution": batch_execution_summary,
         "partial_execution": partial_execution,
         "timed_out": timed_out,
         "cancelled": cancelled_exec,
@@ -4875,7 +5726,12 @@ def run_kiterunner_or_api_probing(
         "return_code": exec_meta.get("return_code", 0 if not timed_out else None),
         "stderr_summary": stderr_summary,
         "request_accounting": stderr_summary.get("request_accounting", {}),
-        "execution_accounting": _build_execution_accounting(stderr_summary, scan_passes=scan_passes, primary_scan_mode=primary_scan_mode),
+        "execution_accounting": _build_execution_accounting(
+            stderr_summary,
+            scan_passes=scan_passes,
+            primary_scan_mode=primary_scan_mode,
+            estimated_overlap_operations=total_estimated_overlap_requests,
+        ),
         "input_coverage": input_coverage,
         "verification_summary": verification_summary,
         "input_count": len(valid_inputs),

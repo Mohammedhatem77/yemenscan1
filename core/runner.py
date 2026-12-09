@@ -350,6 +350,8 @@ def run_docker_tool(
     idle_timeout: Optional[int] = None,
     network_mode: Optional[str] = None,
     exec_meta: Optional[Dict[str, Any]] = None,
+    enforce_timeout: bool = False,
+    total_budget_seconds: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """
     Executes a security tool inside a temporary Docker container mounting volume_dir to /data
@@ -467,10 +469,45 @@ def run_docker_tool(
 
     attempts = 1 + max(0, retries)
     last_res: Tuple[bool, str] = (False, "Execution failed.")
+    call_started = time.monotonic()
+
+    def _can_retry(attempt_idx: int) -> bool:
+        if attempt_idx >= attempts - 1 or (scan_id and is_scan_cancelled(scan_id)):
+            return False
+        if total_budget_seconds is not None:
+            rem_after = float(total_budget_seconds) - (time.monotonic() - call_started)
+            if rem_after < 2.0:
+                return False
+            time.sleep(min(2.0, max(0.0, rem_after - 1.0)))
+            return (float(total_budget_seconds) - (time.monotonic() - call_started)) > 0.0
+        time.sleep(2)
+        return True
 
     for attempt in range(attempts):
         if scan_id and is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
+        if total_budget_seconds is not None:
+            rem_call = float(total_budget_seconds) - (time.monotonic() - call_started)
+            if rem_call <= 0.0:
+                if attempt == 0:
+                    _record_last_docker_execution(
+                        invocation_id,
+                        {
+                            "image": image,
+                            "scan_id": scan_id,
+                            "timed_out": True,
+                            "cancelled": False,
+                            "partial": False,
+                            "return_code": None,
+                            "stderr": "",
+                            "error": f"Total execution budget ({total_budget_seconds}s) exhausted before start",
+                            "elapsed_seconds": round(time.monotonic() - call_started, 3),
+                            "timeout_seconds": 0,
+                        },
+                        exec_meta=exec_meta,
+                    )
+                    return False, f"Total execution budget ({total_budget_seconds}s) exhausted before attempt 1"
+                return last_res
 
         vol_path = get_docker_volume_path(volume_dir)
         cmd = [get_docker_cmd(), "run", "--rm"]
@@ -518,8 +555,11 @@ def run_docker_tool(
                     _ACTIVE_PROCS.setdefault(scan_id, set()).add(proc)
                     _ACTIVE_CONTAINERS.setdefault(scan_id, set()).add(container_name)
 
-            disable_timeout = os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes")
-            effective_timeout = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else timeout
+            disable_timeout = False if enforce_timeout else (os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes"))
+            effective_timeout: Optional[float] = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else float(timeout)
+            if total_budget_seconds is not None:
+                rem_for_proc = max(0.05, float(total_budget_seconds) - (time.monotonic() - call_started))
+                effective_timeout = min(effective_timeout, rem_for_proc) if effective_timeout is not None else rem_for_proc
             effective_idle: Optional[float] = None
             if idle_timeout is not None:
                 effective_idle = float(idle_timeout) if idle_timeout > 0 else None
@@ -578,8 +618,7 @@ def run_docker_tool(
                     exec_meta=exec_meta,
                 )
                 last_res = (False, f"Process returned code {proc.returncode}: {err_msg}")
-                if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
-                    time.sleep(2)
+                if _can_retry(attempt):
                     continue
                 return last_res
         except subprocess.TimeoutExpired as te:
@@ -629,8 +668,7 @@ def run_docker_tool(
             if has_partial:
                 return True, partial_stdout
             last_res = (False, f"Tool execution timed out after {timeout} seconds")
-            if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
-                time.sleep(2)
+            if _can_retry(attempt):
                 continue
             return last_res
         except ScanCancelledException:
@@ -677,8 +715,7 @@ def run_docker_tool(
                 exec_meta=exec_meta,
             )
             last_res = (False, f"Exception while running {image}: {str(e)}")
-            if attempt < attempts - 1 and not (scan_id and is_scan_cancelled(scan_id)):
-                time.sleep(2)
+            if _can_retry(attempt):
                 continue
             return last_res
         finally:

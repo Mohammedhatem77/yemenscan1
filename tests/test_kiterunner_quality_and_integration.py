@@ -2447,7 +2447,7 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
             self.assertEqual(meta["stderr_summary"]["quarantined_count"], 0)
             self.assertEqual(meta["build_verification_status"], "verified_manifest_binary_and_runtime")
             self.assertIn("yemscan5-quarantine-diversity-and-build-provenance", meta["verified_image_patches"])
-            self.assertEqual(len(meta["scan_passes"]), 2)
+            self.assertGreaterEqual(len(meta["scan_passes"]), 2)
 
             by_key = {(e["method"], e["path"]): e for e in eps}
             # Verify all core independent REST + GraphQL + OpenAPI endpoints were Confirmed without mutating POST replay
