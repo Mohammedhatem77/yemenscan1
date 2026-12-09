@@ -2727,6 +2727,53 @@ _ALLOWED_KITERUNNER_IMAGES = frozenset({
 })
 
 _KITERUNNER_COMPANION_WORDLIST = "/opt/kiterunner/yemscan-modern-rest.kite"
+_PINNED_KITERUNNER_PATCH_SHA256 = {
+    "yemscan5-candidate": "55f2dbe12845e21074ac086d8142d26162dbf29ca55d5608f564f6ebcefe7a6d",
+}
+
+
+def _build_execution_accounting(
+    summary: Dict[str, Any],
+    *,
+    scan_passes: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Builds granular transport and phase accounting without mutating request_accounting contract."""
+    ra = summary.get("request_accounting") if isinstance(summary.get("request_accounting"), dict) else {}
+    planned = int(ra.get("planned_requests", summary.get("planned_requests", 0)) or 0)
+    attempted = int(ra.get("executed_requests", summary.get("executed_requests", 0)) or 0)
+    skipped = int(ra.get("skipped_requests", summary.get("skipped_requests", 0)) or 0)
+    failed = int(ra.get("failed_requests", summary.get("failed_requests", 0)) or 0)
+    succeeded = max(0, attempted - failed)
+    unattempted = max(0, planned - attempted)
+    timeout_warnings = int(summary.get("timeout_warnings", 0) or 0)
+    connection_errors = int(summary.get("connection_errors", 0) or 0)
+    failed_logs = int(summary.get("failed_request_logs", 0) or 0)
+    quarantined_cnt = int(summary.get("quarantined_count", 0) or 0)
+    phases = summary.get("progress_phases") if isinstance(summary.get("progress_phases"), list) else []
+    completed_phases = [str(ph.get("phase") or "unknown") for ph in phases if isinstance(ph, dict) and ph.get("complete")]
+    incomplete_phases = [str(ph.get("phase") or "unknown") for ph in phases if isinstance(ph, dict) and not ph.get("complete")]
+    if isinstance(scan_passes, list):
+        for p_rec in scan_passes:
+            if isinstance(p_rec, dict) and p_rec.get("execution_incomplete"):
+                pname = f"pass:{p_rec.get('pass') or 'unknown'}"
+                if pname not in incomplete_phases:
+                    incomplete_phases.append(pname)
+    return {
+        "planned_operations": planned,
+        "attempted_operations": attempted,
+        "successful_transport_responses": succeeded,
+        "failed_transport_requests": failed,
+        "failed_request_logs": failed_logs,
+        "timeout_warnings": timeout_warnings,
+        "connection_errors": connection_errors,
+        "skipped_operations": skipped,
+        "unattempted_operations": unattempted,
+        "quarantined_targets_count": quarantined_cnt,
+        "completed_phases": completed_phases,
+        "incomplete_phases": incomplete_phases,
+        "transport_degraded": bool(failed > 0 or timeout_warnings > 0 or connection_errors > 0),
+        "available": bool(ra.get("available")),
+    }
 
 
 def _resolve_kiterunner_docker_image() -> str:
@@ -2802,6 +2849,7 @@ def _verify_kiterunner_image_build(
             "if [ -f /opt/kiterunner/build_manifest.json ]; then "
             "cat /opt/kiterunner/build_manifest.json; echo __YS_BM_SEP__; "
             "sha256sum /usr/local/bin/kr /opt/kiterunner/*.kite 2>/dev/null; "
+            "echo __YS_VER_SEP__; kr version 2>&1 || true; "
             "else echo __YS_NO_MANIFEST__; fi"
         )
         chk = subprocess.run(
@@ -2817,7 +2865,11 @@ def _verify_kiterunner_image_build(
                 "companion_wordlist_verified": False,
             }
 
-        man_txt, sha_txt = out.split("__YS_BM_SEP__", 1)
+        man_txt, rest_txt = out.split("__YS_BM_SEP__", 1)
+        if "__YS_VER_SEP__" in rest_txt:
+            sha_txt, ver_txt = rest_txt.split("__YS_VER_SEP__", 1)
+        else:
+            sha_txt, ver_txt = rest_txt, ""
         manifest = json.loads(man_txt.strip())
         if not isinstance(manifest, dict):
             return {
@@ -2858,8 +2910,19 @@ def _verify_kiterunner_image_build(
         provenance["patch_sha256"] = exp_patch_sha or None
         provenance["verified_build_variant"] = man_variant or None
 
-        # Cross-check local tracked patch SHA256 when repo patch exists on disk
-        patch_hash_ok: Optional[bool] = None
+        runtime_patch_sha = ""
+        for vline in ver_txt.splitlines():
+            vm = re.search(r"Patch-SHA256:\s*([0-9a-fA-F]{64})", vline)
+            if vm:
+                runtime_patch_sha = vm.group(1).lower()
+                break
+        provenance["runtime_patch_sha256"] = runtime_patch_sha or None
+        provenance["runtime_patch_hash_matched"] = (
+            (runtime_patch_sha == exp_patch_sha) if (runtime_patch_sha and exp_patch_sha) else None
+        )
+
+        # Cross-check local tracked patch SHA256, pinned expected patch SHA256, and runtime ELF Patch-SHA256
+        patch_checks: List[bool] = []
         if man_variant and exp_patch_sha:
             repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             cand_patch_file = os.path.join(repo_root, "patches", f"kiterunner-v1.0.2-{man_variant}.patch")
@@ -2867,7 +2930,13 @@ def _verify_kiterunner_image_build(
                 with open(cand_patch_file, "rb") as pf:
                     norm_patch = pf.read().replace(b"\r\n", b"\n")
                 local_patch_sha = hashlib.sha256(norm_patch).hexdigest().lower()
-                patch_hash_ok = (local_patch_sha == exp_patch_sha)
+                patch_checks.append(local_patch_sha == exp_patch_sha)
+            pinned_patch_sha = _PINNED_KITERUNNER_PATCH_SHA256.get(man_variant)
+            if pinned_patch_sha:
+                patch_checks.append(pinned_patch_sha.lower() == exp_patch_sha)
+            if runtime_patch_sha:
+                patch_checks.append(runtime_patch_sha == exp_patch_sha)
+        patch_hash_ok: Optional[bool] = (all(patch_checks) if patch_checks else None)
         provenance["patch_hash_matched"] = patch_hash_ok
 
         # Cross-check OCI labels against manifest
@@ -3397,6 +3466,7 @@ def run_kiterunner_or_api_probing(
             "timed_out": timed_out,
             "elapsed_seconds": exec_meta.get("elapsed_seconds"),
             "request_accounting": dict(stderr_summary.get("request_accounting") or {}),
+            "execution_accounting": _build_execution_accounting(stderr_summary),
             "quarantined_count": int(stderr_summary.get("quarantined_count", 0) or 0),
             "quarantine_causes": list(stderr_summary.get("quarantine_causes") or []),
             "execution_incomplete": bool(stderr_summary.get("execution_incomplete")),
@@ -3420,6 +3490,7 @@ def run_kiterunner_or_api_probing(
                 "coverage_complete": False,
                 "stderr_summary": stderr_summary,
                 "request_accounting": stderr_summary.get("request_accounting", {}),
+                "execution_accounting": _build_execution_accounting(stderr_summary, scan_passes=scan_passes),
             }
             with open(kiterunner_metadata_file, "w", encoding="utf-8") as cf:
                 json.dump(cancel_metadata, cf, ensure_ascii=False, indent=2)
@@ -3484,6 +3555,7 @@ def run_kiterunner_or_api_probing(
             "error_detail": _redact_sensitive_text((output or "")[:500]) if output else None,
             "stderr_summary": stderr_summary,
             "request_accounting": stderr_summary.get("request_accounting", {}),
+            "execution_accounting": _build_execution_accounting(stderr_summary, scan_passes=scan_passes),
             "input_coverage": input_coverage,
             "input_count": len(valid_inputs),
             "raw_event_count": 0,
@@ -3616,6 +3688,7 @@ def run_kiterunner_or_api_probing(
             "timed_out": comp_to,
             "elapsed_seconds": comp_meta_res.get("elapsed_seconds"),
             "request_accounting": dict(comp_summary.get("request_accounting") or {}),
+            "execution_accounting": _build_execution_accounting(comp_summary),
             "quarantined_count": int(comp_summary.get("quarantined_count", 0) or 0),
             "quarantine_causes": list(comp_summary.get("quarantine_causes") or []),
             "execution_incomplete": bool(comp_summary.get("execution_incomplete")),
@@ -3643,6 +3716,7 @@ def run_kiterunner_or_api_probing(
         )
         stderr_summary["timeout_warnings"] = int(stderr_summary.get("timeout_warnings", 0) or 0) + int(comp_summary.get("timeout_warnings", 0) or 0)
         stderr_summary["connection_errors"] = int(stderr_summary.get("connection_errors", 0) or 0) + int(comp_summary.get("connection_errors", 0) or 0)
+        stderr_summary["failed_request_logs"] = int(stderr_summary.get("failed_request_logs", 0) or 0) + int(comp_summary.get("failed_request_logs", 0) or 0)
         stderr_summary["prompt_blocked_phase2"] = bool(stderr_summary.get("prompt_blocked_phase2") or comp_summary.get("prompt_blocked_phase2"))
         stderr_summary["failed_preflight"] = bool(stderr_summary.get("failed_preflight") or comp_summary.get("failed_preflight"))
         merged_reasons = list(dict.fromkeys(list(stderr_summary.get("incomplete_reasons") or []) + [f"companion:{r}" for r in (comp_summary.get("incomplete_reasons") or [])]))
@@ -4305,6 +4379,7 @@ def run_kiterunner_or_api_probing(
         "return_code": exec_meta.get("return_code", 0 if not timed_out else None),
         "stderr_summary": stderr_summary,
         "request_accounting": stderr_summary.get("request_accounting", {}),
+        "execution_accounting": _build_execution_accounting(stderr_summary, scan_passes=scan_passes),
         "input_coverage": input_coverage,
         "verification_summary": verification_summary,
         "input_count": len(valid_inputs),

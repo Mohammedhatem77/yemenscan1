@@ -2500,6 +2500,232 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         for bespoke in ("Feedbacks", "Quantitys", "Recycles", "Complaints", "SecurityQuestions", "BasketItems", "application-version", "whoami", "captcha"):
             self.assertNotIn(bespoke, wl_raw)
 
+    def test_40_execution_accounting_and_failed_request_logs_reconciliation(self):
+        """Primary + companion timeout/failed logs reconcile cleanly and populate granular execution_accounting."""
+        primary_stderr = "\n".join([
+            '100% |█████| (2387/2387, 20 it/s)',
+            '{"level":"error","error":"context deadline exceeded","message":"failed request"}',
+            '{"level":"error","error":"context deadline exceeded","message":"failed request"}',
+            '{"level":"warn","msg":"Request timed out"}',
+            '{"level":"info","phase1_results":5,"phase2_results":1,"results":6,"duration":12000.0,"message":"scan complete"}',
+        ])
+        comp_stderr = "\n".join([
+            '100% |█████| (117/117, 10 it/s)',
+            '{"level":"error","error":"context deadline exceeded","message":"failed request"}',
+            '{"level":"warn","msg":"Request timed out"}',
+            '{"level":"info","phase1_results":0,"phase2_results":2,"results":2,"duration":4000.0,"message":"scan complete"}',
+        ])
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate"}, clear=False), \
+             patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan5-quarantine-diversity-and-build-provenance"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan5-candidate"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={"probe_performed": False, "probe_skipped_reason": "mocked"}), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": False, "skip_reason": "mocked"}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=[
+                 {"return_code": 0, "stderr": primary_stderr, "elapsed_seconds": 12.0},
+                 {"return_code": 0, "stderr": comp_stderr, "elapsed_seconds": 4.0},
+             ]), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=[(True, ""), (True, "")]), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, _ = run_kiterunner_or_api_probing(["https://api.example.com"], self.test_dir, self.scan_id)
+        self.assertTrue(ok)
+        meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(meta["stderr_summary"]["failed_request_logs"], 3)
+        self.assertEqual(meta["request_accounting"]["failed_requests"], 3)
+        self.assertEqual(meta["stderr_summary"]["timeout_warnings"], 3)
+        ea = meta["execution_accounting"]
+        self.assertEqual(ea["planned_operations"], 2504)
+        self.assertEqual(ea["attempted_operations"], 2504)
+        self.assertEqual(ea["successful_transport_responses"], 2501)
+        self.assertEqual(ea["failed_transport_requests"], 3)
+        self.assertEqual(ea["failed_request_logs"], 3)
+        self.assertEqual(ea["timeout_warnings"], 3)
+        self.assertEqual(ea["unattempted_operations"], 0)
+        self.assertTrue(ea["transport_degraded"])
+        self.assertEqual(len(meta["scan_passes"]), 2)
+        self.assertEqual(meta["scan_passes"][0]["execution_accounting"]["failed_request_logs"], 2)
+        self.assertEqual(meta["scan_passes"][1]["execution_accounting"]["failed_request_logs"], 1)
+
+    def test_41_build_verification_runtime_patch_sha_when_patch_file_absent(self):
+        """Worker containers without ./patches verify patch_hash_matched via runtime kr version + pinned SHA and reject tampering."""
+        from unittest.mock import MagicMock
+        from core.stage2_web_probing import _verify_kiterunner_image_build
+
+        pin_sha = "55f2dbe12845e21074ac086d8142d26162dbf29ca55d5608f564f6ebcefe7a6d"
+        bin_sha = "8469c84146f1a4dcb8c6f2949dcd0adcfd8de488500bb7b93be4852d122671cc"
+        wl_prim = "2b1bcac8666580c15cc763dd41a2360553439b729b6234679f5f05bdd10cb514"
+        wl_comp = "36bd14cd19550e880c13050bbba01ffde2b1741bf583afad96f8db3ca56e4931"
+        manifest = json.dumps({
+            "build_variant": "yemscan5-candidate",
+            "applied_patches": ["remove-default-x-forwarded-for", "yemscan5-quarantine-diversity-and-build-provenance"],
+            "patch_sha256": pin_sha,
+            "binary_sha256": bin_sha,
+            "wordlists": {"routes-small.kite": wl_prim, "yemscan-modern-rest.kite": wl_comp},
+        })
+        fake_insp = MagicMock(returncode=0, stdout=json.dumps({"Id": "sha256:auth", "RepoDigests": [], "Config": {"Labels": {}}}))
+        fake_chk_ok = MagicMock(
+            returncode=0,
+            stdout=(
+                f"{manifest}\n__YS_BM_SEP__\n"
+                f"{bin_sha}  /usr/local/bin/kr\n"
+                f"{wl_prim}  /opt/kiterunner/routes-small.kite\n"
+                f"{wl_comp}  /opt/kiterunner/yemscan-modern-rest.kite\n"
+                f"__YS_VER_SEP__\nv1.0.2-yemscan5-candidate - e7a7fa6\nPatch-SHA256: {pin_sha}\n"
+            ),
+        )
+        with patch("os.path.exists", return_value=False), patch("subprocess.run", side_effect=[fake_insp, fake_chk_ok]):
+            ok_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan5-candidate", {"telemetry_present": True})
+        self.assertEqual(ok_res["build_verification_status"], "verified_manifest_binary_and_runtime")
+        self.assertTrue(ok_res["build_provenance"]["patch_hash_matched"])
+        self.assertTrue(ok_res["build_provenance"]["runtime_patch_hash_matched"])
+        self.assertEqual(ok_res["build_provenance"]["runtime_patch_sha256"], pin_sha)
+
+        fake_chk_tampered = MagicMock(
+            returncode=0,
+            stdout=(
+                f"{manifest}\n__YS_BM_SEP__\n"
+                f"{bin_sha}  /usr/local/bin/kr\n"
+                f"{wl_prim}  /opt/kiterunner/routes-small.kite\n"
+                f"{wl_comp}  /opt/kiterunner/yemscan-modern-rest.kite\n"
+                f"__YS_VER_SEP__\nv1.0.2-yemscan5-candidate - e7a7fa6\nPatch-SHA256: {'f' * 64}\n"
+            ),
+        )
+        with patch("os.path.exists", return_value=False), patch("subprocess.run", side_effect=[fake_insp, fake_chk_tampered]):
+            bad_res = _verify_kiterunner_image_build("yemscan/kiterunner:v1.0.2-yemscan5-candidate", {"telemetry_present": True})
+        self.assertEqual(bad_res["build_verification_status"], "verification_failed_hash_mismatch")
+        self.assertFalse(bad_res["build_provenance"]["patch_hash_matched"])
+        self.assertEqual(bad_res["verified_image_patches"], [])
+
+    def test_42_unified_execution_paths_and_downstream_contracts(self):
+        """Health, standalone, and session paths respect image resolver and propagate telemetry; collectors honor evidence tiers."""
+        from core.execution_engine import get_tools_readiness_status, run_standalone_kiterunner, run_tool_in_session
+        from core.dast_readiness import DastInputCollector
+        from core.sequential_execution_planner import SequentialAssetCollector
+
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate"}, clear=False), \
+             patch("core.execution_engine.is_docker_available", return_value=True):
+            health = get_tools_readiness_status()
+        self.assertEqual(health["tools"]["kiterunner"]["docker_image"], "yemscan/kiterunner:v1.0.2-yemscan5-candidate")
+
+        sample_meta = {
+            "execution_status": "partial",
+            "coverage_complete": False,
+            "asset_coverage_status": "partial_excluded",
+            "verification_status": "partial",
+            "docker_image": "yemscan/kiterunner:v1.0.2-yemscan5-candidate",
+            "build_verification_status": "verified_manifest_binary_and_runtime",
+            "verified_image_patches": ["yemscan5-quarantine-diversity-and-build-provenance"],
+            "request_accounting": {"planned_requests": 100, "executed_requests": 80, "skipped_requests": 0, "failed_requests": 2, "available": True},
+            "execution_accounting": {"planned_operations": 100, "attempted_operations": 80, "successful_transport_responses": 78, "failed_transport_requests": 2},
+            "diagnostic_reason": "partial_test",
+            "raw_event_count": 2,
+            "filter_stats": {"kept_count": 2},
+        }
+        sample_eps = [
+            {"method": "GET", "url": "https://api.example.com/healthz", "origin": "https://api.example.com", "path": "/healthz", "status_code": 200, "classification": "Confirmed", "confidence": "high", "content_type": "application/json", "discovery_source": "kiterunner"},
+            {"method": "GET", "url": "https://api.example.com/admin", "origin": "https://api.example.com", "path": "/admin", "status_code": 401, "classification": "Uncertain", "confidence": "low", "content_type": "application/json", "discovery_source": "kiterunner"},
+        ]
+
+        def _fake_kr(urls, sdir, sid):
+            with open(os.path.join(sdir, "kiterunner_metadata.json"), "w", encoding="utf-8") as mf:
+                json.dump(sample_meta, mf)
+            return True, sample_eps
+
+        with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+            json.dump({"scan_id": self.scan_id, "target_domain": "api.example.com"}, sf)
+
+        with patch("core.execution_engine.run_kiterunner_or_api_probing", side_effect=_fake_kr), \
+             patch("core.execution_engine.get_session_dir", return_value=self.test_dir), \
+             patch("core.execution_engine.get_status", return_value={"target_domain": "api.example.com"}), \
+             patch("core.execution_engine.get_session_execution_context", return_value={}), \
+             patch("core.execution_engine.validate_target_decision"), \
+             patch("core.execution_engine._validate_session_override_items", return_value=["https://api.example.com"]):
+            standalone_res = run_standalone_kiterunner("https://api.example.com", session_dir=self.test_dir, scan_id=self.scan_id)
+            sess_res = run_tool_in_session(self.scan_id, "kiterunner", options={"urls": ["https://api.example.com"]})
+        for r in (standalone_res, sess_res):
+            self.assertEqual(r["execution_status"], "partial")
+            self.assertFalse(r["coverage_complete"])
+            self.assertEqual(r["docker_image"], "yemscan/kiterunner:v1.0.2-yemscan5-candidate")
+            self.assertEqual(r["build_verification_status"], "verified_manifest_binary_and_runtime")
+            self.assertEqual(r["request_accounting"]["failed_requests"], 2)
+            self.assertEqual(r["execution_accounting"]["failed_transport_requests"], 2)
+
+        with open(os.path.join(self.test_dir, "api_endpoints.json"), "w", encoding="utf-8") as af:
+            json.dump(sample_eps + [{"method": "GET", "url": "https://api.example.com/spa-junk", "origin": "https://api.example.com", "status_code": 200, "classification": "Rejected"}], af)
+        dast = DastInputCollector.from_sequential_session(
+            session_dir=self.test_dir,
+            authorized_scopes=["api.example.com"],
+            target_domain="api.example.com",
+            verify_lab_network=False,
+        )
+        inv = SequentialAssetCollector.from_session_dir(
+            session_dir=self.test_dir,
+            target="api.example.com",
+            authorized_scopes=["api.example.com"],
+            verify_lab_network=False,
+        )
+        dast_urls = {x.url: x for x in dast.records}
+        self.assertIn("https://api.example.com/healthz", dast_urls)
+        self.assertNotIn("https://api.example.com/spa-junk", dast_urls)
+        self.assertEqual(dast_urls["https://api.example.com/admin"].classification, "Uncertain")
+        self.assertEqual(len(inv.api_endpoints), 2)
+
+    def test_43_distinct_same_size_json_apis_and_fallback_separation(self):
+        """Identical-length structured JSON responses for distinct API routes stay Confirmed without over-filtering."""
+        candidates = [
+            {
+                "method": "GET", "url": "https://api.example.com/api/v1/alpha", "origin": "https://api.example.com", "path": "/api/v1/alpha",
+                "status_code": 200, "content_length": 28, "content_type": "application/json",
+                "original_body_sha256": "a" * 64, "original_is_json": True, "original_is_generic_json_error": False,
+            },
+            {
+                "method": "GET", "url": "https://api.example.com/api/v1/beta", "origin": "https://api.example.com", "path": "/api/v1/beta",
+                "status_code": 200, "content_length": 28, "content_type": "application/json",
+                "original_body_sha256": "b" * 64, "original_is_json": True, "original_is_generic_json_error": False,
+            },
+            {
+                "method": "GET", "url": "https://api.example.com/api-docs/", "origin": "https://api.example.com", "path": "/api-docs/",
+                "status_code": 200, "content_length": 3106, "content_type": "text/html",
+                "original_body_sha256": "c" * 64, "original_is_api_doc_ui": True, "original_is_html": True,
+            },
+            {
+                "method": "GET", "url": "https://api.example.com/api-docs/swagger-fake", "origin": "https://api.example.com", "path": "/api-docs/swagger-fake",
+                "status_code": 200, "content_length": 3106, "content_type": "text/html",
+                "original_body_sha256": "c" * 64, "original_is_api_doc_ui": True, "original_is_html": True,
+            },
+        ]
+        probe_results = {
+            ("GET", "https://api.example.com/api/v1/alpha"): {"probe_performed": True, "probe_status_code": 200, "probe_content_type": "application/json", "probe_body_length": 28, "probe_body_hash": "a" * 64, "probe_normalized_body_hash": "a" * 64, "is_json": True, "is_generic_json_error": False},
+            ("GET", "https://api.example.com/api/v1/beta"): {"probe_performed": True, "probe_status_code": 200, "probe_content_type": "application/json", "probe_body_length": 28, "probe_body_hash": "b" * 64, "probe_normalized_body_hash": "b" * 64, "is_json": True, "is_generic_json_error": False},
+            ("GET", "https://api.example.com/api-docs/"): {"probe_performed": True, "probe_status_code": 200, "probe_content_type": "text/html", "probe_body_length": 3106, "probe_body_hash": "c" * 64, "probe_normalized_body_hash": "c" * 64, "is_api_doc_ui": True, "is_html": True},
+            ("GET", "https://api.example.com/api-docs/swagger-fake"): {"probe_performed": True, "probe_status_code": 200, "probe_content_type": "text/html", "probe_body_length": 3106, "probe_body_hash": "c" * 64, "probe_normalized_body_hash": "c" * 64, "is_api_doc_ui": True, "is_html": True},
+        }
+        canaries = {
+            "https://api.example.com": {"performed": True, "matched": True, "canary_status_code": 200, "canary_body_length": 9984, "canary_body_hash": "d" * 64, "canary_is_html": True, "canary_is_spa_shell": True, "canary_is_json": False},
+        }
+        kept, rejected, _, stats = classify_and_filter_api_endpoints(
+            candidates,
+            probe_results=probe_results,
+            canary_results_by_origin=canaries,
+            prefix_canary_results={
+                ("https://api.example.com", "/api-docs"): {"probe_performed": True, "probe_status_code": 200, "probe_body_length": 3106, "probe_body_hash": "c" * 64, "probe_normalized_body_hash": "c" * 64, "is_api_doc_ui": True, "is_html": True},
+            },
+        )
+        by_path = {ep["path"]: ep for ep in kept}
+        self.assertEqual(by_path["/api/v1/alpha"]["classification"], "Confirmed")
+        self.assertEqual(by_path["/api/v1/alpha"]["endpoint_kind"], "confirmed_api")
+        self.assertEqual(by_path["/api/v1/beta"]["classification"], "Confirmed")
+        self.assertEqual(by_path["/api/v1/beta"]["endpoint_kind"], "confirmed_api")
+        self.assertEqual(by_path["/api-docs/"]["classification"], "Confirmed")
+        self.assertEqual(by_path["/api-docs/"]["endpoint_kind"], "documentation_ui")
+        self.assertNotIn("/api-docs/swagger-fake", by_path)
+        self.assertTrue(any(r["path"] == "/api-docs/swagger-fake" and r["classification"] == "Rejected" for r in rejected))
+        self.assertEqual(stats["confirmed_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

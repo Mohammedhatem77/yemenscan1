@@ -19,7 +19,7 @@ from core.target_validator import (
 )
 from core.runner import is_docker_available, run_docker_tool, run_local_tool
 from core.stage1_discovery import run_subfinder, run_naabu
-from core.stage2_web_probing import run_httpx, run_kiterunner_or_api_probing
+from core.stage2_web_probing import run_httpx, run_kiterunner_or_api_probing, _resolve_kiterunner_docker_image
 from core.nuclei_standalone import run_standalone_nuclei as _run_standalone_nuclei_backend
 from core.stage3_vulnerabilities import (
     prepare_nuclei_targets,
@@ -632,7 +632,29 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
         if not active_urls:
             return {"tool": "kiterunner", "status": "skipped", "message": "No active URLs found to probe APIs.", "count": 0}
         ok, api_endpoints = run_kiterunner_or_api_probing(active_urls, session_dir, scan_id)
-        return {"tool": "kiterunner", "status": "success" if ok else "failed", "api_endpoints": api_endpoints, "count": len(api_endpoints)}
+        kr_meta = {}
+        kr_meta_file = os.path.join(session_dir, "kiterunner_metadata.json")
+        if os.path.exists(kr_meta_file):
+            try:
+                with open(kr_meta_file, "r", encoding="utf-8") as mf:
+                    kr_meta = json.load(mf)
+            except Exception:
+                pass
+        return {
+            "tool": "kiterunner",
+            "status": "success" if ok else "failed",
+            "execution_status": kr_meta.get("execution_status"),
+            "coverage_complete": kr_meta.get("coverage_complete", False),
+            "asset_coverage_status": kr_meta.get("asset_coverage_status"),
+            "verification_status": kr_meta.get("verification_status"),
+            "docker_image": kr_meta.get("docker_image") or _resolve_kiterunner_docker_image(),
+            "build_verification_status": kr_meta.get("build_verification_status"),
+            "verified_image_patches": kr_meta.get("verified_image_patches", []),
+            "request_accounting": kr_meta.get("request_accounting", {}),
+            "execution_accounting": kr_meta.get("execution_accounting", {}),
+            "api_endpoints": api_endpoints,
+            "count": len(api_endpoints),
+        }
 
     elif tool_lower == "nuclei":
         # ── Scope Guard: فحص الأصول الداخلية فقط واستبعاد أصول الأطراف الثالثة كلياً ──
@@ -976,6 +998,15 @@ def run_standalone_kiterunner(
     return {
         "tool": "kiterunner",
         "status": "success" if ok else "failed",
+        "execution_status": meta.get("execution_status"),
+        "coverage_complete": meta.get("coverage_complete", False),
+        "asset_coverage_status": meta.get("asset_coverage_status"),
+        "verification_status": meta.get("verification_status"),
+        "docker_image": meta.get("docker_image") or _resolve_kiterunner_docker_image(),
+        "build_verification_status": meta.get("build_verification_status"),
+        "verified_image_patches": meta.get("verified_image_patches", []),
+        "request_accounting": meta.get("request_accounting", {}),
+        "execution_accounting": meta.get("execution_accounting", {}),
         "scan_id": run_id,
         "target_url": safe_target,
         "total_api_endpoints": len(api_endpoints),
@@ -1156,7 +1187,7 @@ def get_tools_readiness_status() -> Dict[str, Any]:
         "kiterunner": {
             "name": "Assetnote Kiterunner",
             "type": "Content-Aware API Route Discovery",
-            "docker_image": "yemscan/kiterunner:v1.0.2-yemscan2",
+            "docker_image": _resolve_kiterunner_docker_image(),
             "ready": docker_ready
         },
         "nuclei": {
