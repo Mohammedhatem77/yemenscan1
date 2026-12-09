@@ -282,24 +282,52 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertFalse(meta["coverage_complete"])
 
     def test_06_excluded_targets_and_cap_documented_in_metadata(self):
-        """When >12 hosts are supplied and Scope Guard excludes third-party hosts, metadata documents all exclusions."""
+        """By default all >12 in-scope hosts are scheduled (no silent top-10 cap); explicit cap is documented honestly."""
         with open(os.path.join(self.test_dir, "active_urls.json"), "w", encoding="utf-8") as sf:
             for i in range(13):
                 sf.write(json.dumps({"url": f"https://svc{i}.example.com", "scope_tag": "in_scope_full"}) + "\n")
             sf.write(json.dumps({"url": "https://help.zendesk.com", "scope_tag": "third_party_passive"}) + "\n")
 
         inputs = [f"https://svc{i}.example.com" for i in range(13)] + ["https://help.zendesk.com"]
-        with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")):
+        with patch.dict(os.environ, {"YEMENSCAN_KR_MAX_ELIGIBLE_TARGETS": "0"}, clear=False), \
+             patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")):
             ok, _ = run_kiterunner_or_api_probing(inputs, self.test_dir, self.scan_id)
 
         self.assertTrue(ok)
         with open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8") as mf:
+            meta_all = json.load(mf)
+        cov_all = meta_all["input_coverage"]
+        self.assertFalse(cov_all["target_cap_applied"])
+        self.assertEqual(cov_all["eligible_assets_count"], 13)
+        self.assertEqual(cov_all["scheduled_assets_count"], 13)
+        self.assertEqual(cov_all["submitted_targets_count"], 13)
+        self.assertEqual(cov_all["excluded_targets_count"], 1)  # 1 third-party only
+        self.assertEqual(cov_all["excluded_targets_scope_count"], 1)
+        self.assertEqual(cov_all["excluded_targets_operational_count"], 0)
+        self.assertEqual({e["stage"] for e in cov_all["excluded_targets"]}, {"scope_guard"})
+
+        # Explicit operator cap=10 is still honored and reported honestly
+        sub_cap = os.path.join(self.test_dir, "explicit_cap10")
+        os.makedirs(sub_cap, exist_ok=True)
+        with open(os.path.join(sub_cap, "active_urls.json"), "w", encoding="utf-8") as sf:
+            for i in range(13):
+                sf.write(json.dumps({"url": f"https://svc{i}.example.com", "scope_tag": "in_scope_full"}) + "\n")
+            sf.write(json.dumps({"url": "https://help.zendesk.com", "scope_tag": "third_party_passive"}) + "\n")
+        with patch.dict(os.environ, {"YEMENSCAN_KR_MAX_ELIGIBLE_TARGETS": "10"}, clear=False), \
+             patch("core.stage2_web_probing.run_docker_tool", return_value=(True, "")):
+            ok_cap, _ = run_kiterunner_or_api_probing(inputs, sub_cap, self.scan_id)
+
+        self.assertTrue(ok_cap)
+        with open(os.path.join(sub_cap, "kiterunner_metadata.json"), "r", encoding="utf-8") as mf:
             meta = json.load(mf)
         cov = meta["input_coverage"]
         self.assertTrue(cov["target_cap_applied"])
+        self.assertEqual(cov["eligible_assets_count"], 13)
+        self.assertEqual(cov["scheduled_assets_count"], 10)
         self.assertEqual(cov["submitted_targets_count"], 10)
         self.assertEqual(cov["targets_with_response_evidence_count"], 0)
         self.assertEqual(cov["scanned_targets_count"], 0)
+        self.assertGreaterEqual(cov["remaining_unscanned_assets_count"], 3)
         self.assertEqual(cov["excluded_targets_count"], 4)  # 1 third-party + 3 capped hosts
         self.assertEqual(cov["excluded_targets_scope_count"], 1)
         self.assertEqual(cov["excluded_targets_operational_count"], 3)
@@ -2842,6 +2870,371 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
         self.assertTrue(res["build_provenance"]["primary_wordlist_hash_matched"])
         self.assertTrue(res["companion_wordlist_verified"])
         self.assertIn("yemscan6-deterministic-kb-convert", res["verified_image_patches"])
+
+    def test_47_multi_batch_complete_coverage_and_budget_guard_partial(self):
+        """25 eligible assets run in 2 resource-bounded batches with full accounting; budget exhaustion before batch 2 preserves batch 1 and marks partial."""
+        hosts_25 = [f"https://svc{i:02d}.example.com" for i in range(25)]
+        p_ok_stderr = "\n".join([
+            '100% |█████| (2090/2090, 50 it/s)',
+            '{"level":"info","routes":2,"targets":20,"message":"finished quick scan"}',
+            '100% |█████| (10/10, 50 it/s)',
+            '{"level":"info","phase1_results":2,"phase2_results":0,"results":2,"duration":5.0,"message":"scan complete"}',
+        ])
+        c_ok_stderr = "\n".join([
+            '100% |█████| (117/117, 50 it/s)',
+            '{"level":"info","phase1_results":0,"phase2_results":0,"results":0,"duration":1.0,"message":"scan complete"}',
+        ])
+
+        recorded_calls = []
+
+        exec_queue = []
+
+        def _fake_docker_multi(image, args, volume_dir, timeout, scan_id, extra_hosts=None, retries=1, network_mode=None, exec_meta=None):
+            recorded_calls.append(list(args))
+            wl = args[args.index("-w") + 1] if "-w" in args else ""
+            in_container_file = args[1]
+            in_local = os.path.join(volume_dir, os.path.basename(in_container_file))
+            with open(in_local, "r", encoding="utf-8") as fh:
+                batch_urls = [line.strip() for line in fh if line.strip()]
+            is_comp = "yemscan-modern-rest" in wl
+            meta_payload = {
+                "return_code": 0,
+                "timed_out": False,
+                "cancelled": False,
+                "elapsed_seconds": 1.2 if not is_comp else 0.4,
+                "stderr": c_ok_stderr if is_comp else p_ok_stderr,
+            }
+            exec_queue.append(meta_payload)
+            if exec_meta is not None:
+                exec_meta.update(meta_payload)
+            if is_comp:
+                return True, ""
+            lines = []
+            for u in batch_urls:
+                lines.append(json.dumps({
+                    "level": "info", "method": "GET", "target": u, "path": "/api/health",
+                    "responses": [{
+                        "uri": f"{u}/api/health", "sc": 200, "len": 48,
+                        "ct": "application/json", "kind": "json_object", "bh": f"orig_{u}",
+                    }],
+                }))
+            return True, "\n".join(lines) + "\n"
+
+        def _fake_probe(url, method="GET", **kwargs):
+            return {
+                "probe_performed": True, "probe_status_code": 200, "probe_content_type": "application/json",
+                "probe_body_length": 48, "probe_body_hash": f"sha_{url}", "is_json": True, "is_html": False,
+                "is_spa_shell": False, "is_generic_error": False,
+                "json_top_level_keys": ["status"],
+            }
+
+        sub_full = os.path.join(self.test_dir, "batch_25_full")
+        os.makedirs(sub_full, exist_ok=True)
+        with patch.dict(os.environ, {"YEMENSCAN_KR_ASSET_BATCH_SIZE": "20", "YEMENSCAN_KR_MAX_ELIGIBLE_TARGETS": "0"}, clear=False), \
+             patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan6-deterministic-kb-convert"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan6"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", side_effect=_fake_probe), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": True, "status_code": 404, "content_type": "text/plain", "body_hash": "canary_404", "same_length_only": False, "matches": False}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=lambda **kw: exec_queue.pop(0) if exec_queue else {}), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=_fake_docker_multi), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, eps = run_kiterunner_or_api_probing(hosts_25, sub_full, f"{self.scan_id}_b25")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(eps), 25)
+        meta = json.load(open(os.path.join(sub_full, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        cov = meta["input_coverage"]
+        self.assertEqual(cov["eligible_assets_count"], 25)
+        self.assertEqual(cov["scheduled_assets_count"], 25)
+        self.assertEqual(cov["submitted_targets_count"], 25)
+        self.assertEqual(cov["batch_size"], 20)
+        self.assertEqual(cov["total_batches_planned"], 2)
+        self.assertEqual(cov["batch_count"], 2)
+        self.assertEqual(cov["scanned_assets_count"], 25)
+        self.assertEqual(cov["remaining_unscanned_assets_count"], 0)
+        self.assertFalse(cov["target_cap_applied"])
+        self.assertEqual(meta["execution_status"], "completed")
+        self.assertEqual(meta["asset_coverage_status"], "full")
+        self.assertTrue(meta["coverage_complete"])
+        self.assertTrue(meta["request_accounting"]["available"])
+        self.assertIn("/data/kiterunner_input_b1.txt", [c[1] for c in recorded_calls])
+        self.assertIn("/data/kiterunner_input_b2.txt", [c[1] for c in recorded_calls])
+
+        # Part B: budget exhaustion before batch 2 keeps batch 1 findings & marks partial
+        exec_queue.clear()
+        sub_budget = os.path.join(self.test_dir, "batch_25_budget")
+        os.makedirs(sub_budget, exist_ok=True)
+        mono_vals = iter([100.0, 5000.0, 5000.0, 5000.0, 5000.0])
+        with patch.dict(os.environ, {"YEMENSCAN_KR_ASSET_BATCH_SIZE": "20", "YEMENSCAN_KR_TOTAL_BUDGET_SECONDS": "60"}, clear=False), \
+             patch("core.stage2_web_probing.time.monotonic", side_effect=lambda: next(mono_vals, 5000.0)), \
+             patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={
+                 "verified_image_patches": ["yemscan6-deterministic-kb-convert"],
+                 "build_verification_status": "verified_manifest_binary_and_runtime",
+                 "build_provenance": {"companion_wordlist_sha256": "abc", "verified_build_variant": "yemscan6"},
+                 "companion_wordlist_verified": True,
+             }), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", side_effect=_fake_probe), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={"performed": True, "status_code": 404, "content_type": "text/plain", "body_hash": "canary_404", "same_length_only": False, "matches": False}), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=lambda **kw: exec_queue.pop(0) if exec_queue else {}), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=_fake_docker_multi), \
+             patch("core.stage2_web_probing.update_status"):
+            ok_b, eps_b = run_kiterunner_or_api_probing(hosts_25, sub_budget, f"{self.scan_id}_bud")
+
+        self.assertTrue(ok_b)
+        self.assertEqual(len(eps_b), 20)
+        meta_b = json.load(open(os.path.join(sub_budget, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        cov_b = meta_b["input_coverage"]
+        self.assertEqual(cov_b["batch_count"], 1)
+        self.assertEqual(cov_b["total_batches_planned"], 2)
+        self.assertEqual(cov_b["remaining_unscanned_assets_count"], 5)
+        self.assertEqual(meta_b["execution_status"], "partial")
+        self.assertEqual(meta_b["asset_coverage_status"], "partial_excluded")
+        self.assertFalse(meta_b["coverage_complete"])
+        self.assertFalse(meta_b["companion_pass"]["executed"])
+        self.assertIn("budget_guard", {e["stage"] for e in cov_b["excluded_targets"]})
+
+    def test_48_upstream_subfinder_naabu_httpx_to_downstream_dast_chain(self):
+        """Full Subfinder/Naabu/HTTPX -> Scope Guard -> Kiterunner -> DastInputCollector & SequentialAssetCollector chain preserves contracts and confidence."""
+        from core.scope_classifier import load_scoped_urls
+        from core.dast_readiness import DastInputCollector
+        from core.sequential_execution_planner import SequentialAssetCollector
+
+        with open(os.path.join(self.test_dir, "subdomains.txt"), "w", encoding="utf-8") as sf:
+            sf.write("api.example.com\nadmin.example.com\nportal.example.com\ncdn.thirdparty.net\n")
+        with open(os.path.join(self.test_dir, "ports.txt"), "w", encoding="utf-8") as pf:
+            pf.write("https://api.example.com:443\nhttps://portal.example.com:8443\n")
+        with open(os.path.join(self.test_dir, "active_urls.json"), "w", encoding="utf-8") as af:
+            af.write(json.dumps({"url": "https://api.example.com", "scope_tag": "in_scope_full", "status_code": 200}) + "\n")
+            af.write(json.dumps({"url": "https://admin.example.com", "scope_tag": "in_scope_full", "status_code": 401}) + "\n")
+            af.write(json.dumps({"url": "https://portal.example.com:8443", "scope_tag": "in_scope_full", "status_code": 200}) + "\n")
+            af.write(json.dumps({"url": "https://cdn.thirdparty.net", "scope_tag": "third_party_passive", "status_code": 200}) + "\n")
+
+        scoped = load_scoped_urls(self.test_dir)
+        self.assertEqual(len(scoped["in_scope_urls"]), 3)
+        self.assertEqual(scoped["third_party_urls"], ["https://cdn.thirdparty.net"])
+
+        raw_lines = "\n".join([
+            json.dumps({
+                "level": "info", "method": "POST", "target": "https://api.example.com", "path": "/v1/orders",
+                "responses": [{"uri": "https://api.example.com/v1/orders", "sc": 201, "len": 64, "ct": "application/json", "kind": "json", "bh": "orders_bh_1"}],
+            }),
+            json.dumps({
+                "level": "info", "method": "GET", "target": "https://admin.example.com", "path": "/internal/config",
+                "responses": [{"uri": "https://admin.example.com/internal/config", "sc": 401, "len": 44, "ct": "application/json", "kind": "json_err", "bh": "auth_bh_1"}],
+            }),
+            json.dumps({
+                "level": "info", "method": "GET", "target": "https://portal.example.com:8443", "path": "/app/home",
+                "responses": [{"uri": "https://portal.example.com:8443/app/home", "sc": 200, "len": 150, "ct": "text/html", "kind": "spa_shell", "bh": "spa_html_sha"}],
+            }),
+        ]) + "\n"
+        ok_stderr = "\n".join([
+            '100% |█████| (2090/2090, 50 it/s)',
+            '{"level":"info","routes":3,"targets":3,"message":"finished quick scan"}',
+            '100% |█████| (10/10, 50 it/s)',
+            '{"level":"info","phase1_results":3,"phase2_results":0,"results":3,"duration":2.0,"message":"scan complete"}',
+        ])
+
+        def _fake_probe(url, method="GET", **kwargs):
+            if "admin.example.com" in url:
+                if url.rstrip("/").endswith("/internal/config"):
+                    return {"probe_performed": True, "probe_status_code": 401, "probe_content_type": "application/json", "probe_body_length": 44, "probe_body_hash": "auth401", "is_json": True, "is_html": False, "is_spa_shell": False, "is_generic_error": False, "json_top_level_keys": ["error"]}
+                return {"probe_performed": True, "probe_status_code": 404, "probe_content_type": "application/json", "probe_body_length": 22, "probe_body_hash": "pcanary_404", "is_json": True, "is_html": False, "is_spa_shell": False, "is_generic_error": True}
+            if "portal.example.com" in url:
+                return {"probe_performed": True, "probe_status_code": 200, "probe_content_type": "text/html", "probe_body_length": 150, "probe_body_hash": "spa_html_sha", "is_json": False, "is_html": True, "is_spa_shell": True, "is_generic_error": False}
+            return {"probe_performed": False, "probe_skipped_reason": "unsafe_method"}
+
+        def _fake_canary(origin, *args, **kwargs):
+            if "portal.example.com" in origin:
+                return {"performed": True, "status_code": 200, "content_type": "text/html", "body_length": 150, "body_hash": "spa_html_sha", "is_spa_shell": True}
+            return {"performed": True, "status_code": 404, "content_type": "application/json", "body_length": 22, "body_hash": f"c_{origin}", "is_spa_shell": False}
+
+        with patch("core.target_validator.validate_target_decision", return_value=None), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", side_effect=_fake_probe), \
+             patch("core.stage2_web_probing._check_origin_negative_canary_baseline", side_effect=_fake_canary), \
+             patch("core.stage2_web_probing.get_last_docker_execution", side_effect=[
+                 {"return_code": 0, "stderr": ok_stderr, "elapsed_seconds": 2.0},
+                 {"return_code": 0, "stderr": '100% |█████| (117/117, 50 it/s)\n{"level":"info","results":0,"message":"scan complete"}\n', "elapsed_seconds": 1.0},
+             ]), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=[(True, raw_lines), (True, "")]), \
+             patch("core.stage2_web_probing.update_status"):
+            ok, eps = run_kiterunner_or_api_probing(scoped["in_scope_urls"] + scoped["third_party_urls"], self.test_dir, self.scan_id)
+
+        self.assertTrue(ok)
+        by_url = {e["url"]: e for e in eps}
+        self.assertEqual(by_url["https://api.example.com/v1/orders"]["classification"], "Confirmed")
+        self.assertEqual(by_url["https://admin.example.com/internal/config"]["classification"], "Uncertain")
+        self.assertNotIn("https://portal.example.com:8443/app/home", by_url)
+
+        dast = DastInputCollector.from_sequential_session(
+            session_dir=self.test_dir,
+            authorized_scopes=["api.example.com", "admin.example.com", "portal.example.com"],
+            target_domain="example.com",
+            verify_lab_network=False,
+        )
+        inv = SequentialAssetCollector.from_session_dir(
+            session_dir=self.test_dir,
+            target="example.com",
+            authorized_scopes=["api.example.com", "admin.example.com", "portal.example.com"],
+            verify_lab_network=False,
+        )
+        dast_by_url = {r.url: r for r in dast.records}
+        self.assertEqual(dast_by_url["https://api.example.com/v1/orders"].classification, "Confirmed")
+        self.assertEqual(dast_by_url["https://api.example.com/v1/orders"].method, "POST")
+        self.assertEqual(dast_by_url["https://admin.example.com/internal/config"].classification, "Uncertain")
+        self.assertNotIn("https://portal.example.com:8443/app/home", dast_by_url)
+        self.assertNotIn("https://cdn.thirdparty.net", set(inv.web_urls))
+        self.assertEqual(len(inv.api_endpoints), 2)
+
+    def test_49_real_docker_lab_more_than_10_assets_complete_discovery(self):
+        """Real yemscan6 Docker multi-batch scan across 12 distinct lab origins discovers APIs on assets #11 and #12 (previously capped)."""
+        import time as _t
+        from core.runner import is_docker_available
+        if not is_docker_available():
+            self.skipTest("Docker daemon unavailable")
+        y6_chk = subprocess.run(["docker", "image", "inspect", "yemscan/kiterunner:v1.0.2-yemscan6"], capture_output=True, text=True)
+        net_chk = subprocess.run(["docker", "network", "inspect", "yemenscan_lab_net"], capture_output=True, text=True)
+        web_chk = subprocess.run(["docker", "image", "inspect", "yemenscan1-web:latest"], capture_output=True, text=True)
+        if y6_chk.returncode != 0 or net_chk.returncode != 0 or web_chk.returncode != 0:
+            self.skipTest("yemscan6, lab network, or web helper image not present")
+
+        wl_tmp = os.path.join(self.test_dir, "wl_m12")
+        os.makedirs(wl_tmp, exist_ok=True)
+        schemas = [
+            {"ksuid": "0mm000010000000000000000001", "url": "", "securityDefinitions": {}, "paths": {"/api/v1/catalog": {"get": {}}}},
+            {"ksuid": "0mm000010000000000000000002", "url": "", "securityDefinitions": {}, "paths": {"/api/v1/orders": {"get": {}}}},
+            {"ksuid": "0mm000010000000000000000003", "url": "", "securityDefinitions": {}, "paths": {"/openapi.json": {"get": {}}}},
+        ]
+        with open(os.path.join(wl_tmp, "m12.json"), "w", encoding="utf-8") as wf:
+            json.dump(schemas, wf)
+        conv = subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{wl_tmp}:/w", "yemscan/kiterunner:v1.0.2-yemscan6", "kb", "convert", "/w/m12.json", "/w/m12.kite"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(conv.returncode, 0, msg=conv.stderr)
+        kite_wl = os.path.join(wl_tmp, "m12.kite")
+
+        ctr_name = f"ys-kr-m12-{os.getpid()}-{threading.get_ident()}"
+        srv_script = (
+            "import http.server, json, socketserver, threading\n"
+            "def make_handler(port_num):\n"
+            "    class H(http.server.BaseHTTPRequestHandler):\n"
+            "        def log_message(self, *a): pass\n"
+            "        def _rep(self, sc, ct, body):\n"
+            "            raw = body.encode('utf-8')\n"
+            "            self.send_response(sc); self.send_header('Content-Type', ct); self.send_header('Content-Length', str(len(raw))); self.end_headers(); self.wfile.write(raw)\n"
+            "        def do_GET(self):\n"
+            "            if port_num == 8211 and self.path == '/api/v1/orders':\n"
+            "                return self._rep(200, 'application/json', json.dumps({'service': 'orders-11', 'items': [{'id': 11}]}))\n"
+            "            if port_num == 8212 and self.path == '/openapi.json':\n"
+            "                return self._rep(200, 'application/json', json.dumps({'openapi': '3.0.1', 'info': {'title': 'asset-12'}}))\n"
+            "            if port_num <= 8202 and self.path == '/api/v1/catalog':\n"
+            "                return self._rep(200, 'application/json', json.dumps({'service': f'cat-{port_num}', 'entries': [port_num]}))\n"
+            "            return self._rep(404, 'application/json', json.dumps({'error': 'not_found'}))\n"
+            "    return H\n"
+            "for p in range(8201, 8213):\n"
+            "    srv = socketserver.ThreadingTCPServer(('0.0.0.0', p), make_handler(p))\n"
+            "    threading.Thread(target=srv.serve_forever, daemon=True).start()\n"
+            "threading.Event().wait()\n"
+        )
+        try:
+            run_srv = subprocess.run(
+                ["docker", "run", "-d", "--name", ctr_name, "--network", "yemenscan_lab_net", "yemenscan1-web:latest", "python3", "-c", srv_script],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(run_srv.returncode, 0, msg=run_srv.stderr)
+            _t.sleep(1.5)
+
+            ports = list(range(8201, 8213))
+            origins = [f"http://{ctr_name}:{p}" for p in ports]
+            with open(os.path.join(self.test_dir, "status.json"), "w", encoding="utf-8") as sf:
+                json.dump({
+                    "scan_id": f"{self.scan_id}_m12",
+                    "target_domain": ctr_name,
+                    "target_spec": {
+                        "effective_host": ctr_name, "effective_port": 8201, "effective_destination": origins[0],
+                        "lab_network_name": "yemenscan_lab_net",
+                        "parsed": {"target_kind": "lab_host", "normalized_host": ctr_name, "explicit_port": 8201},
+                        "authorization": {
+                            "authorization_mode": "local_lab",
+                            "lab_network_name": "yemenscan_lab_net",
+                            "authorized_hosts": [ctr_name],
+                            "authorized_ports": ports,
+                        },
+                    },
+                }, sf)
+
+            env_lab = {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan6",
+                "YEMENSCAN_KR_ASSET_BATCH_SIZE": "6",
+                "YEMENSCAN_KR_MAX_ELIGIBLE_TARGETS": "0",
+            }
+            with patch.dict(os.environ, env_lab, clear=False), patch("core.stage2_web_probing.update_status"):
+                ok, eps = run_kiterunner_or_api_probing(origins, self.test_dir, f"{self.scan_id}_m12", custom_wordlist=kite_wl)
+
+            self.assertTrue(ok)
+            meta = json.load(open(os.path.join(self.test_dir, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+            cov = meta["input_coverage"]
+            self.assertFalse(cov["target_cap_applied"])
+            self.assertEqual(cov["eligible_assets_count"], 12)
+            self.assertEqual(cov["scheduled_assets_count"], 12)
+            self.assertEqual(cov["total_batches_planned"], 2)
+            self.assertEqual(cov["batch_count"], 2)
+            self.assertEqual(meta["execution_status"], "completed")
+            found_urls = {e["url"]: e["classification"] for e in eps}
+            self.assertEqual(found_urls.get(f"http://{ctr_name}:8211/api/v1/orders"), "Confirmed")
+            self.assertEqual(found_urls.get(f"http://{ctr_name}:8212/openapi.json"), "Confirmed")
+        finally:
+            subprocess.run(["docker", "rm", "-f", ctr_name], capture_output=True, text=True)
+
+    def test_50_optional_primary_full_scan_flag_and_default_two_phase(self):
+        """Primary strategy defaults to two_phase; YEMENSCAN_KR_PRIMARY_FULL_SCAN=true opts into --kitebuilder-full-scan."""
+        seen_args = []
+
+        def _cap_docker(image, args, volume_dir, timeout, scan_id, extra_hosts=None, retries=1, network_mode=None, exec_meta=None):
+            seen_args.append(list(args))
+            if exec_meta is not None:
+                exec_meta.update({
+                    "return_code": 0,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "elapsed_seconds": 1.0,
+                    "stderr": '100% |█████| (2090/2090, 50 it/s)\n{"level":"info","routes":0,"targets":1,"message":"no results found; quick scan complete"}\n',
+                })
+            return True, ""
+
+        sub_def = os.path.join(self.test_dir, "mode_default")
+        os.makedirs(sub_def, exist_ok=True)
+        with patch.dict(os.environ, {"YEMENSCAN_KR_PRIMARY_FULL_SCAN": "false"}, clear=False), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={"verified_image_patches": [], "build_verification_status": "mocked", "build_provenance": {}, "companion_wordlist_verified": False}), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=_cap_docker), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://api.example.com"], sub_def, self.scan_id)
+        self.assertNotIn("--kitebuilder-full-scan", seen_args[0])
+        m_def = json.load(open(os.path.join(sub_def, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(m_def["execution_accounting"]["primary_scan_mode"], "two_phase")
+        self.assertEqual(m_def["scan_passes"][0]["mode"], "two_phase")
+
+        seen_args.clear()
+        sub_fs = os.path.join(self.test_dir, "mode_fullscan")
+        os.makedirs(sub_fs, exist_ok=True)
+        with patch.dict(os.environ, {"YEMENSCAN_KR_PRIMARY_FULL_SCAN": "true"}, clear=False), \
+             patch("core.stage2_web_probing._verify_kiterunner_image_build", return_value={"verified_image_patches": [], "build_verification_status": "mocked", "build_provenance": {}, "companion_wordlist_verified": False}), \
+             patch("core.stage2_web_probing.run_docker_tool", side_effect=_cap_docker), \
+             patch("core.stage2_web_probing.update_status"):
+            run_kiterunner_or_api_probing(["https://api.example.com"], sub_fs, self.scan_id)
+        self.assertIn("--kitebuilder-full-scan", seen_args[0])
+        m_fs = json.load(open(os.path.join(sub_fs, "kiterunner_metadata.json"), "r", encoding="utf-8"))
+        self.assertEqual(m_fs["execution_accounting"]["primary_scan_mode"], "full_scan")
+        self.assertEqual(m_fs["scan_passes"][0]["mode"], "full_scan")
 
 
 if __name__ == "__main__":

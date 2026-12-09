@@ -35,3 +35,9 @@ YemScan separates API discovery inputs into two purpose-built Kitebuilder corpor
   ```
 - **Explicit Rollback:**
   Set `YEMENSCAN_KITERUNNER_IMAGE=yemscan/kiterunner:v1.0.2-yemscan5-candidate` (or `v1.0.2-yemscan2`) in Compose/environment and recreate `web` and `worker` without deleting historical images.
+
+## 4. Complete Asset Coverage & Execution Configuration
+
+- **No Silent Asset Truncation:** Previously, targets exceeding 10 hosts were silently capped via `pruned_sorted[:10]` (`asm_host_cap_top_10_applied`). Now `YEMENSCAN_KR_MAX_ELIGIBLE_TARGETS` defaults to `0` (all eligible deduplicated in-scope web origins are scheduled). Explicit operator limits (`> 0`) still set `target_cap_applied=true` and `asset_coverage_status="capped"`.
+- **Resource-Bounded Batch Scheduling:** When eligible targets exceed `YEMENSCAN_KR_ASSET_BATCH_SIZE` (default `20`, max `20`), targets split sequentially into `/data/kiterunner_input_b{idx}.txt` batches (preserving `/data/kiterunner_input.txt` when `<= batch_size` targets or as the full manifest), keeping `-x 5 -j 20` bounded per container. Completed batch findings are preserved even if a later batch hits `YEMENSCAN_KR_TOTAL_BUDGET_SECONDS` (default `3600`), cancellation, or failure, with `remaining_unscanned_assets` documented and `coverage_complete=false`.
+- **Primary Strategy Mode (`YEMENSCAN_KR_PRIMARY_FULL_SCAN`):** Defaults to `false` (Two-Phase Scan on `routes-small.kite` + Full-Scan on `yemscan-modern-rest.kite`). Controlled lab measurements confirmed Primary Full Scan reaches `35,895/35,895` in `143.03s` on fast microservices (discovering additional paths like `/api/pet/findByStatus` and `/api/v1/configmaps`), yet times out at `480.03s` (`4,772/35,895`, `13.3%`) against heavier Node.js event loops (`juice-shop:3000`). Operators running dedicated fast microservice audits may explicitly opt in via `YEMENSCAN_KR_PRIMARY_FULL_SCAN=true`.
