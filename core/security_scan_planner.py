@@ -3,7 +3,7 @@ import re
 import json
 import hashlib
 from typing import Dict, List, Set, Any, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATRIX_PATH = os.path.join(BASE_DIR, "scan_capability_matrix.json")
@@ -43,9 +43,9 @@ WAPITI_DAST_LIGHT_MODULES: List[str] = [
     "redirect"
 ]
 
-# Deep profile: activates non-destructive active injection modules
-# (SQL Boolean/Time-based, Reflected XSS, File Inclusion, SSRF, CRLF, LDAP)
-# for use ONLY on authorised benchmark targets.
+# Deep / Comprehensive active profile: activates non-destructive active injection
+# & bypass modules (SQL Error/Boolean + Blind Time-based SQLi, Reflected + Stored XSS,
+# File Inclusion, SSRF, CRLF, LDAP, Htaccess bypass) for authorised targets.
 WAPITI_DEEP_MODULES: List[str] = [
     "http_headers",
     "csp",
@@ -58,11 +58,14 @@ WAPITI_DEEP_MODULES: List[str] = [
     "csrf",
     "redirect",
     "sql",
+    "timesql",
     "xss",
+    "permanentxss",
     "file",
     "ssrf",
     "crlf",
-    "ldap"
+    "ldap",
+    "htaccess"
 ]
 
 WAPITI_VERIFIED_PASSIVE_MODULES: Set[str] = {
@@ -349,8 +352,9 @@ def cluster_similar_live_origins(
 
 def deduplicate_seed_url_patterns(seed_urls: List[str], max_seeds: int = 15) -> List[str]:
     """
-    Normalizes numeric/UUID path IDs in seed URLs so Wapiti invests crawl budget
-    in structurally unique routes instead of repeated entity clones (/items/1, /items/2).
+    Normalizes numeric/UUID path IDs in seed URLs (and preserves distinct query
+    parameter names) so Wapiti invests crawl budget in structurally unique routes
+    instead of repeated entity clones (/items/1, /items/2).
     """
     unique: List[str] = []
     seen_patterns: Set[str] = set()
@@ -359,7 +363,12 @@ def deduplicate_seed_url_patterns(seed_urls: List[str], max_seeds: int = 15) -> 
             p = urlparse(s)
             norm_path = re.sub(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=/|$)", "/{uuid}", p.path, flags=re.IGNORECASE)
             norm_path = re.sub(r"/\d+(?=/|$)", "/{id}", norm_path)
-            pat_key = f"{p.scheme}://{p.netloc}{norm_path}"
+            q_sig = ""
+            if p.query:
+                q_names = sorted({k for k, _ in parse_qsl(p.query, keep_blank_values=True) if k})
+                if q_names:
+                    q_sig = "?" + ",".join(q_names)
+            pat_key = f"{p.scheme}://{p.netloc}{norm_path}{q_sig}"
             if pat_key not in seen_patterns:
                 seen_patterns.add(pat_key)
                 unique.append(s)
@@ -504,6 +513,7 @@ class SecurityScanPlanner:
         use_comprehensive_nuclei_planner: bool = False,
         repository_version_id: Optional[str] = None,
         scan_job_id: Optional[str] = None,
+        skip_legacy_nuclei_plan: bool = False,
     ) -> Dict[str, Any]:
         """
         Builds the unified, non-overlapping Joint Security Scan Plan
@@ -543,20 +553,62 @@ class SecurityScanPlanner:
             except Exception:
                 pass
 
-        # 2. Load API discovery routes
+        # 2. Load API discovery routes (prefer rich api_endpoints.json ahead of api_endpoints.txt)
         api_routes: List[str] = []
+        api_json_file = os.path.join(session_dir, "api_endpoints.json")
+        if os.path.isfile(api_json_file):
+            try:
+                with open(api_json_file, "r", encoding="utf-8", errors="replace") as fj:
+                    raw_api_json = json.load(fj)
+                if isinstance(raw_api_json, list):
+                    def _api_seed_rank(ep: Any) -> Tuple[int, float]:
+                        if not isinstance(ep, dict):
+                            return (2, 0.0)
+                        c_low = str(ep.get("classification") or "").strip().lower()
+                        r_idx = 0 if c_low == "confirmed" else (1 if c_low == "uncertain" else 2)
+                        try:
+                            cf = float(ep.get("confidence") or 0.0)
+                        except (TypeError, ValueError):
+                            cf = 0.0
+                        return (r_idx, -cf)
+
+                    for ep in sorted(raw_api_json, key=_api_seed_rank):
+                        if not isinstance(ep, dict):
+                            continue
+                        if str(ep.get("classification") or "").strip().lower() == "rejected":
+                            continue
+                        ep_u = str(ep.get("url") or "").strip()
+                        if ep_u:
+                            api_routes.append(ep_u)
+            except Exception:
+                pass
         if os.path.exists(api_endpoints_file):
             try:
                 with open(api_endpoints_file, "r", encoding="utf-8") as f:
-                    api_routes = [l.strip() for l in f if l.strip()]
+                    for l in f:
+                        ls = l.strip()
+                        if ls and ls not in api_routes:
+                            api_routes.append(ls)
+            except Exception:
+                pass
+        # Also include non-root / parameterized HTTPX active URLs as Wapiti seeds
+        for rec in active_records:
+            ru = str(rec.get("url") or "").strip()
+            if not ru:
+                continue
+            try:
+                rp = urlparse(ru)
+                if ((rp.path and rp.path != "/") or rp.query) and ru not in api_routes:
+                    api_routes.append(ru)
             except Exception:
                 pass
 
         # 3. Generate Nuclei Plan
         # Phase 7.3.1/7.3.3 integration seam: when `use_comprehensive_nuclei_planner=True`,
         # strictly routes through SequentialExecutionPlanner (NO silent legacy fallback on error).
-        # Also reuses an already-persisted valid `nuclei_execution_manifest.json` so downstream
-        # Wapiti joint planning does not overwrite a comprehensive sequential Nuclei plan.
+        # Also reuses an already-persisted valid `nuclei_execution_manifest.json`, and when
+        # `skip_legacy_nuclei_plan=True` avoids invoking the deprecated legacy selector while
+        # Wapiti executes prior to Nuclei in comprehensive sequential scans.
         is_uncapped = profile_cfg.get("uncapped_templates", True)
         nuclei_is_comprehensive = bool(use_comprehensive_nuclei_planner)
         existing_manifest_path = os.path.join(session_dir, "nuclei_execution_manifest.json")
@@ -572,14 +624,21 @@ class SecurityScanPlanner:
                 nuclei_plan = loaded_plan.to_manifest_dict()
                 nuclei_is_comprehensive = True
             except Exception:
-                nuclei_plan = generate_nuclei_scan_plan(
-                    session_dir=session_dir,
-                    origins=origins,
-                    active_urls_json=active_urls_json,
-                    api_endpoints_file=api_endpoints_file,
-                    scan_wide_pair_budget=scan_wide_pair_budget,
-                    uncapped=is_uncapped
-                )
+                if skip_legacy_nuclei_plan:
+                    nuclei_plan = {"summary": {}, "deferred_to_comprehensive_nuclei_planner": True}
+                    nuclei_is_comprehensive = True
+                else:
+                    nuclei_plan = generate_nuclei_scan_plan(
+                        session_dir=session_dir,
+                        origins=origins,
+                        active_urls_json=active_urls_json,
+                        api_endpoints_file=api_endpoints_file,
+                        scan_wide_pair_budget=scan_wide_pair_budget,
+                        uncapped=is_uncapped
+                    )
+        elif skip_legacy_nuclei_plan:
+            nuclei_plan = {"summary": {}, "deferred_to_comprehensive_nuclei_planner": True}
+            nuclei_is_comprehensive = True
         else:
             nuclei_plan = generate_nuclei_scan_plan(
                 session_dir=session_dir,
@@ -610,14 +669,13 @@ class SecurityScanPlanner:
         ]
         excluded_review = self.matrix.get("wapiti_active_attack_modules_review", [])
 
-        # Select modules according to profile (unified comprehensive sequential policy restores the original Deep module set)
+        # Select modules according to profile (unified comprehensive sequential policy restores the original Deep module set + safe additions)
         if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY):
             enabled_modules = list(WAPITI_DEEP_MODULES) if wapiti_profile == "deep" else list(WAPITI_COMPREHENSIVE_MODULES)
-            # In deep profile, active injection modules are intentionally included
-            # Remove them from the excluded_review list to allow execution
+            # In deep/comprehensive profile, non-destructive active injection & bypass modules are intentionally included
             excluded_review = [
                 m for m in excluded_review
-                if m not in {"sql", "xss", "file", "ssrf", "crlf", "ldap", "redirect", "csrf"}
+                if m not in {"sql", "timesql", "xss", "permanentxss", "file", "ssrf", "crlf", "ldap", "redirect", "csrf", "htaccess"}
             ]
         elif wapiti_profile == "dast_light":
             enabled_modules = list(WAPITI_DAST_LIGHT_MODULES)
@@ -655,7 +713,7 @@ class SecurityScanPlanner:
         wapiti_targets = []
         for orig in origins:
             raw_seeds = [s for s in seeds_by_origin.get(orig, []) if is_same_origin(s, orig)]
-            max_seeds = 15 if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY) else 8
+            max_seeds = 30 if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY) else 8
             valid_seeds = deduplicate_seed_url_patterns(raw_seeds, max_seeds=max_seeds)
 
             if orig in redundant_set:
@@ -689,22 +747,26 @@ class SecurityScanPlanner:
         default_max_links = 150 if _is_deep_like else (80 if wapiti_profile == "dast_light" else 50)
         default_max_files = 120 if _is_deep_like else (60 if wapiti_profile == "dast_light" else 30)
 
+        _exec_order = ["wapiti", "nuclei"] if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY else ["nuclei", "wapiti"]
+        _wapiti_exec_pol = (
+            {"max_active_security_scanners_per_origin": 1, "sequential_before": "nuclei"}
+            if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY
+            else {"max_active_security_scanners_per_origin": 1, "sequential_after": "nuclei"}
+        )
+
         wapiti_plan = {
             "tool": "wapiti",
             "version": "3.3.2",
             "build_variant": "yemscan-safe1",
-            "patches": ["no-form-submission-safe-profile"],
+            "patches": ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl"],
             "docker_image": "yemscan/wapiti:3.3.2",
-            "image_id": "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1",
+            "image_id": "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973",
             "repository_digest": None,
             "profile": wapiti_profile,
             "crawl_policy": "read_only" if is_read_only else "standard",
             "allowed_http_methods": allowed_methods,
             "form_submission_enabled": profile_cfg.get("wapiti_form_submission", False),
-            "execution_policy": {
-                "max_active_security_scanners_per_origin": 1,
-                "sequential_after": "nuclei"
-            },
+            "execution_policy": _wapiti_exec_pol,
             "enabled_modules": enabled_modules,
             "disabled_redundant_modules": disabled_redundant,
             "excluded_review_modules": excluded_review,
@@ -747,7 +809,7 @@ class SecurityScanPlanner:
             "description": "Unified Pre-Scan Intelligence and Coordination Plan for YemenScan",
             "coordination_policy": {
                 "max_active_security_scanners_per_origin": 1,
-                "execution_order": ["nuclei", "wapiti"],
+                "execution_order": _exec_order,
                 "single_primary_scanner": True,
                 "disallow_duplicate_families": True,
                 "no_phantom_coverage": True

@@ -168,8 +168,6 @@ def apply_patch(target_dir: str):
                     if (
                         not self.allow_form_submission
                         or (self.allowed_methods is not None and method not in self.allowed_methods)
-                        or form_request.post_params
-                        or form_request.file_params
                     ):
                         self.record_blocked_request(method)
                         continue

@@ -15,7 +15,7 @@
       "wapiti_max_attack_time": 450,
       "wapiti_tasks": 6,
       "wapiti_depth": 6,
-      "wapiti_timeout": 15,
+      "wapiti_timeout": 10,
       "wapiti_max_parameters": 120,
       "wapiti_max_links_per_page": 150,
       "wapiti_max_files_per_dir": 120,
@@ -266,8 +266,8 @@
       "module": "sql",
       "profile": "deep",
       "coverage_status": "covered_deep",
-      "description": "Non-destructive boolean-based & time-based SQL injection proof-of-concept via Wapiti form crawling. Enabled in 'deep' profile only on authorised targets.",
-      "reason": "Active injection — enabled only in deep profile on authorised targets"
+      "description": "Non-destructive error-based, boolean-based & time-based (sql, timesql) SQL injection via Wapiti form & query crawling. Enabled in 'deep' and 'comprehensive' profiles on authorised targets.",
+      "reason": "Active injection — enabled only in deep/comprehensive profiles on authorised targets"
     },
     "command_execution": {
       "primary": "none",
@@ -290,8 +290,24 @@
       "module": "xss",
       "profile": "deep",
       "coverage_status": "covered_deep",
-      "description": "Reflected XSS payload injection in form fields via Wapiti. Non-persistent probes. Enabled in 'deep' profile only on authorised targets.",
-      "reason": "Active XSS injection — enabled only in deep profile on authorised targets"
+      "description": "Reflected XSS payload injection in form fields and URL parameters via Wapiti. Enabled in 'deep' and 'comprehensive' profiles on authorised targets.",
+      "reason": "Active XSS injection — enabled only in deep/comprehensive profiles on authorised targets"
+    },
+    "stored_xss": {
+      "primary": "wapiti",
+      "module": "permanentxss",
+      "profile": "deep",
+      "coverage_status": "covered_deep",
+      "description": "Stored (permanent) Cross-Site Scripting verification across crawled GET/POST flows via Wapiti. Enabled in 'deep' and 'comprehensive' profiles on authorised targets.",
+      "reason": "Active stored XSS verification — enabled in deep/comprehensive profiles on authorised targets"
+    },
+    "htaccess_bypass": {
+      "primary": "wapiti",
+      "module": "htaccess",
+      "profile": "deep",
+      "coverage_status": "covered_deep",
+      "description": "Restricted endpoint HTTP-method access-control bypass verification via Wapiti. Enabled in 'deep' and 'comprehensive' profiles on authorised targets.",
+      "reason": "Access control misconfiguration check — enabled in deep/comprehensive profiles on authorised targets"
     },
     "server_side_request_forgery": {
       "primary": "wapiti",

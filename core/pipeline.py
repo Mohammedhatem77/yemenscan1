@@ -625,7 +625,73 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehens
             tool_status=tool_statuses
         )
 
-        # 1. Nuclei — فحص CVEs على الأصول الداخلية فقط
+        # 1. Wapiti DAST — على الأصول الداخلية فقط (قبل Nuclei لإغناء Unified DAST Input Inventory)
+        wapiti_findings_file = os.path.join(session_dir, "wapiti_findings.json")
+        wapiti_meta_file = os.path.join(session_dir, "wapiti_metadata.json")
+        wapiti_done = False
+        wapiti_findings: List[Dict[str, Any]] = []
+        dast_targets = in_scope_urls if in_scope_urls else []
+        ok_wap = True
+
+        if dast_targets:
+            if is_scan_cancelled(scan_id):
+                raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
+
+            if resume and os.path.exists(wapiti_meta_file) and os.path.exists(wapiti_findings_file):
+                try:
+                    with open(wapiti_meta_file, "r", encoding="utf-8") as wmf:
+                        wmeta = json.load(wmf)
+                    if wmeta.get("status") in ("completed", "success"):
+                        with open(wapiti_findings_file, "r", encoding="utf-8") as wff:
+                            wapiti_findings = json.load(wff)
+                        wapiti_done = True
+                        ok_wap = True
+                        tool_statuses["wapiti"] = "success" if wapiti_findings else "empty"
+                        print(f"[+] [Resume] ✅ تم تخطي Wapiti: تم العثور على {len(wapiti_findings)} ثغرة DAST مسبقة.", flush=True)
+                        update_status(
+                            scan_id,
+                            tool_status={"wapiti": tool_statuses["wapiti"]},
+                            log_message=f"استرجاع نتائج Wapiti المسبقة ({len(wapiti_findings)} ثغرة DAST)."
+                        )
+                except Exception as ex:
+                    print(f"[-] [Resume] تعذر قراءة نتائج Wapiti السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                    wapiti_done = False
+
+            if not wapiti_done:
+                try:
+                    ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile)
+                    w_meta_status = None
+                    if os.path.exists(wapiti_meta_file):
+                        try:
+                            with open(wapiti_meta_file, "r", encoding="utf-8") as wmf:
+                                w_meta_status = str((json.load(wmf) or {}).get("status") or "").strip().lower()
+                        except Exception:
+                            w_meta_status = None
+                    if w_meta_status == "partial":
+                        tool_statuses["wapiti"] = "partial"
+                    elif ok_wap:
+                        tool_statuses["wapiti"] = "success" if wapiti_findings else "empty"
+                    else:
+                        tool_statuses["wapiti"] = "failed"
+                except ScanCancelledException:
+                    raise
+                except Exception as wap_err:
+                    print(f"[!] تعذر إكمال Wapiti ({wap_err})؛ متابعة الفحص نحو Nuclei.", flush=True)
+                    ok_wap = False
+                    wapiti_findings = []
+                    tool_statuses["wapiti"] = "failed"
+        else:
+            tool_statuses["wapiti"] = "skipped"
+            ok_wap = True
+
+        # 2. أصول الطرف الثالث وإعادة التوجيه الخارجية — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy)
+        if third_party_urls:
+            print(
+                f"[Scope Guard] 🛡️ استبعاد كامل: {len(third_party_urls)} أصل تابع لطرف ثالث / إعادة توجيه خارج نطاق الفحص (تم الاكتفاء بالتصنيف وجرد الأصول).",
+                flush=True
+            )
+
+        # 3. Nuclei — فحص CVEs وDAST الشامل على الأصول الداخلية ومدخلات Unified DAST Input Inventory
         all_targets = prepare_nuclei_targets(session_dir)
         if in_scope_urls and all_targets:
             in_scope_origins = {normalize_origin_value(u) for u in in_scope_urls if u}
@@ -642,6 +708,7 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehens
         nuclei_meta_file = os.path.join(session_dir, "nuclei_metadata.json")
         nuclei_done = False
         nuclei_findings: List[Dict[str, Any]] = []
+        ok_nuc = True
 
         if in_scope_urls and all_targets:
             if is_scan_cancelled(scan_id):
@@ -705,54 +772,6 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "comprehens
         else:
             tool_statuses["nuclei"] = "skipped"
             ok_nuc = True
-
-        # 2. أصول الطرف الثالث وإعادة التوجيه الخارجية — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy)
-        if third_party_urls:
-            print(
-                f"[Scope Guard] 🛡️ استبعاد كامل: {len(third_party_urls)} أصل تابع لطرف ثالث / إعادة توجيه خارج نطاق الفحص (تم الاكتفاء بالتصنيف وجرد الأصول).",
-                flush=True
-            )
-
-        # 3. Wapiti DAST — على الأصول الداخلية فقط (استبعاد 100% للطرف الثالث)
-        wapiti_findings_file = os.path.join(session_dir, "wapiti_findings.json")
-        wapiti_meta_file = os.path.join(session_dir, "wapiti_metadata.json")
-        wapiti_done = False
-        wapiti_findings: List[Dict[str, Any]] = []
-        dast_targets = in_scope_urls if in_scope_urls else []
-
-        if dast_targets:
-            if is_scan_cancelled(scan_id):
-                raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
-
-            if resume and os.path.exists(wapiti_meta_file) and os.path.exists(wapiti_findings_file):
-                try:
-                    with open(wapiti_meta_file, "r", encoding="utf-8") as wmf:
-                        wmeta = json.load(wmf)
-                    if wmeta.get("status") in ("completed", "success"):
-                        with open(wapiti_findings_file, "r", encoding="utf-8") as wff:
-                            wapiti_findings = json.load(wff)
-                        wapiti_done = True
-                        ok_wap = True
-                        tool_statuses["wapiti"] = "success" if wapiti_findings else "empty"
-                        print(f"[+] [Resume] ✅ تم تخطي Wapiti: تم العثور على {len(wapiti_findings)} ثغرة DAST مسبقة.", flush=True)
-                        update_status(
-                            scan_id,
-                            tool_status={"wapiti": tool_statuses["wapiti"]},
-                            log_message=f"استرجاع نتائج Wapiti المسبقة ({len(wapiti_findings)} ثغرة DAST)."
-                        )
-                except Exception as ex:
-                    print(f"[-] [Resume] تعذر قراءة نتائج Wapiti السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
-                    wapiti_done = False
-
-            if not wapiti_done:
-                ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile)
-                if ok_wap:
-                    tool_statuses["wapiti"] = "success" if wapiti_findings else "empty"
-                else:
-                    tool_statuses["wapiti"] = "failed"
-        else:
-            tool_statuses["wapiti"] = "skipped"
-            ok_wap = True
 
         if (all_targets and ok_nuc) or (active_urls and ok_wap) or (not all_targets and not active_urls):
             phase_completed["phase3"] = True

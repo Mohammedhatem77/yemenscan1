@@ -17,7 +17,7 @@ from core.target_validator import (
     redact_target_string,
     validate_target_decision,
 )
-from core.runner import is_docker_available, run_docker_tool, run_local_tool
+from core.runner import ScanCancelledException, is_docker_available, run_docker_tool, run_local_tool
 from core.stage1_discovery import run_subfinder, run_naabu
 from core.stage2_web_probing import run_httpx, run_kiterunner_or_api_probing, _resolve_kiterunner_docker_image
 from core.nuclei_standalone import run_standalone_nuclei as _run_standalone_nuclei_backend
@@ -376,7 +376,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
         status="running",
         stage="phase3_vulnerabilities",
         progress=70,
-        log_message="تشغيل المرحلة الثالثة (Nuclei + Wapiti) لفحص الثغرات الأمنية..."
+        log_message="تشغيل المرحلة الثالثة (Wapiti DAST -> Unified DAST Input Inventory -> Nuclei) لفحص الثغرات الأمنية..."
     )
 
     # ── Scope Guard: تقسيم الأصول حسب نطاق الفحص ───────────────────────────
@@ -391,15 +391,44 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
             flush=True
         )
 
-    # ── 1. Nuclei — فحص CVE/OWASP على الأصول الداخلية فقط ──────────────────
+    # ── 1. Wapiti DAST — على الأصول الداخلية فقط (قبل Nuclei لإغناء Unified DAST Input Inventory) ──
+    wapiti_findings: List[Dict[str, Any]] = []
+
+    if in_scope_urls:
+        try:
+            try:
+                ok_wap, wapiti_findings = run_wapiti_dast(session_dir, scan_id, in_scope_urls, profile=scan_profile)
+            except TypeError:
+                ok_wap, wapiti_findings = run_wapiti_dast(session_dir, scan_id, in_scope_urls)
+        except ScanCancelledException:
+            raise
+        except Exception as wap_err:
+            print(f"[!] تعذر إكمال Wapiti DAST ({wap_err})؛ المتابعة نحو Unified DAST Input Inventory وNuclei دون توقف.", flush=True)
+            wapiti_findings = []
+            w_meta_fallback = os.path.join(session_dir, "wapiti_metadata.json")
+            if not os.path.isfile(w_meta_fallback):
+                try:
+                    with open(w_meta_fallback, "w", encoding="utf-8") as wmf:
+                        json.dump({"tool": "wapiti", "status": "failed", "error": str(wap_err)[:240]}, wmf, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+    else:
+        print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Wapiti DAST.", flush=True)
+
+    # ── 2. أصول الطرف الثالث — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy) ─────
+    takeover_findings: List[Dict[str, Any]] = []
+
+    if third_party_urls:
+        print(
+            f"[Scope Guard] 🛡️ استبعاد كامل: تم استبعاد {len(third_party_urls)} أصل تابع لطرف ثالث من الفحص الأمني (اكتفاء بالتصنيف وجرد الأصول).",
+            flush=True
+        )
+
+    # ── 3. Nuclei — فحص CVE/OWASP/DAST الشامل على الأصول الداخلية ومدخلات Unified DAST Inventory ──
     nuclei_findings: List[Dict[str, Any]] = []
 
     if in_scope_urls:
-        # نستخدم prepare_nuclei_targets لاستخراج الأصول وكتابة nuclei_targets.txt
-        # (تعمل على active_urls.txt وactive_urls.json — كلاهما يحتوي الكل)
-        # ثم نُرشّح ملف nuclei_targets.txt ليحتوي فقط الأصول الداخلية
         all_targets = prepare_nuclei_targets(session_dir)
-        # تصفية: احتفظ فقط بالأصول التي URL أصولها تتطابق مع in_scope_urls
         in_scope_origins = set()
         for u in in_scope_urls:
             origin = normalize_origin_value(u, default_scheme="https")
@@ -407,8 +436,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
                 in_scope_origins.add(origin.rstrip("/"))
         filtered_targets = [t for t in all_targets if any(t.startswith(o) or o.startswith(t) for o in in_scope_origins)]
         if not filtered_targets:
-            filtered_targets = all_targets  # Fallback: في حال التصفية محو الكل
-        # أعد كتابة nuclei_targets.txt بالأصول الداخلية فقط
+            filtered_targets = all_targets
         nuclei_txt = os.path.join(session_dir, "nuclei_targets.txt")
         with open(nuclei_txt, "w", encoding="utf-8") as fh:
             for t in filtered_targets:
@@ -431,26 +459,6 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
                 ok_nuc, nuclei_findings = run_nuclei(session_dir, scan_id)
     else:
         print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Nuclei CVE.", flush=True)
-
-    # ── 2. أصول الطرف الثالث — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy) ─────
-    takeover_findings: List[Dict[str, Any]] = []
-
-    if third_party_urls:
-        print(
-            f"[Scope Guard] 🛡️ استبعاد كامل: تم استبعاد {len(third_party_urls)} أصل تابع لطرف ثالث من الفحص الأمني (اكتفاء بالتصنيف وجرد الأصول).",
-            flush=True
-        )
-
-    # ── 3. Wapiti DAST — على الأصول الداخلية فقط ────────────────────────────
-    wapiti_findings: List[Dict[str, Any]] = []
-
-    if in_scope_urls:
-        try:
-            ok_wap, wapiti_findings = run_wapiti_dast(session_dir, scan_id, in_scope_urls, profile=scan_profile)
-        except TypeError:
-            ok_wap, wapiti_findings = run_wapiti_dast(session_dir, scan_id, in_scope_urls)
-    else:
-        print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Wapiti DAST.", flush=True)
 
     # ── 4. توحيد النتائج وحفظها ──────────────────────────────────────────────
     unify_and_save_vulnerabilities(session_dir, scan_id, nuclei_findings, wapiti_findings)

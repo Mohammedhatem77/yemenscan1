@@ -335,7 +335,13 @@ class DastInputRecord:
             host_hdr = self.host if self.port == default_port else f"{self.host}:{self.port}"
             hdrs["Host"] = host_hdr
 
-        body_bytes = self.body.encode("utf-8")
+        body_bytes = (self.body or "").encode("utf-8")
+        if self.body and not any(k.lower() == "content-type" for k in hdrs):
+            hdrs["Content-Type"] = (
+                "application/json"
+                if self.body.lstrip().startswith(("{", "["))
+                else "application/x-www-form-urlencoded"
+            )
         if self.body and not any(k.lower() == "content-length" for k in hdrs):
             hdrs["Content-Length"] = str(len(body_bytes))
 
@@ -797,7 +803,7 @@ class DastInputCollector:
         any new crawler or extracting Wapiti outputs.
         """
         ctx = DastInputContext(input_source_mode="sequential_discovery")
-        seen_keys: Set[Tuple[str, str]] = set()
+        seen_keys: Set[Tuple[str, str, str]] = set()
 
         from core.session import get_session_execution_context
         session_exec_ctx: Optional[Dict[str, Any]]
@@ -834,7 +840,7 @@ class DastInputCollector:
                             })
                             continue
                         method = str(rec.get("method") or "GET").upper()
-                        key = (method, url)
+                        key = (method, url, "")
                         if url and key not in seen_keys:
                             seen_keys.add(key)
                             cls._ingest_item(
@@ -858,7 +864,7 @@ class DastInputCollector:
             with open(active_txt, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     url = line.strip()
-                    key = ("GET", url)
+                    key = ("GET", url, "")
                     if url and key not in seen_keys:
                         seen_keys.add(key)
                         cls._ingest_item(
@@ -911,7 +917,7 @@ class DastInputCollector:
                                 "reason": "mutating_http_method_excluded_for_safe_dast",
                             })
                             continue
-                        key = (method, url)
+                        key = (method, url, "")
                         if url and key not in seen_keys:
                             seen_keys.add(key)
                             cls._ingest_item(
@@ -938,7 +944,7 @@ class DastInputCollector:
             with open(api_txt, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     url = line.strip()
-                    key = ("GET", url)
+                    key = ("GET", url, "")
                     if url and key not in seen_keys:
                         seen_keys.add(key)
                         cls._ingest_item(
@@ -963,7 +969,7 @@ class DastInputCollector:
                 seed_entries = seed_data.get("seed_urls") if isinstance(seed_data, dict) else (seed_data if isinstance(seed_data, list) else [])
                 for raw_seed in (seed_entries or []):
                     url = str(raw_seed or "").strip()
-                    key = ("GET", url)
+                    key = ("GET", url, "")
                     if url and key not in seen_keys:
                         seen_keys.add(key)
                         cls._ingest_item(
@@ -980,6 +986,53 @@ class DastInputCollector:
                         )
             except Exception as exc:
                 logger.warning("Failed reading seed_urls.json in %s: %s", session_dir, exc)
+
+        # 4. Wapiti original discovered application inputs (`wapiti_discovered_inputs.json`)
+        wapiti_inputs_json = os.path.join(session_dir, "wapiti_discovered_inputs.json")
+        if os.path.isfile(wapiti_inputs_json):
+            try:
+                with open(wapiti_inputs_json, "r", encoding="utf-8", errors="replace") as fh:
+                    w_data = json.load(fh)
+                w_entries = w_data.get("inputs") if isinstance(w_data, dict) else (w_data if isinstance(w_data, list) else [])
+                for w_item in (w_entries or []):
+                    if not isinstance(w_item, dict):
+                        continue
+                    if w_item.get("evil"):
+                        continue
+                    url = str(w_item.get("url") or "").strip()
+                    method = str(w_item.get("method") or "GET").strip().upper()
+                    if (not allow_mutating_methods) and method in _MUTATING_DAST_METHODS:
+                        ctx.rejected_mutating_methods.append({
+                            "url": url,
+                            "method": method,
+                            "reason": "mutating_http_method_excluded_for_safe_dast",
+                        })
+                        continue
+                    body_raw = w_item.get("body")
+                    body_str = body_raw if isinstance(body_raw, str) else (json.dumps(body_raw) if body_raw is not None else "")
+                    hdrs = w_item.get("headers") if isinstance(w_item.get("headers"), dict) else None
+                    key = (method, url, body_str)
+                    if url and key not in seen_keys:
+                        seen_keys.add(key)
+                        cls._ingest_item(
+                            ctx,
+                            url=url,
+                            method=method,
+                            headers=hdrs,
+                            body=body_str,
+                            source=str(w_item.get("discovery_source") or w_item.get("source") or "wapiti_crawl"),
+                            authorized_scopes=authorized_scopes,
+                            allow_loopback_for_tests=allow_loopback_for_tests,
+                            target_domain=eff_target_domain,
+                            session_dir=session_dir,
+                            exec_ctx=session_exec_ctx,
+                            verify_lab_network=verify_lab_network,
+                            origin=w_item.get("origin"),
+                            classification=w_item.get("classification") or "Confirmed",
+                            confidence=w_item.get("confidence"),
+                        )
+            except Exception as exc:
+                logger.warning("Failed reading wapiti_discovered_inputs.json in %s: %s", session_dir, exc)
 
         return ctx
 

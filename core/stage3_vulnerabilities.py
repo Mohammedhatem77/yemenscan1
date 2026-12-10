@@ -54,8 +54,8 @@ from core.nuclei_standalone import (
 WAPITI_DOCKER_IMAGE = "yemscan/wapiti:3.3.2"
 WAPITI_ENGINE_VERSION = "3.3.2"
 WAPITI_BUILD_VARIANT = "yemscan-safe1"
-WAPITI_PATCHES = ["no-form-submission-safe-profile"]
-WAPITI_EXPECTED_IMAGE_ID = "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1"
+WAPITI_PATCHES = ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl"]
+WAPITI_EXPECTED_IMAGE_ID = "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973"
 WAPITI_REPO_DIGEST = None
 
 class WapitiImageIdentityError(RuntimeError):
@@ -87,6 +87,7 @@ def verify_wapiti_image_identity(
             return True
         known_valid_ids = {
             expected_image_id,
+            "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973",
             "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1",
             "sha256:47b67f24f34eed3f93fffea8d6ae56f3fec5b2d4044451bc2e1e910694097d84"
         }
@@ -2487,7 +2488,7 @@ def parse_wapiti_json_output(
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "SQL Injection Vulnerability"
                 remediation = "Use parameterized queries or prepared statements; avoid direct string concatenation in database queries."
-            elif "xss" in cat_low or "cross site scripting" in cat_low:
+            elif "xss" in cat_low or "cross site scripting" in cat_low or "stored html" in cat_low:
                 cov_family = "cross_site_scripting"
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "Cross-Site Scripting (XSS)"
@@ -2848,7 +2849,8 @@ def run_wapiti_dast(
         session_dir,
         origins=target_origins,
         wapiti_profile=profile,
-        verify_ssl=verify_ssl
+        verify_ssl=verify_ssl,
+        skip_legacy_nuclei_plan=(profile == "comprehensive"),
     )
     wapiti_plan = joint_plan.get("wapiti_plan") or {}
     custom_modules_requested = bool(modules and isinstance(modules, str) and modules.strip())
@@ -2895,6 +2897,45 @@ def run_wapiti_dast(
     total_raw_count = 0
     executed_any = False
     any_success = False
+    targets_executed_count = 0
+    targets_succeeded_count = 0
+    targets_failed_count = 0
+    failed_targets: List[Dict[str, Any]] = []
+    swagger_specs_used: List[Dict[str, Any]] = []
+    discovered_wapiti_inputs: List[Dict[str, Any]] = []
+    seen_extracted_keys: Set[Tuple[str, str, str]] = set()
+    agg_extract_stats: Dict[str, Any] = {
+        "db_files_inspected": 0,
+        "total_paths_in_db": 0,
+        "evil_attack_paths_excluded": 0,
+        "original_requests_extracted": 0,
+        "unique_urls_count": 0,
+        "parameterized_requests_count": 0,
+        "forms_discovered_count": 0,
+        "body_requests_count": 0,
+        "api_json_requests_count": 0,
+        "methods_breakdown": {},
+        "param_types_breakdown": {},
+        "duplicate_records_skipped": 0,
+        "incomplete_records_skipped": 0,
+        "out_of_scope_skipped": 0,
+        "sensitive_values_redacted": 0,
+    }
+
+    wap_target_domain = ""
+    status_json_path = os.path.join(session_dir, "status.json")
+    if os.path.isfile(status_json_path):
+        try:
+            with open(status_json_path, "r", encoding="utf-8", errors="replace") as sf:
+                wap_target_domain = str((json.load(sf) or {}).get("target_domain") or "").strip()
+        except Exception:
+            wap_target_domain = ""
+
+    from core.wapiti_session_extractor import (
+        discover_in_scope_openapi_spec_for_origin,
+        extract_original_wapiti_inputs,
+    )
+    from urllib.parse import urlsplit as _wap_urlsplit
 
     # Check session isolation context and confirmed Origin IP & WAF Bypass (never runs origin bypass in local_lab)
     from core.session import get_session_execution_context
@@ -3015,9 +3056,38 @@ def run_wapiti_dast(
                         seeds.insert(0, ps)
             except Exception:
                 pass
-        max_seeds = 15 if is_deep_like_wapiti else 8
+        max_seeds = 30 if is_deep_like_wapiti else 8
         for s in seeds[:max_seeds]:
             args.extend(["-s", s])
+
+        scopes_for_origin = [s for s in (wap_target_domain, _wap_urlsplit(target_orig).hostname or "") if s]
+        swagger_spec_file = os.path.join(session_dir, f"wapiti_swagger_{idx}.json")
+        swagger_info: Optional[Dict[str, Any]] = None
+        if (not is_redirect_only) and (not is_read_only_wapiti):
+            origin_candidate_urls = list(seeds) + [u for u in unique_urls if is_same_origin(u, target_orig)]
+            try:
+                swagger_info = discover_in_scope_openapi_spec_for_origin(
+                    origin=target_orig,
+                    candidate_urls=origin_candidate_urls,
+                    output_path=swagger_spec_file,
+                    authorized_scopes=scopes_for_origin,
+                    target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                    session_dir=session_dir,
+                    exec_ctx=wap_exec_ctx,
+                    verify_ssl=verify_ssl,
+                    timeout=min(float(_wapiti_timeout or 8), 8.0),
+                )
+            except Exception:
+                swagger_info = None
+            if swagger_info and os.path.isfile(swagger_spec_file):
+                args.extend(["--swagger", f"/data/wapiti_swagger_{idx}.json"])
+                swagger_specs_used.append({
+                    "origin": target_orig,
+                    "source_url": swagger_info.get("source_url"),
+                    "openapi_version": swagger_info.get("openapi_version"),
+                    "paths_count": swagger_info.get("paths_count", 0),
+                    "operations_count": swagger_info.get("operations_count", 0),
+                })
 
         wap_docker_kwargs: Dict[str, Any] = {
             "image": WAPITI_DOCKER_IMAGE,
@@ -3032,17 +3102,60 @@ def run_wapiti_dast(
 
         success, output = run_docker_tool(**wap_docker_kwargs)
 
-        # Clean up ephemeral Wapiti SQLite session folder after each origin
+        # Extract strictly original discovered inputs (evil=0) from Wapiti SQLite DB BEFORE cleanup
         if os.path.exists(sess_sub_dir):
             try:
-                import shutil
+                orig_items, orig_stats = extract_original_wapiti_inputs(
+                    sess_sub_dir=sess_sub_dir,
+                    target_origin=target_orig,
+                    authorized_scopes=scopes_for_origin,
+                    target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                    session_dir=session_dir,
+                    exec_ctx=wap_exec_ctx,
+                    swagger_paths=(swagger_info or {}).get("swagger_paths"),
+                    verify_lab_network=True,
+                )
+                for sk_k in (
+                    "db_files_inspected", "total_paths_in_db", "evil_attack_paths_excluded",
+                    "duplicate_records_skipped", "incomplete_records_skipped",
+                    "out_of_scope_skipped", "sensitive_values_redacted",
+                ):
+                    agg_extract_stats[sk_k] = agg_extract_stats.get(sk_k, 0) + int(orig_stats.get(sk_k, 0) or 0)
+                for bk_name in ("methods_breakdown", "param_types_breakdown"):
+                    for mk, mv in (orig_stats.get(bk_name) or {}).items():
+                        agg_extract_stats[bk_name][mk] = agg_extract_stats[bk_name].get(mk, 0) + int(mv or 0)
+                for item in orig_items:
+                    ek = (str(item.get("method") or "GET").upper(), str(item.get("url") or ""), str(item.get("body") or ""))
+                    if ek in seen_extracted_keys:
+                        agg_extract_stats["duplicate_records_skipped"] += 1
+                        continue
+                    seen_extracted_keys.add(ek)
+                    discovered_wapiti_inputs.append(item)
+            except Exception as ex_err:
+                print(f"[-] ملاحظة: تعذر استخراج مدخلات جلسة Wapiti لـ {target_orig}: {ex_err}", flush=True)
+
+            # Clean up ephemeral Wapiti SQLite session folder after extraction
+            try:
                 shutil.rmtree(sess_sub_dir, ignore_errors=True)
+            except Exception:
+                pass
+        if os.path.isfile(swagger_spec_file):
+            try:
+                os.remove(swagger_spec_file)
             except Exception:
                 pass
 
         executed_any = True
+        targets_executed_count += 1
         if success:
             any_success = True
+            targets_succeeded_count += 1
+        else:
+            targets_failed_count += 1
+            failed_targets.append({
+                "origin": target_orig,
+                "error": (output or "Wapiti container execution failed")[:240],
+            })
 
         # Parse output from raw file if generated
         target_findings = []
@@ -3125,17 +3238,53 @@ def run_wapiti_dast(
     with open(findings_file, "w", encoding="utf-8") as ff:
         json.dump(wapiti_findings, ff, ensure_ascii=False, indent=2)
 
+    agg_extract_stats["original_requests_extracted"] = len(discovered_wapiti_inputs)
+    agg_extract_stats["unique_urls_count"] = len({it.get("url") for it in discovered_wapiti_inputs if it.get("url")})
+    agg_extract_stats["parameterized_requests_count"] = sum(
+        1 for it in discovered_wapiti_inputs
+        if it.get("has_query_params") or it.get("has_body") or it.get("param_names")
+    )
+    agg_extract_stats["forms_discovered_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_form"))
+    agg_extract_stats["body_requests_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_body"))
+    agg_extract_stats["api_json_requests_count"] = sum(
+        1 for it in discovered_wapiti_inputs
+        if "json" in str(it.get("enctype") or "").lower() or str(it.get("body") or "").strip().startswith(("{", "["))
+    )
+
+    wapiti_inputs_path = os.path.join(session_dir, "wapiti_discovered_inputs.json")
+    with open(wapiti_inputs_path, "w", encoding="utf-8") as wif:
+        json.dump(
+            {
+                "schema_version": "1.0",
+                "source": "wapiti_session_original_only",
+                "stats": agg_extract_stats,
+                "inputs": discovered_wapiti_inputs,
+            },
+            wif,
+            ensure_ascii=False,
+            indent=2,
+        )
+
     duration = time.time() - start_time
     disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
-    review_modules = planner.matrix.get("wapiti_active_attack_modules_review", [])
+    review_modules = list(wapiti_plan.get("excluded_review_modules") or [])
 
     crawl_policy = "read_only" if is_read_only_wapiti else "standard"
     allowed_methods = ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     form_submission_enabled = profile_cfg.get("wapiti_form_submission", False)
     blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
     blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})
+    anomalies_count = sum(len(v) for v in (combined_raw.get("anomalies") or {}).values() if isinstance(v, list))
+    additionals_count = sum(len(v) for v in (combined_raw.get("additionals") or {}).values() if isinstance(v, list))
 
     status_completed = (any_success or not executed_any)
+    if targets_executed_count == 0 or targets_failed_count == 0:
+        honest_status = "completed"
+    elif targets_succeeded_count > 0:
+        honest_status = "partial"
+    else:
+        honest_status = "failed"
+
     metadata = {
         "engine": "wapiti",
         "tool": "wapiti",
@@ -3160,6 +3309,10 @@ def run_wapiti_dast(
         "modules_excluded_review": review_modules,
         "verify_ssl": 1 if verify_ssl else 0,
         "targets_scanned": targets_to_audit,
+        "targets_executed_count": targets_executed_count,
+        "targets_succeeded_count": targets_succeeded_count,
+        "targets_failed_count": targets_failed_count,
+        "failed_targets": failed_targets,
         "max_origins_cap": _max_origins,
         "cluster_pruned_origins": cluster_pruned,
         "adaptive_throttled": adaptive_throttled,
@@ -3170,9 +3323,14 @@ def run_wapiti_dast(
         "waf_provider": waf_info.get("waf_provider", "None detected"),
         "max_active_security_scanners_per_origin": 1,
         "sequential_execution": True,
-        "status": "completed" if status_completed else "failed",
+        "swagger_specs_used": swagger_specs_used,
+        "session_extraction_stats": agg_extract_stats,
+        "ssrf_oob_limitation": "wapiti_ssrf_requires_self_hosted_oob_endpoint_unavailable_in_default_isolated_mode",
+        "status": honest_status,
         "raw_count": total_raw_count,
         "finding_count": len(wapiti_findings),
+        "anomalies_count": anomalies_count,
+        "additionals_count": additionals_count,
         "execution_duration_seconds": round(duration, 2)
     }
 

@@ -404,7 +404,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
         self.assertEqual(expected_max_time, 240)
         self.assertEqual(wp["configuration"]["max_scan_time_seconds"], expected_max_time)
 
-    # 28. Nuclei -> Wapiti sequential timing passes (nuclei_end_time <= wapiti_start_time)
+    # 28. Wapiti -> Nuclei sequential timing passes (wapiti_end_time <= nuclei_start_time)
     def test_28_nuclei_then_wapiti_sequential_timing(self):
         events = []
         def fake_run_nuclei(sdir, sid):
@@ -438,10 +438,10 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
             run_full_pipeline("example.com", self.scan_id)
 
             names = [e[0] for e in events]
-            self.assertEqual(names, ["nuclei_start", "nuclei_end", "wapiti_start", "wapiti_end"])
-            nuclei_end = [e[1] for e in events if e[0] == "nuclei_end"][0]
-            wapiti_start = [e[1] for e in events if e[0] == "wapiti_start"][0]
-            self.assertLessEqual(nuclei_end, wapiti_start)
+            self.assertEqual(names, ["wapiti_start", "wapiti_end", "nuclei_start", "nuclei_end"])
+            wapiti_end = [e[1] for e in events if e[0] == "wapiti_end"][0]
+            nuclei_start = [e[1] for e in events if e[0] == "nuclei_start"][0]
+            self.assertLessEqual(wapiti_end, nuclei_start)
 
     # 29. TLS verification default enabled (verify_ssl = 1)
     def test_29_tls_verification_default_enabled(self):
