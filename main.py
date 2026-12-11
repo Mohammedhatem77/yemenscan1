@@ -513,7 +513,29 @@ def stop_scan_endpoint(
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
 
     from core.session import stop_scan_session
-    stop_scan_session(scan_id)
+    pre_stop_task_id = None
+    try:
+        from core.scan_lifecycle import ExecutionManifestStore
+        pre_manifest = ExecutionManifestStore.load(get_session_dir(scan_id), scan_id=scan_id)
+        pre_stop_task_id = pre_manifest.get("expected_task_id")
+    except Exception:
+        pre_stop_task_id = None
+
+    stop_scan_session(scan_id, reason="user_requested")
+
+    try:
+        from core.scan_lifecycle import ExecutionManifestStore
+        from core.celery_app import celery_app, is_celery_broker_reachable
+        manifest = ExecutionManifestStore.load(get_session_dir(scan_id), scan_id=scan_id)
+        exp_tid = (
+            pre_stop_task_id
+            or manifest.get("expected_task_id")
+            or (manifest.get("last_cancellation") or {}).get("superseded_task_id")
+        )
+        if exp_tid and is_celery_broker_reachable():
+            celery_app.control.revoke(exp_tid, terminate=False)
+    except Exception:
+        pass
 
     try:
         complete_scan_session(db, scan_id, status="stopped")
@@ -558,11 +580,13 @@ def resume_scan_endpoint(
 
     current_status = status.get("status") or status.get("current_stage")
     if current_status == "running":
-        return {
-            "status": "already_running",
-            "scan_id": scan_id,
-            "message": "عملية الفحص قيد التشغيل بالفعل."
-        }
+        from core.scan_lifecycle import ScanExecutionLease
+        if ScanExecutionLease.is_actively_locked(scan_id, get_session_dir(scan_id)):
+            return {
+                "status": "already_running",
+                "scan_id": scan_id,
+                "message": "عملية الفحص قيد التشغيل بالفعل."
+            }
 
     target_domain = status.get("target_domain")
     if not target_domain:
@@ -856,9 +880,11 @@ def get_all_scans(
         for s in db_sessions:
             disk_info = disk_by_id.get(s.scan_id) or {}
             is_completed = (
-                s.status in ("completed", "failed", "stopped")
+                s.status in ("completed", "failed", "stopped", "cancelled", "partial", "timed_out", "blocked_no_targets")
                 or bool(disk_info.get("is_completed", False))
             )
+            if s.status == "interrupted":
+                is_completed = False
             current_stage = disk_info.get("current_stage") or s.current_stage or s.status
             progress = disk_info.get(
                 "progress",
@@ -960,7 +986,7 @@ def get_scan_status(
                     "target_domain": db_session.target.domain_name if db_session.target else "unknown",
                     "current_stage": db_session.current_stage or db_session.status,
                     "progress_percentage": db_session.progress,
-                    "is_completed": db_session.status in ("completed", "failed", "stopped"),
+                    "is_completed": db_session.status in ("completed", "failed", "stopped", "cancelled", "partial", "timed_out", "blocked_no_targets"),
                     "status": db_session.status,
                     "stats": stats,
                     "created_at": db_session.started_at.isoformat() if db_session.started_at else "",
@@ -3030,19 +3056,34 @@ def generate_ai_report(
 
         r_type = "technical" if report_type.lower() == "technical" else "executive"
 
+        # Resolve current published_attempt_id so stale reports from an earlier attempt are never served
+        _status_snapshot = get_status(scan_id) or {}
+        current_published_attempt_id = _status_snapshot.get("published_attempt_id")
+        if not current_published_attempt_id:
+            try:
+                from core.scan_lifecycle import ExecutionManifestStore
+                _m = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                current_published_attempt_id = _m.get("published_attempt_id")
+            except Exception:
+                current_published_attempt_id = None
+
         # 0. التحقق أولاً من جدول AIReports في قاعدة البيانات إذا لم يُطلب التحديث
         if not refresh:
             try:
                 db_report = db.query(AIReports).filter(AIReports.scan_id == scan_id).first()
                 if db_report:
+                    db_rep_meta = db_report.report_metadata if isinstance(db_report.report_metadata, dict) else {}
+                    db_rep_att = db_rep_meta.get("published_attempt_id")
+                    cache_fresh = (not current_published_attempt_id) or (db_rep_att == current_published_attempt_id)
                     cached_text = db_report.technical_report if r_type == "technical" else db_report.executive_report
-                    if cached_text and cached_text.strip():
+                    if cache_fresh and cached_text and cached_text.strip():
                         return {
                             "status": "success",
                             "scan_id": scan_id,
                             "report_type": r_type,
                             "model_used": "Gemini (Database Cached)",
                             "cached": True,
+                            "published_attempt_id": db_rep_att,
                             "ai_report_markdown": cached_text.strip()
                         }
             except Exception as e:
@@ -3061,27 +3102,33 @@ def generate_ai_report(
                     with open(cached_report_file, "r", encoding="utf-8") as cf:
                         cached_md = cf.read()
                     model_used = "gemini-3.6-flash"
+                    disk_rep_att = None
                     if os.path.exists(cached_meta_file):
                         with open(cached_meta_file, "r", encoding="utf-8") as mf:
                             meta = json.load(mf)
                             model_used = meta.get("model_used", model_used)
-                    # حفظ التقرير الموجود على القرص إلى قاعدة البيانات للاستعلامات القادمة
-                    try:
-                        if r_type == "executive":
-                            save_ai_report(db, scan_id, executive_report=cached_md)
-                        else:
-                            save_ai_report(db, scan_id, technical_report=cached_md)
-                    except Exception:
-                        pass
+                            disk_rep_att = meta.get("published_attempt_id")
+                    disk_fresh = (not current_published_attempt_id) or (disk_rep_att == current_published_attempt_id)
+                    if disk_fresh:
+                        # حفظ التقرير الموجود على القرص إلى قاعدة البيانات للاستعلامات القادمة
+                        try:
+                            _disk_meta_save = {"published_attempt_id": disk_rep_att} if disk_rep_att else None
+                            if r_type == "executive":
+                                save_ai_report(db, scan_id, executive_report=cached_md, report_metadata=_disk_meta_save)
+                            else:
+                                save_ai_report(db, scan_id, technical_report=cached_md, report_metadata=_disk_meta_save)
+                        except Exception:
+                            pass
 
-                    return {
-                        "status": "success",
-                        "scan_id": scan_id,
-                        "report_type": r_type,
-                        "model_used": model_used,
-                        "cached": True,
-                        "ai_report_markdown": cached_md
-                    }
+                        return {
+                            "status": "success",
+                            "scan_id": scan_id,
+                            "report_type": r_type,
+                            "model_used": model_used,
+                            "cached": True,
+                            "published_attempt_id": disk_rep_att,
+                            "ai_report_markdown": cached_md
+                        }
                 except Exception:
                     pass
 
@@ -3307,6 +3354,9 @@ def generate_ai_report(
             f"reference_snapshot_{r_type}": reference_snapshot,
             "reference_snapshot": reference_snapshot,
             f"reference_fidelity_audit_{r_type}": fidelity_audit,
+            "generated_at": datetime.now().isoformat(),
+            "model_used": successful_model,
+            "published_attempt_id": current_published_attempt_id,
             "reference_fidelity_audit": fidelity_audit,
         }
         if gemini_raw_audit is not None:
@@ -3336,15 +3386,15 @@ def generate_ai_report(
         try:
             cached_report_file = os.path.join(session_dir, f"ai_report_{r_type}.md")
             cached_meta_file = os.path.join(session_dir, f"ai_report_{r_type}.json")
-            with open(cached_report_file, "w", encoding="utf-8") as cf:
-                cf.write(report_markdown)
-            with open(cached_meta_file, "w", encoding="utf-8") as mf:
-                json.dump({
-                    "scan_id": scan_id,
-                    "report_type": r_type,
-                    "model_used": successful_model,
-                    "generated_at": datetime.now().isoformat()
-                }, mf, ensure_ascii=False, indent=2)
+            from core.fs_utils import atomic_write_bytes, atomic_write_json
+            atomic_write_bytes(cached_report_file, report_markdown.encode("utf-8"), fsync=True)
+            atomic_write_json(cached_meta_file, {
+                "scan_id": scan_id,
+                "report_type": r_type,
+                "model_used": successful_model,
+                "published_attempt_id": current_published_attempt_id,
+                "generated_at": datetime.now().isoformat()
+            }, indent=2, ensure_ascii=False, fsync=True)
         except Exception:
             pass
 

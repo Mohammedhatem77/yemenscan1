@@ -3779,7 +3779,10 @@ def unify_and_save_vulnerabilities(
     session_dir: str,
     scan_id: str,
     nuclei_findings: List[Dict[str, Any]],
-    wapiti_findings: List[Dict[str, Any]]
+    wapiti_findings: List[Dict[str, Any]],
+    write_canonical: bool = True,
+    update_session_status: bool = True,
+    output_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Intelligently integrates, cross-deduplicates, and unifies findings from both
@@ -4200,28 +4203,30 @@ def unify_and_save_vulnerabilities(
         else:
             severity_counts["unknown"] += 1
             
-    unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
-    with open(unified_file, "w", encoding="utf-8") as f:
-        json.dump(all_vulns, f, ensure_ascii=False, indent=2)
-        
+    unified_file = output_path or os.path.join(session_dir, "unified_vulnerabilities.json")
+    if write_canonical or output_path:
+        from core.fs_utils import atomic_write_json
+        atomic_write_json(unified_file, all_vulns, indent=2, ensure_ascii=False, fsync=True)
+
     print(f"[+] تم توحيد النتائج: إجمالي الثغرات الفريدة بعد التكامل وإلغاء التكرار: {len(all_vulns)}", flush=True)
     for sev_name, cnt in severity_counts.items():
         if cnt > 0:
             print(f"    - {sev_name.upper()}: {cnt}", flush=True)
-            
+
     triage_suffix = ""
     if suppressed_fps:
         triage_suffix = f" [Smart Triage: تم استبعاد {len(suppressed_fps)} تنبيهات تحويل كاذبة تلقائياً]"
     elif canonicalized_count > 0:
         triage_suffix = f" [Smart Triage: تم توحيد {canonicalized_count} ملاحظات تحويل مكررة]"
 
-    update_status(
-        scan_id,
-        log_message=f"تم إعداد التقرير الموحد للثغرات: الإجمالي {len(all_vulns)} ثغرة وملاحظة (تكامل بين Nuclei و Wapiti بدون تكرار).{triage_suffix}",
-        stats_update={
-            "vulnerabilities_count": len(all_vulns),
-            "vuln_by_severity": severity_counts
-        }
-    )
+    if update_session_status:
+        update_status(
+            scan_id,
+            log_message=f"تم إعداد التقرير الموحد للثغرات: الإجمالي {len(all_vulns)} ثغرة وملاحظة (تكامل بين Nuclei و Wapiti بدون تكرار).{triage_suffix}",
+            stats_update={
+                "vulnerabilities_count": len(all_vulns),
+                "vuln_by_severity": severity_counts
+            }
+        )
     print("\n[+] تم حفظ الثغرات والتقارير بصيغة JSON.\n", flush=True)
     return all_vulns

@@ -95,7 +95,11 @@ def create_scan_session(
         ],
         "is_completed": False,
         "has_error": False,
-        "error_message": None
+        "error_message": None,
+        "active_attempt_id": None,
+        "active_fencing_token": 0,
+        "published_attempt_id": None,
+        "cancellation_reason": None,
     }
     
     status_file = os.path.join(session_dir, "status.json")
@@ -133,9 +137,13 @@ def update_status(
     tool_status: Optional[Dict[str, str]] = None,
     is_completed: Optional[bool] = None,
     has_error: Optional[bool] = None,
-    error: Optional[str] = None
+    error: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    extra_fields: Optional[Dict[str, Any]] = None,
+    force_transition: bool = False,
 ) -> None:
-    """Updates session status file atomically and safely with lock, preventing invalid overrides."""
+    """Updates session status file atomically and safely with fencing + lock, preventing invalid/stale overrides."""
     session_dir = get_session_dir(scan_id)
     status_file = os.path.join(session_dir, "status.json")
     
@@ -148,18 +156,38 @@ def update_status(
         except Exception:
             return
 
+        # 0. Fencing check: reject stale executor updates strictly below active fencing token
+        cur_token = int(status_dict.get("active_fencing_token") or 0)
+        if fencing_token is not None and int(fencing_token) < cur_token:
+            return
+
         current_val = status_dict.get("status") or status_dict.get("current_stage")
 
-        # 1. Stopped/Cancelled protection: Once stopped, late callbacks must never reactivate or complete
-        if current_val in ("stopped", "cancelled"):
-            if status not in (None, "stopped", "cancelled") or stage not in (None, "stopped", "cancelled"):
-                return
-            if is_completed is not None and not is_completed:
+        if not force_transition:
+            # 1. Stopped/Cancelled protection: Once stopped, late callbacks must never reactivate or complete
+            if current_val in ("stopped", "cancelled"):
+                if status not in (None, "stopped", "cancelled") or stage not in (None, "stopped", "cancelled"):
+                    return
+                if is_completed is not None and not is_completed:
+                    return
+
+            # 2. Completed protection: Duplicate deliveries must never revert completed scans back to running
+            if current_val == "completed" and status in ("running", "queued", "pending", "interrupted"):
                 return
 
-        # 2. Failed / Blocked protection: Once terminal failed or blocked, late callbacks must never mark it completed
-        if current_val in ("failed", "blocked_no_targets") and (status == "completed" or stage == "completed" or (is_completed and not has_error and error is None)):
-            return
+            # 3. Failed / Blocked / Timed Out protection: Never mark completed without explicit recovery
+            if current_val in ("failed", "blocked_no_targets", "timed_out") and (
+                status == "completed" or stage == "completed" or (is_completed and not has_error and error is None and status not in ("timed_out", "failed", "blocked_no_targets"))
+            ):
+                return
+
+        if fencing_token is not None:
+            status_dict["active_fencing_token"] = int(fencing_token)
+        if attempt_id is not None:
+            status_dict["active_attempt_id"] = attempt_id
+        if isinstance(extra_fields, dict):
+            for ek, ev in extra_fields.items():
+                status_dict[ek] = ev
             
         status_dict["updated_at"] = datetime.now().isoformat()
         
@@ -237,19 +265,27 @@ def list_all_scans() -> List[Dict[str, Any]]:
     scans.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return scans
 
-def stop_scan_session(scan_id: str) -> bool:
+def stop_scan_session(scan_id: str, reason: str = "user_requested") -> bool:
     """
-    Marks a scan session as stopped, triggers process and container termination,
-    and updates status.json with the stopped state.
+    Marks a scan session as stopped across processes, triggers process and container termination
+    strictly scoped to `scan_id`, records cancellation in execution_manifest, and updates status.json.
     """
     from core.runner import mark_scan_cancelled
-    mark_scan_cancelled(scan_id)
+    mark_scan_cancelled(scan_id, reason=reason)
+    session_dir = get_session_dir(scan_id)
+    if os.path.isdir(session_dir):
+        try:
+            from core.scan_lifecycle import ExecutionManifestStore
+            ExecutionManifestStore.record_cancellation(session_dir, reason=reason, requested_by="user")
+        except Exception:
+            pass
     update_status(
         scan_id,
         status="stopped",
         stage="stopped",
         tool="none",
         is_completed=True,
+        extra_fields={"cancellation_reason": reason},
         log_message="🛑 تم إرسال أمر إيقاف عملية الفحص بواسطة المستخدم."
     )
     return True
@@ -257,12 +293,18 @@ def stop_scan_session(scan_id: str) -> bool:
 def resume_scan_session(scan_id: str) -> bool:
     """
     Safely resets a stopped or interrupted scan session to 'running' state,
+    refusing if an active non-stale execution lease still holds ownership,
     clearing cancellation flags, resetting is_completed and has_error to False,
     and enabling atomic resumption from the exact point of interruption.
     """
-    from core.runner import clear_scan_cancelled
-    clear_scan_cancelled(scan_id)
     session_dir = get_session_dir(scan_id)
+    try:
+        from core.scan_lifecycle import ScanExecutionLease
+        if ScanExecutionLease.is_actively_locked(scan_id, session_dir):
+            return False
+    except Exception:
+        pass
+
     status_file = os.path.join(session_dir, "status.json")
     with _STATUS_LOCK:
         if not os.path.exists(status_file):
@@ -273,11 +315,23 @@ def resume_scan_session(scan_id: str) -> bool:
         except Exception:
             return False
 
+        try:
+            from core.scan_lifecycle import ExecutionManifestStore
+            ExecutionManifestStore.record_resume_authorization(session_dir, scan_id=scan_id, requested_by="user")
+        except Exception:
+            pass
+
+        from core.runner import clear_scan_cancelled
+        clear_scan_cancelled(scan_id)
+
         status_dict["updated_at"] = datetime.now().isoformat()
         status_dict["status"] = "running"
+        status_dict["current_stage"] = "resuming"
         status_dict["is_completed"] = False
         status_dict["has_error"] = False
         status_dict["error_message"] = None
+        status_dict["cancellation_reason"] = None
+        status_dict["manual_recovery_required"] = False
         timestamp_str = datetime.now().strftime("%H:%M:%S")
         if "logs" not in status_dict:
             status_dict["logs"] = []
@@ -355,7 +409,11 @@ def create_standalone_session(
         "results": None,
         "is_completed": False,
         "has_error": False,
-        "error_message": None
+        "error_message": None,
+        "active_attempt_id": None,
+        "active_fencing_token": 0,
+        "published_attempt_id": None,
+        "cancellation_reason": None,
     }
 
     status_file = os.path.join(session_dir, "status.json")

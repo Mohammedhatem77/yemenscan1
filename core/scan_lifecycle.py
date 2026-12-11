@@ -1,0 +1,2215 @@
+"""
+Scan Execution Reliability and Adaptive Lifecycle Management for YemenScan.
+
+Provides:
+1. Execution identity (`scan_id`, `task_id`, `attempt_id`, `fencing_token`, `owner`).
+2. Atomic distributed execution lease (Redis NX+PX with Lua compare-and-renew /
+   compare-and-delete + filesystem O_CREAT|O_EXCL mirror & stale-TTL recovery).
+3. Background lease heartbeat & progress-based watchdog (distinguishing active
+   long-running progress from stalled/dead processes; fail-closed on sustained
+   Redis loss or ownership loss).
+4. Idempotent task admission gate preventing duplicate/concurrent/superseded/stale
+   task execution.
+5. Adaptive bounded lifecycle & slice budget planner tied strictly below Celery/Redis
+   `visibility_timeout` safety headroom.
+6. Attempt-isolated staging, cryptographic stage checkpoints, and fenced atomic
+   multi-store result publication + interrupted publication reconciliation.
+7. Read-only Redis queue & unacked inspection diagnostics.
+"""
+
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import logging
+import os
+import random
+import socket
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+from core.fs_utils import atomic_replace, atomic_write_json
+
+logger = logging.getLogger("yemenscan.lifecycle")
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+class OwnershipLostError(RuntimeError):
+    """Raised when an execution attempt loses its lease or is superseded by a higher fencing token."""
+
+
+class ScanStalledError(RuntimeError):
+    """Raised when a scan makes zero recorded progress beyond stall_timeout_seconds."""
+
+
+class ScanSliceBudgetExceeded(RuntimeError):
+    """Raised cleanly at a safe boundary when a bounded Celery slice reaches its soft checkpoint window."""
+
+
+# ---------------------------------------------------------------------------
+# Canonical Lifecycle Status Sets & Constants
+# ---------------------------------------------------------------------------
+
+TERMINAL_STATUSES = {
+    "completed",
+    "failed",
+    "stopped",
+    "cancelled",
+    "blocked_no_targets",
+    "timed_out",
+}
+
+RECOVERABLE_STATUSES = {
+    "stopped",
+    "cancelled",
+    "partial",
+    "failed",
+    "timed_out",
+    "interrupted",
+}
+
+ALL_VALID_STATUSES = {
+    "queued",
+    "pending",
+    "running",
+    "completed",
+    "partial",
+    "failed",
+    "stopped",
+    "cancelled",
+    "interrupted",
+    "timed_out",
+    "blocked_no_targets",
+    "scheduling_failed",
+}
+
+COMPLETED_TERMINAL_STATUSES = {
+    "completed",
+    "failed",
+    "stopped",
+    "cancelled",
+    "blocked_no_targets",
+    "partial",
+    "timed_out",
+}
+
+VISIBILITY_SAFETY_MARGIN = 1800  # 30 minutes buffer below broker visibility_timeout
+QUEUE_WAIT_HEADROOM_DEFAULT = int(os.getenv("YEMENSCAN_QUEUE_WAIT_HEADROOM_SECONDS", "1800"))
+DEFAULT_VISIBILITY_TIMEOUT = int(os.getenv("YEMENSCAN_CELERY_VISIBILITY_TIMEOUT", "28800"))
+DEFAULT_LEASE_TTL = float(os.getenv("YEMENSCAN_SCAN_LEASE_TTL_SECONDS", "120"))
+DEFAULT_STALL_TIMEOUT = float(os.getenv("YEMENSCAN_SCAN_STALL_TIMEOUT_SECONDS", "900"))
+DEFAULT_NO_PROGRESS_TIMEOUT = float(os.getenv("YEMENSCAN_SCAN_NO_PROGRESS_TIMEOUT_SECONDS", "900"))
+DEFAULT_MAX_CONTINUATIONS = int(os.getenv("YEMENSCAN_SCAN_MAX_CONTINUATIONS", "4"))
+DEFAULT_ABSOLUTE_MAX_WALL = int(os.getenv("YEMENSCAN_SCAN_ABSOLUTE_MAX_SECONDS", "43200"))
+
+_MANIFEST_LOCK = threading.RLock()
+_PROCESS_FILE_LOCKS: Dict[str, threading.RLock] = {}
+_MANIFEST_LOCK_DEPTH = threading.local()
+
+_LUA_ADVANCE_FENCING_TOKEN = """
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+local floor_val = tonumber(ARGV[1])
+local nxt = cur + 1
+if nxt <= floor_val then
+    nxt = floor_val + 1
+end
+redis.call('SET', KEYS[1], tostring(nxt))
+return nxt
+"""
+
+
+def _get_process_dir_lock(key: str) -> threading.RLock:
+    with _MANIFEST_LOCK:
+        lk = _PROCESS_FILE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.RLock()
+            _PROCESS_FILE_LOCKS[key] = lk
+        return lk
+
+
+@contextmanager
+def _interprocess_manifest_lock(session_dir: Optional[str], create_dir: bool = False, timeout: float = 15.0) -> Iterator[None]:
+    """
+    Reentrant cross-process + cross-thread exclusive lock protecting
+    `execution_manifest.json` across Celery workers and Web/API processes.
+    """
+    if not session_dir:
+        with _MANIFEST_LOCK:
+            yield
+        return
+
+    norm_dir = os.path.normcase(os.path.abspath(session_dir))
+    if create_dir:
+        os.makedirs(norm_dir, exist_ok=True)
+    if not os.path.isdir(norm_dir):
+        with _MANIFEST_LOCK:
+            yield
+        return
+
+    tlock = _get_process_dir_lock(norm_dir)
+    with tlock:
+        depths = getattr(_MANIFEST_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _MANIFEST_LOCK_DEPTH.depths = depths
+        depth = depths.get(norm_dir, 0)
+        if depth > 0:
+            depths[norm_dir] = depth + 1
+            try:
+                yield
+            finally:
+                depths[norm_dir] = depth
+            return
+
+        lock_path = os.path.join(norm_dir, ".execution_manifest.lock")
+        fd: Optional[int] = None
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            if os.name == "nt":
+                deadline = time.monotonic() + max(1.0, float(timeout))
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out acquiring cross-process manifest lock for {norm_dir}")
+                        time.sleep(random.uniform(0.004, 0.015))
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+
+            depths[norm_dir] = 1
+            yield
+        finally:
+            if norm_dir in depths:
+                cur_d = depths.get(norm_dir, 1) - 1
+                if cur_d <= 0:
+                    depths.pop(norm_dir, None)
+                else:
+                    depths[norm_dir] = cur_d
+            if fd is not None:
+                try:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_worker_owner() -> str:
+    host = socket.gethostname() or "worker"
+    return f"{host}:{os.getpid()}:{threading.get_ident()}"
+
+
+# ---------------------------------------------------------------------------
+# Redis Client Helper
+# ---------------------------------------------------------------------------
+
+def get_lifecycle_redis_client(redis_url: Optional[str] = None):
+    """Returns a Redis client for lifecycle coordination or None if disabled/unreachable."""
+    if not redis_url and os.getenv("YEMENSCAN_DISABLE_REDIS", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import redis
+        target_url = redis_url
+        if not target_url:
+            from core.celery_app import REDIS_URL
+            target_url = REDIS_URL
+        client = redis.Redis.from_url(
+            target_url,
+            socket_connect_timeout=0.5,
+            socket_timeout=1.0,
+            decode_responses=True,
+        )
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Execution Identity & Manifest Store
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ExecutionIdentity:
+    scan_id: str
+    task_id: str
+    attempt_id: str
+    fencing_token: int
+    owner: str
+    dispatch_epoch: int = 0
+    started_at: str = field(default_factory=_utc_now_iso)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _sha256_file(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class ExecutionManifestStore:
+    """
+    Thread-safe & cross-process-safe atomic store for `{session_dir}/execution_manifest.json`.
+    Tracks dispatch epochs, superseded Celery task IDs, monotonic fencing tokens,
+    cancellation/resume epochs, verified stage checkpoints, and multi-store publication state.
+    """
+
+    FILENAME = "execution_manifest.json"
+
+    @classmethod
+    def path_for(cls, session_dir: str) -> str:
+        return os.path.join(session_dir, cls.FILENAME)
+
+    @classmethod
+    def _default_manifest(cls, scan_id: str = "", domain: str = "") -> Dict[str, Any]:
+        now = _utc_now_iso()
+        return {
+            "schema_version": 2,
+            "scan_id": scan_id,
+            "target_domain": domain,
+            "created_at": now,
+            "updated_at": now,
+            "current_dispatch_epoch": 0,
+            "expected_task_id": None,
+            "superseded_task_ids": [],
+            "current_fencing_token": 0,
+            "active_attempt_id": None,
+            "published_attempt_id": None,
+            "published_fencing_token": 0,
+            "published_at": None,
+            "publication_state": "none",
+            "manual_recovery_required": False,
+            "manual_recovery_reason": None,
+            "continuations_used": 0,
+            "cancellation_epoch": 0,
+            "resume_epoch": 0,
+            "last_cancellation": None,
+            "last_resume": None,
+            "pending_continuation": None,
+            "attempts": {},
+            "checkpoints": {},
+            "budget_plan": None,
+        }
+
+    @classmethod
+    def load(cls, session_dir: str, scan_id: str = "", domain: str = "") -> Dict[str, Any]:
+        mpath = cls.path_for(session_dir)
+        with _interprocess_manifest_lock(session_dir, create_dir=False):
+            if not os.path.isfile(mpath):
+                return cls._default_manifest(scan_id=scan_id, domain=domain)
+            try:
+                with open(mpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict):
+                    return cls._default_manifest(scan_id=scan_id, domain=domain)
+                defaults = cls._default_manifest(scan_id=scan_id, domain=domain)
+                for k, v in defaults.items():
+                    data.setdefault(k, v)
+                if scan_id and not data.get("scan_id"):
+                    data["scan_id"] = scan_id
+                if domain and not data.get("target_domain"):
+                    data["target_domain"] = domain
+                return data
+            except Exception:
+                return cls._default_manifest(scan_id=scan_id, domain=domain)
+
+    @classmethod
+    def save(cls, session_dir: str, manifest: Dict[str, Any]) -> None:
+        os.makedirs(session_dir, exist_ok=True)
+        manifest["updated_at"] = _utc_now_iso()
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            atomic_write_json(cls.path_for(session_dir), manifest, indent=2, fsync=True)
+
+    @classmethod
+    def record_dispatch(
+        cls,
+        session_dir: str,
+        scan_id: str,
+        domain: str,
+        task_id: str,
+        scan_profile: str = "comprehensive",
+        resume: bool = False,
+        budget_plan: Optional[Dict[str, Any]] = None,
+        continuations_used: Optional[int] = None,
+        from_attempt_id: Optional[str] = None,
+        is_continuation: bool = False,
+    ) -> Dict[str, Any]:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir, scan_id=scan_id, domain=domain)
+            prev_task = manifest.get("expected_task_id")
+            superseded = list(manifest.get("superseded_task_ids") or [])
+            if prev_task and prev_task != task_id and prev_task not in superseded:
+                superseded.append(prev_task)
+            manifest["superseded_task_ids"] = superseded[-64:]
+            manifest["current_dispatch_epoch"] = int(manifest.get("current_dispatch_epoch") or 0) + 1
+            manifest["expected_task_id"] = task_id
+            manifest["scan_profile"] = scan_profile
+            manifest["last_dispatch_resume"] = bool(resume)
+            if budget_plan is not None:
+                manifest["budget_plan"] = budget_plan
+            if continuations_used is not None:
+                manifest["continuations_used"] = int(continuations_used)
+            if is_continuation:
+                manifest["pending_continuation"] = {
+                    "next_task_id": task_id,
+                    "from_attempt_id": from_attempt_id,
+                    "continuations_used": int(continuations_used if continuations_used is not None else (manifest.get("continuations_used") or 0)),
+                    "state": "dispatching",
+                    "recorded_at": _utc_now_iso(),
+                    "dispatch_epoch": manifest["current_dispatch_epoch"],
+                }
+            if resume:
+                manifest["manual_recovery_required"] = False
+                manifest["manual_recovery_reason"] = None
+            cls.save(session_dir, manifest)
+            return manifest
+
+    @classmethod
+    def update_pending_continuation_state(
+        cls,
+        session_dir: str,
+        next_task_id: str,
+        state: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            pc = dict(manifest.get("pending_continuation") or {})
+            if pc and pc.get("next_task_id") == next_task_id:
+                pc["state"] = state
+                pc["updated_at"] = _utc_now_iso()
+                if detail is not None:
+                    pc["detail"] = detail
+                manifest["pending_continuation"] = pc
+                cls.save(session_dir, manifest)
+
+    @classmethod
+    def clear_pending_continuation(cls, session_dir: str, task_id: Optional[str] = None) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            pc = manifest.get("pending_continuation")
+            if isinstance(pc, dict) and (task_id is None or pc.get("next_task_id") == task_id):
+                manifest["pending_continuation"] = None
+                cls.save(session_dir, manifest)
+
+    @classmethod
+    def allocate_attempt(
+        cls,
+        session_dir: str,
+        scan_id: str,
+        task_id: str,
+        owner: Optional[str] = None,
+        domain: str = "",
+        redis_client: Optional[Any] = None,
+        db_min_token: int = 0,
+    ) -> ExecutionIdentity:
+        """
+        Allocates a new ExecutionIdentity with a strictly monotonic fencing token
+        backed by manifest + DB durable floor (surviving Redis restarts/flushes).
+        Callers executing concurrent tasks MUST win `ScanExecutionLease` BEFORE calling
+        `allocate_attempt` (use `acquire_owned_attempt`).
+        """
+        owner_str = owner or default_worker_owner()
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir, scan_id=scan_id, domain=domain)
+            status_tok = 0
+            st_path = os.path.join(session_dir, "status.json")
+            if os.path.isfile(st_path):
+                try:
+                    with open(st_path, "r", encoding="utf-8") as sf:
+                        status_tok = int((json.load(sf) or {}).get("active_fencing_token") or 0)
+                except Exception:
+                    status_tok = 0
+            durable_floor = max(
+                int(manifest.get("current_fencing_token") or 0),
+                int(manifest.get("published_fencing_token") or 0),
+                int(db_min_token or 0),
+                status_tok,
+            )
+            if redis_client is not None:
+                raw_tok = redis_client.eval(
+                    _LUA_ADVANCE_FENCING_TOKEN,
+                    1,
+                    f"yemenscan:scan:fencing:{scan_id}",
+                    str(durable_floor),
+                )
+                if isinstance(raw_tok, (int, float, str, bytes)):
+                    token = max(durable_floor + 1, int(raw_tok))
+                else:
+                    token = durable_floor + 1
+            else:
+                token = durable_floor + 1
+
+            attempt_id = f"att_{token}_{uuid.uuid4().hex[:8]}"
+            started_at = _utc_now_iso()
+            epoch = int(manifest.get("current_dispatch_epoch") or 0)
+            attempts = dict(manifest.get("attempts") or {})
+            attempts[attempt_id] = {
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "fencing_token": token,
+                "owner": owner_str,
+                "dispatch_epoch": epoch,
+                "status": "running",
+                "started_at": started_at,
+                "ended_at": None,
+                "reason": None,
+            }
+            manifest["current_fencing_token"] = token
+            manifest["active_attempt_id"] = attempt_id
+            manifest["attempts"] = attempts
+            cls.save(session_dir, manifest)
+            return ExecutionIdentity(
+                scan_id=scan_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                fencing_token=token,
+                owner=owner_str,
+                dispatch_epoch=epoch,
+                started_at=started_at,
+            )
+
+    @classmethod
+    def mark_attempt_status(
+        cls,
+        session_dir: str,
+        attempt_id: str,
+        status: str,
+        reason: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            attempts = dict(manifest.get("attempts") or {})
+            rec = dict(attempts.get(attempt_id) or {"attempt_id": attempt_id})
+            rec["status"] = status
+            if reason is not None:
+                rec["reason"] = reason
+            if status in TERMINAL_STATUSES or status in ("interrupted", "partial", "ownership_lost", "continued"):
+                rec["ended_at"] = _utc_now_iso()
+            if isinstance(extra, dict):
+                rec.update(extra)
+            attempts[attempt_id] = rec
+            manifest["attempts"] = attempts
+            if manifest.get("active_attempt_id") == attempt_id and status != "running":
+                manifest["active_attempt_id"] = None
+            cls.save(session_dir, manifest)
+
+    @classmethod
+    def record_stage_checkpoint(
+        cls,
+        session_dir: str,
+        stage_name: str,
+        attempt_id: str,
+        fencing_token: int,
+        status: str,
+        artifact_files: Sequence[str],
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            cur_tok = int(manifest.get("current_fencing_token") or 0)
+            if fencing_token < cur_tok:
+                raise OwnershipLostError(
+                    f"Cannot record checkpoint '{stage_name}': fencing_token {fencing_token} < {cur_tok}"
+                )
+            artifacts: Dict[str, Dict[str, Any]] = {}
+            for rel_name in artifact_files:
+                fpath = os.path.join(session_dir, rel_name)
+                if os.path.isfile(fpath):
+                    artifacts[rel_name] = {
+                        "size": os.path.getsize(fpath),
+                        "sha256": _sha256_file(fpath),
+                    }
+            checkpoints = dict(manifest.get("checkpoints") or {})
+            checkpoints[stage_name] = {
+                "stage": stage_name,
+                "status": status,
+                "attempt_id": attempt_id,
+                "fencing_token": fencing_token,
+                "recorded_at": _utc_now_iso(),
+                "artifacts": artifacts,
+                "metadata": metadata or {},
+            }
+            manifest["checkpoints"] = checkpoints
+            cls.save(session_dir, manifest)
+
+    @classmethod
+    def validate_stage_checkpoint(
+        cls,
+        session_dir: str,
+        stage_name: str,
+        required_files: Optional[Sequence[str]] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        with _interprocess_manifest_lock(session_dir, create_dir=False):
+            manifest = cls.load(session_dir)
+            cp = (manifest.get("checkpoints") or {}).get(stage_name)
+            if not isinstance(cp, dict):
+                return False, {"reason": "checkpoint_missing"}
+            st = str(cp.get("status") or "").strip().lower()
+            if st not in ("completed", "success", "empty", "not_applicable"):
+                return False, {"reason": f"checkpoint_incomplete_status:{st}"}
+
+            artifacts = cp.get("artifacts") or {}
+            files_to_check = list(required_files or artifacts.keys())
+            for rel_name in files_to_check:
+                fpath = os.path.join(session_dir, rel_name)
+                if not os.path.isfile(fpath):
+                    return False, {"reason": f"missing_artifact:{rel_name}"}
+                rec_info = artifacts.get(rel_name)
+                if isinstance(rec_info, dict) and rec_info.get("sha256"):
+                    actual_hash = _sha256_file(fpath)
+                    if actual_hash != rec_info["sha256"]:
+                        return False, {"reason": f"checksum_mismatch:{rel_name}"}
+                if rel_name.endswith(".json"):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as jf:
+                            json.load(jf)
+                    except Exception:
+                        return False, {"reason": f"corrupt_json:{rel_name}"}
+            return True, dict(cp)
+
+    @classmethod
+    def set_publication_state(
+        cls,
+        session_dir: str,
+        attempt_id: str,
+        fencing_token: int,
+        state: str,
+        detail: Optional[str] = None,
+        published_at: Optional[str] = None,
+    ) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            cur_tok = int(manifest.get("current_fencing_token") or 0)
+            if fencing_token < cur_tok:
+                raise OwnershipLostError(
+                    f"Cannot advance publication state to '{state}': fencing_token {fencing_token} < {cur_tok}"
+                )
+            manifest["publication_state"] = state
+            if detail is not None:
+                manifest["publication_detail"] = detail
+            if state == "committed":
+                manifest["published_attempt_id"] = attempt_id
+                manifest["published_fencing_token"] = fencing_token
+                manifest["published_at"] = published_at or _utc_now_iso()
+            cls.save(session_dir, manifest)
+
+    @classmethod
+    def record_cancellation(cls, session_dir: str, reason: str, requested_by: str = "user") -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir)
+            prev_task = manifest.get("expected_task_id")
+            superseded = list(manifest.get("superseded_task_ids") or [])
+            if prev_task and prev_task not in superseded:
+                superseded.append(prev_task)
+            manifest["superseded_task_ids"] = superseded[-64:]
+            manifest["expected_task_id"] = None
+            manifest["pending_continuation"] = None
+            c_epoch = int(manifest.get("cancellation_epoch") or 0) + 1
+            manifest["cancellation_epoch"] = c_epoch
+            manifest["last_cancellation"] = {
+                "reason": reason,
+                "requested_by": requested_by,
+                "requested_at": _utc_now_iso(),
+                "cancelled_at_epoch": time.time(),
+                "cancellation_epoch": c_epoch,
+                "superseded_task_id": prev_task,
+            }
+            cls.save(session_dir, manifest)
+
+    @classmethod
+    def record_resume_authorization(
+        cls,
+        session_dir: str,
+        scan_id: str = "",
+        requested_by: str = "user",
+    ) -> Dict[str, Any]:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir, scan_id=scan_id)
+            r_epoch = int(manifest.get("resume_epoch") or 0) + 1
+            manifest["resume_epoch"] = r_epoch
+            manifest["last_resume"] = {
+                "requested_by": requested_by,
+                "resumed_at": _utc_now_iso(),
+                "resumed_at_epoch": time.time(),
+                "resume_epoch": r_epoch,
+                "clears_cancellation_epoch": int(manifest.get("cancellation_epoch") or 0),
+            }
+            manifest["manual_recovery_required"] = False
+            manifest["manual_recovery_reason"] = None
+            cls.save(session_dir, manifest)
+            return manifest
+
+    @classmethod
+    def mark_manual_recovery_required(
+        cls,
+        session_dir: str,
+        scan_id: str,
+        reason: str,
+        task_id: Optional[str] = None,
+    ) -> None:
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir, scan_id=scan_id)
+            manifest["manual_recovery_required"] = True
+            manifest["manual_recovery_reason"] = reason
+            if task_id:
+                superseded = list(manifest.get("superseded_task_ids") or [])
+                if task_id not in superseded:
+                    superseded.append(task_id)
+                manifest["superseded_task_ids"] = superseded[-64:]
+            cls.save(session_dir, manifest)
+
+
+# ---------------------------------------------------------------------------
+# Atomic Distributed Execution Lease + Heartbeat Watchdog
+# ---------------------------------------------------------------------------
+
+_LUA_RENEW_LEASE = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[2], 'PX', tonumber(ARGV[3]))
+    return 1
+end
+return 0
+"""
+
+_LUA_RELEASE_LEASE = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+class ScanExecutionLease:
+    """
+    Atomic single-active-executor lease combining Redis `SET NX PX` (when in
+    distributed mode) with an exclusive filesystem lock mirror `{session_dir}/.execution_lease.json`.
+    Uses Lua compare-and-set scripts so one worker can NEVER renew or release another
+    worker's lease, fails closed on Redis unavailability in distributed mode,
+    and detects stale leases on TTL expiry.
+    """
+
+    LEASE_FILENAME = ".execution_lease.json"
+    _FS_LOCK = threading.RLock()
+
+    def __init__(
+        self,
+        scan_id: str,
+        session_dir: str,
+        identity: ExecutionIdentity,
+        ttl_seconds: float = DEFAULT_LEASE_TTL,
+        redis_client: Optional[Any] = None,
+        local_only: Optional[bool] = None,
+    ):
+        self.scan_id = scan_id
+        self.session_dir = session_dir
+        self.identity = identity
+        self.ttl_seconds = max(0.5, float(ttl_seconds))
+
+        env_disabled = os.getenv("YEMENSCAN_DISABLE_REDIS", "").strip().lower() in ("1", "true", "yes")
+        env_local_mode = os.getenv("YEMENSCAN_LEASE_MODE", "").strip().lower() == "local_only"
+        self.local_only = bool(local_only) if local_only is not None else (env_disabled or env_local_mode)
+        self._distributed_mode = not self.local_only
+
+        if self.local_only:
+            self.redis_client = None
+        else:
+            self.redis_client = redis_client if redis_client is not None else get_lifecycle_redis_client()
+
+        self.redis_key = f"yemenscan:scan:lease:{scan_id}"
+        self.fs_path = os.path.join(session_dir, self.LEASE_FILENAME)
+
+        self._lock = threading.RLock()
+        self._acquired = False
+        self._acquired_with_redis = False
+        self._ownership_lost = False
+        self._loss_reason: Optional[str] = None
+        self._current_redis_payload: Optional[str] = None
+        self._last_redis_ok_mono: Optional[float] = None
+
+    @property
+    def lease_mode(self) -> str:
+        return "local_only" if self.local_only else "distributed"
+
+    def _build_payload(self, identity: Optional[ExecutionIdentity] = None) -> str:
+        ident = identity or self.identity
+        now_epoch = time.time()
+        return json.dumps(
+            {
+                "scan_id": self.scan_id,
+                "attempt_id": ident.attempt_id,
+                "task_id": ident.task_id,
+                "fencing_token": ident.fencing_token,
+                "owner": ident.owner,
+                "lease_mode": self.lease_mode,
+                "ttl_seconds": self.ttl_seconds,
+                "acquired_at": ident.started_at,
+                "heartbeat_at": now_epoch,
+                "expires_at": now_epoch + self.ttl_seconds,
+            },
+            sort_keys=True,
+        )
+
+    @classmethod
+    def read_active_lease(
+        cls,
+        scan_id: str,
+        session_dir: str,
+        redis_client: Optional[Any] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """
+        Inspects active lease (Redis first, then filesystem).
+        Returns `(holder_dict_or_None, is_stale)`.
+        """
+        rc = redis_client if redis_client is not None else get_lifecycle_redis_client()
+        if rc is not None:
+            try:
+                raw = rc.get(f"yemenscan:scan:lease:{scan_id}")
+                if raw:
+                    holder = json.loads(raw)
+                    if isinstance(holder, dict):
+                        ttl = float(holder.get("ttl_seconds") or DEFAULT_LEASE_TTL)
+                        hb = float(holder.get("heartbeat_at") or 0.0)
+                        stale = (time.time() - hb) > ttl if hb > 0 else False
+                        return holder, stale
+            except Exception:
+                pass
+
+        fs_path = os.path.join(session_dir, cls.LEASE_FILENAME)
+        if os.path.isfile(fs_path):
+            try:
+                with open(fs_path, "r", encoding="utf-8") as fh:
+                    holder = json.load(fh)
+                if isinstance(holder, dict):
+                    ttl = float(holder.get("ttl_seconds") or DEFAULT_LEASE_TTL)
+                    hb = float(holder.get("heartbeat_at") or 0.0)
+                    stale = (time.time() - hb) > ttl if hb > 0 else True
+                    return holder, stale
+            except Exception:
+                return None, True
+        return None, False
+
+    @classmethod
+    def is_actively_locked(
+        cls,
+        scan_id: str,
+        session_dir: str,
+        redis_client: Optional[Any] = None,
+    ) -> bool:
+        holder, stale = cls.read_active_lease(scan_id, session_dir, redis_client=redis_client)
+        return bool(holder) and not stale
+
+    def acquire(self) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """
+        Atomically acquires exclusive ownership for this attempt.
+        In distributed mode, Redis unavailability fails closed rather than silently
+        downgrading to a single-host filesystem lock (preventing split-brain).
+        """
+        os.makedirs(self.session_dir, exist_ok=True)
+        ttl_ms = max(200, int(round(self.ttl_seconds * 1000)))
+        payload = self._build_payload()
+
+        with self._lock:
+            redis_used = False
+            if self._distributed_mode:
+                if self.redis_client is None:
+                    logger.error("[Lifecycle] Refusing distributed lease for %s: Redis unavailable (fail-closed).", self.scan_id)
+                    return False, {"reason": "redis_unavailable_fail_closed", "mode": "distributed"}
+                try:
+                    ok = self.redis_client.set(self.redis_key, payload, nx=True, px=ttl_ms)
+                    if not ok:
+                        raw_holder = self.redis_client.get(self.redis_key)
+                        holder = json.loads(raw_holder) if raw_holder else {"reason": "redis_lock_held"}
+                        return False, holder if isinstance(holder, dict) else {"raw": str(holder)}
+                    redis_used = True
+                    self._current_redis_payload = payload
+                    self._last_redis_ok_mono = time.monotonic()
+                except Exception as exc:
+                    logger.error("[Lifecycle] Distributed Redis lease acquire error for %s (fail-closed): %s", self.scan_id, exc)
+                    return False, {"reason": f"redis_acquire_error_fail_closed:{exc}", "mode": "distributed"}
+
+            # Acquire exclusive filesystem mirror atomically
+            fs_acquired = self._acquire_fs_lock(payload, allow_reclaim_stale=True)
+            if not fs_acquired:
+                holder, _ = self.read_active_lease(self.scan_id, self.session_dir, redis_client=None)
+                if redis_used and self.redis_client is not None and self._current_redis_payload:
+                    try:
+                        self.redis_client.eval(_LUA_RELEASE_LEASE, 1, self.redis_key, self._current_redis_payload)
+                    except Exception:
+                        pass
+                self._current_redis_payload = None
+                return False, holder
+
+            self._acquired = True
+            self._acquired_with_redis = redis_used
+            self._ownership_lost = False
+            self._loss_reason = None
+            return True, None
+
+    def update_identity(self, new_identity: ExecutionIdentity) -> bool:
+        """
+        Atomically upgrades this already-acquired lease (e.g., from provisional ID to
+        finalized `attempt_id` + `fencing_token`) via Lua CAS and FS owner verification.
+        """
+        with self._lock:
+            if not self._acquired or self._ownership_lost:
+                return False
+            old_attempt_id = self.identity.attempt_id
+            new_payload = self._build_payload(identity=new_identity)
+            ttl_ms = max(200, int(round(self.ttl_seconds * 1000)))
+
+            if self._acquired_with_redis and self.redis_client is not None:
+                try:
+                    res = self.redis_client.eval(
+                        _LUA_RENEW_LEASE,
+                        1,
+                        self.redis_key,
+                        self._current_redis_payload or "",
+                        new_payload,
+                        ttl_ms,
+                    )
+                    if int(res or 0) != 1:
+                        self._ownership_lost = True
+                        self._loss_reason = "redis_lease_lost_during_identity_upgrade"
+                        return False
+                    self._current_redis_payload = new_payload
+                    self._last_redis_ok_mono = time.monotonic()
+                except Exception as exc:
+                    self._ownership_lost = True
+                    self._loss_reason = f"redis_error_during_identity_upgrade:{exc}"
+                    return False
+
+            with self._FS_LOCK:
+                if not os.path.isfile(self.fs_path):
+                    self._ownership_lost = True
+                    self._loss_reason = "fs_lease_missing_during_identity_upgrade"
+                    return False
+                try:
+                    with open(self.fs_path, "r", encoding="utf-8") as fh:
+                        cur_fs = json.load(fh)
+                    if cur_fs.get("attempt_id") != old_attempt_id:
+                        self._ownership_lost = True
+                        self._loss_reason = "fs_lease_stolen_during_identity_upgrade"
+                        return False
+                    tmp_path = f"{self.fs_path}.{uuid.uuid4().hex[:6]}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as tf:
+                        tf.write(new_payload)
+                    atomic_replace(tmp_path, self.fs_path)
+                except Exception as exc:
+                    self._ownership_lost = True
+                    self._loss_reason = f"fs_error_during_identity_upgrade:{exc}"
+                    return False
+
+            self.identity = new_identity
+            return True
+
+    def _acquire_fs_lock(self, payload: str, allow_reclaim_stale: bool = True) -> bool:
+        with self._FS_LOCK:
+            for _ in range(3):
+                try:
+                    fd = os.open(self.fs_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        os.write(fd, payload.encode("utf-8"))
+                    finally:
+                        os.close(fd)
+                    return True
+                except FileExistsError:
+                    if not allow_reclaim_stale:
+                        return False
+                    try:
+                        with open(self.fs_path, "r", encoding="utf-8") as fh:
+                            existing = json.load(fh)
+                        ttl = float(existing.get("ttl_seconds") or DEFAULT_LEASE_TTL)
+                        hb = float(existing.get("heartbeat_at") or 0.0)
+                        is_live = hb > 0 and (time.time() - hb) <= ttl
+                        if is_live:
+                            return False
+                        # Existing lock is stale -> remove and retry exclusive O_CREAT|O_EXCL race
+                        try:
+                            os.unlink(self.fs_path)
+                        except FileNotFoundError:
+                            pass
+                    except Exception:
+                        # Corrupt lock file -> unlink and retry
+                        try:
+                            os.unlink(self.fs_path)
+                        except OSError:
+                            return False
+            return False
+
+    def renew(self) -> bool:
+        """
+        Atomically renews the lease using compare-and-set.
+        Returns False and permanently latches `ownership_lost=True` if stolen, expired,
+        or if a Redis-backed lease loses Redis connectivity past fail-closed grace.
+        """
+        with self._lock:
+            if not self._acquired or self._ownership_lost:
+                return False
+
+            new_payload = self._build_payload()
+            ttl_ms = max(200, int(round(self.ttl_seconds * 1000)))
+
+            if self._acquired_with_redis and self.redis_client is not None:
+                try:
+                    res = self.redis_client.eval(
+                        _LUA_RENEW_LEASE,
+                        1,
+                        self.redis_key,
+                        self._current_redis_payload or "",
+                        new_payload,
+                        ttl_ms,
+                    )
+                    if int(res or 0) != 1:
+                        self._ownership_lost = True
+                        self._loss_reason = "redis_lease_lost_or_superseded"
+                        return False
+                    self._current_redis_payload = new_payload
+                    self._last_redis_ok_mono = time.monotonic()
+                except Exception as exc:
+                    now_m = time.monotonic()
+                    last_ok = self._last_redis_ok_mono or now_m
+                    grace_limit = min(self.ttl_seconds * 0.7, max(1.0, self.ttl_seconds - 0.5))
+                    if (now_m - last_ok) >= grace_limit:
+                        self._ownership_lost = True
+                        self._loss_reason = f"redis_outage_exceeded_grace:{exc}"
+                        return False
+                    logger.warning("[Lifecycle] Transient Redis renewal warning for %s: %s", self.scan_id, exc)
+
+            # Verify filesystem mirror still belongs to THIS attempt_id and higher/equal token
+            with self._FS_LOCK:
+                if not os.path.isfile(self.fs_path):
+                    self._ownership_lost = True
+                    self._loss_reason = "fs_lease_missing"
+                    return False
+                try:
+                    with open(self.fs_path, "r", encoding="utf-8") as fh:
+                        cur_fs = json.load(fh)
+                    if cur_fs.get("attempt_id") != self.identity.attempt_id:
+                        self._ownership_lost = True
+                        self._loss_reason = "fs_lease_stolen"
+                        return False
+                    existing_mode = cur_fs.get("lease_mode")
+                    if existing_mode and existing_mode != self.lease_mode:
+                        self._ownership_lost = True
+                        self._loss_reason = f"lease_mode_mismatch:{existing_mode}"
+                        return False
+                    tmp_path = f"{self.fs_path}.{uuid.uuid4().hex[:6]}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as tf:
+                        tf.write(new_payload)
+                    atomic_replace(tmp_path, self.fs_path)
+                except Exception as exc:
+                    self._ownership_lost = True
+                    self._loss_reason = f"fs_lease_renew_error:{exc}"
+                    return False
+
+            # Also fence against execution_manifest.json token supersession
+            manifest = ExecutionManifestStore.load(self.session_dir)
+            if int(manifest.get("current_fencing_token") or 0) > self.identity.fencing_token:
+                self._ownership_lost = True
+                self._loss_reason = "fencing_token_superseded"
+                return False
+
+            return True
+
+    def has_ownership(self, strict: bool = False) -> bool:
+        with self._lock:
+            if not self._acquired or self._ownership_lost:
+                return False
+        manifest = ExecutionManifestStore.load(self.session_dir)
+        if int(manifest.get("current_fencing_token") or 0) > self.identity.fencing_token:
+            with self._lock:
+                self._ownership_lost = True
+                self._loss_reason = "fencing_token_superseded"
+            return False
+        if self._acquired_with_redis and self.redis_client is not None:
+            try:
+                raw = self.redis_client.get(self.redis_key)
+                if not raw:
+                    with self._lock:
+                        self._ownership_lost = True
+                        self._loss_reason = "redis_lease_expired_or_deleted"
+                    return False
+                holder = json.loads(raw)
+                if holder.get("attempt_id") != self.identity.attempt_id:
+                    with self._lock:
+                        self._ownership_lost = True
+                        self._loss_reason = "redis_lease_owned_by_other"
+                    return False
+            except Exception as exc:
+                if strict:
+                    with self._lock:
+                        self._ownership_lost = True
+                        self._loss_reason = f"redis_unavailable_strict_check:{exc}"
+                    return False
+                with self._lock:
+                    if self._ownership_lost:
+                        return False
+        return True
+
+    @property
+    def ownership_lost(self) -> bool:
+        with self._lock:
+            return self._ownership_lost
+
+    @property
+    def loss_reason(self) -> Optional[str]:
+        with self._lock:
+            return self._loss_reason
+
+    def release(self) -> bool:
+        """Atomically releases only if THIS attempt still holds the lease."""
+        released_any = False
+        with self._lock:
+            if not self._acquired:
+                return False
+            if self._acquired_with_redis and self.redis_client is not None and self._current_redis_payload:
+                try:
+                    res = self.redis_client.eval(
+                        _LUA_RELEASE_LEASE,
+                        1,
+                        self.redis_key,
+                        self._current_redis_payload,
+                    )
+                    released_any = released_any or (int(res or 0) == 1)
+                except Exception:
+                    pass
+            with self._FS_LOCK:
+                if os.path.isfile(self.fs_path):
+                    try:
+                        with open(self.fs_path, "r", encoding="utf-8") as fh:
+                            cur = json.load(fh)
+                        if cur.get("attempt_id") == self.identity.attempt_id:
+                            os.unlink(self.fs_path)
+                            released_any = True
+                    except Exception:
+                        pass
+            self._acquired = False
+            self._current_redis_payload = None
+        return released_any
+
+
+def acquire_owned_attempt(
+    scan_id: str,
+    session_dir: str,
+    task_id: str,
+    owner: Optional[str] = None,
+    domain: str = "",
+    ttl_seconds: float = DEFAULT_LEASE_TTL,
+    redis_client: Optional[Any] = None,
+    local_only: Optional[bool] = None,
+    db_session_factory: Optional[Callable[[], Any]] = None,
+) -> Tuple[bool, Optional[ExecutionIdentity], Optional[ScanExecutionLease], Optional[Dict[str, Any]]]:
+    """
+    Atomically acquires exclusive `ScanExecutionLease` BEFORE allocating a durable
+    execution attempt or advancing `current_fencing_token`.
+    Losing racers NEVER mutate `execution_manifest.json` or disrupt a live winner.
+    """
+    owner_str = owner or default_worker_owner()
+    os.makedirs(session_dir, exist_ok=True)
+    provisional = ExecutionIdentity(
+        scan_id=scan_id,
+        task_id=task_id,
+        attempt_id=f"prov_{uuid.uuid4().hex[:10]}",
+        fencing_token=0,
+        owner=owner_str,
+    )
+    lease = ScanExecutionLease(
+        scan_id=scan_id,
+        session_dir=session_dir,
+        identity=provisional,
+        ttl_seconds=ttl_seconds,
+        redis_client=redis_client,
+        local_only=local_only,
+    )
+    acquired, holder = lease.acquire()
+    if not acquired:
+        return False, None, None, holder
+
+    db_min_token = 0
+    if db_session_factory is not None:
+        try:
+            from models import ScanSessions
+            with db_session_factory() as db:
+                sess = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                if sess and isinstance(sess.stats_summary, dict):
+                    db_min_token = int(sess.stats_summary.get("published_fencing_token") or 0)
+        except Exception:
+            db_min_token = 0
+
+    try:
+        identity = ExecutionManifestStore.allocate_attempt(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            task_id=task_id,
+            owner=owner_str,
+            domain=domain,
+            redis_client=lease.redis_client,
+            db_min_token=db_min_token,
+        )
+    except Exception as exc:
+        lease.release()
+        return False, None, None, {"reason": f"fencing_allocation_failed:{exc}"}
+
+    if not lease.update_identity(identity):
+        ExecutionManifestStore.mark_attempt_status(
+            session_dir,
+            identity.attempt_id,
+            "ownership_lost",
+            reason=lease.loss_reason or "lease_upgrade_failed",
+        )
+        lease.release()
+        return False, None, None, {"reason": lease.loss_reason or "lease_upgrade_failed"}
+
+    ExecutionManifestStore.clear_pending_continuation(session_dir, task_id=task_id)
+    return True, identity, lease, None
+
+
+class LeaseHeartbeatManager:
+    """
+    Runs a background daemon thread that:
+    - Periodically renews `ScanExecutionLease`.
+    - Tracks both process liveness and genuine work progress (`progressing`,
+      `running_silent`, `waiting_resource`, `no_progress`, `stalled`, `cancelled`, `ownership_lost`).
+    - Invokes `on_abort(reason)` immediately if ownership is lost, scan is cancelled,
+      or progress/liveness violates configured timeouts.
+    """
+
+    def __init__(
+        self,
+        lease: ScanExecutionLease,
+        renew_interval: Optional[float] = None,
+        stall_timeout_seconds: float = DEFAULT_STALL_TIMEOUT,
+        on_abort: Optional[Callable[[str], None]] = None,
+        check_cancelled_fn: Optional[Callable[[str], bool]] = None,
+        no_progress_timeout_seconds: Optional[float] = None,
+        silent_process_grace_seconds: Optional[float] = None,
+    ):
+        self.lease = lease
+        self.renew_interval = max(
+            0.05,
+            float(renew_interval if renew_interval is not None else min(30.0, lease.ttl_seconds / 3.0)),
+        )
+        self.stall_timeout_seconds = max(0.5, float(stall_timeout_seconds))
+        self.no_progress_timeout_seconds = max(
+            0.5,
+            float(no_progress_timeout_seconds if no_progress_timeout_seconds is not None else self.stall_timeout_seconds),
+        )
+        self.silent_process_grace_seconds = max(
+            self.stall_timeout_seconds,
+            float(
+                silent_process_grace_seconds
+                if silent_process_grace_seconds is not None
+                else max(self.stall_timeout_seconds * 2.0, 1800.0)
+            ),
+        )
+        self.on_abort = on_abort
+        self._check_cancelled_fn = check_cancelled_fn
+
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._state_lock = threading.RLock()
+        self._start_mono = time.monotonic()
+        self._last_progress_mono = self._start_mono
+        self._last_liveness_mono = self._start_mono
+        self._error_spam_detected = False
+        self._progress_state = "progressing"
+        self._current_stage = "initializing"
+        self._current_tool = "none"
+        self._work_done = 0
+        self._work_total = 0
+        self._stall_detected = False
+        self._stall_reason: Optional[str] = None
+        self._cancelled_detected = False
+        self._abort_reason: Optional[str] = None
+        self._abort_invoked = False
+
+    def _is_cancelled(self) -> bool:
+        if self._check_cancelled_fn is not None:
+            try:
+                return bool(self._check_cancelled_fn(self.lease.scan_id))
+            except Exception:
+                return False
+        try:
+            from core.runner import is_scan_cancelled
+            return bool(is_scan_cancelled(self.lease.scan_id))
+        except Exception:
+            return False
+
+    def record_progress(
+        self,
+        stage: Optional[str] = None,
+        tool: Optional[str] = None,
+        work_done: Optional[int] = None,
+        work_total: Optional[int] = None,
+        state: str = "progressing",
+    ) -> None:
+        with self._state_lock:
+            now_m = time.monotonic()
+            self._last_progress_mono = now_m
+            self._last_liveness_mono = now_m
+            self._error_spam_detected = False
+            if stage is not None:
+                self._current_stage = stage
+            if tool is not None:
+                self._current_tool = tool
+            if work_done is not None:
+                self._work_done = int(work_done)
+            if work_total is not None:
+                self._work_total = int(work_total)
+            if not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
+                self._progress_state = state
+
+    def record_liveness(self, state: Optional[str] = "running_silent") -> None:
+        """Records that the worker/child process is alive without asserting new work output."""
+        with self._state_lock:
+            self._last_liveness_mono = time.monotonic()
+            if state is not None and not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
+                self._progress_state = state
+
+    def record_error_noise(self) -> None:
+        """
+        Records repeated identical error/stderr output: process is alive,
+        but genuine work progress is NOT advancing.
+        """
+        with self._state_lock:
+            self._last_liveness_mono = time.monotonic()
+            self._error_spam_detected = True
+            if not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
+                self._progress_state = "no_progress_errors"
+
+    def record_activity(self, state: Optional[str] = None, is_meaningful_progress: bool = True) -> None:
+        with self._state_lock:
+            now_m = time.monotonic()
+            self._last_liveness_mono = now_m
+            if is_meaningful_progress:
+                self._last_progress_mono = now_m
+                self._error_spam_detected = False
+            if state is not None and not self._stall_detected:
+                self._progress_state = state
+
+    def mark_waiting_resource(self, reason: str = "waiting_resource") -> None:
+        with self._state_lock:
+            now_m = time.monotonic()
+            self._progress_state = "waiting_resource"
+            self._last_progress_mono = now_m
+            self._last_liveness_mono = now_m
+
+    def get_snapshot(self) -> Dict[str, Any]:
+        with self._state_lock:
+            now_m = time.monotonic()
+            return {
+                "progress_state": self._progress_state,
+                "current_stage": self._current_stage,
+                "current_tool": self._current_tool,
+                "work_done": self._work_done,
+                "work_total": self._work_total,
+                "elapsed_seconds": round(now_m - self._start_mono, 2),
+                "seconds_since_progress": round(now_m - self._last_progress_mono, 2),
+                "seconds_since_liveness": round(now_m - self._last_liveness_mono, 2),
+                "stall_timeout_seconds": self.stall_timeout_seconds,
+                "no_progress_timeout_seconds": self.no_progress_timeout_seconds,
+                "silent_process_grace_seconds": self.silent_process_grace_seconds,
+                "error_spam_detected": self._error_spam_detected,
+                "ownership_lost": self.lease.ownership_lost,
+                "loss_reason": self.lease.loss_reason,
+                "abort_reason": self._abort_reason,
+            }
+
+    def has_ownership(self, strict: bool = False) -> bool:
+        try:
+            return self.lease.has_ownership(strict=strict)
+        except TypeError:
+            return self.lease.has_ownership()
+
+    def _evaluate_stall_locked(self, now_m: float) -> Optional[Tuple[str, float, float]]:
+        no_prog_s = now_m - self._last_progress_mono
+        no_live_s = now_m - self._last_liveness_mono
+        if self._error_spam_detected and no_prog_s > self.no_progress_timeout_seconds:
+            return ("no_progress_repeated_errors", no_prog_s, self.no_progress_timeout_seconds)
+        if no_live_s > self.stall_timeout_seconds:
+            return ("stalled", no_live_s, self.stall_timeout_seconds)
+        if no_prog_s > self.silent_process_grace_seconds:
+            return ("silent_grace_exceeded", no_prog_s, self.silent_process_grace_seconds)
+        return None
+
+    def assert_healthy(self) -> None:
+        if self._is_cancelled() or self._cancelled_detected:
+            from core.runner import ScanCancelledException
+            raise ScanCancelledException(f"Scan {self.lease.scan_id} was cancelled.")
+        if self.lease.ownership_lost or not self.lease.has_ownership():
+            raise OwnershipLostError(
+                f"Execution lease lost for {self.lease.scan_id}: {self.lease.loss_reason or 'unknown'}"
+            )
+        with self._state_lock:
+            now_m = time.monotonic()
+            stall_hit = self._evaluate_stall_locked(now_m)
+            if self._stall_detected or stall_hit is not None:
+                self._stall_detected = True
+                if stall_hit is not None:
+                    self._stall_reason = stall_hit[0]
+                    elapsed_s, limit_s = stall_hit[1], stall_hit[2]
+                else:
+                    elapsed_s = now_m - self._last_progress_mono
+                    limit_s = self.stall_timeout_seconds
+                self._progress_state = "stalled"
+                raise ScanStalledError(
+                    f"Scan {self.lease.scan_id} {self._stall_reason or 'stalled'} at stage={self._current_stage} "
+                    f"tool={self._current_tool} ({elapsed_s:.1f}s > {limit_s:.1f}s)."
+                )
+
+    def _trigger_abort(self, reason: str) -> None:
+        with self._state_lock:
+            if self._abort_invoked:
+                return
+            self._abort_invoked = True
+            self._abort_reason = reason
+        if self.on_abort is not None:
+            try:
+                self.on_abort(reason)
+            except Exception as exc:
+                logger.warning("[Lifecycle] on_abort failed for %s: %s", self.lease.scan_id, exc)
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(self.renew_interval):
+            if self._is_cancelled():
+                with self._state_lock:
+                    self._cancelled_detected = True
+                    self._progress_state = "cancelled"
+                self._trigger_abort("cancelled")
+                break
+            if not self.lease.renew():
+                with self._state_lock:
+                    self._progress_state = "ownership_lost"
+                self._trigger_abort(self.lease.loss_reason or "ownership_lost")
+                break
+            abort_stall: Optional[str] = None
+            with self._state_lock:
+                stall_hit = self._evaluate_stall_locked(time.monotonic())
+                if stall_hit is not None:
+                    self._stall_detected = True
+                    self._stall_reason = stall_hit[0]
+                    self._progress_state = "stalled"
+                    abort_stall = stall_hit[0]
+            if abort_stall is not None:
+                self._trigger_abort(abort_stall)
+                break
+
+    def start(self) -> "LeaseHeartbeatManager":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            name=f"lease-hb-{self.lease.scan_id[:20]}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def stop(self, release_lease: bool = False) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if release_lease:
+            self.lease.release()
+
+    def __enter__(self) -> "LeaseHeartbeatManager":
+        return self.start()
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.stop(release_lease=True)
+
+
+# ---------------------------------------------------------------------------
+# Idempotent Task Admission Gate
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AdmissionDecision:
+    allowed: bool
+    action: str  # "run", "recover_and_run", "handoff_wait", "skip", "park_interrupted"
+    reason: str
+    effective_resume: bool = False
+    recovered_stale_attempt: Optional[str] = None
+
+
+def evaluate_task_admission(
+    scan_id: str,
+    session_dir: str,
+    task_id: Optional[str],
+    resume: bool = False,
+    redelivered: bool = False,
+    redis_client: Optional[Any] = None,
+    stale_untracked_redelivery_guard: bool = True,
+) -> AdmissionDecision:
+    """
+    Application-level idempotency & stale-redelivery guard.
+    Ensures Celery at-least-once delivery NEVER creates duplicate execution or
+    unexpectedly revives completed, cancelled, superseded, or pre-upgrade stale tasks.
+    """
+    try:
+        from core.runner import is_scan_cancelled
+        cancelled_flag = bool(is_scan_cancelled(scan_id))
+    except Exception:
+        cancelled_flag = False
+
+    status_file = os.path.join(session_dir, "status.json")
+    status_dict: Dict[str, Any] = {}
+    if os.path.isfile(status_file):
+        try:
+            with open(status_file, "r", encoding="utf-8") as fh:
+                status_dict = json.load(fh)
+        except Exception:
+            status_dict = {}
+
+    cur_status = str(status_dict.get("status") or "").strip().lower()
+    manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+    expected_task_id = manifest.get("expected_task_id")
+    superseded_ids = set(manifest.get("superseded_task_ids") or [])
+
+    # 1. Cancelled / Stopped guard (resume=True alone NEVER overrides cancellation!)
+    cancel_epoch = int(manifest.get("cancellation_epoch") or 0)
+    last_resume = manifest.get("last_resume") if isinstance(manifest.get("last_resume"), dict) else {}
+    cleared_cancel_epoch = int(last_resume.get("clears_cancellation_epoch") or 0)
+    unacknowledged_cancellation = cancel_epoch > 0 and cleared_cancel_epoch < cancel_epoch
+
+    if cancelled_flag or cur_status in ("stopped", "cancelled") or unacknowledged_cancellation:
+        return AdmissionDecision(False, "skip", "scan_cancelled")
+
+    # 2. Superseded / mismatched task check (ALWAYS wins, even if resume=True)
+    if task_id:
+        if task_id in superseded_ids:
+            return AdmissionDecision(False, "skip", "superseded_task")
+        if expected_task_id and task_id != expected_task_id:
+            return AdmissionDecision(False, "skip", "superseded_by_newer_dispatch")
+
+    # 3. Explicit manual recovery required guard (only fresh explicit resume dispatch clears it)
+    if manifest.get("manual_recovery_required") and not (
+        resume and expected_task_id and task_id == expected_task_id
+    ):
+        return AdmissionDecision(False, "skip", "manual_recovery_required")
+
+    # 4. Already cleanly completed guard (redeliveries of finished tasks must be no-op!)
+    if cur_status in ("completed", "blocked_no_targets") and not resume:
+        return AdmissionDecision(False, "skip", "already_completed")
+
+    # 5. Stale / untracked redelivery guard (e.g., pre-upgrade unacked tasks re-queued on worker start)
+    if (
+        stale_untracked_redelivery_guard
+        and redelivered
+        and not expected_task_id
+        and cur_status in ("running", "queued", "pending", "")
+    ):
+        ExecutionManifestStore.mark_manual_recovery_required(
+            session_dir,
+            scan_id=scan_id,
+            reason="stale_untracked_redelivery_parked",
+            task_id=task_id,
+        )
+        try:
+            from core.session import update_status
+            update_status(
+                scan_id,
+                status="interrupted",
+                stage="interrupted",
+                is_completed=False,
+                has_error=True,
+                error="تم تعليق إعادة تسليم مهمة قديمة غير متتبعة بأمان بانتظار الاستئناف الصريح.",
+                log_message="⏸️ تم إيقاف إعادة تسليم مهمة قديمة (redelivered) وتصنيف الجلسة كـ interrupted لحمايتها من التكرار.",
+                extra_fields={"manual_recovery_required": True},
+                force_transition=True,
+            )
+        except Exception:
+            pass
+        return AdmissionDecision(False, "park_interrupted", "stale_untracked_redelivery")
+
+    # 6. Active lease check (allow brief cooperative handoff ONLY for expected continuation task)
+    holder, is_stale = ScanExecutionLease.read_active_lease(
+        scan_id,
+        session_dir,
+        redis_client=redis_client,
+    )
+    if holder and not is_stale:
+        pending_cont = manifest.get("pending_continuation")
+        if (
+            isinstance(pending_cont, dict)
+            and task_id
+            and pending_cont.get("next_task_id") == task_id
+            and holder.get("attempt_id")
+            and holder.get("attempt_id") == pending_cont.get("from_attempt_id")
+        ):
+            return AdmissionDecision(
+                allowed=True,
+                action="handoff_wait",
+                reason="continuation_handoff_in_progress",
+                effective_resume=True,
+            )
+        return AdmissionDecision(False, "skip", "already_running_active_lease")
+
+    if holder and is_stale:
+        stale_attempt_id = str(holder.get("attempt_id") or "")
+        if stale_attempt_id:
+            ExecutionManifestStore.mark_attempt_status(
+                session_dir,
+                stale_attempt_id,
+                "interrupted",
+                reason="worker_lease_expired",
+            )
+        return AdmissionDecision(
+            allowed=True,
+            action="recover_and_run",
+            reason="recovered_from_stale_lease",
+            effective_resume=True,
+            recovered_stale_attempt=stale_attempt_id or None,
+        )
+
+    # 7. Running state without lease after crash
+    if cur_status in ("running", "interrupted") and not resume and (redelivered or expected_task_id == task_id):
+        return AdmissionDecision(
+            allowed=True,
+            action="recover_and_run",
+            reason="recovered_after_worker_interruption",
+            effective_resume=True,
+        )
+
+    return AdmissionDecision(
+        allowed=True,
+        action="run",
+        reason="admitted",
+        effective_resume=bool(resume),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Adaptive Time & Lifecycle Budget Planner
+# ---------------------------------------------------------------------------
+
+def _inspect_workload_counts(session_dir: Optional[str]) -> Dict[str, int]:
+    counts = {
+        "subdomains": 0,
+        "ports": 0,
+        "origins": 0,
+        "endpoints": 0,
+    }
+    if not session_dir or not os.path.isdir(session_dir):
+        return counts
+    try:
+        sub_p = os.path.join(session_dir, "subdomains.txt")
+        if os.path.isfile(sub_p):
+            with open(sub_p, "r", encoding="utf-8", errors="replace") as f:
+                counts["subdomains"] = sum(1 for ln in f if ln.strip())
+        ports_p = os.path.join(session_dir, "ports.txt")
+        if os.path.isfile(ports_p):
+            with open(ports_p, "r", encoding="utf-8", errors="replace") as f:
+                counts["ports"] = sum(1 for ln in f if ln.strip())
+        active_p = os.path.join(session_dir, "active_urls.txt")
+        if os.path.isfile(active_p):
+            from urllib.parse import urlparse
+            with open(active_p, "r", encoding="utf-8", errors="replace") as f:
+                lines = [ln.strip() for ln in f if ln.strip()]
+            origins = {f"{urlparse(u).scheme}://{urlparse(u).netloc}" for u in lines if "://" in u}
+            counts["origins"] = max(len(origins), 1 if lines else 0)
+        ep_p = os.path.join(session_dir, "api_endpoints.json")
+        if os.path.isfile(ep_p):
+            with open(ep_p, "r", encoding="utf-8") as f:
+                eps = json.load(f)
+            if isinstance(eps, list):
+                counts["endpoints"] = len(eps)
+    except Exception:
+        pass
+    return counts
+
+
+def compute_adaptive_lifecycle_budget(
+    profile_cfg: Dict[str, Any],
+    session_dir: Optional[str] = None,
+    completed_stages: Optional[Sequence[str]] = None,
+    continuations_used: int = 0,
+    visibility_timeout: Optional[int] = None,
+    max_continuations: Optional[int] = None,
+    absolute_max_wall: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Computes an adaptive execution budget scaled by actual discovered workload
+    (subdomains, ports, live origins, API endpoints) and remaining pipeline stages,
+    WITHOUT inflating pre-discovery estimates before targets are known and WITHOUT
+    exceeding `visibility_timeout - effective_margin` (accounting for queue/prefetch wait).
+    """
+    vis_to = int(visibility_timeout or int(os.getenv("YEMENSCAN_CELERY_VISIBILITY_TIMEOUT", str(DEFAULT_VISIBILITY_TIMEOUT))))
+    max_cont = int(max_continuations if max_continuations is not None else os.getenv("YEMENSCAN_SCAN_MAX_CONTINUATIONS", str(DEFAULT_MAX_CONTINUATIONS)))
+    abs_wall = int(absolute_max_wall if absolute_max_wall is not None else os.getenv("YEMENSCAN_SCAN_ABSOLUTE_MAX_SECONDS", str(DEFAULT_ABSOLUTE_MAX_WALL)))
+    queue_wait_headroom = max(0, int(os.getenv("YEMENSCAN_QUEUE_WAIT_HEADROOM_SECONDS", str(QUEUE_WAIT_HEADROOM_DEFAULT))))
+
+    workload = _inspect_workload_counts(session_dir)
+    done_set = {str(s).strip().lower() for s in (completed_stages or [])}
+    has_discovered_workload = any(workload[k] > 0 for k in ("subdomains", "ports", "origins", "endpoints"))
+
+    base_soft = int(profile_cfg.get("celery_soft_time_limit", 2400))
+    base_hard = int(profile_cfg.get("celery_time_limit", 3000))
+    max_origins = int(profile_cfg.get("wapiti_max_origins", 10))
+    per_origin_scan = int(profile_cfg.get("wapiti_max_scan_time", 240))
+    nuc_budget = int(profile_cfg.get("nuclei_total_timeout", 0) or 0)
+    wap_budget = int(profile_cfg.get("container_timeout_wapiti", 0) or 0)
+
+    if has_discovered_workload:
+        origins_eff = max(1, workload["origins"])
+    else:
+        # Modest pre-discovery estimate; re-evaluated dynamically once discovery outputs arrive
+        origins_eff = min(3, max(1, max_origins))
+
+    endpoints_eff = workload["endpoints"]
+    subdomains_eff = workload["subdomains"]
+
+    stage1_est = 0 if ("subfinder" in done_set and "naabu" in done_set) else (600 + min(1800, subdomains_eff * 15))
+    stage2_est = 0 if ("httpx" in done_set and "kiterunner" in done_set) else (900 + min(3600, origins_eff * 180))
+    if has_discovered_workload:
+        wap_est = 0 if "wapiti" in done_set else max(wap_budget or 600, origins_eff * per_origin_scan)
+        nuc_est = 0 if "nuclei" in done_set else max(nuc_budget or 900, min(14400, 1800 + origins_eff * 240 + endpoints_eff * 15))
+    else:
+        wap_est = 0 if "wapiti" in done_set else min(wap_budget or 900, origins_eff * per_origin_scan)
+        nuc_est = 0 if "nuclei" in done_set else min(nuc_budget or 1800, 1800 + origins_eff * 240)
+
+    estimated_remaining = max(600, stage1_est + stage2_est + wap_est + nuc_est + 600)
+    if has_discovered_workload:
+        total_adaptive_ceiling = min(
+            abs_wall,
+            max(
+                base_hard,
+                estimated_remaining + 1800,
+                base_soft + max(0, origins_eff - 5) * per_origin_scan + min(7200, endpoints_eff * 15),
+            ),
+        )
+    else:
+        total_adaptive_ceiling = min(abs_wall, max(base_hard, estimated_remaining + 1200))
+
+    # Bound SINGLE Celery task slice strictly below Redis visibility_timeout (including queue/prefetch headroom)
+    effective_vis_margin = VISIBILITY_SAFETY_MARGIN + (queue_wait_headroom if vis_to >= (VISIBILITY_SAFETY_MARGIN + queue_wait_headroom + 600) else 0)
+    max_slice_hard_allowed = max(300, vis_to - effective_vis_margin)
+    max_slice_soft_allowed = max(180, max_slice_hard_allowed - 600)
+
+    if has_discovered_workload:
+        desired_soft = max(min(base_soft, max_slice_soft_allowed), min(estimated_remaining, max_slice_soft_allowed))
+    else:
+        desired_soft = min(base_soft, estimated_remaining, max_slice_soft_allowed)
+
+    slice_soft = min(max_slice_soft_allowed, max(300, desired_soft))
+    slice_hard = min(max_slice_hard_allowed, max(slice_soft + 300, min(base_hard, max_slice_hard_allowed)))
+    if slice_soft >= slice_hard:
+        slice_soft = max(60, slice_hard - 300)
+
+    can_continue = continuations_used < max_cont and total_adaptive_ceiling > slice_soft
+
+    stall_default = max(1.0, float(os.getenv("YEMENSCAN_SCAN_STALL_TIMEOUT_SECONDS", str(DEFAULT_STALL_TIMEOUT))))
+    no_prog_default = max(1.0, float(os.getenv("YEMENSCAN_SCAN_NO_PROGRESS_TIMEOUT_SECONDS", str(stall_default))))
+    silent_grace_default = max(
+        stall_default * 2.0,
+        float(os.getenv("YEMENSCAN_SILENT_PROCESS_GRACE_SECONDS", str(max(stall_default * 2.0, 1800.0)))),
+    )
+
+    return {
+        "slice_soft_limit": int(slice_soft),
+        "slice_hard_limit": int(slice_hard),
+        "visibility_timeout": int(vis_to),
+        "visibility_safety_margin": int(VISIBILITY_SAFETY_MARGIN),
+        "queue_wait_headroom_seconds": int(queue_wait_headroom),
+        "effective_visibility_margin": int(effective_vis_margin),
+        "total_adaptive_ceiling": int(total_adaptive_ceiling),
+        "estimated_remaining_seconds": int(estimated_remaining),
+        "pre_discovery_estimate": not has_discovered_workload,
+        "continuations_used": int(continuations_used),
+        "max_continuations": int(max_cont),
+        "can_continue": bool(can_continue),
+        "stall_timeout_seconds": float(stall_default),
+        "no_progress_timeout_seconds": float(no_prog_default),
+        "silent_process_grace_seconds": float(silent_grace_default),
+        "lease_ttl_seconds": float(os.getenv("YEMENSCAN_SCAN_LEASE_TTL_SECONDS", str(DEFAULT_LEASE_TTL))),
+        "workload_snapshot": workload,
+        "completed_stages": sorted(done_set),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Attempt-Isolated Staging & Atomic Fenced Result Publisher
+# ---------------------------------------------------------------------------
+
+def _call_has_ownership(lease_or_mgr: Any, strict: bool = False) -> bool:
+    if lease_or_mgr is None:
+        return True
+    if strict:
+        import inspect
+        try:
+            sig = inspect.signature(lease_or_mgr.has_ownership)
+            if "strict" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return bool(lease_or_mgr.has_ownership(strict=True))
+        except (ValueError, TypeError):
+            pass
+    return bool(lease_or_mgr.has_ownership())
+
+
+def _call_ingest_fn(ingest_fn: Callable[..., Any], db: Any, scan_id: str, **kwargs: Any) -> Any:
+    import inspect
+    try:
+        sig = inspect.signature(ingest_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not has_var_kw:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (ValueError, TypeError):
+        pass
+    return ingest_fn(db, scan_id, **kwargs)
+
+
+class AttemptResultPublisher:
+    """
+    Stages outputs inside `{session_dir}/attempts/{attempt_id}/`, validates lease &
+    fencing token before every promotion phase, performs atomic file swaps, invokes
+    DB transaction ingestion with explicit final status, and commits `execution_manifest.json`.
+    """
+
+    def __init__(self, session_dir: str, scan_id: str, identity: ExecutionIdentity):
+        self.session_dir = session_dir
+        self.scan_id = scan_id
+        self.identity = identity
+        self.staging_dir = os.path.join(session_dir, "attempts", identity.attempt_id)
+        os.makedirs(self.staging_dir, exist_ok=True)
+
+    def stage_json(self, filename: str, data: Any) -> str:
+        target = os.path.join(self.staging_dir, filename)
+        atomic_write_json(target, data, indent=2, fsync=True)
+        return target
+
+    def publish_atomic(
+        self,
+        domain: str,
+        final_status: str,
+        tool_statuses: Dict[str, str],
+        scan_profile: str,
+        unified_findings: List[Dict[str, Any]],
+        metadata_dict: Dict[str, Any],
+        lease_or_mgr: Any = None,
+        db_session_factory: Optional[Callable[[], Any]] = None,
+        ingest_fn: Optional[Callable[..., Any]] = None,
+        on_after_files_before_db: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        if lease_or_mgr is not None and not _call_has_ownership(lease_or_mgr, strict=True):
+            raise OwnershipLostError(
+                f"Refusing result publication for {self.scan_id}: attempt {self.identity.attempt_id} lost ownership."
+            )
+
+        manifest = ExecutionManifestStore.load(self.session_dir, scan_id=self.scan_id, domain=domain)
+        cur_token = int(manifest.get("current_fencing_token") or 0)
+        if self.identity.fencing_token < cur_token:
+            raise OwnershipLostError(
+                f"Refusing result publication for {self.scan_id}: token {self.identity.fencing_token} < {cur_token}"
+            )
+
+        published_at = _utc_now_iso()
+        enriched_meta = dict(metadata_dict or {})
+        enriched_meta["attempt_id"] = self.identity.attempt_id
+        enriched_meta["fencing_token"] = self.identity.fencing_token
+        enriched_meta["task_id"] = self.identity.task_id
+        enriched_meta["final_status"] = final_status
+        enriched_meta["published_at"] = published_at
+        if isinstance(metadata_dict, dict):
+            metadata_dict["published_at"] = published_at
+
+        # 1. Stage all outputs in isolated attempt directory
+        staged_vulns_path = self.stage_json("unified_vulnerabilities.json", unified_findings)
+        staged_meta_path = self.stage_json("scan_metadata.json", enriched_meta)
+        bundle = {
+            "scan_id": self.scan_id,
+            "target_domain": domain,
+            "attempt_id": self.identity.attempt_id,
+            "fencing_token": self.identity.fencing_token,
+            "task_id": self.identity.task_id,
+            "final_status": final_status,
+            "progress": 100,
+            "has_error": final_status in ("failed", "partial", "timed_out", "blocked_no_targets"),
+            "scan_profile": scan_profile,
+            "tool_statuses": dict(tool_statuses),
+            "findings_count": len(unified_findings),
+            "unified_vulnerabilities_sha256": _sha256_file(staged_vulns_path),
+            "scan_metadata_sha256": _sha256_file(staged_meta_path),
+            "staged_at": _utc_now_iso(),
+            "published_at": published_at,
+        }
+        self.stage_json("publication_bundle.json", bundle)
+
+        # 2. Promote staged files atomically
+        ExecutionManifestStore.set_publication_state(
+            self.session_dir,
+            self.identity.attempt_id,
+            self.identity.fencing_token,
+            "publishing_files",
+        )
+        atomic_write_json(os.path.join(self.session_dir, "unified_vulnerabilities.json"), unified_findings, indent=2, fsync=True)
+        atomic_write_json(os.path.join(self.session_dir, "scan_metadata.json"), enriched_meta, indent=2, fsync=True)
+
+        if on_after_files_before_db is not None:
+            on_after_files_before_db()
+
+        # 3. Re-check ownership right before DB mutation (strict)
+        if lease_or_mgr is not None and not _call_has_ownership(lease_or_mgr, strict=True):
+            raise OwnershipLostError(
+                f"Ownership lost mid-publication before DB commit for {self.scan_id} (attempt={self.identity.attempt_id})."
+            )
+
+        ExecutionManifestStore.set_publication_state(
+            self.session_dir,
+            self.identity.attempt_id,
+            self.identity.fencing_token,
+            "publishing_db",
+        )
+
+        if db_session_factory is not None and ingest_fn is not None:
+            with db_session_factory() as db:
+                _call_ingest_fn(
+                    ingest_fn,
+                    db,
+                    self.scan_id,
+                    domain=domain,
+                    session_dir=self.session_dir,
+                    attempt_id=self.identity.attempt_id,
+                    fencing_token=self.identity.fencing_token,
+                    replace_existing_findings=True,
+                    override_final_status=final_status,
+                    override_stage=final_status,
+                    override_progress=100,
+                    published_at=published_at,
+                )
+
+        # 4. Mark publication committed BEFORE final status exposure
+        ExecutionManifestStore.set_publication_state(
+            self.session_dir,
+            self.identity.attempt_id,
+            self.identity.fencing_token,
+            "committed",
+            published_at=published_at,
+        )
+        return bundle
+
+
+def reconcile_interrupted_publication(
+    session_dir: str,
+    scan_id: str,
+    db_session_factory: Optional[Callable[[], Any]] = None,
+    ingest_fn: Optional[Callable[..., Any]] = None,
+    lease_or_mgr: Any = None,
+    redis_client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Reconciles an interrupted publication found during recovery.
+    Verifies non-stale ownership & highest fencing token, completes atomic file +
+    PostgreSQL ingestion with explicit `override_final_status`, commits manifest state,
+    and updates `status.json` consistently. Rejects stale superseded bundles.
+    """
+    if lease_or_mgr is not None:
+        if not _call_has_ownership(lease_or_mgr, strict=True):
+            return {"reconciled": False, "publication_state": "refused", "reason": "ownership_lost"}
+    elif ScanExecutionLease.is_actively_locked(scan_id, session_dir, redis_client=redis_client):
+        return {"reconciled": False, "publication_state": "refused", "reason": "active_lease_held"}
+
+    with _interprocess_manifest_lock(session_dir, create_dir=False):
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        pub_state = str(manifest.get("publication_state") or "none").strip().lower()
+        if pub_state not in ("publishing_files", "publishing_db"):
+            return {"reconciled": False, "publication_state": pub_state}
+
+        cur_tok = int(manifest.get("current_fencing_token") or 0)
+        pub_tok = int(manifest.get("published_fencing_token") or 0)
+
+        attempts = manifest.get("attempts") or {}
+        candidate_att = None
+        best_tok = -1
+        for aid, rec in attempts.items():
+            tok = int((rec or {}).get("fencing_token") or 0)
+            bpath = os.path.join(session_dir, "attempts", aid, "publication_bundle.json")
+            if tok > best_tok and os.path.isfile(bpath):
+                best_tok = tok
+                candidate_att = (aid, tok, bpath)
+
+        if not candidate_att:
+            manifest["publication_state"] = "failed"
+            manifest["publication_detail"] = "missing_staged_bundle_on_recovery"
+            ExecutionManifestStore.save(session_dir, manifest)
+            try:
+                from core.session import get_status, update_status
+                cur_st = (get_status(scan_id) or {}).get("status")
+                if cur_st == "running":
+                    update_status(
+                        scan_id,
+                        status="interrupted",
+                        stage="interrupted",
+                        is_completed=False,
+                        has_error=True,
+                        error="تعذر استكمال نشر النتائج بعد الانقطاع لغياب الحزمة المرحلية.",
+                        force_transition=True,
+                    )
+            except Exception:
+                pass
+            return {"reconciled": False, "publication_state": "failed", "reason": "missing_staged_bundle"}
+
+        aid, tok, bpath = candidate_att
+        if db_session_factory is not None:
+            try:
+                from models import ScanSessions
+                with db_session_factory() as db_chk:
+                    sess_chk = db_chk.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                    if sess_chk and isinstance(sess_chk.stats_summary, dict):
+                        db_pub_tok = int(sess_chk.stats_summary.get("published_fencing_token") or 0)
+                        pub_tok = max(pub_tok, db_pub_tok)
+            except Exception:
+                pass
+        if tok < cur_tok or tok < pub_tok:
+            manifest["publication_state"] = "aborted_stale"
+            manifest["publication_detail"] = f"stale_bundle_token_{tok}_lt_{max(cur_tok, pub_tok)}"
+            ExecutionManifestStore.save(session_dir, manifest)
+            return {
+                "reconciled": False,
+                "publication_state": "aborted_stale",
+                "reason": "stale_attempt_superseded",
+                "attempt_id": aid,
+                "fencing_token": tok,
+            }
+
+        att_dir = os.path.dirname(bpath)
+        try:
+            with open(bpath, "r", encoding="utf-8") as bf:
+                bundle = json.load(bf)
+            v_staged = os.path.join(att_dir, "unified_vulnerabilities.json")
+            m_staged = os.path.join(att_dir, "scan_metadata.json")
+            if _sha256_file(v_staged) != bundle.get("unified_vulnerabilities_sha256") or _sha256_file(m_staged) != bundle.get("scan_metadata_sha256"):
+                raise ValueError("staged_bundle_checksum_mismatch")
+
+            with open(v_staged, "r", encoding="utf-8") as vf:
+                vulns = json.load(vf)
+            with open(m_staged, "r", encoding="utf-8") as mf:
+                meta = json.load(mf)
+
+            final_status = str(bundle.get("final_status") or meta.get("final_status") or "completed").strip().lower()
+            published_at = str(bundle.get("published_at") or meta.get("published_at") or _utc_now_iso())
+            meta["published_at"] = published_at
+            meta["final_status"] = final_status
+
+            atomic_write_json(os.path.join(session_dir, "unified_vulnerabilities.json"), vulns, indent=2, fsync=True)
+            atomic_write_json(os.path.join(session_dir, "scan_metadata.json"), meta, indent=2, fsync=True)
+
+            if db_session_factory is not None and ingest_fn is not None:
+                with db_session_factory() as db:
+                    _call_ingest_fn(
+                        ingest_fn,
+                        db,
+                        scan_id,
+                        domain=bundle.get("target_domain"),
+                        session_dir=session_dir,
+                        attempt_id=aid,
+                        fencing_token=tok,
+                        replace_existing_findings=True,
+                        override_final_status=final_status,
+                        override_stage=final_status,
+                        override_progress=100,
+                        published_at=published_at,
+                    )
+
+            ExecutionManifestStore.set_publication_state(
+                session_dir,
+                aid,
+                tok,
+                "committed",
+                detail="reconciled_from_staged_bundle",
+                published_at=published_at,
+            )
+            ExecutionManifestStore.mark_attempt_status(session_dir, aid, final_status)
+
+            try:
+                from core.session import update_status
+                has_err = final_status in ("failed", "partial", "timed_out", "blocked_no_targets")
+                update_status(
+                    scan_id,
+                    status=final_status,
+                    stage=final_status,
+                    progress=100,
+                    is_completed=True,
+                    has_error=has_err,
+                    tool_status=bundle.get("tool_statuses") if isinstance(bundle.get("tool_statuses"), dict) else None,
+                    attempt_id=aid,
+                    fencing_token=tok,
+                    extra_fields={
+                        "published_attempt_id": aid,
+                        "published_at": published_at,
+                        "publication_state": "committed",
+                    },
+                    force_transition=True,
+                )
+            except Exception:
+                pass
+
+            return {
+                "reconciled": True,
+                "publication_state": "committed",
+                "attempt_id": aid,
+                "fencing_token": tok,
+                "final_status": final_status,
+                "published_at": published_at,
+            }
+        except Exception as exc:
+            manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+            manifest["publication_state"] = "failed"
+            manifest["publication_detail"] = f"reconcile_error:{exc}"
+            ExecutionManifestStore.save(session_dir, manifest)
+            return {"reconciled": False, "publication_state": "failed", "reason": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Pending & Unacked Broker Diagnostics
+# ---------------------------------------------------------------------------
+
+def _decode_kombu_message(raw_str: str) -> Dict[str, Any]:
+    msg = json.loads(raw_str)
+    if isinstance(msg, list):
+        msg = msg[0]
+    headers = msg.get("headers") or {}
+    body_raw = msg.get("body") or ""
+    decoded_args: Any = None
+    try:
+        raw_bytes = base64.b64decode(body_raw.encode("utf-8"))
+        parsed_body = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed_body, list) and parsed_body:
+            decoded_args = parsed_body[0]
+    except Exception:
+        decoded_args = None
+    props = msg.get("properties") or {}
+    d_info = props.get("delivery_info") or {}
+    return {
+        "task": headers.get("task"),
+        "task_id": headers.get("id"),
+        "root_id": headers.get("root_id"),
+        "argsrepr": headers.get("argsrepr"),
+        "args": decoded_args,
+        "redelivered": bool(d_info.get("redelivered", False)),
+        "delivery_tag": props.get("delivery_tag"),
+        "timelimit": headers.get("timelimit"),
+        "origin": headers.get("origin"),
+    }
+
+
+def inspect_pending_and_unacked_tasks(
+    redis_client: Optional[Any],
+    scans_dir: Optional[str] = None,
+    queue_name: str = "celery",
+) -> Dict[str, Any]:
+    """
+    Strictly READ-ONLY inspection of queued and unacked Kombu/Celery entries in Redis,
+    correlating each message with `status.json` and `execution_manifest.json` on disk.
+    Never mutates, acks, rejects, or deletes any Redis key.
+    """
+    report: Dict[str, Any] = {
+        "queue_name": queue_name,
+        "queued_count": 0,
+        "unacked_count": 0,
+        "queued": [],
+        "unacked": [],
+    }
+    if redis_client is None:
+        return report
+
+    raw_queued = redis_client.lrange(queue_name, 0, -1) or []
+    raw_unacked = redis_client.hgetall("unacked") or {}
+    scores = {}
+    try:
+        for tag, score in redis_client.zrange("unacked_index", 0, -1, withscores=True) or []:
+            scores[tag] = float(score)
+    except Exception:
+        pass
+
+    def _correlate(entry: Dict[str, Any]) -> Dict[str, Any]:
+        args = entry.get("args")
+        scan_id = None
+        if isinstance(args, list):
+            for item in args:
+                if isinstance(item, str) and (item.startswith("scan_") or item.startswith("standalone_")):
+                    scan_id = item
+                    break
+        entry["scan_id"] = scan_id
+        if scan_id and scans_dir:
+            sdir = os.path.join(scans_dir, scan_id)
+            st_path = os.path.join(sdir, "status.json")
+            if os.path.isfile(st_path):
+                try:
+                    with open(st_path, "r", encoding="utf-8") as sf:
+                        st = json.load(sf)
+                    entry["disk_status"] = st.get("status")
+                    entry["disk_stage"] = st.get("current_stage")
+                except Exception:
+                    pass
+            manifest = ExecutionManifestStore.load(sdir, scan_id=scan_id)
+            entry["expected_task_id"] = manifest.get("expected_task_id")
+            entry["has_manifest"] = os.path.isfile(ExecutionManifestStore.path_for(sdir))
+            entry["is_stale_untracked"] = (not entry["has_manifest"]) or (
+                entry.get("task_id") in (manifest.get("superseded_task_ids") or [])
+            )
+        return entry
+
+    for raw in raw_queued:
+        try:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            report["queued"].append(_correlate(_decode_kombu_message(text)))
+        except Exception as exc:
+            report["queued"].append({"decode_error": str(exc)})
+
+    for dtag, raw in raw_unacked.items():
+        try:
+            tag_s = dtag.decode("utf-8") if isinstance(dtag, bytes) else str(dtag)
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            item = _decode_kombu_message(text)
+            item["delivery_tag"] = item.get("delivery_tag") or tag_s
+            if tag_s in scores:
+                item["unacked_since_epoch"] = scores[tag_s]
+            report["unacked"].append(_correlate(item))
+        except Exception as exc:
+            report["unacked"].append({"decode_error": str(exc)})
+
+    report["queued_count"] = len(report["queued"])
+    report["unacked_count"] = len(report["unacked"])
+    return report

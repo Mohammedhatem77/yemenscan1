@@ -43,18 +43,17 @@ if not logger.handlers:
 
 
 def create_target_and_session(
-    db: Session, domain: str, scan_id: str, owner_id: Optional[int] = None
+    db: Session,
+    domain: str,
+    scan_id: str,
+    owner_id: Optional[int] = None,
+    preserve_status_if_exists: bool = False,
+    commit: bool = True,
 ) -> Tuple[Targets, ScanSessions]:
     """
     Check if a target already exists by domain_name; create it if absent.
     Create a new record in ScanSessions with status 'running' and current start time.
-    Associates the target and session with the authenticated owner_id for Ownership Isolation.
-
-    :param db: Active SQLAlchemy Session
-    :param domain: Target domain name (e.g., example.com)
-    :param scan_id: Unique scan identifier (e.g., scan_20260919_120000_abc123)
-    :param owner_id: Optional ID of the user creating the target and session
-    :return: Tuple containing (Targets, ScanSessions)
+    When `preserve_status_if_exists=True`, preserves existing `started_at` and terminal status.
     """
     try:
         clean_domain = domain.strip().lower()
@@ -104,18 +103,24 @@ def create_target_and_session(
             if owner_id and not scan_session.owner_id:
                 scan_session.owner_id = owner_id
             scan_session.target_id = target.id
-            scan_session.status = "running"
-            scan_session.current_stage = "running"
-            scan_session.started_at = now_utc
-            scan_session.completed_at = None
+            if scan_session.started_at is None:
+                scan_session.started_at = now_utc
+            if not preserve_status_if_exists:
+                scan_session.status = "running"
+                scan_session.current_stage = "running"
+                scan_session.completed_at = None
 
-        db.commit()
-        db.refresh(target)
-        db.refresh(scan_session)
+        if commit:
+            db.commit()
+            db.refresh(target)
+            db.refresh(scan_session)
+        else:
+            db.flush()
         return target, scan_session
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed in create_target_and_session for %s / %s: %s", domain, scan_id, exc)
         raise exc
 
@@ -196,6 +201,7 @@ def save_discovered_assets(
     scan_id: str,
     active_urls_data: List[Union[Dict[str, Any], str]],
     api_endpoints_data: List[Union[Dict[str, Any], str]],
+    commit: bool = True,
 ) -> List[Assets]:
     """
     Process HTTPX (web alive) and Kiterunner (API endpoints) outputs and save them to the Assets table.
@@ -374,12 +380,16 @@ def save_discovered_assets(
                 existing_assets[url] = asset
             saved_assets.append(asset)
 
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         logger.info("Successfully persisted %d assets for scan_id: %s", len(saved_assets), scan_id)
         return saved_assets
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to save assets for scan_id %s: %s", scan_id, exc)
         raise exc
 
@@ -886,7 +896,11 @@ def get_or_create_catalog_entry(
 
 
 def ingest_vulnerabilities(
-    db: Session, scan_id: str, vulnerabilities_list: List[Dict[str, Any]]
+    db: Session,
+    scan_id: str,
+    vulnerabilities_list: List[Dict[str, Any]],
+    replace_existing: bool = False,
+    commit: bool = True,
 ) -> List[VulnerabilityFindings]:
     """
     Persists vulnerability findings into `vulnerability_findings`, creating
@@ -894,8 +908,26 @@ def ingest_vulnerabilities(
     CVE (supporting multi-CVE findings without merging/averaging scores),
     preserving original `scanner_severity` separately from `effective_severity`,
     and scheduling asynchronous official reference enrichment for pending CVEs.
+    When `replace_existing=True`, clears prior finding rows for `scan_id` inside the
+    same transaction so retries/redeliveries never duplicate findings.
     """
     try:
+        if replace_existing:
+            existing_ids = [
+                row[0]
+                for row in db.query(VulnerabilityFindings.id)
+                .filter(VulnerabilityFindings.scan_id == scan_id)
+                .all()
+            ]
+            if existing_ids:
+                db.query(FindingCVELink).filter(
+                    FindingCVELink.finding_id.in_(existing_ids)
+                ).delete(synchronize_session=False)
+                db.query(VulnerabilityFindings).filter(
+                    VulnerabilityFindings.scan_id == scan_id
+                ).delete(synchronize_session=False)
+                db.flush()
+
         created_findings: List[VulnerabilityFindings] = []
         observed_cves: List[str] = []
 
@@ -1100,7 +1132,10 @@ def ingest_vulnerabilities(
 
             created_findings.append(finding)
 
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         logger.info(
             "Successfully ingested %d vulnerabilities for scan_id: %s (unique CVEs=%d)",
             len(created_findings),
@@ -1123,7 +1158,8 @@ def ingest_vulnerabilities(
         return created_findings
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to ingest vulnerabilities for scan_id %s: %s", scan_id, exc)
         raise exc
 
@@ -1136,19 +1172,11 @@ def complete_scan_session(
     progress: Optional[int] = None,
     stats_summary: Optional[Dict[str, Any]] = None,
     execution_logs: Optional[Any] = None,
+    commit: bool = True,
 ) -> Optional[ScanSessions]:
     """
     Updates the status of a scan session and sets its completed_at timestamp,
     progress, stage, stats summary, and execution logs.
-
-    :param db: Active SQLAlchemy Session
-    :param scan_id: Unique scan identifier
-    :param status: Final status ('completed', 'failed', 'stopped', etc.)
-    :param current_stage: Name of the current/final stage
-    :param progress: Scan completion percentage (0-100)
-    :param stats_summary: Dictionary of summary statistics
-    :param execution_logs: Structured log messages or status trace
-    :return: Updated ScanSessions record or None if not found
     """
     try:
         session = (
@@ -1163,14 +1191,19 @@ def complete_scan_session(
         session.current_stage = current_stage or status
         if progress is not None:
             session.progress = progress
-        elif status in ("completed", "stopped", "failed", "partial"):
+        elif status in ("completed", "stopped", "cancelled", "failed", "partial", "timed_out", "blocked_no_targets"):
             session.progress = 100
 
-        session.completed_at = now_utc
+        if status in ("running", "queued", "pending", "interrupted"):
+            session.completed_at = None
+        else:
+            session.completed_at = now_utc
 
         # Compute or save stats_summary
         if stats_summary:
-            session.stats_summary = stats_summary
+            merged_summary = dict(session.stats_summary or {})
+            merged_summary.update(stats_summary)
+            session.stats_summary = merged_summary
         else:
             # Dynamically compute summary counts from database tables
             all_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
@@ -1179,25 +1212,31 @@ def complete_scan_session(
             from core.vuln_normalizer import compute_scan_stats_from_db
 
             op_stats = compute_scan_stats_from_db(db, scan_id)
-            session.stats_summary = {
+            merged_summary = dict(session.stats_summary or {})
+            merged_summary.update({
                 "total_assets": len(all_assets),
                 "in_scope_assets": in_scope_assets_count,
                 "third_party_assets": third_party_assets_count,
                 "total_vulnerabilities": op_stats["vulnerability_count"],
                 **op_stats,
                 "completed_at": now_utc.isoformat(),
-            }
+            })
+            session.stats_summary = merged_summary
 
         if execution_logs is not None:
             session.execution_logs = execution_logs
 
-        db.commit()
-        db.refresh(session)
+        if commit:
+            db.commit()
+            db.refresh(session)
+        else:
+            db.flush()
         logger.info("ScanSession %s marked as %s (progress: %d%%)", scan_id, status, session.progress)
         return session
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to complete scan_session %s: %s", scan_id, exc)
         raise exc
 
@@ -1209,6 +1248,7 @@ def save_ai_report(
     technical_report: Optional[str] = None,
     model_used: Optional[str] = None,
     report_metadata: Optional[Dict[str, Any]] = None,
+    commit: bool = True,
 ) -> AIReports:
     """
     Saves or updates AI-generated reports (executive and/or technical) for a scan session.
@@ -1245,13 +1285,17 @@ def save_ai_report(
                 merged_meta.update(report_metadata)
                 report.report_metadata = merged_meta
 
-        db.commit()
-        db.refresh(report)
+        if commit:
+            db.commit()
+            db.refresh(report)
+        else:
+            db.flush()
         logger.info("Successfully saved AI report for scan_id: %s (model: %s)", scan_id, report.model_used)
         return report
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to save AI report for scan_id %s: %s", scan_id, exc)
         raise exc
 
@@ -1298,16 +1342,18 @@ def ingest_scan_from_directory(
     scan_id: str,
     domain: Optional[str] = None,
     session_dir: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    replace_existing_findings: bool = True,
+    override_final_status: Optional[str] = None,
+    override_stage: Optional[str] = None,
+    override_progress: Optional[int] = None,
+    published_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    High-level ingestion pipeline that reads artifact files from a scan directory
-    and loads all discovered data (Target, Session, Assets, Vulnerabilities, Reports)
-    into the database.
-
-    :param db: Active SQLAlchemy Session
-    :param scan_id: Identifier of the scan session
-    :param domain: Optional domain name; if not given, read from status.json
-    :param session_dir: Directory containing scan files; defaults to scans/<scan_id>
+    Atomic single-transaction ingestion pipeline that reads artifact files from a
+    scan directory, verifies optional fencing_token ownership, replaces stale findings
+    when `replace_existing_findings=True`, and persists everything in one DB commit.
     """
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if not session_dir:
@@ -1315,6 +1361,23 @@ def ingest_scan_from_directory(
 
     if not os.path.exists(session_dir):
         raise FileNotFoundError(f"Session directory does not exist: {session_dir}")
+
+    # Fencing verification before DB mutation
+    if fencing_token is not None:
+        from core.scan_lifecycle import ExecutionManifestStore, OwnershipLostError
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        cur_tok = int(manifest.get("current_fencing_token") or 0)
+        if int(fencing_token) < cur_tok:
+            raise OwnershipLostError(
+                f"Stale DB ingestion blocked for {scan_id}: token {fencing_token} < {cur_tok}"
+            )
+        existing_sess = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+        if existing_sess and isinstance(existing_sess.stats_summary, dict):
+            prev_db_tok = int(existing_sess.stats_summary.get("published_fencing_token") or 0)
+            if int(fencing_token) < prev_db_tok:
+                raise OwnershipLostError(
+                    f"Stale DB ingestion blocked for {scan_id}: token {fencing_token} < published DB token {prev_db_tok}"
+                )
 
     # 1. Read status.json to detect domain and final status
     status_file = os.path.join(session_dir, "status.json")
@@ -1328,146 +1391,211 @@ def ingest_scan_from_directory(
 
     target_domain = domain or status_data.get("target_domain") or "unknown-target.local"
 
-    # Accurately resolve status respecting manual stop, failure, partial, or completion
-    status_val = status_data.get("status") or ""
-    stage = status_data.get("current_stage", "")
-    has_err = status_data.get("has_error", False)
+    # Accurately resolve status respecting explicit override, manual stop, timeout, interruption, failure, partial, or completion
+    status_val = str(status_data.get("status") or "").strip().lower()
+    stage = str(status_data.get("current_stage") or "").strip().lower()
+    has_err = bool(status_data.get("has_error", False))
 
-    if stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
+    if override_final_status:
+        final_status = str(override_final_status).strip().lower()
+        effective_stage = str(override_stage or final_status).strip().lower()
+    elif stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
         final_status = "stopped"
+        effective_stage = stage or final_status
+    elif stage == "timed_out" or status_val == "timed_out":
+        final_status = "timed_out"
+        effective_stage = stage or final_status
+    elif stage == "interrupted" or status_val == "interrupted":
+        final_status = "interrupted"
+        effective_stage = stage or final_status
     elif stage == "failed" or status_val == "failed":
         final_status = "failed"
+        effective_stage = stage or final_status
     elif stage == "blocked_no_targets" or status_val == "blocked_no_targets":
         final_status = "blocked_no_targets"
-    elif stage in ("partial", "blocked", "timed_out") or status_val in ("partial", "blocked", "timed_out"):
+        effective_stage = stage or final_status
+    elif stage in ("partial", "blocked") or status_val in ("partial", "blocked"):
         final_status = "partial"
+        effective_stage = stage or final_status
     elif status_data.get("is_completed") and not has_err:
         final_status = "completed"
+        effective_stage = stage or final_status
     elif has_err:
         final_status = "partial"
+        effective_stage = stage or final_status
     else:
         final_status = status_val or stage or "completed"
+        effective_stage = stage or final_status
 
-    progress = status_data.get("progress_percentage", status_data.get("progress", 100 if final_status in ("completed", "stopped", "blocked_no_targets", "partial") else 0))
-    stats_summary = status_data.get("stats")
+    if override_progress is not None:
+        progress = int(override_progress)
+    elif final_status in ("completed", "stopped", "cancelled", "blocked_no_targets", "partial", "timed_out", "failed"):
+        progress = status_data.get("progress_percentage", status_data.get("progress", 100))
+        if override_final_status:
+            progress = 100
+    else:
+        progress = status_data.get("progress_percentage", status_data.get("progress", 0))
+
+    stats_summary = dict(status_data.get("stats") or {}) if isinstance(status_data.get("stats"), dict) else {}
+    effective_attempt_id = attempt_id or status_data.get("published_attempt_id") or status_data.get("active_attempt_id")
+    effective_token = fencing_token if fencing_token is not None else status_data.get("active_fencing_token")
+    if effective_attempt_id:
+        stats_summary["published_attempt_id"] = effective_attempt_id
+    if effective_token is not None:
+        stats_summary["published_fencing_token"] = int(effective_token)
+        stats_summary["publication_state"] = "committed"
+    if published_at:
+        stats_summary["published_at"] = published_at
     execution_logs = status_data.get("logs")
 
-    # 2. Register Target and ScanSession
-    _raw_owner = status_data.get("owner_id")
     try:
-        status_owner_id = int(_raw_owner) if _raw_owner is not None else None
-    except (TypeError, ValueError):
-        status_owner_id = None
-    target, session = create_target_and_session(db, target_domain, scan_id, owner_id=status_owner_id)
-
-    # 3. Read and ingest Assets (active_urls.json & api_endpoints.json)
-    active_urls: List[Dict[str, Any]] = []
-    active_urls_file = os.path.join(session_dir, "active_urls.json")
-    if os.path.exists(active_urls_file):
+        # 2. Register Target and ScanSession without committing prematurely
+        _raw_owner = status_data.get("owner_id")
         try:
-            with open(active_urls_file, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if content:
-                    if content.startswith("["):
-                        active_urls = json.loads(content)
-                    else:
-                        for line in content.splitlines():
-                            if line.strip():
-                                active_urls.append(json.loads(line.strip()))
-        except Exception as e:
-            logger.warning("Error reading active_urls.json: %s", e)
-
-    api_endpoints: List[Dict[str, Any]] = []
-    api_endpoints_file = os.path.join(session_dir, "api_endpoints.json")
-    if os.path.exists(api_endpoints_file):
-        try:
-            with open(api_endpoints_file, "r", encoding="utf-8") as f:
-                api_endpoints = json.load(f)
-        except Exception as e:
-            logger.warning("Error reading api_endpoints.json: %s", e)
-
-    saved_assets = save_discovered_assets(db, scan_id, active_urls, api_endpoints)
-
-    # 4. Read and ingest Vulnerabilities
-    vulnerabilities: List[Dict[str, Any]] = []
-    unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
-    if not os.path.exists(unified_file):
-        unified_file = os.path.join(session_dir, "vulnerabilities.json")
-
-    if os.path.exists(unified_file):
-        try:
-            with open(unified_file, "r", encoding="utf-8") as f:
-                vulnerabilities = json.load(f)
-        except Exception as e:
-            logger.warning("Error reading vulnerabilities file: %s", e)
-
-    saved_findings = ingest_vulnerabilities(db, scan_id, vulnerabilities)
-
-    # 5. Read and ingest AI Reports (if available)
-    exec_md_file = os.path.join(session_dir, "ai_report_executive.md")
-    tech_md_file = os.path.join(session_dir, "ai_report_technical.md")
-    ai_json_file = os.path.join(session_dir, "ai_report.json")
-    exec_report = None
-    tech_report = None
-    model_used = None
-    report_metadata = None
-
-    if os.path.exists(ai_json_file):
-        try:
-            with open(ai_json_file, "r", encoding="utf-8") as f:
-                ai_data = json.load(f)
-                model_used = ai_data.get("model_used")
-                report_metadata = {
-                    "generated_at": ai_data.get("generated_at"),
-                    "cached": ai_data.get("cached", False),
-                    "execution_time_sec": ai_data.get("execution_time_sec"),
-                }
-        except Exception:
-            pass
-
-    if os.path.exists(exec_md_file):
-        try:
-            with open(exec_md_file, "r", encoding="utf-8") as f:
-                exec_report = f.read()
-        except Exception:
-            pass
-
-    if os.path.exists(tech_md_file):
-        try:
-            with open(tech_md_file, "r", encoding="utf-8") as f:
-                tech_report = f.read()
-        except Exception:
-            pass
-
-    if exec_report or tech_report:
-        save_ai_report(
+            status_owner_id = int(_raw_owner) if _raw_owner is not None else None
+        except (TypeError, ValueError):
+            status_owner_id = None
+        target, session = create_target_and_session(
             db,
+            target_domain,
             scan_id,
-            executive_report=exec_report,
-            technical_report=tech_report,
-            model_used=model_used or "gemini-1.5-flash",
-            report_metadata=report_metadata,
+            owner_id=status_owner_id,
+            preserve_status_if_exists=True,
+            commit=False,
         )
 
-    # 6. Complete Session
-    complete_scan_session(
-        db,
-        scan_id,
-        status=final_status,
-        current_stage=stage or final_status,
-        progress=progress,
-        stats_summary=stats_summary,
-        execution_logs=execution_logs,
-    )
+        # 3. Read and ingest Assets (active_urls.json & api_endpoints.json)
+        active_urls: List[Dict[str, Any]] = []
+        active_urls_file = os.path.join(session_dir, "active_urls.json")
+        if os.path.exists(active_urls_file):
+            try:
+                with open(active_urls_file, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                    if content:
+                        if content.startswith("["):
+                            active_urls = json.loads(content)
+                        else:
+                            for line in content.splitlines():
+                                if line.strip():
+                                    active_urls.append(json.loads(line.strip()))
+            except Exception as e:
+                logger.warning("Error reading active_urls.json: %s", e)
 
-    return {
-        "scan_id": scan_id,
-        "target_id": target.id,
-        "domain": target.domain_name,
-        "assets_count": len(saved_assets),
-        "vulnerabilities_count": len(saved_findings),
-        "status": final_status,
-    }
+        api_endpoints: List[Dict[str, Any]] = []
+        api_endpoints_file = os.path.join(session_dir, "api_endpoints.json")
+        if os.path.exists(api_endpoints_file):
+            try:
+                with open(api_endpoints_file, "r", encoding="utf-8") as f:
+                    api_endpoints = json.load(f)
+            except Exception as e:
+                logger.warning("Error reading api_endpoints.json: %s", e)
+
+        saved_assets = save_discovered_assets(db, scan_id, active_urls, api_endpoints, commit=False)
+
+        # 4. Read and ingest Vulnerabilities atomically
+        vulnerabilities: List[Dict[str, Any]] = []
+        unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
+        if not os.path.exists(unified_file):
+            unified_file = os.path.join(session_dir, "vulnerabilities.json")
+
+        if os.path.exists(unified_file):
+            try:
+                with open(unified_file, "r", encoding="utf-8") as f:
+                    vulnerabilities = json.load(f)
+            except Exception as e:
+                logger.warning("Error reading vulnerabilities file: %s", e)
+
+        saved_findings = ingest_vulnerabilities(
+            db,
+            scan_id,
+            vulnerabilities,
+            replace_existing=replace_existing_findings,
+            commit=False,
+        )
+
+        # 5. Read and ingest AI Reports ONLY when matching current attempt
+        exec_md_file = os.path.join(session_dir, "ai_report_executive.md")
+        tech_md_file = os.path.join(session_dir, "ai_report_technical.md")
+        ai_json_file = os.path.join(session_dir, "ai_report.json")
+        exec_meta_file = os.path.join(session_dir, "ai_report_executive.json")
+        tech_meta_file = os.path.join(session_dir, "ai_report_technical.json")
+        exec_report = None
+        tech_report = None
+        model_used = None
+        report_metadata = None
+        disk_report_attempt_id = None
+
+        for meta_cand in (exec_meta_file, tech_meta_file, ai_json_file):
+            if os.path.exists(meta_cand):
+                try:
+                    with open(meta_cand, "r", encoding="utf-8") as f:
+                        ai_data = json.load(f)
+                        model_used = model_used or ai_data.get("model_used")
+                        if not disk_report_attempt_id:
+                            disk_report_attempt_id = ai_data.get("published_attempt_id")
+                        if report_metadata is None:
+                            report_metadata = {
+                                "generated_at": ai_data.get("generated_at"),
+                                "cached": ai_data.get("cached", False),
+                                "execution_time_sec": ai_data.get("execution_time_sec"),
+                            }
+                except Exception:
+                    pass
+
+        ai_report_matches_attempt = (not effective_attempt_id) or (disk_report_attempt_id == effective_attempt_id)
+        if ai_report_matches_attempt:
+            if effective_attempt_id:
+                report_metadata = dict(report_metadata or {})
+                report_metadata["published_attempt_id"] = effective_attempt_id
+            if os.path.exists(exec_md_file):
+                try:
+                    with open(exec_md_file, "r", encoding="utf-8") as f:
+                        exec_report = f.read()
+                except Exception:
+                    pass
+            if os.path.exists(tech_md_file):
+                try:
+                    with open(tech_md_file, "r", encoding="utf-8") as f:
+                        tech_report = f.read()
+                except Exception:
+                    pass
+
+        if (exec_report or tech_report) and ai_report_matches_attempt:
+            save_ai_report(
+                db,
+                scan_id,
+                executive_report=exec_report,
+                technical_report=tech_report,
+                model_used=model_used or "gemini-1.5-flash",
+                report_metadata=report_metadata,
+                commit=False,
+            )
+
+        # 6. Complete Session & commit entire DB unit atomically
+        complete_scan_session(
+            db,
+            scan_id,
+            status=final_status,
+            current_stage=effective_stage or final_status,
+            progress=progress,
+            stats_summary=stats_summary,
+            execution_logs=execution_logs,
+            commit=True,
+        )
+
+        return {
+            "scan_id": scan_id,
+            "target_id": target.id,
+            "domain": target.domain_name,
+            "assets_count": len(saved_assets),
+            "vulnerabilities_count": len(saved_findings),
+            "status": final_status,
+            "attempt_id": effective_attempt_id,
+            "fencing_token": effective_token,
+        }
+    except Exception:
+        db.rollback()
+        raise
 
 
 # ==============================================================================

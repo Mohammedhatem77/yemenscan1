@@ -17,7 +17,7 @@ from core.target_validator import (
     redact_target_string,
     validate_target_decision,
 )
-from core.runner import ScanCancelledException, is_docker_available, run_docker_tool, run_local_tool
+from core.runner import ScanCancelledException, cleanup_scan_containers, is_docker_available, run_docker_tool, run_local_tool
 from core.stage1_discovery import run_subfinder, run_naabu
 from core.stage2_web_probing import run_httpx, run_kiterunner_or_api_probing, _resolve_kiterunner_docker_image
 from core.nuclei_standalone import run_standalone_nuclei as _run_standalone_nuclei_backend
@@ -393,6 +393,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
 
     # ── 1. Wapiti DAST — على الأصول الداخلية فقط (قبل Nuclei لإغناء Unified DAST Input Inventory) ──
     wapiti_findings: List[Dict[str, Any]] = []
+    ok_wap = True
 
     if in_scope_urls:
         try:
@@ -401,9 +402,11 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
             except TypeError:
                 ok_wap, wapiti_findings = run_wapiti_dast(session_dir, scan_id, in_scope_urls)
         except ScanCancelledException:
+            cleanup_scan_containers(scan_id)
             raise
         except Exception as wap_err:
             print(f"[!] تعذر إكمال Wapiti DAST ({wap_err})؛ المتابعة نحو Unified DAST Input Inventory وNuclei دون توقف.", flush=True)
+            ok_wap = False
             wapiti_findings = []
             w_meta_fallback = os.path.join(session_dir, "wapiti_metadata.json")
             if not os.path.isfile(w_meta_fallback):
@@ -426,6 +429,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
 
     # ── 3. Nuclei — فحص CVE/OWASP/DAST الشامل على الأصول الداخلية ومدخلات Unified DAST Inventory ──
     nuclei_findings: List[Dict[str, Any]] = []
+    ok_nuc = True
 
     if in_scope_urls:
         all_targets = prepare_nuclei_targets(session_dir)
@@ -457,36 +461,47 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
                 )
             except TypeError:
                 ok_nuc, nuclei_findings = run_nuclei(session_dir, scan_id)
+            except ScanCancelledException:
+                cleanup_scan_containers(scan_id)
+                raise
     else:
         print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Nuclei CVE.", flush=True)
 
     # ── 4. توحيد النتائج وحفظها ──────────────────────────────────────────────
     unify_and_save_vulnerabilities(session_dir, scan_id, nuclei_findings, wapiti_findings)
 
+    stage3_status = "completed"
+    if in_scope_urls:
+        if not ok_wap and not ok_nuc:
+            stage3_status = "failed"
+        elif not ok_wap or not ok_nuc:
+            stage3_status = "partial"
+
     # Ingest to DB
     try:
         with SessionLocal() as db:
-            ingest_scan_from_directory(db, scan_id, domain=target_domain)
-            complete_scan_session(db, scan_id, status="completed")
+            ingest_scan_from_directory(db, scan_id, domain=target_domain, replace_existing_findings=True)
+            complete_scan_session(db, scan_id, status=stage3_status)
     except Exception as e:
         print(f"[!] Warning: DB ingestion error after stage 3: {e}", flush=True)
 
     total_vulns = len(nuclei_findings) + len(wapiti_findings)
     update_status(
         scan_id,
-        status="completed",
-        stage="completed",
+        status=stage3_status,
+        stage=stage3_status,
         progress=100,
         is_completed=True,
+        has_error=(stage3_status != "completed"),
         log_message=(
-            f"اكتملت المرحلة الثالثة: {len(nuclei_findings)} ثغرة عبر Nuclei "
+            f"انتهت المرحلة الثالثة ({stage3_status}): {len(nuclei_findings)} ثغرة عبر Nuclei "
             f"و {len(wapiti_findings)} ثغرة عبر Wapiti. "
             f"تم استبعاد {excluded_count} أصل تابع لطرف ثالث من كافة الفحوصات."
         )
     )
 
     return {
-        "status": "success",
+        "status": "success" if stage3_status == "completed" else stage3_status,
         "scan_id": scan_id,
         "stage": "stage3_vulnerabilities",
         "nuclei_findings_count": len(nuclei_findings),

@@ -702,6 +702,18 @@ def start_external_egress_controller(
     run_cmd = [
         docker_cmd, "run", "-d",
         "--name", ctrl_name,
+        "--label", "yemenscan.managed=true",
+        "--label", "yemenscan.ephemeral=true",
+        "--label", f"yemenscan.scan_id={scan_job_id}",
+    ]
+    try:
+        from core.runner import get_active_execution_context
+        _act_ctx = get_active_execution_context()
+        if _act_ctx.get("scan_id") == scan_job_id and _act_ctx.get("attempt_id"):
+            run_cmd.extend(["--label", f"yemenscan.attempt_id={_act_ctx['attempt_id']}"])
+    except Exception:
+        pass
+    run_cmd.extend([
         "--network", eg_net,
         "--network-alias", ctrl_name,
         "--cap-drop=ALL",
@@ -712,7 +724,7 @@ def start_external_egress_controller(
         "-e", f"YEMENSCAN_EGRESS_CONTROLLER_ID={ctrl_name}",
         "-e", f"YEMENSCAN_EXT_EGRESS_NETWORK={eg_net}",
         "-e", f"YEMENSCAN_EGRESS_AUTHORIZED_SCOPES={json.dumps(scopes_list)}",
-    ]
+    ])
     if test_upstream_map:
         run_cmd.extend([
             "-e", "YEMENSCAN_ENV=development",
