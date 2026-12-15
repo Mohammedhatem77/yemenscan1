@@ -11,10 +11,22 @@ from urllib.parse import urlparse, urljoin, urlunparse
 import requests
 import urllib3
 import yaml
-from typing import List, Dict, Any, Tuple, Optional, Set
+from typing import List, Dict, Any, Tuple, Optional, Set, Sequence
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-from core.runner import run_docker_tool, run_local_tool, is_docker_available, is_scan_cancelled, ScanCancelledException
+from core.runner import (
+    run_docker_tool,
+    run_local_tool,
+    is_docker_available,
+    is_scan_cancelled,
+    ScanCancelledException,
+    check_active_lifecycle,
+    is_lifecycle_abort_exception,
+    report_lifecycle_progress,
+    submit_with_execution_context,
+    get_active_lease_manager,
+)
+from core.scan_lifecycle import ScanStalledError
 from core.session import update_status
 from core.cvss_validator import normalize_wapiti_level, normalize_nuclei_severity
 from core.target_prioritizer import prioritize_urls, prioritize_hosts, prioritize_dict_records
@@ -223,6 +235,64 @@ def clean_nuclei_session_artifacts(session_dir: str) -> None:
                         pass
         except Exception:
             pass
+
+
+def _preserve_prior_partial_nuclei_findings(session_dir: str) -> None:
+    """Archives verified partial Nuclei findings from an interrupted slice before cleaning artifacts."""
+    meta_path = os.path.join(session_dir, "nuclei_metadata.json")
+    find_path = os.path.join(session_dir, "nuclei_findings.json")
+    if not (os.path.isfile(meta_path) and os.path.isfile(find_path)):
+        return
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = json.load(mf) or {}
+        if str(meta.get("status") or "").strip().lower() not in ("timed_out", "cancelled", "partial_success", "partial"):
+            return
+        if meta.get("execution_evidence_complete") is True:
+            return
+        with open(find_path, "r", encoding="utf-8") as ff:
+            items = json.load(ff)
+        if not isinstance(items, list) or not items:
+            return
+        valid = [it for it in items if _has_valid_nuclei_evidence(it)]
+        if valid:
+            from core.fs_utils import atomic_write_json
+            atomic_write_json(
+                os.path.join(session_dir, "nuclei_prior_partial_findings.json"),
+                {"attempt_id": meta.get("attempt_id"), "findings": valid},
+                ensure_ascii=False,
+            )
+    except Exception:
+        pass
+
+
+def _merge_prior_partial_nuclei_findings(session_dir: str, findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merges verified partial findings preserved from earlier interrupted slices without duplicates."""
+    prior_path = os.path.join(session_dir, "nuclei_prior_partial_findings.json")
+    if not os.path.isfile(prior_path):
+        return findings
+    try:
+        with open(prior_path, "r", encoding="utf-8") as pf:
+            prior = (json.load(pf) or {}).get("findings") or []
+    except Exception:
+        return findings
+    if not isinstance(prior, list) or not prior:
+        return findings
+    merged: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for item in list(prior) + list(findings or []):
+        if not _has_valid_nuclei_evidence(item):
+            continue
+        key = (
+            str(item.get("template_id") or item.get("id") or ""),
+            str(item.get("matched_at") or item.get("url") or ""),
+            str(item.get("matcher_name") or ""),
+        )
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
 
 def get_nuclei_templates_info() -> List[Dict[str, Any]]:
     """Returns metadata for all available Nuclei templates in the library."""
@@ -843,15 +913,18 @@ def run_native_nuclei_fallback(
         tasks = []
         with ThreadPoolExecutor(max_workers=12) as executor:
             for target in sample_targets:
+                check_active_lifecycle(scan_id)
                 for tpl, tpl_tags in filtered_tpls:
                     if scan_id and is_scan_cancelled(scan_id):
                         break
-                    tasks.append(executor.submit(check_target_with_template, target, tpl, tpl_tags))
+                    tasks.append(submit_with_execution_context(executor, check_target_with_template, target, tpl, tpl_tags))
 
             for future in as_completed(tasks):
                 try:
                     future.result()
-                except Exception:
+                except Exception as _f_exc:
+                    if is_lifecycle_abort_exception(_f_exc):
+                        raise
                     pass
     finally:
         http_session.close()
@@ -1022,13 +1095,11 @@ def _write_comprehensive_nuclei_outputs(
     execution_result_summary: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist normalized Nuclei findings, metadata, and execution accounting safely."""
-    with open(os.path.join(session_dir, "nuclei_findings.json"), "w", encoding="utf-8") as ff:
-        json.dump(findings, ff, ensure_ascii=False, indent=2)
-    with open(os.path.join(session_dir, "nuclei_metadata.json"), "w", encoding="utf-8") as mf:
-        json.dump(metadata, mf, ensure_ascii=False, indent=2)
+    from core.fs_utils import atomic_write_json
+    atomic_write_json(os.path.join(session_dir, "nuclei_findings.json"), findings, ensure_ascii=False)
+    atomic_write_json(os.path.join(session_dir, "nuclei_metadata.json"), metadata, ensure_ascii=False)
     if execution_result_summary is not None:
-        with open(os.path.join(session_dir, "nuclei_execution_result.json"), "w", encoding="utf-8") as rf:
-            json.dump(execution_result_summary, rf, ensure_ascii=False, indent=2)
+        atomic_write_json(os.path.join(session_dir, "nuclei_execution_result.json"), execution_result_summary, ensure_ascii=False)
 
 
 def _build_comprehensive_batch_policy(
@@ -1109,6 +1180,177 @@ def _build_comprehensive_batch_policy(
         retain_unredacted_raw=False,
         preserve_redacted_artifacts_dir=os.path.join(session_dir, "nuclei_redacted_artifacts"),
     )
+
+
+def _has_valid_nuclei_evidence(item: Any) -> bool:
+    """Validates that a raw or normalized Nuclei finding has core identifying evidence."""
+    if not isinstance(item, dict):
+        return False
+    ident = str(item.get("template_id") or item.get("template-id") or item.get("id") or "").strip()
+    loc = str(item.get("matched_at") or item.get("matched-at") or item.get("url") or item.get("host") or "").strip()
+    return bool(ident and loc)
+
+
+def _normalize_nuclei_findings_bounded(
+    raw_findings: Sequence[Dict[str, Any]],
+    active_db: Optional[Any] = None,
+    max_seconds: float = 8.0,
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes validated Nuclei findings within a bounded time budget (no network requests).
+    Rejects malformed items lacking core template/target evidence and deduplicates safely.
+    """
+    if not raw_findings:
+        return []
+    from core.vuln_normalizer import normalize_vulnerability
+    from sqlalchemy import inspect as sa_inspect
+
+    enrich_db = None
+    try:
+        if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog") is True:
+            enrich_db = active_db
+    except Exception:
+        enrich_db = None
+
+    deadline = time.monotonic() + max(0.5, float(max_seconds or 8.0))
+    norm_keys = (
+        "scanner_severity", "cvss_severity", "effective_severity", "severity_source",
+        "is_api_context", "cve_id", "cve_ids", "cve_status", "finding_category",
+        "cwe_id", "cwe_ids", "scanner_cwe_ids", "cwe_status", "cwe_mapping_source",
+        "cwe_mapping_method", "cwe_mapping_usage", "cwe_review_notes",
+        "cwe_assessments", "csp_violation_types", "nvd_cwe_placeholders",
+        "cvss_score", "cvss_vector", "cvss_version", "cvss_source",
+        "cvss_source_type", "cvss_status", "cvss_assessments",
+        "scanner_cvss_score", "scanner_cvss_vector", "scanner_cvss_version",
+        "scanner_cvss_source", "scanner_cvss_reference_url",
+        "scanner_cvss_trusted", "scanner_cvss_display_eligible",
+        "scanner_cvss_validation_status", "scanner_epss_score",
+        "scanner_epss_percentile", "owasp_category", "owasp_2025_categories",
+        "owasp_2021_categories", "owasp_api_category", "owasp_api_2023_categories",
+        "owasp_mappings_detail", "owasp_mapping_version", "owasp_mapping_source",
+        "owasp_mapping_method", "owasp_status", "is_cisa_kev", "kev_status",
+        "cisa_kev_date_added", "cisa_kev_due_date", "cisa_ransomware_use",
+        "epss_score", "epss_percentile", "epss_date", "epss_status",
+        "enrichment_status", "enrichment_source", "fingerprint",
+    )
+    findings: List[Dict[str, Any]] = []
+    seen: set = set()
+    for f_item in raw_findings:
+        if time.monotonic() >= deadline:
+            break
+        if not _has_valid_nuclei_evidence(f_item):
+            continue
+        ident = str(f_item.get("template_id") or f_item.get("template-id") or f_item.get("id") or "").strip().lower()
+        loc = str(f_item.get("matched_at") or f_item.get("matched-at") or f_item.get("url") or f_item.get("host") or "").strip().lower()
+        matcher = str(f_item.get("matcher_name") or f_item.get("matcher-name") or "").strip().lower()
+        dedupe_key = (ident, loc, matcher)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        enriched_f = dict(f_item)
+        if not enriched_f.get("id") and ident:
+            enriched_f["id"] = str(f_item.get("template_id") or f_item.get("template-id") or "").strip()
+        if not enriched_f.get("url") and loc:
+            enriched_f["url"] = str(f_item.get("matched_at") or f_item.get("matched-at") or f_item.get("host") or "").strip()
+        if not enriched_f.get("source"):
+            enriched_f["source"] = "nuclei"
+        try:
+            norm_f = normalize_vulnerability(enriched_f, db=enrich_db)
+            for k in norm_keys:
+                if k in norm_f:
+                    enriched_f[k] = norm_f[k]
+            enriched_f["severity"] = norm_f.get("effective_severity") or enriched_f.get("severity") or "UNKNOWN"
+            if norm_f.get("standard_remediation"):
+                enriched_f["standard_remediation"] = norm_f["standard_remediation"]
+            enriched_f["enrichment_snapshot_type"] = "initial_local_normalization"
+        except Exception:
+            pass
+        findings.append(enriched_f)
+    return findings
+
+
+def _build_comprehensive_nuclei_metadata(
+    *,
+    scan_profile: str,
+    auth_mode: str,
+    owner_str: str,
+    run_res: Any,
+    plan: Any,
+    targets: Sequence[str],
+    findings: Sequence[Dict[str, Any]],
+    exec_reqs: Dict[str, Any],
+    cov: Dict[str, Any],
+    start_ts: float,
+    attempt_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Builds consistent Nuclei execution metadata for completed, partial, and cancelled runs."""
+    acct = run_res.template_accounting
+    pcounts = dict(run_res.finding_parser_counts or {})
+    meta = {
+        "tool": "nuclei",
+        "scan_profile": scan_profile,
+        "sequential_policy": scan_profile,
+        "selection_strategy": "comprehensive_sequential",
+        "authorization_mode": auth_mode,
+        "owner_id": owner_str,
+        "repository_version_id": run_res.repository_version_id,
+        "engine_version": run_res.nuclei_engine_version,
+        "engine_digest": run_res.nuclei_image_digest,
+        "templates_version": run_res.upstream_templates_version,
+        "templates_commit": plan.upstream_templates_commit,
+        "classification_policy_version": plan.classification_policy_version,
+        "input_count": len(targets),
+        "profile_count": len(plan.planned_execution_groups),
+        "waf_bypassed": False,
+        "origin_ip": None,
+        "resolved_to_origin": False,
+        "waf_provider": "Disabled (Policy)",
+        "eligible_templates_count": acct.eligible_templates_count,
+        "selected_template_count": acct.planned_templates_count,
+        "planned_templates_count": acct.planned_templates_count,
+        "blocked_templates_count": acct.blocked_templates_count,
+        "planned_pairs_count": run_res.planned_pairs_count,
+        "submitted_pairs_count": run_res.submitted_pairs_count,
+        "submitted_templates_count": acct.submitted_templates_count,
+        "verified_executed_templates_count": acct.verified_executed_templates_count,
+        "verified_errored_templates_count": acct.verified_errored_templates_count,
+        "unverified_execution_templates_count": acct.unverified_execution_templates_count,
+        "matched_templates_count": acct.matched_templates_count,
+        "detected_findings_count": acct.detected_findings_count,
+        "execution_evidence_complete": acct.execution_evidence_complete,
+        "evidence_notes": list(acct.evidence_notes or []),
+        "raw_count": pcounts.get("raw_count", 0),
+        "valid_count": pcounts.get("valid_count", 0),
+        "invalid_count": pcounts.get("invalid_count", 0),
+        "duplicate_count": pcounts.get("duplicate_count", 0),
+        "out_of_scope_count": pcounts.get("out_of_scope_count", 0),
+        "finding_count": len(findings),
+        "egress_isolation_mode": run_res.egress_isolation_mode,
+        "egress_isolation_enforced": run_res.egress_isolation_enforced,
+        "egress_verification_detail": run_res.egress_verification_detail,
+        "oast_status": exec_reqs.get("oast_status", "unavailable_no_self_hosted_server"),
+        "oast_blocked_templates_count": int(exec_reqs.get("oast_blocked_templates_count", 0) or 0),
+        "artifact_classification": run_res.artifact_classification,
+        "unencrypted_raw_retention_supported": run_res.unencrypted_raw_retention_supported,
+        "redacted_artifacts_dir": run_res.redacted_artifacts_dir,
+        "cleanup_completed": run_res.cleanup_completed,
+        "execution_requirements": exec_reqs,
+        "coverage_statistics": cov,
+        "errors": list(run_res.errors or []),
+        "error": "; ".join(run_res.errors[:3]) if run_res.errors else None,
+        "status": run_res.status.value,
+        "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+    }
+    if attempt_id:
+        meta["attempt_id"] = attempt_id
+    if fencing_token is not None:
+        meta["fencing_token"] = int(fencing_token)
+    if isinstance(extra, dict):
+        meta.update(extra)
+    return meta
 
 
 def run_comprehensive_sequential_nuclei(
@@ -1206,6 +1448,7 @@ def run_comprehensive_sequential_nuclei(
     if not targets:
         targets = prepare_nuclei_targets(session_dir)
 
+    _preserve_prior_partial_nuclei_findings(session_dir)
     clean_nuclei_session_artifacts(session_dir)
     with open(nuclei_targets_file, "w", encoding="utf-8") as tf:
         for t in targets:
@@ -1317,6 +1560,8 @@ def run_comprehensive_sequential_nuclei(
                 )
             return False, []
         except Exception as p_exc:
+            if is_lifecycle_abort_exception(p_exc):
+                raise
             err_msg = f"Unexpected planning error: {p_exc}"
             _write_comprehensive_nuclei_outputs(
                 session_dir,
@@ -1431,6 +1676,8 @@ def run_comprehensive_sequential_nuclei(
                     ext_egress_handle = start_external_egress_controller(plan.scan_job_id, auth_scopes)
                     ext_egress_spec = ext_egress_handle.spec
                 except Exception as eg_exc:
+                    if is_lifecycle_abort_exception(eg_exc):
+                        raise
                     err_msg = f"external_egress_controller_startup_failed:{eg_exc}"
                     _write_comprehensive_nuclei_outputs(
                         session_dir,
@@ -1465,128 +1712,130 @@ def run_comprehensive_sequential_nuclei(
                 external_egress_ctrl=ext_egress_spec,
             )
             engine = execution_engine or NucleiExecutionEngine()
-            run_res = engine.execute(
-                contract,
-                policy=eff_policy,
-                db=active_db,
-                verify_template_hashes=True,
-                verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
-            )
+            try:
+                run_res = engine.execute(
+                    contract,
+                    policy=eff_policy,
+                    db=active_db,
+                    verify_template_hashes=True,
+                    verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
+                )
+            except Exception as stall_exc:
+                from core.runner import is_soft_time_limit_exception
+                if not (isinstance(stall_exc, ScanStalledError) or is_soft_time_limit_exception(stall_exc)):
+                    raise
+                _lm_stall = get_active_lease_manager(effective_scan_id)
+                _raw_partial = list(getattr(stall_exc, "partial_findings", None) or [])
+                _norm_partial = _normalize_nuclei_findings_bounded(_raw_partial, active_db=active_db, max_seconds=8.0)
+                _norm_partial = _merge_prior_partial_nuclei_findings(session_dir, _norm_partial)
+                setattr(stall_exc, "partial_findings", _norm_partial)
+                if _lm_stall is None or _lm_stall.has_ownership():
+                    _stall_lease_id = getattr(getattr(_lm_stall, "lease", None), "identity", None)
+                    _stall_meta = {
+                        "tool": "nuclei",
+                        "selection_strategy": "comprehensive_sequential",
+                        "authorization_mode": auth_mode,
+                        "owner_id": owner_str,
+                        "repository_version_id": plan.repository_version_id,
+                        "status": "timed_out",
+                        "error": str(stall_exc) or "soft_time_limit_exceeded",
+                        "execution_evidence_complete": False,
+                        "verified_executed_templates_count": int(getattr(stall_exc, "verified_executed_count", 0) or 0),
+                        "finding_count": len(_norm_partial),
+                        "partial_findings_preserved": len(_norm_partial),
+                        "coverage_statistics": cov,
+                        "execution_requirements": exec_reqs,
+                        "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                    }
+                    if _stall_lease_id is not None:
+                        _stall_meta["attempt_id"] = getattr(_stall_lease_id, "attempt_id", None)
+                        _stall_meta["fencing_token"] = getattr(_stall_lease_id, "fencing_token", None)
+                    _write_comprehensive_nuclei_outputs(session_dir, _norm_partial, _stall_meta)
+                raise
         finally:
             if ext_egress_handle is not None:
                 from core.external_egress_controller import stop_external_egress_controller
                 stop_external_egress_controller(ext_egress_handle)
 
+        _lm_now = get_active_lease_manager(effective_scan_id)
+        _lease_id_now = getattr(getattr(_lm_now, "lease", None), "identity", None)
+        _cur_att_id = getattr(_lease_id_now, "attempt_id", None)
+        _cur_f_tok = getattr(_lease_id_now, "fencing_token", None)
+
         if run_res.status == ExecutionRunStatus.CANCELLED:
-            raise ScanCancelledException(run_res.cancellation_reason or f"Scan {effective_scan_id} cancelled.")
+            _cancel_reason = run_res.cancellation_reason or "user_requested"
+            _partial_findings = _normalize_nuclei_findings_bounded(
+                list(run_res.findings or []),
+                active_db=active_db,
+                max_seconds=8.0,
+            )
+            _partial_findings = _merge_prior_partial_nuclei_findings(session_dir, _partial_findings)
+            if _lm_now is None or _lm_now.has_ownership():
+                _cancel_meta = _build_comprehensive_nuclei_metadata(
+                    scan_profile=scan_profile,
+                    auth_mode=auth_mode,
+                    owner_str=owner_str,
+                    run_res=run_res,
+                    plan=plan,
+                    targets=targets,
+                    findings=_partial_findings,
+                    exec_reqs=exec_reqs,
+                    cov=cov,
+                    start_ts=start_ts,
+                    attempt_id=_cur_att_id,
+                    fencing_token=_cur_f_tok,
+                    extra={
+                        "status": "cancelled",
+                        "cancelled": True,
+                        "cancellation_reason": _cancel_reason,
+                        "execution_evidence_complete": False,
+                        "partial_findings_preserved": len(_partial_findings),
+                    },
+                )
+                _write_comprehensive_nuclei_outputs(
+                    session_dir=session_dir,
+                    findings=_partial_findings,
+                    metadata=_cancel_meta,
+                    execution_result_summary=run_res.to_summary_dict(),
+                )
+            cancel_exc = ScanCancelledException(_cancel_reason or f"Scan {effective_scan_id} cancelled.")
+            setattr(cancel_exc, "partial_findings", _partial_findings)
+            setattr(cancel_exc, "cancellation_reason", _cancel_reason)
+            raise cancel_exc
 
         acct = run_res.template_accounting
-        pcounts = dict(run_res.finding_parser_counts or {})
         raw_phase733_findings = list(run_res.findings or [])
-        findings: List[Dict[str, Any]] = []
-        if raw_phase733_findings:
-            from core.vuln_normalizer import normalize_vulnerability
-            from sqlalchemy import inspect as sa_inspect
-            enrich_db = None
-            try:
-                if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog") is True:
-                    enrich_db = active_db
-            except Exception:
-                enrich_db = None
-            for f_item in raw_phase733_findings:
-                enriched_f = dict(f_item)
-                try:
-                    norm_f = normalize_vulnerability(f_item, db=enrich_db)
-                    for k in (
-                        "scanner_severity", "cvss_severity", "effective_severity", "severity_source",
-                        "is_api_context", "cve_id", "cve_ids", "cve_status", "finding_category",
-                        "cwe_id", "cwe_ids", "scanner_cwe_ids", "cwe_status", "cwe_mapping_source",
-                        "cwe_mapping_method", "cwe_mapping_usage", "cwe_review_notes",
-                        "cwe_assessments", "csp_violation_types", "nvd_cwe_placeholders",
-                        "cvss_score", "cvss_vector", "cvss_version", "cvss_source",
-                        "cvss_source_type", "cvss_status", "cvss_assessments",
-                        "scanner_cvss_score", "scanner_cvss_vector", "scanner_cvss_version",
-                        "scanner_cvss_source", "scanner_cvss_reference_url",
-                        "scanner_cvss_trusted", "scanner_cvss_display_eligible",
-                        "scanner_cvss_validation_status", "scanner_epss_score",
-                        "scanner_epss_percentile", "owasp_category", "owasp_2025_categories",
-                        "owasp_2021_categories", "owasp_api_category", "owasp_api_2023_categories",
-                        "owasp_mappings_detail", "owasp_mapping_version", "owasp_mapping_source",
-                        "owasp_mapping_method", "owasp_status", "is_cisa_kev", "kev_status",
-                        "cisa_kev_date_added", "cisa_kev_due_date", "cisa_ransomware_use",
-                        "epss_score", "epss_percentile", "epss_date", "epss_status",
-                        "enrichment_status", "enrichment_source", "fingerprint",
-                    ):
-                        if k in norm_f:
-                            enriched_f[k] = norm_f[k]
-                    enriched_f["severity"] = norm_f.get("effective_severity") or enriched_f.get("severity") or "UNKNOWN"
-                    if norm_f.get("standard_remediation"):
-                        enriched_f["standard_remediation"] = norm_f["standard_remediation"]
-                    enriched_f["enrichment_snapshot_type"] = "initial_local_normalization"
-                except Exception:
-                    pass
-                findings.append(enriched_f)
+        findings = _normalize_nuclei_findings_bounded(raw_phase733_findings, active_db=active_db, max_seconds=30.0)
         ok_nuc = (
             run_res.status == ExecutionRunStatus.COMPLETED
             and bool(acct.execution_evidence_complete)
             and int(acct.verified_executed_templates_count or 0) > 0
         )
 
-        metadata = {
-            "tool": "nuclei",
-            "scan_profile": scan_profile,
-            "sequential_policy": scan_profile,
-            "selection_strategy": "comprehensive_sequential",
-            "authorization_mode": auth_mode,
-            "owner_id": owner_str,
-            "repository_version_id": run_res.repository_version_id,
-            "engine_version": run_res.nuclei_engine_version,
-            "engine_digest": run_res.nuclei_image_digest,
-            "templates_version": run_res.upstream_templates_version,
-            "templates_commit": plan.upstream_templates_commit,
-            "classification_policy_version": plan.classification_policy_version,
-            "input_count": len(targets),
-            "profile_count": len(plan.planned_execution_groups),
-            "waf_bypassed": False,
-            "origin_ip": None,
-            "resolved_to_origin": False,
-            "waf_provider": "Disabled (Policy)",
-            "eligible_templates_count": acct.eligible_templates_count,
-            "selected_template_count": acct.planned_templates_count,
-            "planned_templates_count": acct.planned_templates_count,
-            "blocked_templates_count": acct.blocked_templates_count,
-            "planned_pairs_count": run_res.planned_pairs_count,
-            "submitted_pairs_count": run_res.submitted_pairs_count,
-            "submitted_templates_count": acct.submitted_templates_count,
-            "verified_executed_templates_count": acct.verified_executed_templates_count,
-            "verified_errored_templates_count": acct.verified_errored_templates_count,
-            "unverified_execution_templates_count": acct.unverified_execution_templates_count,
-            "matched_templates_count": acct.matched_templates_count,
-            "detected_findings_count": acct.detected_findings_count,
-            "execution_evidence_complete": acct.execution_evidence_complete,
-            "evidence_notes": list(acct.evidence_notes or []),
-            "raw_count": pcounts.get("raw_count", 0),
-            "valid_count": pcounts.get("valid_count", 0),
-            "invalid_count": pcounts.get("invalid_count", 0),
-            "duplicate_count": pcounts.get("duplicate_count", 0),
-            "out_of_scope_count": pcounts.get("out_of_scope_count", 0),
-            "finding_count": len(findings),
-            "egress_isolation_mode": run_res.egress_isolation_mode,
-            "egress_isolation_enforced": run_res.egress_isolation_enforced,
-            "egress_verification_detail": run_res.egress_verification_detail,
-            "oast_status": exec_reqs.get("oast_status", "unavailable_no_self_hosted_server"),
-            "oast_blocked_templates_count": int(exec_reqs.get("oast_blocked_templates_count", 0) or 0),
-            "artifact_classification": run_res.artifact_classification,
-            "unencrypted_raw_retention_supported": run_res.unencrypted_raw_retention_supported,
-            "redacted_artifacts_dir": run_res.redacted_artifacts_dir,
-            "cleanup_completed": run_res.cleanup_completed,
-            "execution_requirements": exec_reqs,
-            "coverage_statistics": cov,
-            "errors": list(run_res.errors or []),
-            "error": "; ".join(run_res.errors[:3]) if run_res.errors else None,
-            "status": run_res.status.value,
-            "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
-        }
+        metadata = _build_comprehensive_nuclei_metadata(
+            scan_profile=scan_profile,
+            auth_mode=auth_mode,
+            owner_str=owner_str,
+            run_res=run_res,
+            plan=plan,
+            targets=targets,
+            findings=findings,
+            exec_reqs=exec_reqs,
+            cov=cov,
+            start_ts=start_ts,
+            attempt_id=_cur_att_id,
+            fencing_token=_cur_f_tok,
+        )
+        if ok_nuc:
+            try:
+                _prior_p = os.path.join(session_dir, "nuclei_prior_partial_findings.json")
+                if os.path.isfile(_prior_p):
+                    os.remove(_prior_p)
+            except Exception:
+                pass
+        else:
+            findings = _merge_prior_partial_nuclei_findings(session_dir, findings)
+            metadata["finding_count"] = len(findings)
         _write_comprehensive_nuclei_outputs(
             session_dir=session_dir,
             findings=findings,
@@ -2902,6 +3151,7 @@ def run_wapiti_dast(
     targets_failed_count = 0
     failed_targets: List[Dict[str, Any]] = []
     swagger_specs_used: List[Dict[str, Any]] = []
+    openapi_fetch_diagnostics: List[Dict[str, Any]] = []
     discovered_wapiti_inputs: List[Dict[str, Any]] = []
     seen_extracted_keys: Set[Tuple[str, str, str]] = set()
     agg_extract_stats: Dict[str, Any] = {
@@ -2981,6 +3231,7 @@ def run_wapiti_dast(
     findings_file = os.path.join(session_dir, "wapiti_findings.json")
 
     for idx, target_orig in enumerate(targets_to_audit, start=1):
+        check_active_lifecycle(scan_id)
         if is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
@@ -3065,20 +3316,39 @@ def run_wapiti_dast(
         swagger_info: Optional[Dict[str, Any]] = None
         if (not is_redirect_only) and (not is_read_only_wapiti):
             origin_candidate_urls = list(seeds) + [u for u in unique_urls if is_same_origin(u, target_orig)]
+            swagger_diag: Dict[str, Any] = {}
             try:
-                swagger_info = discover_in_scope_openapi_spec_for_origin(
-                    origin=target_orig,
-                    candidate_urls=origin_candidate_urls,
-                    output_path=swagger_spec_file,
-                    authorized_scopes=scopes_for_origin,
-                    target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
-                    session_dir=session_dir,
-                    exec_ctx=wap_exec_ctx,
-                    verify_ssl=verify_ssl,
-                    timeout=min(float(_wapiti_timeout or 8), 8.0),
-                )
-            except Exception:
+                import inspect as _wap_inspect
+                _disc_params = _wap_inspect.signature(discover_in_scope_openapi_spec_for_origin).parameters
+                _disc_kwargs: Dict[str, Any] = {
+                    "origin": target_orig,
+                    "candidate_urls": origin_candidate_urls,
+                    "output_path": swagger_spec_file,
+                    "authorized_scopes": scopes_for_origin,
+                    "target_domain": wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                    "session_dir": session_dir,
+                    "exec_ctx": wap_exec_ctx,
+                    "verify_ssl": verify_ssl,
+                    "timeout": min(float(_wapiti_timeout or 8), 8.0),
+                }
+                if "scan_id" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                    _disc_kwargs["scan_id"] = scan_id
+                if "diagnostics_out" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                    _disc_kwargs["diagnostics_out"] = swagger_diag
+                swagger_info = discover_in_scope_openapi_spec_for_origin(**_disc_kwargs)
+            except Exception as _disc_exc:
+                if is_lifecycle_abort_exception(_disc_exc):
+                    raise
                 swagger_info = None
+                if not swagger_diag:
+                    from core.runtime_diagnostics import redact_diagnostic_text
+                    swagger_diag = {
+                        "origin": target_orig,
+                        "outcome": "helper_exception",
+                        "error_reasons": [redact_diagnostic_text(str(_disc_exc), max_chars=200)],
+                    }
+            if swagger_diag:
+                openapi_fetch_diagnostics.append(swagger_diag)
             if swagger_info and os.path.isfile(swagger_spec_file):
                 args.extend(["--swagger", f"/data/wapiti_swagger_{idx}.json"])
                 swagger_specs_used.append({
@@ -3089,6 +3359,7 @@ def run_wapiti_dast(
                     "operations_count": swagger_info.get("operations_count", 0),
                 })
 
+        wap_exec_meta: Dict[str, Any] = {}
         wap_docker_kwargs: Dict[str, Any] = {
             "image": WAPITI_DOCKER_IMAGE,
             "args": args,
@@ -3097,6 +3368,13 @@ def run_wapiti_dast(
             "scan_id": scan_id,
             "extra_hosts": origin_extra_hosts,
         }
+        try:
+            import inspect as _wap_run_inspect
+            _run_params = _wap_run_inspect.signature(run_docker_tool).parameters
+            if "exec_meta" in _run_params or any(p.kind == p.VAR_KEYWORD for p in _run_params.values()):
+                wap_docker_kwargs["exec_meta"] = wap_exec_meta
+        except Exception:
+            pass
         if wap_network_mode is not None:
             wap_docker_kwargs["network_mode"] = wap_network_mode
 
@@ -3132,6 +3410,8 @@ def run_wapiti_dast(
                     seen_extracted_keys.add(ek)
                     discovered_wapiti_inputs.append(item)
             except Exception as ex_err:
+                if is_lifecycle_abort_exception(ex_err):
+                    raise
                 print(f"[-] ملاحظة: تعذر استخراج مدخلات جلسة Wapiti لـ {target_orig}: {ex_err}", flush=True)
 
             # Clean up ephemeral Wapiti SQLite session folder after extraction
@@ -3150,12 +3430,27 @@ def run_wapiti_dast(
         if success:
             any_success = True
             targets_succeeded_count += 1
+            report_lifecycle_progress(
+                scan_id,
+                stage="phase3_vulnerabilities",
+                tool="wapiti",
+                work_done=targets_executed_count,
+                work_total=len(targets_to_audit),
+            )
         else:
             targets_failed_count += 1
-            failed_targets.append({
+            fail_entry: Dict[str, Any] = {
                 "origin": target_orig,
                 "error": (output or "Wapiti container execution failed")[:240],
-            })
+            }
+            if isinstance(wap_exec_meta, dict) and wap_exec_meta:
+                if wap_exec_meta.get("container_termination"):
+                    fail_entry["container_termination"] = wap_exec_meta["container_termination"]
+                if wap_exec_meta.get("operational_error"):
+                    fail_entry["operational_error"] = wap_exec_meta["operational_error"]
+                if wap_exec_meta.get("resource_limits"):
+                    fail_entry["resource_limits"] = wap_exec_meta["resource_limits"]
+            failed_targets.append(fail_entry)
 
         # Parse output from raw file if generated
         target_findings = []
@@ -3324,6 +3619,7 @@ def run_wapiti_dast(
         "max_active_security_scanners_per_origin": 1,
         "sequential_execution": True,
         "swagger_specs_used": swagger_specs_used,
+        "openapi_fetch_diagnostics": openapi_fetch_diagnostics,
         "session_extraction_stats": agg_extract_stats,
         "ssrf_oob_limitation": "wapiti_ssrf_requires_self_hosted_oob_endpoint_unavailable_in_default_isolated_mode",
         "status": honest_status,
@@ -3783,6 +4079,8 @@ def unify_and_save_vulnerabilities(
     write_canonical: bool = True,
     update_session_status: bool = True,
     output_path: Optional[str] = None,
+    allow_network_probes: bool = True,
+    timings_out: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Intelligently integrates, cross-deduplicates, and unifies findings from both
@@ -3798,9 +4096,11 @@ def unify_and_save_vulnerabilities(
     """
     print("[*] جاري توحيد ودمج نتائج فحص Nuclei و Wapiti بدون تكرار...", flush=True)
     
+    uni_t0 = time.perf_counter()
     severity_rank = dict(_SEVERITY_RANK_MAP)
     combined_raw = nuclei_findings + wapiti_findings
 
+    t_triage = time.perf_counter()
     # Smart Redirect-Aware Header Verification & Canonical Deduplication Triage
     combined_raw, suppressed_fps, canonicalized_count = filter_redirect_header_false_positives(combined_raw)
 
@@ -3808,9 +4108,13 @@ def unify_and_save_vulnerabilities(
     from core.waf_false_positive_filter import filter_waf_block_false_positives
     combined_raw, suppressed_waf_blocks = filter_waf_block_false_positives(combined_raw)
 
-    # Layer 3: Active Proof-Based Injection Verification Engine
+    # Layer 3: Proof-Based Injection Verification (offline-only during cancellation/timeout finalization)
     from core.injection_verifier import filter_unverified_injection_false_positives
-    combined_raw, suppressed_injections = filter_unverified_injection_false_positives(combined_raw)
+    combined_raw, suppressed_injections = filter_unverified_injection_false_positives(
+        combined_raw, allow_network_probes=allow_network_probes
+    )
+    if isinstance(timings_out, dict):
+        timings_out["triage_ms"] = round((time.perf_counter() - t_triage) * 1000.0, 2)
 
     triage_file = os.path.join(session_dir, "triage_suppressed.json")
     if suppressed_fps or canonicalized_count > 0 or suppressed_waf_blocks or suppressed_injections:
@@ -4042,10 +4346,13 @@ def unify_and_save_vulnerabilities(
             unified_map[group_key] = primary
 
     all_vulns_raw = list(unified_map.values())
-    
+    if isinstance(timings_out, dict):
+        timings_out["dedup_merge_ms"] = round((time.perf_counter() - t_triage) * 1000.0, 2) - timings_out.get("triage_ms", 0.0)
+
     # --------------------------------------------------------------------------
     # Security Normalization & Reference Standards Enrichment (CVE, CWE, CVSS, OWASP)
     # --------------------------------------------------------------------------
+    t_norm = time.perf_counter()
     from core.vuln_normalizer import normalize_vulnerability
     enrich_db = None
     try:
@@ -4207,6 +4514,9 @@ def unify_and_save_vulnerabilities(
     if write_canonical or output_path:
         from core.fs_utils import atomic_write_json
         atomic_write_json(unified_file, all_vulns, indent=2, ensure_ascii=False, fsync=True)
+    if isinstance(timings_out, dict):
+        timings_out["normalize_enrich_ms"] = round((time.perf_counter() - t_norm) * 1000.0, 2)
+        timings_out["unification_total_ms"] = round((time.perf_counter() - uni_t0) * 1000.0, 2)
 
     print(f"[+] تم توحيد النتائج: إجمالي الثغرات الفريدة بعد التكامل وإلغاء التكرار: {len(all_vulns)}", flush=True)
     for sev_name, cnt in severity_counts.items():

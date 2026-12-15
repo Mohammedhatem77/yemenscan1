@@ -34,13 +34,10 @@ _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-PG_TEST_URL = (
-    os.getenv("TEST_DATABASE_URL")
-    or os.getenv("DATABASE_URL")
-    or "postgresql+psycopg://yemenscan_user:yemenscan_secure_password123@localhost:5432/yemenscan_test_db"
-)
-if "yemenscan_test_db" not in PG_TEST_URL:
-    raise RuntimeError(f"Refusing to run integration tests against non-test PostgreSQL DB: {PG_TEST_URL}")
+from tests.pg_test_utils import get_test_postgres_url
+
+PG_TEST_URL = get_test_postgres_url()
+os.environ["DATABASE_URL"] = PG_TEST_URL
 
 TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
 

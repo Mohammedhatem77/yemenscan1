@@ -20,6 +20,10 @@ from core.runner import (
     ScanCancelledException,
     get_last_docker_execution,
     clear_thread_docker_execution,
+    check_active_lifecycle,
+    is_lifecycle_abort_exception,
+    report_lifecycle_liveness,
+    report_lifecycle_progress,
 )
 from core.session import update_status, get_status
 from core.target_prioritizer import prioritize_urls, prioritize_dict_records
@@ -1293,6 +1297,8 @@ def _run_docker_lab_verification_batch(
             return canary_out, probe_out, "docker_lab_verification_no_structured_output"
         return canary_out, probe_out, None
     except Exception as exc:
+        if is_lifecycle_abort_exception(exc):
+            raise
         return canary_out, probe_out, f"docker_lab_verification_error:{type(exc).__name__}"
     finally:
         if os.path.exists(req_path):
@@ -4075,6 +4081,7 @@ def run_kiterunner_or_api_probing(
     build_info: Dict[str, Any] = {}
 
     for batch_idx, batch_targets in enumerate(asset_batches, start=1):
+        check_active_lifecycle(scan_id)
         if is_scan_cancelled(scan_id):
             cancelled_exec = True
             batch_partial = True
@@ -4228,6 +4235,13 @@ def run_kiterunner_or_api_probing(
 
         if b_ok:
             any_batch_succeeded = True
+            report_lifecycle_progress(
+                scan_id,
+                stage="phase2_web_probing",
+                tool="kiterunner",
+                work_done=batches_executed,
+                work_total=len(asset_batches),
+            )
             healthy_primary_batches.append({
                 "batch_idx": batch_idx,
                 "batch_file": batch_container_file,

@@ -3,7 +3,7 @@ import time
 import json
 import shutil
 import inspect
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Sequence
 from core.session import get_session_dir, update_status
 from core.fs_utils import atomic_write_json
 from core.runner import (
@@ -269,6 +269,211 @@ def _record_checkpoint_safe(
         pass
 
 
+_SEQUENTIAL_TOOLS = ("subfinder", "naabu", "httpx", "kiterunner", "wapiti", "nuclei")
+_TOOL_META_FILES = {
+    "subfinder": "subfinder_metadata.json",
+    "naabu": "naabu_metadata.json",
+    "httpx": "httpx_metadata.json",
+    "kiterunner": "kiterunner_metadata.json",
+    "wapiti": "wapiti_metadata.json",
+    "nuclei": "nuclei_metadata.json",
+}
+
+
+def _finalize_tool_statuses_on_interruption(
+    tool_statuses: Dict[str, str],
+    active_tool: Optional[str],
+    interrupted_state: str,
+) -> None:
+    """Marks the interrupted active tool cleanly and marks unstarted tools as `not_started`."""
+    if active_tool and tool_statuses.get(active_tool) not in ("success", "empty", "not_applicable", "skipped"):
+        tool_statuses[active_tool] = interrupted_state
+    for t_name in _SEQUENTIAL_TOOLS:
+        if t_name not in tool_statuses:
+            tool_statuses[t_name] = "not_started"
+
+
+def _is_valid_wapiti_finding(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    ident = str(item.get("name") or item.get("title") or item.get("category") or item.get("id") or "").strip()
+    loc = str(item.get("url") or item.get("target") or item.get("matched_at") or "").strip()
+    return bool(ident and loc)
+
+
+def _is_valid_nuclei_finding(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    ident = str(item.get("template_id") or item.get("template-id") or item.get("id") or item.get("name") or "").strip()
+    loc = str(item.get("matched_at") or item.get("matched-at") or item.get("url") or item.get("host") or "").strip()
+    return bool(ident and loc)
+
+
+def _collect_verified_findings_for_terminal_publish(
+    session_dir: str,
+    scan_id: str,
+    att_id: Optional[str],
+    tool_statuses: Dict[str, str],
+    in_mem_nuc: Optional[Sequence[Dict[str, Any]]] = None,
+    in_mem_wap: Optional[Sequence[Dict[str, Any]]] = None,
+    exc_nuc: Optional[Sequence[Dict[str, Any]]] = None,
+    max_seconds: float = 5.0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Collects completed/partial verified findings safely without trusting raw unverified outputs.
+    Respects checkpoint validation, attempt identity matching, and bounded processing time.
+    """
+    from core.scan_lifecycle import ExecutionManifestStore
+
+    deadline = time.monotonic() + max(0.5, float(max_seconds or 5.0))
+    manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id) if os.path.isdir(session_dir) else {}
+    checkpoints = manifest.get("checkpoints") or {}
+    provenance: Dict[str, Any] = {
+        "wapiti_source": "none",
+        "nuclei_source": "none",
+        "rejected_unverified_count": 0,
+    }
+
+    verified_wap: List[Dict[str, Any]] = []
+    wap_candidates = list(in_mem_wap or [])
+    if wap_candidates:
+        provenance["wapiti_source"] = "in_memory"
+    else:
+        w_meta_path = os.path.join(session_dir, "wapiti_metadata.json")
+        w_find_path = os.path.join(session_dir, "wapiti_findings.json")
+        if os.path.isfile(w_meta_path) and os.path.isfile(w_find_path):
+            try:
+                cp_ok = True
+                if "wapiti" in checkpoints:
+                    cp_ok, _ = ExecutionManifestStore.validate_stage_checkpoint(
+                        session_dir, "wapiti", ["wapiti_metadata.json", "wapiti_findings.json"]
+                    )
+                with open(w_meta_path, "r", encoding="utf-8") as wmf:
+                    wmeta = json.load(wmf) or {}
+                w_status = str(wmeta.get("status") or "").strip().lower()
+                w_att = wmeta.get("attempt_id")
+                att_match = (not w_att) or (not att_id) or (w_att == att_id)
+                allowed_uncheckpointed = (
+                    "wapiti" in checkpoints
+                    or (w_status in ("completed", "success", "partial") and tool_statuses.get("wapiti") in ("success", "partial"))
+                )
+                if cp_ok and att_match and allowed_uncheckpointed:
+                    with open(w_find_path, "r", encoding="utf-8") as wff:
+                        raw_w = json.load(wff)
+                    if isinstance(raw_w, list):
+                        wap_candidates = raw_w
+                        provenance["wapiti_source"] = "checkpoint_verified_disk" if "wapiti" in checkpoints else "metadata_verified_disk"
+                    else:
+                        provenance["rejected_unverified_count"] += 1
+                else:
+                    provenance["wapiti_rejected_reason"] = "checkpoint_or_attempt_mismatch"
+            except Exception:
+                provenance["rejected_unverified_count"] += 1
+
+    for w_item in wap_candidates:
+        if time.monotonic() >= deadline:
+            break
+        if _is_valid_wapiti_finding(w_item):
+            verified_wap.append(dict(w_item))
+        else:
+            provenance["rejected_unverified_count"] += 1
+
+    verified_nuc: List[Dict[str, Any]] = []
+    nuc_candidates: List[Dict[str, Any]] = []
+    if isinstance(exc_nuc, (list, tuple)) and len(exc_nuc) > 0:
+        nuc_candidates = list(exc_nuc)
+        provenance["nuclei_source"] = "exception_normalized_partial"
+    elif isinstance(in_mem_nuc, (list, tuple)) and len(in_mem_nuc) > 0:
+        nuc_candidates = list(in_mem_nuc)
+        provenance["nuclei_source"] = "in_memory"
+    else:
+        n_meta_path = os.path.join(session_dir, "nuclei_metadata.json")
+        n_find_path = os.path.join(session_dir, "nuclei_findings.json")
+        if os.path.isfile(n_meta_path) and os.path.isfile(n_find_path):
+            try:
+                cp_n_ok = True
+                if "nuclei" in checkpoints:
+                    cp_n_ok, _ = ExecutionManifestStore.validate_stage_checkpoint(
+                        session_dir, "nuclei", ["nuclei_metadata.json", "nuclei_findings.json"]
+                    )
+                with open(n_meta_path, "r", encoding="utf-8") as nmf:
+                    nmeta = json.load(nmf) or {}
+                n_status = str(nmeta.get("status") or "").strip().lower()
+                n_att = nmeta.get("attempt_id")
+                att_match = (not n_att) or (not att_id) or (n_att == att_id)
+                if cp_n_ok and att_match and n_status in ("completed", "success", "partial", "partial_success", "cancelled", "timed_out"):
+                    with open(n_find_path, "r", encoding="utf-8") as nff:
+                        raw_n = json.load(nff)
+                    if isinstance(raw_n, list):
+                        nuc_candidates = raw_n
+                        provenance["nuclei_source"] = (
+                            "checkpoint_verified_disk"
+                            if "nuclei" in checkpoints
+                            else f"metadata_verified_{n_status}"
+                        )
+                    else:
+                        provenance["rejected_unverified_count"] += 1
+                else:
+                    provenance["nuclei_rejected_reason"] = "metadata_or_checkpoint_or_attempt_mismatch"
+            except Exception:
+                provenance["rejected_unverified_count"] += 1
+
+    for n_item in nuc_candidates:
+        if time.monotonic() >= deadline:
+            break
+        if _is_valid_nuclei_finding(n_item):
+            verified_nuc.append(dict(n_item))
+        else:
+            provenance["rejected_unverified_count"] += 1
+
+    provenance["verified_wapiti_count"] = len(verified_wap)
+    provenance["verified_nuclei_count"] = len(verified_nuc)
+    return verified_nuc, verified_wap, provenance
+
+
+def _build_terminal_reason_summary(
+    session_dir: str,
+    final_status: str,
+    tool_statuses: Dict[str, str],
+    failed_tools: Sequence[str],
+    default_msg: str,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
+    """Extracts factual reasons from tool metadata so has_error=True always carries an explicit reason."""
+    partial_reasons: List[Dict[str, Any]] = []
+    parts: List[str] = []
+    for t_name in failed_tools:
+        t_st = tool_statuses.get(t_name, "failed")
+        detail: Dict[str, Any] = {"tool": t_name, "status": t_st}
+        meta_file = _TOOL_META_FILES.get(t_name)
+        meta_path = os.path.join(session_dir, meta_file) if meta_file else None
+        if meta_path and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    mdata = json.load(mf) or {}
+                if mdata.get("error"):
+                    detail["error"] = str(mdata["error"])[:240]
+                elif mdata.get("status"):
+                    detail["meta_status"] = str(mdata["status"])
+                if "verified_executed_templates_count" in mdata and "planned_templates_count" in mdata:
+                    detail["executed"] = mdata.get("verified_executed_templates_count")
+                    detail["planned"] = mdata.get("planned_templates_count")
+            except Exception:
+                pass
+        partial_reasons.append(detail)
+        err_frag = detail.get("error") or detail.get("meta_status") or t_st
+        parts.append(f"{t_name}={err_frag}")
+
+    reason_code = (
+        "partial_tool_incomplete"
+        if final_status == "partial"
+        else ("all_tools_failed" if final_status == "failed" else final_status)
+    )
+    summary = default_msg
+    if parts:
+        summary = f"{default_msg} [{' | '.join(parts)}]"
+    return reason_code, summary, partial_reasons
+
+
 def run_full_pipeline(
     domain: str,
     scan_id: str,
@@ -309,6 +514,7 @@ def run_full_pipeline(
     phase_completed = {"phase1": False, "phase2": False, "phase3": False}
     slice_start_mono = time.monotonic()
     made_progress = False
+    current_running_tool: Optional[str] = None
     att_id = getattr(attempt_context, "attempt_id", None)
     f_tok = getattr(attempt_context, "fencing_token", None)
     if attempt_context is not None or lease_manager is not None:
@@ -328,14 +534,55 @@ def run_full_pipeline(
         msg: str,
         nuc_findings: List[Dict[str, Any]],
         wap_findings: List[Dict[str, Any]],
+        *,
+        extra_fields: Optional[Dict[str, Any]] = None,
+        require_healthy_lease: bool = True,
+        error_text: Optional[str] = None,
     ) -> Dict[str, Any]:
         if lease_manager is not None:
-            lease_manager.assert_healthy()
+            if require_healthy_lease:
+                lease_manager.assert_healthy()
+            elif not lease_manager.has_ownership():
+                raise OwnershipLostError(
+                    f"Cannot publish terminal outcome '{final_status}' for {scan_id}: ownership lost."
+                )
 
-        extra_pub: Dict[str, Any] = {}
+        from core.session import get_status
+        extra_pub: Dict[str, Any] = dict(extra_fields or {})
+        eff_terminal_reason = str(extra_pub.get("terminal_reason") or final_status)
+        extra_pub["terminal_reason"] = eff_terminal_reason
+        extra_pub["execution_finished"] = True
+        extra_pub["finalization_in_progress"] = False
+        extra_pub["resume_eligible"] = final_status in ("stopped", "cancelled", "interrupted", "partial", "failed", "timed_out")
+        extra_pub["publication_state"] = "committed" if attempt_context is not None else "none"
+        extra_pub["scan_completed_fully"] = (final_status == "completed")
+        if att_id:
+            extra_pub["last_attempt_id"] = att_id
+        if f_tok is not None:
+            extra_pub["last_fencing_token"] = int(f_tok)
+
+        if final_status in ("completed", "blocked_no_targets"):
+            eff_progress = 100
+        else:
+            cur_st_data = get_status(scan_id) or {}
+            try:
+                eff_progress = max(0, min(99, int(cur_st_data.get("progress_percentage", cur_st_data.get("progress", 0)) or 0)))
+            except (TypeError, ValueError):
+                eff_progress = 0
+
+        eff_error_text = error_text
+        if has_error and not eff_error_text:
+            eff_error_text = msg or f"انتهت عملية الفحص بالحالة {final_status} ({eff_terminal_reason})."
+        if eff_error_text and not extra_pub.get("terminal_reason_detail"):
+            extra_pub["terminal_reason_detail"] = str(eff_error_text)[:500]
+
         stats_upd: Optional[Dict[str, Any]] = None
+        fin_t0 = time.perf_counter()
+        fin_timings: Dict[str, Any] = {}
+        offline_finalization = final_status in ("stopped", "cancelled", "timed_out")
 
         if attempt_context is not None:
+            t_uni = time.perf_counter()
             unified_vulns = unify_and_save_vulnerabilities(
                 session_dir,
                 scan_id,
@@ -343,7 +590,10 @@ def run_full_pipeline(
                 wap_findings,
                 write_canonical=False,
                 update_session_status=False,
+                allow_network_probes=not offline_finalization,
+                timings_out=fin_timings,
             ) or []
+            fin_timings["unification_ms"] = round((time.perf_counter() - t_uni) * 1000.0, 2)
             severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
             for v in unified_vulns:
                 sv = str(v.get("effective_severity") or v.get("severity") or "unknown").lower()
@@ -357,6 +607,7 @@ def run_full_pipeline(
                 "vulnerabilities_count": len(unified_vulns),
                 "vuln_by_severity": severity_counts,
             }
+            t_meta = time.perf_counter()
             meta_payload = package_session_evidence_and_metadata(
                 session_dir=session_dir,
                 scan_id=scan_id,
@@ -375,6 +626,17 @@ def run_full_pipeline(
                 "final_status": final_status,
                 "tool_statuses": tool_statuses,
             }
+            fin_timings["metadata_packaging_ms"] = round((time.perf_counter() - t_meta) * 1000.0, 2)
+            meta_payload["terminal_reason"] = eff_terminal_reason
+            meta_payload["progress_percentage"] = eff_progress
+            meta_payload["finalization_timings_ms"] = fin_timings
+            if extra_pub.get("terminal_reason_detail"):
+                meta_payload["terminal_reason_detail"] = extra_pub["terminal_reason_detail"]
+            if extra_pub.get("partial_reasons"):
+                meta_payload["partial_reasons"] = extra_pub["partial_reasons"]
+            if extra_pub.get("cancellation_reason"):
+                meta_payload["cancellation_reason"] = extra_pub["cancellation_reason"]
+
             publisher = AttemptResultPublisher(session_dir, scan_id, attempt_context)
             pub_bundle = publisher.publish_atomic(
                 domain=domain,
@@ -386,13 +648,27 @@ def run_full_pipeline(
                 lease_or_mgr=lease_manager,
                 db_session_factory=db_ingest_fn[0] if isinstance(db_ingest_fn, tuple) else None,
                 ingest_fn=db_ingest_fn[1] if isinstance(db_ingest_fn, tuple) else None,
+                progress=eff_progress,
+                terminal_reason=eff_terminal_reason,
+                terminal_reason_detail=extra_pub.get("terminal_reason_detail"),
             )
+            fin_timings.update(pub_bundle.get("timings_ms") or {})
+            fin_timings["total_ms"] = round((time.perf_counter() - fin_t0) * 1000.0, 2)
+            extra_pub["finalization_timings_ms"] = fin_timings
             extra_pub["published_attempt_id"] = att_id
             extra_pub["published_at"] = pub_bundle.get("published_at") or meta_payload.get("published_at")
             extra_pub["publication_state"] = "committed"
+            print(
+                f"[*] [FinalizationTimings] status={final_status} unification_ms={fin_timings.get('unification_ms')} "
+                f"triage_ms={fin_timings.get('triage_ms')} db_ingest_ms={fin_timings.get('db_ingest_ms')} "
+                f"total_ms={fin_timings.get('total_ms')}",
+                flush=True,
+            )
             _archive_raw_evidence(session_dir)
         else:
-            unified_vulns = unify_and_save_vulnerabilities(session_dir, scan_id, nuc_findings, wap_findings) or []
+            unified_vulns = unify_and_save_vulnerabilities(
+                session_dir, scan_id, nuc_findings, wap_findings, allow_network_probes=not offline_finalization
+            ) or []
             package_session_evidence_and_metadata(
                 session_dir=session_dir,
                 scan_id=scan_id,
@@ -412,21 +688,27 @@ def run_full_pipeline(
             scan_id,
             status=final_status,
             stage=final_status,
-            progress=100,
+            tool="none",
+            progress=eff_progress,
             is_completed=True,
             has_error=has_error,
+            error=eff_error_text,
             tool_status=tool_statuses,
             log_message=msg,
             stats_update=stats_upd,
             extra_fields=extra_pub or None,
+            clear_active_attempt=True,
             **_status_kw(),
         )
         return {
             "status": final_status,
             "attempt_id": att_id,
             "fencing_token": f_tok,
+            "published_attempt_id": extra_pub.get("published_attempt_id"),
             "tool_statuses": dict(tool_statuses),
             "findings_count": len(unified_vulns),
+            "progress_percentage": eff_progress,
+            "terminal_reason": eff_terminal_reason,
             "published_at": extra_pub.get("published_at"),
         }
 
@@ -579,10 +861,12 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
+                tool="subfinder",
                 progress=10,
                 log_message=f"المرحلة الأولى: تشغيل Subfinder للنطاق: {clean_domain}",
                 **_status_kw(),
             )
+            current_running_tool = "subfinder"
             ok_sub, subdomains = run_subfinder(clean_domain, session_dir, scan_id)
             made_progress = True
             sub_status_meta = None
@@ -598,6 +882,7 @@ def run_full_pipeline(
                 tool_statuses["subfinder"] = "success" if subdomains else "empty"
             else:
                 tool_statuses["subfinder"] = "failed"
+            current_running_tool = None
             _record_checkpoint_safe(
                 session_dir, "subfinder", attempt_context, tool_statuses["subfinder"],
                 ["subfinder_metadata.json", "subdomains.txt"],
@@ -654,6 +939,7 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
+                tool="naabu",
                 progress=20,
                 log_message=f"المرحلة الأولى: تشغيل Naabu لفحص المنافذ المفتوحة.",
                 **_status_kw(),
@@ -663,6 +949,7 @@ def run_full_pipeline(
                 naabu_kw["target_ports"] = target_ports_str
             if eff_network_mode is not None:
                 naabu_kw["network_mode"] = eff_network_mode
+            current_running_tool = "naabu"
             ok_ports, open_ports = _invoke_tool_with_profile(run_naabu, naabu_targets, session_dir, scan_id, **naabu_kw)
             made_progress = True
             naabu_meta_st = None
@@ -678,6 +965,7 @@ def run_full_pipeline(
                 tool_statuses["naabu"] = "success" if open_ports else "empty"
             else:
                 tool_statuses["naabu"] = "failed"
+            current_running_tool = None
             _record_checkpoint_safe(
                 session_dir, "naabu", attempt_context, tool_statuses["naabu"],
                 ["naabu_metadata.json", "ports.txt"],
@@ -730,16 +1018,19 @@ def run_full_pipeline(
             update_status(
                 scan_id,
                 stage="phase2_web_probing",
+                tool="httpx",
                 progress=40,
                 tool_status=tool_statuses,
                 **_status_kw(),
             )
+            current_running_tool = "httpx"
             ok_http, web_targets, active_urls = run_httpx(session_dir, scan_id)
             made_progress = True
             if ok_http:
                 tool_statuses["httpx"] = "success" if active_urls else "empty"
             else:
                 tool_statuses["httpx"] = "failed"
+            current_running_tool = None
             _record_checkpoint_safe(
                 session_dir, "httpx", attempt_context, tool_statuses["httpx"],
                 ["httpx_metadata.json", "active_urls.txt"],
@@ -760,7 +1051,15 @@ def run_full_pipeline(
             final_status = "blocked_no_targets"
             has_error = True
             msg = "تنبيه: لم يتم اكتشاف أي منافذ مفتوحة أو خدمات ويب نشطة على الهدف (قد يكون الهدف محجوباً بواسطة جدار حماية أو غير متصل بالشبكة). تم إنهاء الفحص بأمان دون فحص ثغرات."
-            return _publish_terminal_outcome(final_status, has_error, msg, [], [])
+            return _publish_terminal_outcome(
+                final_status,
+                has_error,
+                msg,
+                [],
+                [],
+                extra_fields={"terminal_reason": "blocked_no_targets"},
+                error_text=msg,
+            )
 
         # If non-web open ports exist, but zero live web services (HTTP/HTTPS) were discovered
         if open_ports and not active_urls:
@@ -772,7 +1071,14 @@ def run_full_pipeline(
             final_status = "partial"
             has_error = False
             msg = f"اكتمل الفحص جزئياً: تم اكتشاف {len(open_ports)} منفذ نشط، ولكن لا توجد خدمات ويب (HTTP/HTTPS) لفحص ثغرات التطبيقات."
-            return _publish_terminal_outcome(final_status, has_error, msg, [], [])
+            return _publish_terminal_outcome(
+                final_status,
+                has_error,
+                msg,
+                [],
+                [],
+                extra_fields={"terminal_reason": "non_web_ports_only"},
+            )
 
         # ── Scope Guard: عزل أصول الطرف الثالث وتطبيق نطاق الفحص الصارم قبل Kiterunner ──
         scoped = load_scoped_urls(session_dir)
@@ -818,6 +1124,7 @@ def run_full_pipeline(
                             tool_statuses["kiterunner"] = resumed_st
 
             if not kiterunner_done:
+                current_running_tool = "kiterunner"
                 ok_api, api_endpoints = run_kiterunner_or_api_probing(in_scope_urls, session_dir, scan_id)
                 made_progress = True
                 kr_meta_status = None
@@ -839,21 +1146,25 @@ def run_full_pipeline(
                     )
                 else:
                     tool_statuses["kiterunner"] = kr_meta_status or "failed"
+                current_running_tool = None
         else:
             print("[Scope Guard] Kiterunner: تخطي الفحص — لا توجد أصول داخلية مؤهلة لفحص واجهات البرمجة.", flush=True)
             tool_statuses["kiterunner"] = "skipped"
             api_endpoints = []
         
-        # Refresh adaptive budget dynamically once real web/API discovery counts are known
+        # Persist refreshed post-discovery estimate for the NEXT slice without mutating the applied slice budget
         if isinstance(budget_plan, dict):
             try:
+                from core.scan_lifecycle import _get_accumulated_consumed_seconds
+                _cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
                 _refreshed = compute_adaptive_lifecycle_budget(
                     SecurityScanPlanner().get_profile_config(scan_profile),
                     session_dir=session_dir,
                     completed_stages=[k for k, v in tool_statuses.items() if v in ("success", "empty")],
                     continuations_used=int(budget_plan.get("continuations_used") or 0),
+                    consumed_seconds=_get_accumulated_consumed_seconds(session_dir, _cur_manifest),
                 )
-                budget_plan = {**budget_plan, **_refreshed}
+                ExecutionManifestStore.record_next_slice_estimate(session_dir, scan_id, _refreshed)
             except Exception:
                 pass
 
@@ -910,6 +1221,7 @@ def run_full_pipeline(
 
             if not wapiti_done:
                 try:
+                    current_running_tool = "wapiti"
                     ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile)
                     made_progress = True
                     w_meta_status = None
@@ -930,6 +1242,7 @@ def run_full_pipeline(
                         )
                     else:
                         tool_statuses["wapiti"] = "failed"
+                    current_running_tool = None
                 except (ScanCancelledException, OwnershipLostError, ScanStalledError, ScanSliceBudgetExceeded, _CelerySoftTimeout):
                     raise
                 except Exception as wap_err:
@@ -937,6 +1250,7 @@ def run_full_pipeline(
                     ok_wap = False
                     wapiti_findings = []
                     tool_statuses["wapiti"] = "failed"
+                    current_running_tool = None
         else:
             tool_statuses["wapiti"] = "skipped"
             ok_wap = True
@@ -1008,6 +1322,7 @@ def run_full_pipeline(
                     .lower()
                     not in ("0", "false", "no", "off")
                 )
+                current_running_tool = "nuclei"
                 ok_nuc, nuclei_findings = _invoke_tool_with_profile(
                     run_nuclei,
                     session_dir,
@@ -1039,6 +1354,7 @@ def run_full_pipeline(
                         except Exception:
                             pass
                     tool_statuses["nuclei"] = nuc_status_token
+                current_running_tool = None
         else:
             tool_statuses["nuclei"] = "skipped"
             ok_nuc = True
@@ -1053,27 +1369,54 @@ def run_full_pipeline(
         ]
         success_tools = [t for t, s in tool_statuses.items() if s in ("success", "empty")]
 
+        term_extra: Dict[str, Any] = {}
+        err_text_out: Optional[str] = None
         if failed_tools and not success_tools:
             final_status = "failed"
             has_error = True
-            msg = "فشلت أو توقفت جميع أدوات الفحص أثناء التنفيذ أو التحقق الأمني."
+            default_fail_msg = "فشلت أو توقفت جميع أدوات الفحص أثناء التنفيذ أو التحقق الأمني."
+            term_code, detailed_err, partial_reasons = _build_terminal_reason_summary(
+                session_dir, final_status, tool_statuses, failed_tools, default_fail_msg
+            )
+            msg = default_fail_msg
+            err_text_out = detailed_err
+            term_extra["terminal_reason"] = term_code
+            term_extra["partial_reasons"] = partial_reasons
         elif failed_tools and success_tools:
             final_status = "partial"
             has_error = True
-            msg = (
+            default_part_msg = (
                 f"اكتمل الفحص جزئياً: نجحت {len(success_tools)} أدوات وتعذّر/حُظر استكمال "
                 f"{len(failed_tools)} أدوات ({', '.join(failed_tools)})."
             )
+            term_code, detailed_err, partial_reasons = _build_terminal_reason_summary(
+                session_dir, final_status, tool_statuses, failed_tools, default_part_msg
+            )
+            msg = default_part_msg
+            err_text_out = detailed_err
+            term_extra["terminal_reason"] = term_code
+            term_extra["partial_reasons"] = partial_reasons
         elif not open_ports and not active_urls:
             final_status = "blocked_no_targets"
             has_error = True
             msg = "تنبيه: لم يتم اكتشاف أي منافذ مفتوحة أو خدمات ويب نشطة على الهدف (قد يكون الهدف محجوباً بواسطة جدار حماية أو غير متصل بالشبكة)."
+            err_text_out = msg
+            term_extra["terminal_reason"] = "blocked_no_targets"
         else:
             final_status = "completed"
             has_error = False
             msg = "اكتمل الفحص الأمني الشامل بنجاح."
+            term_extra["terminal_reason"] = "completed"
 
-        return _publish_terminal_outcome(final_status, has_error, msg, nuclei_findings, wapiti_findings)
+        return _publish_terminal_outcome(
+            final_status,
+            has_error,
+            msg,
+            nuclei_findings,
+            wapiti_findings,
+            extra_fields=term_extra,
+            error_text=err_text_out,
+        )
 
     except OwnershipLostError as ole:
         # Stale/superseded attempt MUST NOT alter canonical status.json or overwrite outputs!
@@ -1097,39 +1440,77 @@ def run_full_pipeline(
             )
         raise
 
-    except ScanCancelledException:
+    except ScanCancelledException as cancel_exc:
         print(f"[*] [STOPPED] تم إيقاف عملية الفحص للنطاق: {domain} بناءً على طلب المستخدم.\n", flush=True)
         cleanup_scan_containers(scan_id, attempt_id=att_id)
-        tool_statuses["cancellation"] = "cancelled"
-        if lease_manager is None or lease_manager.has_ownership():
-            update_status(
-                scan_id,
-                status="stopped",
-                stage="stopped",
-                tool="none",
-                progress=100,
-                is_completed=True,
-                tool_status=tool_statuses,
-                log_message="🛑 تم إيقاف عملية الفحص بنجاح بناءً على طلب المستخدم.",
-                extra_fields={"cancellation_reason": "user_requested"},
-                **_status_kw(),
+        cancel_reason = getattr(cancel_exc, "cancellation_reason", None) or "user_requested"
+        _finalize_tool_statuses_on_interruption(tool_statuses, current_running_tool, "cancelled")
+        if lease_manager is not None and not lease_manager.has_ownership():
+            raise OwnershipLostError(
+                f"Ownership lost before cancelled status publication for {scan_id}.",
+                primary_cause="cancelled",
+                primary_reason=cancel_reason,
+                secondary_ownership_loss_reason="ownership_lost_before_cancelled_publish",
             )
+        verified_nuc, verified_wap, provenance = _collect_verified_findings_for_terminal_publish(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            att_id=att_id,
+            tool_statuses=tool_statuses,
+            in_mem_nuc=locals().get("nuclei_findings"),
+            in_mem_wap=locals().get("wapiti_findings"),
+            exc_nuc=getattr(cancel_exc, "partial_findings", None),
+        )
+        total_preserved = len(verified_nuc) + len(verified_wap)
+        cancel_msg = (
+            f"🛑 تم إيقاف عملية الفحص بناءً على طلب المستخدم؛ تم حفظ ونشر {total_preserved} نتيجة موثقة قبل الإيقاف."
+            if total_preserved > 0
+            else "🛑 تم إيقاف عملية الفحص بنجاح بناءً على طلب المستخدم."
+        )
+        cancel_out = _publish_terminal_outcome(
+            "stopped",
+            False,
+            cancel_msg,
+            verified_nuc,
+            verified_wap,
+            extra_fields={
+                "cancellation_reason": cancel_reason,
+                "terminal_reason": cancel_reason,
+                "cancelled_tool": current_running_tool,
+                "partial_publication_provenance": provenance,
+            },
+            require_healthy_lease=False,
+        )
         return {
-            "status": "stopped",
+            **cancel_out,
             "cancelled": True,
-            "attempt_id": att_id,
-            "fencing_token": f_tok,
-            "tool_statuses": dict(tool_statuses),
         }
 
     except (ScanStalledError, _CelerySoftTimeout) as timeout_exc:
-        cleanup_scan_containers(scan_id, attempt_id=att_id)
+        try:
+            cleanup_scan_containers(scan_id, attempt_id=att_id)
+        except Exception as cleanup_exc:
+            print(f"[!] Warning: container cleanup during timeout handoff encountered error: {cleanup_exc}", flush=True)
         is_stall = isinstance(timeout_exc, ScanStalledError)
+        global_can_continue = bool(budget_plan.get("can_continue")) if isinstance(budget_plan, dict) else False
+        if not is_stall and global_can_continue:
+            try:
+                from core.scan_lifecycle import _get_accumulated_consumed_seconds
+                _m_to = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                _fresh_b = compute_adaptive_lifecycle_budget(
+                    SecurityScanPlanner().get_profile_config(scan_profile),
+                    session_dir=session_dir,
+                    continuations_used=int(_m_to.get("continuations_used") or 0),
+                    consumed_seconds=_get_accumulated_consumed_seconds(session_dir, _m_to),
+                )
+                global_can_continue = bool(_fresh_b.get("can_continue"))
+            except Exception:
+                pass
         # On Celery SoftTimeLimitExceeded, convert to bounded slice continuation if eligible & healthy
         if (
             not is_stall
             and isinstance(budget_plan, dict)
-            and bool(budget_plan.get("can_continue"))
+            and global_can_continue
             and made_progress
             and not is_scan_cancelled(scan_id)
             and (lease_manager is None or lease_manager.has_ownership())
@@ -1144,76 +1525,108 @@ def run_full_pipeline(
                 log_message="⏸️ انتهى الحد الزمني الناعم للشريحة؛ تم حفظ نقاط الحفظ لاستكمال الفحص.",
                 **_status_kw(),
             )
-            raise ScanSliceBudgetExceeded(f"soft_time_limit_checkpoint_handoff: {timeout_exc}")
+            handoff_exc = ScanSliceBudgetExceeded(f"soft_time_limit_checkpoint_handoff: {timeout_exc}")
+            setattr(handoff_exc, "partial_findings", list(getattr(timeout_exc, "partial_findings", None) or []))
+            raise handoff_exc
 
         reason_code = "stall_detected" if is_stall else "soft_time_limit_exceeded"
         print(f"[!] [TimedOut:{reason_code}] توقف الفحص {scan_id}: {timeout_exc}", flush=True)
-        tool_statuses["timeout"] = reason_code
-        if lease_manager is None or lease_manager.has_ownership():
-            package_session_evidence_and_metadata(
-                session_dir=session_dir,
-                scan_id=scan_id,
-                domain=domain,
-                final_status="timed_out",
-                tool_statuses=tool_statuses,
-                scan_profile=scan_profile,
-                attempt_id=att_id,
-                fencing_token=f_tok,
-                write_canonical=(attempt_context is None),
-                package_raw_evidence=False,
+        _finalize_tool_statuses_on_interruption(tool_statuses, current_running_tool, "timed_out")
+        abort_snap = (
+            lease_manager.get_snapshot()
+            if (lease_manager is not None and hasattr(lease_manager, "get_snapshot"))
+            else {}
+        )
+        if lease_manager is not None and not lease_manager.has_ownership():
+            raise OwnershipLostError(
+                f"Ownership lost during {reason_code} cleanup for {scan_id}.",
+                primary_cause=abort_snap.get("primary_abort_kind") or ("stalled" if is_stall else "soft_time_limit_exceeded"),
+                primary_reason=abort_snap.get("primary_abort_reason") or str(timeout_exc),
+                secondary_ownership_loss_reason=abort_snap.get("secondary_ownership_loss_reason") or "ownership_lost_before_timed_out_publish",
             )
-            update_status(
-                scan_id,
-                status="timed_out",
-                stage="timed_out",
-                tool="none",
-                progress=100,
-                is_completed=True,
-                has_error=True,
-                error=str(timeout_exc),
-                tool_status=tool_statuses,
-                extra_fields={"timeout_reason": reason_code},
-                **_status_kw(),
-            )
+        partial_nuc, partial_wap, provenance = _collect_verified_findings_for_terminal_publish(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            att_id=att_id,
+            tool_statuses=tool_statuses,
+            in_mem_nuc=locals().get("nuclei_findings"),
+            in_mem_wap=locals().get("wapiti_findings"),
+            exc_nuc=getattr(timeout_exc, "partial_findings", None),
+        )
+        _publish_terminal_outcome(
+            "timed_out",
+            True,
+            f"⏱️ توقّف الفحص عند المهلة ({reason_code}): {timeout_exc}",
+            partial_nuc,
+            partial_wap,
+            extra_fields={
+                "timeout_reason": reason_code,
+                "terminal_reason": reason_code,
+                "original_abort_cause": abort_snap.get("primary_abort_kind") or ("stalled" if is_stall else reason_code),
+                "original_abort_reason": abort_snap.get("primary_abort_reason") or str(timeout_exc),
+                "partial_publication_provenance": provenance,
+            },
+            require_healthy_lease=False,
+            error_text=str(timeout_exc) or reason_code,
+        )
         raise
 
     except Exception as e:
         cleanup_scan_containers(scan_id, attempt_id=att_id)
-        tool_statuses["pipeline_error"] = "failed"
+        if attempt_context is not None:
+            try:
+                _m_exc = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if (
+                    _m_exc.get("publication_state") == "db_ingest_failed"
+                    and (_m_exc.get("attempts") or {}).get(att_id, {}).get("fencing_token") == f_tok
+                ):
+                    print(f"[!] [Publication] DB ingestion failed for {scan_id}; staged bundle preserved for recovery.", flush=True)
+                    return {
+                        "status": "failed",
+                        "error": str(e),
+                        "publication_state": "db_ingest_failed",
+                        "attempt_id": att_id,
+                        "fencing_token": f_tok,
+                    }
+            except Exception:
+                pass
+        _finalize_tool_statuses_on_interruption(tool_statuses, current_running_tool, "failed")
         has_prior = any(phase_completed.values()) or any(
             v in ("success", "empty") for v in tool_statuses.values()
         )
         terminal_status = "partial" if has_prior else "failed"
-        if lease_manager is None or lease_manager.has_ownership():
-            package_session_evidence_and_metadata(
-                session_dir=session_dir,
-                scan_id=scan_id,
-                domain=domain,
-                final_status=terminal_status,
-                tool_statuses=tool_statuses,
-                scan_profile=scan_profile,
-                attempt_id=att_id,
-                fencing_token=f_tok,
-                write_canonical=(attempt_context is None),
-                package_raw_evidence=False,
+        if lease_manager is not None and not lease_manager.has_ownership():
+            raise OwnershipLostError(
+                f"Ownership lost before '{terminal_status}' error publication for {scan_id}: {e}",
+                primary_cause=terminal_status,
+                primary_reason=str(e),
+                secondary_ownership_loss_reason="ownership_lost_before_error_publish",
             )
-            update_status(
-                scan_id,
-                status=terminal_status,
-                stage=terminal_status,
-                progress=100,
-                is_completed=True,
-                has_error=True,
-                error=f"حدث استثناء غير متوقع أثناء تشغيل خط الفحص: {str(e)}",
-                tool_status=tool_statuses,
-                **_status_kw(),
-            )
+        partial_nuc, partial_wap, provenance = _collect_verified_findings_for_terminal_publish(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            att_id=att_id,
+            tool_statuses=tool_statuses,
+            in_mem_nuc=locals().get("nuclei_findings"),
+            in_mem_wap=locals().get("wapiti_findings"),
+        )
+        err_msg = f"حدث استثناء غير متوقع أثناء تشغيل خط الفحص: {str(e)}"
+        out = _publish_terminal_outcome(
+            terminal_status,
+            True,
+            err_msg,
+            partial_nuc,
+            partial_wap,
+            extra_fields={
+                "terminal_reason": "pipeline_exception",
+                "partial_publication_provenance": provenance,
+            },
+            require_healthy_lease=False,
+            error_text=err_msg,
+        )
         return {
-            "status": terminal_status,
+            **out,
             "error": str(e),
-            "attempt_id": att_id,
-            "fencing_token": f_tok,
-            "tool_statuses": dict(tool_statuses),
         }
     finally:
         if attempt_context is not None or lease_manager is not None:

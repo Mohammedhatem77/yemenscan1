@@ -1190,9 +1190,11 @@ def complete_scan_session(
         session.status = status
         session.current_stage = current_stage or status
         if progress is not None:
-            session.progress = progress
-        elif status in ("completed", "stopped", "cancelled", "failed", "partial", "timed_out", "blocked_no_targets"):
+            session.progress = max(0, min(100, int(progress)))
+        elif status in ("completed", "blocked_no_targets"):
             session.progress = 100
+        elif status in ("stopped", "cancelled", "failed", "partial", "timed_out", "interrupted"):
+            session.progress = max(0, min(99, int(session.progress or 0)))
 
         if status in ("running", "queued", "pending", "interrupted"):
             session.completed_at = None
@@ -1428,24 +1430,42 @@ def ingest_scan_from_directory(
         effective_stage = stage or final_status
 
     if override_progress is not None:
-        progress = int(override_progress)
-    elif final_status in ("completed", "stopped", "cancelled", "blocked_no_targets", "partial", "timed_out", "failed"):
-        progress = status_data.get("progress_percentage", status_data.get("progress", 100))
-        if override_final_status:
-            progress = 100
+        progress = max(0, min(100, int(override_progress)))
+        if final_status not in ("completed", "blocked_no_targets"):
+            progress = min(progress, 99)
+    elif final_status in ("completed", "blocked_no_targets"):
+        progress = 100
+    elif final_status in ("stopped", "cancelled", "partial", "timed_out", "failed", "interrupted"):
+        raw_prog = status_data.get("progress_percentage", status_data.get("progress", 0))
+        try:
+            progress = max(0, min(99, int(raw_prog or 0)))
+        except (TypeError, ValueError):
+            progress = 0
     else:
         progress = status_data.get("progress_percentage", status_data.get("progress", 0))
 
     stats_summary = dict(status_data.get("stats") or {}) if isinstance(status_data.get("stats"), dict) else {}
-    effective_attempt_id = attempt_id or status_data.get("published_attempt_id") or status_data.get("active_attempt_id")
+    effective_attempt_id = attempt_id or status_data.get("published_attempt_id") or status_data.get("last_attempt_id") or status_data.get("active_attempt_id")
     effective_token = fencing_token if fencing_token is not None else status_data.get("active_fencing_token")
     if effective_attempt_id:
         stats_summary["published_attempt_id"] = effective_attempt_id
+        stats_summary["last_attempt_id"] = effective_attempt_id
     if effective_token is not None:
         stats_summary["published_fencing_token"] = int(effective_token)
         stats_summary["publication_state"] = "committed"
     if published_at:
         stats_summary["published_at"] = published_at
+    if final_status in ("completed", "blocked_no_targets", "stopped", "cancelled", "partial", "timed_out", "failed", "interrupted"):
+        stats_summary["active_attempt_id"] = None
+        stats_summary["current_tool"] = "none"
+        stats_summary["execution_finished"] = True
+        stats_summary["scan_completed_fully"] = (final_status == "completed")
+    if status_data.get("terminal_reason"):
+        stats_summary["terminal_reason"] = status_data.get("terminal_reason")
+    if status_data.get("terminal_reason_detail"):
+        stats_summary["terminal_reason_detail"] = status_data.get("terminal_reason_detail")
+    if status_data.get("cancellation_reason"):
+        stats_summary["cancellation_reason"] = status_data.get("cancellation_reason")
     execution_logs = status_data.get("logs")
 
     try:

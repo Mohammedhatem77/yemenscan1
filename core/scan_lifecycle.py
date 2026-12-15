@@ -51,6 +51,19 @@ logger = logging.getLogger("yemenscan.lifecycle")
 class OwnershipLostError(RuntimeError):
     """Raised when an execution attempt loses its lease or is superseded by a higher fencing token."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        primary_cause: Optional[str] = None,
+        primary_reason: Optional[str] = None,
+        secondary_ownership_loss_reason: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.primary_cause = primary_cause
+        self.primary_reason = primary_reason
+        self.secondary_ownership_loss_reason = secondary_ownership_loss_reason
+
 
 class ScanStalledError(RuntimeError):
     """Raised when a scan makes zero recorded progress beyond stall_timeout_seconds."""
@@ -223,6 +236,24 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_lifecycle_exc(exc: BaseException) -> bool:
+    try:
+        from core.runner import is_lifecycle_abort_exception
+        return bool(is_lifecycle_abort_exception(exc))
+    except Exception:
+        return False
+
+
+def _reset_redis_after_lifecycle_interrupt(client: Any) -> None:
+    """Drops pooled sockets if a signal/SoftTimeLimitExceeded interrupted a Redis read mid-protocol."""
+    if client is None:
+        return
+    try:
+        client.connection_pool.disconnect()
+    except Exception:
+        pass
+
+
 def default_worker_owner() -> str:
     host = socket.gethostname() or "worker"
     return f"{host}:{os.getpid()}:{threading.get_ident()}"
@@ -381,10 +412,24 @@ class ExecutionManifestStore:
             manifest["superseded_task_ids"] = superseded[-64:]
             manifest["current_dispatch_epoch"] = int(manifest.get("current_dispatch_epoch") or 0) + 1
             manifest["expected_task_id"] = task_id
+            manifest["dispatched_at"] = _utc_now_iso()
             manifest["scan_profile"] = scan_profile
             manifest["last_dispatch_resume"] = bool(resume)
             if budget_plan is not None:
                 manifest["budget_plan"] = budget_plan
+                manifest["applied_slice_budget"] = {
+                    "task_id": task_id,
+                    "soft_time_limit": int(budget_plan.get("slice_soft_limit") or 0),
+                    "hard_time_limit": int(budget_plan.get("slice_hard_limit") or 0),
+                    "total_adaptive_ceiling": int(budget_plan.get("total_adaptive_ceiling") or 0),
+                    "consumed_seconds": int(budget_plan.get("consumed_seconds") or 0),
+                    "remaining_global_budget": int(budget_plan.get("remaining_global_budget") or 0),
+                    "pre_discovery_estimate": bool(budget_plan.get("pre_discovery_estimate", True)),
+                    "continuations_used": int(continuations_used if continuations_used is not None else (manifest.get("continuations_used") or 0)),
+                    "dispatched_at": manifest["dispatched_at"],
+                    "is_continuation": bool(is_continuation),
+                }
+            manifest["next_slice_estimate"] = None
             if continuations_used is not None:
                 manifest["continuations_used"] = int(continuations_used)
             if is_continuation:
@@ -401,6 +446,23 @@ class ExecutionManifestStore:
                 manifest["manual_recovery_reason"] = None
             cls.save(session_dir, manifest)
             return manifest
+
+    @classmethod
+    def record_next_slice_estimate(
+        cls,
+        session_dir: str,
+        scan_id: str,
+        estimate: Dict[str, Any],
+    ) -> None:
+        """Persists refreshed post-discovery workload estimate for the NEXT slice without altering the applied slice budget."""
+        with _interprocess_manifest_lock(session_dir, create_dir=True):
+            manifest = cls.load(session_dir, scan_id=scan_id)
+            manifest["next_slice_estimate"] = {
+                **estimate,
+                "recorded_at": _utc_now_iso(),
+                "for_task_id": manifest.get("expected_task_id"),
+            }
+            cls.save(session_dir, manifest)
 
     @classmethod
     def update_pending_continuation_state(
@@ -634,7 +696,8 @@ class ExecutionManifestStore:
             cls.save(session_dir, manifest)
 
     @classmethod
-    def record_cancellation(cls, session_dir: str, reason: str, requested_by: str = "user") -> None:
+    def record_cancellation(cls, session_dir: str, reason: str, requested_by: str = "user") -> Dict[str, Any]:
+        """Idempotently records a user stop request without inflating cancellation_epoch on repeats."""
         with _interprocess_manifest_lock(session_dir, create_dir=True):
             manifest = cls.load(session_dir)
             prev_task = manifest.get("expected_task_id")
@@ -644,17 +707,27 @@ class ExecutionManifestStore:
             manifest["superseded_task_ids"] = superseded[-64:]
             manifest["expected_task_id"] = None
             manifest["pending_continuation"] = None
-            c_epoch = int(manifest.get("cancellation_epoch") or 0) + 1
-            manifest["cancellation_epoch"] = c_epoch
-            manifest["last_cancellation"] = {
-                "reason": reason,
-                "requested_by": requested_by,
-                "requested_at": _utc_now_iso(),
-                "cancelled_at_epoch": time.time(),
-                "cancellation_epoch": c_epoch,
-                "superseded_task_id": prev_task,
-            }
+            c_epoch = int(manifest.get("cancellation_epoch") or 0)
+            r_cleared = int(((manifest.get("last_resume") or {}).get("clears_cancellation_epoch")) or 0)
+            already_active = c_epoch > 0 and r_cleared < c_epoch
+            if not already_active:
+                c_epoch += 1
+                manifest["cancellation_epoch"] = c_epoch
+                manifest["last_cancellation"] = {
+                    "reason": reason,
+                    "requested_by": requested_by,
+                    "requested_at": _utc_now_iso(),
+                    "cancelled_at_epoch": time.time(),
+                    "cancellation_epoch": c_epoch,
+                    "superseded_task_id": prev_task,
+                    "repeat_requests": 0,
+                }
+            else:
+                lc = dict(manifest.get("last_cancellation") or {})
+                lc["repeat_requests"] = int(lc.get("repeat_requests") or 0) + 1
+                manifest["last_cancellation"] = lc
             cls.save(session_dir, manifest)
+            return {"already_active": already_active, "cancellation_epoch": c_epoch}
 
     @classmethod
     def record_resume_authorization(
@@ -697,6 +770,169 @@ class ExecutionManifestStore:
                     superseded.append(task_id)
                 manifest["superseded_task_ids"] = superseded[-64:]
             cls.save(session_dir, manifest)
+
+
+RESUMABLE_SCAN_STATUSES = frozenset({
+    "stopped",
+    "cancelled",
+    "interrupted",
+    "partial",
+    "failed",
+    "timed_out",
+})
+
+
+def authorize_manual_resume(
+    session_dir: str,
+    scan_id: str,
+    domain: str,
+    task_id: str,
+    scan_profile: str = "comprehensive",
+    budget_plan: Optional[Dict[str, Any]] = None,
+    requested_by: str = "user",
+    redis_client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically validates and authorizes a manual resume under the cross-process manifest lock.
+    Prevents duplicate dispatches, resume during active lease/finalization/publication, and
+    closes the race window where status polling misclassifies a pending resume pickup as stranded.
+    """
+    from core.runner import clear_scan_cancelled, is_lifecycle_abort_exception
+    from core.session import get_status, update_status
+
+    with _interprocess_manifest_lock(session_dir, create_dir=True):
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id, domain=domain)
+        status_dict = get_status(scan_id) or {}
+        cur_st = str(status_dict.get("status") or status_dict.get("current_stage") or "").strip().lower()
+        pub_state = str(manifest.get("publication_state") or "none").strip().lower()
+
+        cancel_epoch = int(manifest.get("cancellation_epoch") or 0)
+        cleared_epoch = int(((manifest.get("last_resume") or {}).get("clears_cancellation_epoch")) or 0)
+        stop_pending = cancel_epoch > cleared_epoch
+        holder, is_stale = ScanExecutionLease.read_active_lease(scan_id, session_dir, redis_client=redis_client)
+        if holder and not is_stale:
+            return {
+                "eligible": False,
+                "reason": "already_running" if (cur_st == "running" and not stop_pending) else "execution_in_progress",
+                "detail": "active_lease_held",
+            }
+        if manifest.get("active_attempt_id"):
+            return {
+                "eligible": False,
+                "reason": "already_running" if (cur_st == "running" and not stop_pending) else "execution_in_progress",
+                "detail": "active_attempt_present",
+            }
+        if status_dict.get("finalization_in_progress") is True or cur_st in ("stopping", "finalizing"):
+            return {"eligible": False, "reason": "finalization_in_progress", "detail": "stop_finalization_active"}
+        pc = manifest.get("pending_continuation")
+        if isinstance(pc, dict) and pc.get("state") in ("dispatching", "enqueued"):
+            return {"eligible": False, "reason": "continuation_in_progress", "detail": "continuation_handoff_active"}
+        if pub_state in ("publishing_files", "publishing_db"):
+            return {"eligible": False, "reason": "publication_in_progress", "detail": pub_state}
+        if cur_st in ("completed", "blocked_no_targets"):
+            return {"eligible": False, "reason": "scan_already_completed", "detail": cur_st}
+        if cur_st != "running" and cur_st not in RESUMABLE_SCAN_STATUSES:
+            return {"eligible": False, "reason": f"status_not_resumable:{cur_st or 'unknown'}", "detail": cur_st}
+
+        expected_task = manifest.get("expected_task_id")
+        if expected_task and not manifest.get("manual_recovery_required"):
+            existing_attempts = manifest.get("attempts") or {}
+            if not any((rec or {}).get("task_id") == expected_task for rec in existing_attempts.values()):
+                return {
+                    "eligible": False,
+                    "reason": "resume_already_dispatched",
+                    "detail": expected_task,
+                }
+
+        prev_status = cur_st if cur_st in RESUMABLE_SCAN_STATUSES else "interrupted"
+        prev_progress = status_dict.get("progress_percentage", 0)
+        manifest = ExecutionManifestStore.record_resume_authorization(
+            session_dir, scan_id=scan_id, requested_by=requested_by
+        )
+        clear_scan_cancelled(scan_id)
+        manifest = ExecutionManifestStore.record_dispatch(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            domain=domain,
+            task_id=task_id,
+            scan_profile=scan_profile,
+            resume=True,
+            budget_plan=budget_plan,
+            continuations_used=int(manifest.get("continuations_used") or 0),
+        )
+        update_status(
+            scan_id,
+            status="running",
+            stage="resuming",
+            tool="none",
+            is_completed=False,
+            has_error=False,
+            log_message="▶️ تم اعتماد استئناف عملية الفحص من نقطة التوقف.",
+            extra_fields={
+                "execution_finished": False,
+                "scan_completed_fully": False,
+                "finalization_in_progress": False,
+                "resume_eligible": False,
+                "cancellation_reason": None,
+                "error_message": None,
+            },
+            force_transition=True,
+        )
+        return {
+            "eligible": True,
+            "task_id": task_id,
+            "resume_epoch": int(manifest.get("resume_epoch") or 0),
+            "dispatch_epoch": int(manifest.get("current_dispatch_epoch") or 0),
+            "previous_status": prev_status,
+            "previous_progress": prev_progress,
+        }
+
+
+def rollback_manual_resume_dispatch(
+    session_dir: str,
+    scan_id: str,
+    task_id: str,
+    previous_status: str = "stopped",
+    previous_progress: Any = 0,
+    reason: str = "resume_dispatch_failed",
+) -> None:
+    """Restores a non-running resumable state when Celery dispatch fails before worker pickup."""
+    from core.session import update_status
+
+    with _interprocess_manifest_lock(session_dir, create_dir=True):
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        if manifest.get("expected_task_id") != task_id:
+            return
+        attempts = manifest.get("attempts") or {}
+        if any((rec or {}).get("task_id") == task_id for rec in attempts.values()):
+            return
+        manifest["expected_task_id"] = None
+        manifest["manual_recovery_required"] = True
+        manifest["manual_recovery_reason"] = reason
+        ExecutionManifestStore.save(session_dir, manifest)
+        restore_st = previous_status if previous_status in RESUMABLE_SCAN_STATUSES else "stopped"
+        try:
+            prog_val = max(0, min(99, int(previous_progress or 0)))
+        except (TypeError, ValueError):
+            prog_val = 0
+        update_status(
+            scan_id,
+            status=restore_st,
+            stage=restore_st,
+            tool="none",
+            progress=prog_val,
+            is_completed=restore_st == "stopped",
+            has_error=True,
+            error=f"تعذر إرسال مهمة الاستئناف إلى قائمة التنفيذ ({reason}). يمكنك إعادة المحاولة.",
+            extra_fields={
+                "execution_finished": True,
+                "scan_completed_fully": False,
+                "finalization_in_progress": False,
+                "resume_eligible": True,
+                "manual_recovery_required": True,
+            },
+            force_transition=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -864,6 +1100,9 @@ class ScanExecutionLease:
                     self._current_redis_payload = payload
                     self._last_redis_ok_mono = time.monotonic()
                 except Exception as exc:
+                    if _is_lifecycle_exc(exc):
+                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
+                        raise
                     logger.error("[Lifecycle] Distributed Redis lease acquire error for %s (fail-closed): %s", self.scan_id, exc)
                     return False, {"reason": f"redis_acquire_error_fail_closed:{exc}", "mode": "distributed"}
 
@@ -914,6 +1153,9 @@ class ScanExecutionLease:
                     self._current_redis_payload = new_payload
                     self._last_redis_ok_mono = time.monotonic()
                 except Exception as exc:
+                    if _is_lifecycle_exc(exc):
+                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
+                        raise
                     self._ownership_lost = True
                     self._loss_reason = f"redis_error_during_identity_upgrade:{exc}"
                     return False
@@ -1006,6 +1248,9 @@ class ScanExecutionLease:
                     self._current_redis_payload = new_payload
                     self._last_redis_ok_mono = time.monotonic()
                 except Exception as exc:
+                    if _is_lifecycle_exc(exc):
+                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
+                        raise
                     now_m = time.monotonic()
                     last_ok = self._last_redis_ok_mono or now_m
                     grace_limit = min(self.ttl_seconds * 0.7, max(1.0, self.ttl_seconds - 0.5))
@@ -1076,6 +1321,9 @@ class ScanExecutionLease:
                         self._loss_reason = "redis_lease_owned_by_other"
                     return False
             except Exception as exc:
+                if _is_lifecycle_exc(exc):
+                    _reset_redis_after_lifecycle_interrupt(self.redis_client)
+                    raise
                 if strict:
                     with self._lock:
                         self._ownership_lost = True
@@ -1188,6 +1436,8 @@ def acquire_owned_attempt(
         )
     except Exception as exc:
         lease.release()
+        if _is_lifecycle_exc(exc):
+            raise
         return False, None, None, {"reason": f"fencing_allocation_failed:{exc}"}
 
     if not lease.update_identity(identity):
@@ -1211,7 +1461,9 @@ class LeaseHeartbeatManager:
     - Tracks both process liveness and genuine work progress (`progressing`,
       `running_silent`, `waiting_resource`, `no_progress`, `stalled`, `cancelled`, `ownership_lost`).
     - Invokes `on_abort(reason)` immediately if ownership is lost, scan is cancelled,
-      or progress/liveness violates configured timeouts.
+      or progress/liveness violates configured timeouts, while keeping the lease
+      renewed for a bounded `graceful_shutdown_seconds` window on local abort
+      so the executor can unwind and publish fenced terminal state safely.
     """
 
     def __init__(
@@ -1223,6 +1475,7 @@ class LeaseHeartbeatManager:
         check_cancelled_fn: Optional[Callable[[str], bool]] = None,
         no_progress_timeout_seconds: Optional[float] = None,
         silent_process_grace_seconds: Optional[float] = None,
+        graceful_shutdown_seconds: Optional[float] = None,
     ):
         self.lease = lease
         self.renew_interval = max(
@@ -1242,10 +1495,21 @@ class LeaseHeartbeatManager:
                 else max(self.stall_timeout_seconds * 2.0, 1800.0)
             ),
         )
+        default_grace = float(
+            os.getenv(
+                "YEMENSCAN_GRACEFUL_ABORT_RENEW_SECONDS",
+                str(min(120.0, max(15.0, float(lease.ttl_seconds)))),
+            )
+        )
+        self.graceful_shutdown_seconds = max(
+            0.5,
+            float(graceful_shutdown_seconds if graceful_shutdown_seconds is not None else default_grace),
+        )
         self.on_abort = on_abort
         self._check_cancelled_fn = check_cancelled_fn
 
         self._stop_event = threading.Event()
+        self._abort_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._state_lock = threading.RLock()
         self._start_mono = time.monotonic()
@@ -1261,6 +1525,11 @@ class LeaseHeartbeatManager:
         self._stall_reason: Optional[str] = None
         self._cancelled_detected = False
         self._abort_reason: Optional[str] = None
+        self._primary_abort_kind: Optional[str] = None
+        self._primary_abort_reason: Optional[str] = None
+        self._secondary_ownership_loss_reason: Optional[str] = None
+        self._abort_triggered_mono: Optional[float] = None
+        self._waiting_reason: Optional[str] = None
         self._abort_invoked = False
 
     def _is_cancelled(self) -> bool:
@@ -1288,6 +1557,7 @@ class LeaseHeartbeatManager:
             self._last_progress_mono = now_m
             self._last_liveness_mono = now_m
             self._error_spam_detected = False
+            self._waiting_reason = None
             if stage is not None:
                 self._current_stage = stage
             if tool is not None:
@@ -1324,15 +1594,42 @@ class LeaseHeartbeatManager:
             if is_meaningful_progress:
                 self._last_progress_mono = now_m
                 self._error_spam_detected = False
-            if state is not None and not self._stall_detected:
+                self._waiting_reason = None
+            if state is not None and not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
                 self._progress_state = state
 
     def mark_waiting_resource(self, reason: str = "waiting_resource") -> None:
+        """
+        Records bounded waiting on a resource/dependency without resetting meaningful
+        progress timestamps (prevents infinite waiting loops from masking a stall).
+        """
         with self._state_lock:
             now_m = time.monotonic()
-            self._progress_state = "waiting_resource"
-            self._last_progress_mono = now_m
             self._last_liveness_mono = now_m
+            self._waiting_reason = reason
+            if not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
+                self._progress_state = "waiting_resource"
+
+    def is_aborted(self) -> bool:
+        with self._state_lock:
+            return bool(
+                self._abort_event.is_set()
+                or self._stall_detected
+                or self._cancelled_detected
+                or self.lease.ownership_lost
+            )
+
+    def get_abort_state(self) -> Tuple[Optional[str], Optional[str]]:
+        with self._state_lock:
+            if self.lease.ownership_lost:
+                return ("ownership_lost", self.lease.loss_reason or "ownership_lost")
+            if self._cancelled_detected:
+                return ("cancelled", self._primary_abort_reason or "cancelled")
+            if self._stall_detected:
+                return ("stalled", self._stall_reason or self._primary_abort_reason or "stalled")
+            if self._primary_abort_kind is not None:
+                return (self._primary_abort_kind, self._primary_abort_reason)
+            return (None, None)
 
     def get_snapshot(self) -> Dict[str, Any]:
         with self._state_lock:
@@ -1353,6 +1650,11 @@ class LeaseHeartbeatManager:
                 "ownership_lost": self.lease.ownership_lost,
                 "loss_reason": self.lease.loss_reason,
                 "abort_reason": self._abort_reason,
+                "primary_abort_kind": self._primary_abort_kind,
+                "primary_abort_reason": self._primary_abort_reason,
+                "secondary_ownership_loss_reason": self._secondary_ownership_loss_reason,
+                "waiting_reason": self._waiting_reason,
+                "aborted": self.is_aborted(),
             }
 
     def has_ownership(self, strict: bool = False) -> bool:
@@ -1373,13 +1675,25 @@ class LeaseHeartbeatManager:
         return None
 
     def assert_healthy(self) -> None:
+        if self.lease.ownership_lost or not self.lease.has_ownership():
+            with self._state_lock:
+                p_kind = self._primary_abort_kind
+                p_reason = self._primary_abort_reason
+                loss_r = self.lease.loss_reason or "unknown"
+            msg = f"Execution lease lost for {self.lease.scan_id}: {loss_r}"
+            sec_loss = None
+            if p_kind and p_kind != "ownership_lost":
+                sec_loss = loss_r
+                msg = f"{msg} (original_cause={p_kind}:{p_reason or p_kind})"
+            raise OwnershipLostError(
+                msg,
+                primary_cause=p_kind or "ownership_lost",
+                primary_reason=p_reason or loss_r,
+                secondary_ownership_loss_reason=sec_loss,
+            )
         if self._is_cancelled() or self._cancelled_detected:
             from core.runner import ScanCancelledException
             raise ScanCancelledException(f"Scan {self.lease.scan_id} was cancelled.")
-        if self.lease.ownership_lost or not self.lease.has_ownership():
-            raise OwnershipLostError(
-                f"Execution lease lost for {self.lease.scan_id}: {self.lease.loss_reason or 'unknown'}"
-            )
         with self._state_lock:
             now_m = time.monotonic()
             stall_hit = self._evaluate_stall_locked(now_m)
@@ -1391,6 +1705,9 @@ class LeaseHeartbeatManager:
                 else:
                     elapsed_s = now_m - self._last_progress_mono
                     limit_s = self.stall_timeout_seconds
+                if self._primary_abort_kind is None:
+                    self._primary_abort_kind = "stalled"
+                    self._primary_abort_reason = self._stall_reason or "stalled"
                 self._progress_state = "stalled"
                 raise ScanStalledError(
                     f"Scan {self.lease.scan_id} {self._stall_reason or 'stalled'} at stage={self._current_stage} "
@@ -1398,6 +1715,7 @@ class LeaseHeartbeatManager:
                 )
 
     def _trigger_abort(self, reason: str) -> None:
+        self._abort_event.set()
         with self._state_lock:
             if self._abort_invoked:
                 return
@@ -1411,17 +1729,40 @@ class LeaseHeartbeatManager:
 
     def _loop(self) -> None:
         while not self._stop_event.wait(self.renew_interval):
+            if not self.lease.renew():
+                loss_r = self.lease.loss_reason or "ownership_lost"
+                with self._state_lock:
+                    if self._primary_abort_kind is not None and self._primary_abort_kind != "ownership_lost":
+                        self._secondary_ownership_loss_reason = loss_r
+                    else:
+                        self._primary_abort_kind = "ownership_lost"
+                        self._primary_abort_reason = loss_r
+                        self._progress_state = "ownership_lost"
+                self._trigger_abort(loss_r)
+                break
+
+            with self._state_lock:
+                in_grace = self._abort_triggered_mono is not None
+                grace_expired = (
+                    in_grace
+                    and (time.monotonic() - float(self._abort_triggered_mono)) >= self.graceful_shutdown_seconds
+                )
+            if in_grace:
+                if grace_expired:
+                    break
+                continue
+
             if self._is_cancelled():
                 with self._state_lock:
                     self._cancelled_detected = True
                     self._progress_state = "cancelled"
+                    if self._primary_abort_kind is None:
+                        self._primary_abort_kind = "cancelled"
+                        self._primary_abort_reason = "cancelled"
+                    self._abort_triggered_mono = time.monotonic()
                 self._trigger_abort("cancelled")
-                break
-            if not self.lease.renew():
-                with self._state_lock:
-                    self._progress_state = "ownership_lost"
-                self._trigger_abort(self.lease.loss_reason or "ownership_lost")
-                break
+                continue
+
             abort_stall: Optional[str] = None
             with self._state_lock:
                 stall_hit = self._evaluate_stall_locked(time.monotonic())
@@ -1429,14 +1770,22 @@ class LeaseHeartbeatManager:
                     self._stall_detected = True
                     self._stall_reason = stall_hit[0]
                     self._progress_state = "stalled"
+                    if self._primary_abort_kind is None:
+                        self._primary_abort_kind = "stalled"
+                        self._primary_abort_reason = stall_hit[0]
+                    self._abort_triggered_mono = time.monotonic()
                     abort_stall = stall_hit[0]
             if abort_stall is not None:
                 self._trigger_abort(abort_stall)
-                break
+                continue
 
     def start(self) -> "LeaseHeartbeatManager":
         if self._thread is not None and self._thread.is_alive():
             return self
+        with self._state_lock:
+            now_m = time.monotonic()
+            self._last_progress_mono = now_m
+            self._last_liveness_mono = now_m
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._loop,
@@ -1660,6 +2009,41 @@ def _inspect_workload_counts(session_dir: Optional[str]) -> Dict[str, int]:
     return counts
 
 
+def _get_accumulated_consumed_seconds(session_dir: Optional[str], manifest: Optional[Dict[str, Any]] = None) -> int:
+    """Sums execution wall seconds across all recorded attempts (ended + currently running)."""
+    m = manifest or (ExecutionManifestStore.load(session_dir) if session_dir else {})
+    attempts = m.get("attempts") or {}
+    now_dt = datetime.now(timezone.utc)
+    total = 0.0
+    for rec in attempts.values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("elapsed_seconds") is not None and rec.get("ended_at"):
+            try:
+                total += max(0.0, float(rec.get("elapsed_seconds") or 0.0))
+                continue
+            except (TypeError, ValueError):
+                pass
+        st_raw = rec.get("started_at")
+        if not st_raw:
+            continue
+        try:
+            st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00"))
+            if st_dt.tzinfo is None:
+                st_dt = st_dt.replace(tzinfo=timezone.utc)
+            end_raw = rec.get("ended_at")
+            if end_raw:
+                en_dt = datetime.fromisoformat(str(end_raw).replace("Z", "+00:00"))
+                if en_dt.tzinfo is None:
+                    en_dt = en_dt.replace(tzinfo=timezone.utc)
+            else:
+                en_dt = now_dt
+            total += max(0.0, (en_dt - st_dt).total_seconds())
+        except Exception:
+            continue
+    return int(total)
+
+
 def compute_adaptive_lifecycle_budget(
     profile_cfg: Dict[str, Any],
     session_dir: Optional[str] = None,
@@ -1668,6 +2052,7 @@ def compute_adaptive_lifecycle_budget(
     visibility_timeout: Optional[int] = None,
     max_continuations: Optional[int] = None,
     absolute_max_wall: Optional[int] = None,
+    consumed_seconds: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Computes an adaptive execution budget scaled by actual discovered workload
@@ -1737,7 +2122,20 @@ def compute_adaptive_lifecycle_budget(
     if slice_soft >= slice_hard:
         slice_soft = max(60, slice_hard - 300)
 
-    can_continue = continuations_used < max_cont and total_adaptive_ceiling > slice_soft
+    consumed_int = max(0, int(consumed_seconds or 0))
+    remaining_global = max(0, int(total_adaptive_ceiling) - consumed_int)
+    if remaining_global <= 0:
+        slice_soft = 0
+        slice_hard = 0
+    elif remaining_global < slice_hard:
+        slice_hard = remaining_global
+        slice_soft = max(0, min(slice_soft, slice_hard - 60))
+
+    can_continue = (
+        continuations_used < max_cont
+        and remaining_global > 600
+        and total_adaptive_ceiling > slice_soft
+    )
 
     stall_default = max(1.0, float(os.getenv("YEMENSCAN_SCAN_STALL_TIMEOUT_SECONDS", str(DEFAULT_STALL_TIMEOUT))))
     no_prog_default = max(1.0, float(os.getenv("YEMENSCAN_SCAN_NO_PROGRESS_TIMEOUT_SECONDS", str(stall_default))))
@@ -1754,6 +2152,8 @@ def compute_adaptive_lifecycle_budget(
         "queue_wait_headroom_seconds": int(queue_wait_headroom),
         "effective_visibility_margin": int(effective_vis_margin),
         "total_adaptive_ceiling": int(total_adaptive_ceiling),
+        "consumed_seconds": consumed_int,
+        "remaining_global_budget": int(remaining_global),
         "estimated_remaining_seconds": int(estimated_remaining),
         "pre_discovery_estimate": not has_discovered_workload,
         "continuations_used": int(continuations_used),
@@ -1800,6 +2200,34 @@ def _call_ingest_fn(ingest_fn: Callable[..., Any], db: Any, scan_id: str, **kwar
     return ingest_fn(db, scan_id, **kwargs)
 
 
+def _resolve_terminal_progress(
+    session_dir: str,
+    final_status: str,
+    explicit_progress: Optional[int] = None,
+) -> int:
+    """Computes truthful terminal progress: 100 only for completed/blocked_no_targets, clamped <100 otherwise."""
+    st_norm = str(final_status or "").strip().lower()
+    is_full_complete = st_norm in ("completed", "blocked_no_targets")
+    if explicit_progress is not None:
+        try:
+            val = max(0, min(100, int(explicit_progress)))
+            return val if is_full_complete else min(val, 99)
+        except (TypeError, ValueError):
+            pass
+    if is_full_complete:
+        return 100
+    status_path = os.path.join(session_dir, "status.json")
+    if os.path.exists(status_path):
+        try:
+            with open(status_path, "r", encoding="utf-8") as sf:
+                st_data = json.load(sf) or {}
+            raw = st_data.get("progress_percentage", st_data.get("progress", 0))
+            return max(0, min(99, int(raw or 0)))
+        except Exception:
+            pass
+    return 0
+
+
 class AttemptResultPublisher:
     """
     Stages outputs inside `{session_dir}/attempts/{attempt_id}/`, validates lease &
@@ -1831,7 +2259,12 @@ class AttemptResultPublisher:
         db_session_factory: Optional[Callable[[], Any]] = None,
         ingest_fn: Optional[Callable[..., Any]] = None,
         on_after_files_before_db: Optional[Callable[[], None]] = None,
+        progress: Optional[int] = None,
+        terminal_reason: Optional[str] = None,
+        terminal_reason_detail: Optional[str] = None,
     ) -> Dict[str, Any]:
+        pub_t0 = time.perf_counter()
+        timings_ms: Dict[str, float] = {}
         if lease_or_mgr is not None and not _call_has_ownership(lease_or_mgr, strict=True):
             raise OwnershipLostError(
                 f"Refusing result publication for {self.scan_id}: attempt {self.identity.attempt_id} lost ownership."
@@ -1845,18 +2278,28 @@ class AttemptResultPublisher:
             )
 
         published_at = _utc_now_iso()
+        eff_progress = _resolve_terminal_progress(self.session_dir, final_status, progress)
+        eff_reason = terminal_reason or final_status
         enriched_meta = dict(metadata_dict or {})
         enriched_meta["attempt_id"] = self.identity.attempt_id
         enriched_meta["fencing_token"] = self.identity.fencing_token
         enriched_meta["task_id"] = self.identity.task_id
         enriched_meta["final_status"] = final_status
+        enriched_meta["progress_percentage"] = eff_progress
+        enriched_meta["terminal_reason"] = eff_reason
+        if terminal_reason_detail:
+            enriched_meta["terminal_reason_detail"] = terminal_reason_detail
         enriched_meta["published_at"] = published_at
         if isinstance(metadata_dict, dict):
             metadata_dict["published_at"] = published_at
+            metadata_dict["progress_percentage"] = eff_progress
+            metadata_dict["terminal_reason"] = eff_reason
 
         # 1. Stage all outputs in isolated attempt directory
+        t_stage = time.perf_counter()
         staged_vulns_path = self.stage_json("unified_vulnerabilities.json", unified_findings)
         staged_meta_path = self.stage_json("scan_metadata.json", enriched_meta)
+        timings_ms["stage_ms"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
         bundle = {
             "scan_id": self.scan_id,
             "target_domain": domain,
@@ -1864,7 +2307,9 @@ class AttemptResultPublisher:
             "fencing_token": self.identity.fencing_token,
             "task_id": self.identity.task_id,
             "final_status": final_status,
-            "progress": 100,
+            "progress": eff_progress,
+            "terminal_reason": eff_reason,
+            "terminal_reason_detail": terminal_reason_detail,
             "has_error": final_status in ("failed", "partial", "timed_out", "blocked_no_targets"),
             "scan_profile": scan_profile,
             "tool_statuses": dict(tool_statuses),
@@ -1876,21 +2321,51 @@ class AttemptResultPublisher:
         }
         self.stage_json("publication_bundle.json", bundle)
 
+        # Re-verify strict ownership after staging and immediately BEFORE canonical file promotion
+        if lease_or_mgr is not None and not _call_has_ownership(lease_or_mgr, strict=True):
+            raise OwnershipLostError(
+                f"Ownership lost after staging before file promotion for {self.scan_id} (attempt={self.identity.attempt_id})."
+            )
+        manifest = ExecutionManifestStore.load(self.session_dir, scan_id=self.scan_id)
+        if self.identity.fencing_token < int(manifest.get("current_fencing_token") or 0):
+            raise OwnershipLostError(
+                f"Fencing token superseded before file promotion for {self.scan_id} (attempt={self.identity.attempt_id})."
+            )
+
         # 2. Promote staged files atomically
+        t_promote = time.perf_counter()
         ExecutionManifestStore.set_publication_state(
             self.session_dir,
             self.identity.attempt_id,
             self.identity.fencing_token,
             "publishing_files",
         )
-        atomic_write_json(os.path.join(self.session_dir, "unified_vulnerabilities.json"), unified_findings, indent=2, fsync=True)
-        atomic_write_json(os.path.join(self.session_dir, "scan_metadata.json"), enriched_meta, indent=2, fsync=True)
+        try:
+            atomic_write_json(os.path.join(self.session_dir, "unified_vulnerabilities.json"), unified_findings, indent=2, fsync=True)
+            atomic_write_json(os.path.join(self.session_dir, "scan_metadata.json"), enriched_meta, indent=2, fsync=True)
+        except Exception as file_exc:
+            ExecutionManifestStore.set_publication_state(
+                self.session_dir,
+                self.identity.attempt_id,
+                self.identity.fencing_token,
+                "file_promote_failed",
+                detail=f"{type(file_exc).__name__}: {str(file_exc)[:240]}",
+            )
+            raise
+        timings_ms["promote_ms"] = round((time.perf_counter() - t_promote) * 1000.0, 2)
 
         if on_after_files_before_db is not None:
             on_after_files_before_db()
 
         # 3. Re-check ownership right before DB mutation (strict)
         if lease_or_mgr is not None and not _call_has_ownership(lease_or_mgr, strict=True):
+            ExecutionManifestStore.set_publication_state(
+                self.session_dir,
+                self.identity.attempt_id,
+                self.identity.fencing_token,
+                "db_ingest_failed",
+                detail="ownership_lost_before_db_commit",
+            )
             raise OwnershipLostError(
                 f"Ownership lost mid-publication before DB commit for {self.scan_id} (attempt={self.identity.attempt_id})."
             )
@@ -1902,24 +2377,50 @@ class AttemptResultPublisher:
             "publishing_db",
         )
 
-        if db_session_factory is not None and ingest_fn is not None:
-            with db_session_factory() as db:
-                _call_ingest_fn(
-                    ingest_fn,
-                    db,
-                    self.scan_id,
-                    domain=domain,
-                    session_dir=self.session_dir,
-                    attempt_id=self.identity.attempt_id,
-                    fencing_token=self.identity.fencing_token,
-                    replace_existing_findings=True,
-                    override_final_status=final_status,
-                    override_stage=final_status,
-                    override_progress=100,
-                    published_at=published_at,
-                )
+        t_db = time.perf_counter()
+        try:
+            if db_session_factory is not None and ingest_fn is not None:
+                with db_session_factory() as db:
+                    _call_ingest_fn(
+                        ingest_fn,
+                        db,
+                        self.scan_id,
+                        domain=domain,
+                        session_dir=self.session_dir,
+                        attempt_id=self.identity.attempt_id,
+                        fencing_token=self.identity.fencing_token,
+                        replace_existing_findings=True,
+                        override_final_status=final_status,
+                        override_stage=final_status,
+                        override_progress=eff_progress,
+                        published_at=published_at,
+                    )
+        except Exception as db_exc:
+            ExecutionManifestStore.set_publication_state(
+                self.session_dir,
+                self.identity.attempt_id,
+                self.identity.fencing_token,
+                "db_ingest_failed",
+                detail=f"{type(db_exc).__name__}: {str(db_exc)[:240]}",
+            )
+            raise
+        timings_ms["db_ingest_ms"] = round((time.perf_counter() - t_db) * 1000.0, 2)
 
         # 4. Mark publication committed BEFORE final status exposure
+        timings_ms["publish_total_ms"] = round((time.perf_counter() - pub_t0) * 1000.0, 2)
+        if isinstance(enriched_meta.get("finalization_timings_ms"), dict):
+            enriched_meta["finalization_timings_ms"].update(timings_ms)
+            enriched_meta["finalization_timings_ms"]["total_ms"] = round(
+                float(enriched_meta["finalization_timings_ms"].get("unification_ms") or 0.0)
+                + float(enriched_meta["finalization_timings_ms"].get("metadata_packaging_ms") or 0.0)
+                + timings_ms["publish_total_ms"],
+                2,
+            )
+            self.stage_json("scan_metadata.json", enriched_meta)
+            atomic_write_json(os.path.join(self.session_dir, "scan_metadata.json"), enriched_meta, indent=2, fsync=True)
+            bundle["scan_metadata_sha256"] = _sha256_file(staged_meta_path)
+        bundle["timings_ms"] = timings_ms
+        self.stage_json("publication_bundle.json", bundle)
         ExecutionManifestStore.set_publication_state(
             self.session_dir,
             self.identity.attempt_id,
@@ -1953,7 +2454,7 @@ def reconcile_interrupted_publication(
     with _interprocess_manifest_lock(session_dir, create_dir=False):
         manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
         pub_state = str(manifest.get("publication_state") or "none").strip().lower()
-        if pub_state not in ("publishing_files", "publishing_db"):
+        if pub_state not in ("publishing_files", "publishing_db", "db_ingest_failed", "file_promote_failed"):
             return {"reconciled": False, "publication_state": pub_state}
 
         cur_tok = int(manifest.get("current_fencing_token") or 0)
@@ -2012,6 +2513,19 @@ def reconcile_interrupted_publication(
                 "attempt_id": aid,
                 "fencing_token": tok,
             }
+        manifest_active_att = manifest.get("active_attempt_id")
+        if manifest_active_att is not None and manifest_active_att != aid:
+            manifest["publication_state"] = "aborted_stale"
+            manifest["publication_detail"] = f"newer_active_attempt_{manifest_active_att}_supersedes_{aid}"
+            ExecutionManifestStore.save(session_dir, manifest)
+            return {
+                "reconciled": False,
+                "publication_state": "aborted_stale",
+                "reason": "newer_active_attempt_present",
+                "attempt_id": aid,
+                "active_attempt_id": manifest_active_att,
+                "fencing_token": tok,
+            }
 
         att_dir = os.path.dirname(bpath)
         try:
@@ -2029,8 +2543,13 @@ def reconcile_interrupted_publication(
 
             final_status = str(bundle.get("final_status") or meta.get("final_status") or "completed").strip().lower()
             published_at = str(bundle.get("published_at") or meta.get("published_at") or _utc_now_iso())
+            eff_progress = _resolve_terminal_progress(session_dir, final_status, bundle.get("progress"))
+            eff_reason = str(bundle.get("terminal_reason") or meta.get("terminal_reason") or final_status)
+            eff_detail = bundle.get("terminal_reason_detail") or meta.get("terminal_reason_detail") or meta.get("error_message")
             meta["published_at"] = published_at
             meta["final_status"] = final_status
+            meta["progress_percentage"] = eff_progress
+            meta["terminal_reason"] = eff_reason
 
             atomic_write_json(os.path.join(session_dir, "unified_vulnerabilities.json"), vulns, indent=2, fsync=True)
             atomic_write_json(os.path.join(session_dir, "scan_metadata.json"), meta, indent=2, fsync=True)
@@ -2048,7 +2567,7 @@ def reconcile_interrupted_publication(
                         replace_existing_findings=True,
                         override_final_status=final_status,
                         override_stage=final_status,
-                        override_progress=100,
+                        override_progress=eff_progress,
                         published_at=published_at,
                     )
 
@@ -2065,20 +2584,25 @@ def reconcile_interrupted_publication(
             try:
                 from core.session import update_status
                 has_err = final_status in ("failed", "partial", "timed_out", "blocked_no_targets")
+                err_txt = str(eff_detail or f"انتهت عملية الفحص بالحالة {final_status} ({eff_reason}).") if has_err else None
                 update_status(
                     scan_id,
                     status=final_status,
                     stage=final_status,
-                    progress=100,
+                    tool="none",
+                    progress=eff_progress,
                     is_completed=True,
                     has_error=has_err,
+                    error=err_txt,
                     tool_status=bundle.get("tool_statuses") if isinstance(bundle.get("tool_statuses"), dict) else None,
                     attempt_id=aid,
                     fencing_token=tok,
+                    clear_active_attempt=True,
                     extra_fields={
                         "published_attempt_id": aid,
                         "published_at": published_at,
                         "publication_state": "committed",
+                        "terminal_reason": eff_reason,
                     },
                     force_transition=True,
                 )
@@ -2091,14 +2615,264 @@ def reconcile_interrupted_publication(
                 "attempt_id": aid,
                 "fencing_token": tok,
                 "final_status": final_status,
+                "progress": eff_progress,
                 "published_at": published_at,
             }
         except Exception as exc:
+            if _is_lifecycle_exc(exc):
+                raise
             manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
             manifest["publication_state"] = "failed"
             manifest["publication_detail"] = f"reconcile_error:{exc}"
             ExecutionManifestStore.save(session_dir, manifest)
             return {"reconciled": False, "publication_state": "failed", "reason": str(exc)}
+
+
+def reconcile_stranded_scan_status(
+    session_dir: str,
+    scan_id: str,
+    *,
+    expected_attempt_id: Optional[str] = None,
+    expected_fencing_token: Optional[int] = None,
+    primary_cause: Optional[str] = None,
+    primary_reason: Optional[str] = None,
+    secondary_ownership_loss_reason: Optional[str] = None,
+    db_session_factory: Optional[Callable[[], Any]] = None,
+    redis_client: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Safely reconciles a scan left in `running`/`queued`/`pending` when an execution
+    attempt terminated cleanly or lost ownership and NO newer/active attempt holds
+    or supersedes it.
+
+    Fail-closed guarantees:
+    - Refuses whenever an active lease is held or a continuation is pending.
+    - Refuses if a newer fencing token exists in manifest, status.json, or PostgreSQL.
+    - Never promotes unverified/partial results or marks a failed/aborted scan as `completed`.
+    - Preserves original failure cause plus secondary ownership loss details.
+    """
+    if not session_dir or not os.path.isdir(session_dir):
+        return {"reconciled": False, "reason": "missing_session_dir"}
+
+    with _interprocess_manifest_lock(session_dir, create_dir=False):
+        if ScanExecutionLease.is_actively_locked(scan_id, session_dir, redis_client=redis_client):
+            return {"reconciled": False, "reason": "active_lease_held"}
+
+        st_path = os.path.join(session_dir, "status.json")
+        if not os.path.isfile(st_path):
+            return {"reconciled": False, "reason": "status_file_missing"}
+        try:
+            with open(st_path, "r", encoding="utf-8") as sf:
+                status_dict = json.load(sf) or {}
+        except Exception:
+            return {"reconciled": False, "reason": "status_unreadable"}
+
+        cur_st = str(status_dict.get("status") or "").strip().lower()
+        if cur_st not in ("running", "queued", "pending"):
+            return {"reconciled": False, "reason": "already_non_running", "current_status": cur_st}
+
+        m_path = ExecutionManifestStore.path_for(session_dir)
+        has_manifest = os.path.isfile(m_path)
+        if expected_attempt_id is None and not has_manifest:
+            return {"reconciled": False, "reason": "manifest_missing_untracked"}
+
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        pub_state_now = str(manifest.get("publication_state") or "none").strip().lower()
+        if pub_state_now in ("publishing_files", "publishing_db"):
+            return {"reconciled": False, "reason": "publication_in_progress"}
+        pc = manifest.get("pending_continuation")
+        if isinstance(pc, dict) and pc.get("state") in ("dispatching", "enqueued"):
+            return {"reconciled": False, "reason": "pending_continuation_active"}
+
+        expected_dispatch_task = manifest.get("expected_task_id")
+        if expected_dispatch_task and not manifest.get("manual_recovery_required") and not manifest.get("active_attempt_id"):
+            known_attempts = manifest.get("attempts") or {}
+            if not any((rec or {}).get("task_id") == expected_dispatch_task for rec in known_attempts.values()):
+                return {"reconciled": False, "reason": "dispatched_task_pending_pickup"}
+
+        manifest_active_att = manifest.get("active_attempt_id")
+        attempts = dict(manifest.get("attempts") or {})
+        if manifest_active_att:
+            if expected_attempt_id is None or manifest_active_att != expected_attempt_id:
+                active_rec = attempts.get(manifest_active_att) or {}
+                if active_rec.get("status") == "running":
+                    return {"reconciled": False, "reason": "other_attempt_active", "active_attempt_id": manifest_active_att}
+
+        cur_tok = int(manifest.get("current_fencing_token") or 0)
+        pub_tok = int(manifest.get("published_fencing_token") or 0)
+        st_tok = int(status_dict.get("active_fencing_token") or 0)
+        db_pub_tok = 0
+        if db_session_factory is not None:
+            try:
+                from models import ScanSessions
+                with db_session_factory() as db_chk:
+                    sess_chk = db_chk.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                    if sess_chk and isinstance(sess_chk.stats_summary, dict):
+                        db_pub_tok = int(sess_chk.stats_summary.get("published_fencing_token") or 0)
+            except Exception:
+                db_pub_tok = 0
+
+        eff_att_id = expected_attempt_id
+        eff_tok = expected_fencing_token
+        eff_cause = primary_cause
+        eff_reason = primary_reason
+        eff_sec_loss = secondary_ownership_loss_reason
+
+        if eff_att_id is None:
+            if manifest_active_att is not None:
+                return {"reconciled": False, "reason": "active_attempt_present", "active_attempt_id": manifest_active_att}
+            latest_att_id = None
+            latest_att_rec: Dict[str, Any] = {}
+            best_tok = -1
+            for aid, rec in attempts.items():
+                if not isinstance(rec, dict):
+                    continue
+                t_val = int(rec.get("fencing_token") or 0)
+                if t_val >= best_tok:
+                    best_tok = t_val
+                    latest_att_id = aid
+                    latest_att_rec = rec
+            if not latest_att_id or latest_att_rec.get("status") not in (
+                "ownership_lost",
+                "timed_out",
+                "failed",
+                "interrupted",
+                "cancelled",
+            ):
+                return {"reconciled": False, "reason": "no_ended_latest_attempt"}
+            eff_att_id = latest_att_id
+            eff_tok = best_tok
+            eff_cause = eff_cause or latest_att_rec.get("original_abort_cause")
+            eff_reason = eff_reason or latest_att_rec.get("original_abort_reason") or latest_att_rec.get("reason")
+            eff_sec_loss = eff_sec_loss or latest_att_rec.get("secondary_ownership_loss_reason")
+
+        if eff_tok is None and eff_att_id in attempts:
+            eff_tok = int((attempts[eff_att_id] or {}).get("fencing_token") or 0)
+        eff_tok_int = int(eff_tok or 0)
+
+        max_tok = max(cur_tok, pub_tok, st_tok, db_pub_tok)
+        if eff_tok_int < max_tok:
+            return {
+                "reconciled": False,
+                "reason": "superseded_by_newer_attempt",
+                "expected_fencing_token": eff_tok_int,
+                "max_fencing_token": max_tok,
+            }
+        if manifest_active_att is not None and eff_att_id is not None and manifest_active_att != eff_att_id:
+            return {
+                "reconciled": False,
+                "reason": "superseded_by_active_attempt",
+                "expected_attempt_id": eff_att_id,
+                "active_attempt_id": manifest_active_att,
+            }
+
+        reason_str = str(eff_reason or "").strip()
+        cause_str = str(eff_cause or "").strip().lower()
+        if cause_str == "stalled" or reason_str.startswith(("stalled", "no_progress", "silent_grace")):
+            target_status = "timed_out"
+            is_comp = True
+            manual_rec = False
+            msg = f"توقّف الفحص بعد رصد تعثّر التنفيذ ({reason_str or 'stalled'})"
+            if eff_sec_loss:
+                msg = f"{msg}؛ وفُقدت ملكية الجلسة لاحقًا ({eff_sec_loss})"
+        elif cause_str == "cancelled":
+            target_status = "stopped"
+            is_comp = True
+            manual_rec = False
+            msg = None
+        else:
+            target_status = "interrupted"
+            is_comp = False
+            manual_rec = True
+            msg = f"توقفت محاولة التنفيذ لعدم استقرار أو فقدان ملكية الجلسة ({eff_sec_loss or reason_str or 'ownership_lost'})، الجلسة جاهزة للاستئناف الصريح."
+
+        eff_progress = _resolve_terminal_progress(session_dir, target_status)
+        eff_term_reason = cause_str or reason_str or target_status
+        try:
+            from core.session import update_status
+            update_status(
+                scan_id,
+                status=target_status,
+                stage=target_status,
+                tool="none",
+                progress=eff_progress,
+                is_completed=is_comp,
+                has_error=(target_status != "stopped"),
+                error=msg,
+                attempt_id=eff_att_id,
+                fencing_token=eff_tok_int,
+                clear_active_attempt=True,
+                log_message=msg or "🛑 تم تحديث حالة الجلسة إلى stopped بعد انتهاء المحاولة.",
+                extra_fields={
+                    "original_abort_cause": cause_str or None,
+                    "original_abort_reason": reason_str or None,
+                    "secondary_ownership_loss_reason": eff_sec_loss,
+                    "reconciled_stranded_state": True,
+                    "manual_recovery_required": manual_rec,
+                    "terminal_reason": eff_term_reason,
+                },
+                force_transition=True,
+            )
+        except Exception as exc:
+            return {"reconciled": False, "reason": f"status_update_failed:{exc}"}
+
+        if db_session_factory is not None:
+            try:
+                from models import ScanSessions
+                with db_session_factory() as db_sess:
+                    sess = db_sess.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                    if sess is not None:
+                        cur_db_pub = 0
+                        if isinstance(sess.stats_summary, dict):
+                            cur_db_pub = int(sess.stats_summary.get("published_fencing_token") or 0)
+                        db_st = str(sess.status or "").strip().lower()
+                        if cur_db_pub <= eff_tok_int and db_st in ("running", "queued", "pending"):
+                            sess.status = target_status
+                            sess.current_stage = target_status
+                            sess.progress = eff_progress
+                            merged_db_stats = dict(sess.stats_summary or {}) if isinstance(sess.stats_summary, dict) else {}
+                            merged_db_stats["active_attempt_id"] = None
+                            merged_db_stats["current_tool"] = "none"
+                            merged_db_stats["terminal_reason"] = eff_term_reason
+                            if eff_att_id:
+                                merged_db_stats["last_attempt_id"] = eff_att_id
+                            sess.stats_summary = merged_db_stats
+                            if is_comp and sess.completed_at is None:
+                                sess.completed_at = datetime.now(timezone.utc)
+                            db_sess.commit()
+            except Exception as db_exc:
+                logger.warning("[Lifecycle] DB stranded reconciliation skipped/failed for %s: %s", scan_id, db_exc)
+
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        attempts = dict(manifest.get("attempts") or {})
+        if eff_att_id:
+            rec = dict(attempts.get(eff_att_id) or {"attempt_id": eff_att_id, "fencing_token": eff_tok_int})
+            rec["reconciled_status"] = target_status
+            if cause_str:
+                rec["original_abort_cause"] = cause_str
+            if reason_str:
+                rec["original_abort_reason"] = reason_str
+            if eff_sec_loss:
+                rec["secondary_ownership_loss_reason"] = eff_sec_loss
+            rec["reconciled_at"] = _utc_now_iso()
+            attempts[eff_att_id] = rec
+            manifest["attempts"] = attempts
+        if manifest.get("active_attempt_id") == eff_att_id:
+            manifest["active_attempt_id"] = None
+        if target_status == "interrupted":
+            manifest["manual_recovery_required"] = True
+            manifest["manual_recovery_reason"] = eff_sec_loss or reason_str or "stranded_attempt_reconciled"
+        ExecutionManifestStore.save(session_dir, manifest)
+
+        return {
+            "reconciled": True,
+            "status": target_status,
+            "attempt_id": eff_att_id,
+            "fencing_token": eff_tok_int,
+            "original_abort_cause": cause_str or None,
+            "original_abort_reason": reason_str or None,
+            "secondary_ownership_loss_reason": eff_sec_loss,
+        }
 
 
 # ---------------------------------------------------------------------------

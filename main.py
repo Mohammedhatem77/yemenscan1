@@ -523,10 +523,12 @@ def stop_scan_endpoint(
 
     stop_scan_session(scan_id, reason="user_requested")
 
+    finalizing = False
     try:
-        from core.scan_lifecycle import ExecutionManifestStore
+        from core.scan_lifecycle import ExecutionManifestStore, ScanExecutionLease
         from core.celery_app import celery_app, is_celery_broker_reachable
         manifest = ExecutionManifestStore.load(get_session_dir(scan_id), scan_id=scan_id)
+        finalizing = ScanExecutionLease.is_actively_locked(scan_id, get_session_dir(scan_id))
         exp_tid = (
             pre_stop_task_id
             or manifest.get("expected_task_id")
@@ -538,14 +540,31 @@ def stop_scan_endpoint(
         pass
 
     try:
-        complete_scan_session(db, scan_id, status="stopped")
+        cur_prog = status.get("progress_percentage")
+        complete_scan_session(
+            db,
+            scan_id,
+            status="stopped",
+            progress=int(cur_prog) if cur_prog is not None else None,
+            stats_summary={
+                "execution_finished": not finalizing,
+                "finalization_in_progress": finalizing,
+                "resume_eligible": not finalizing,
+                "terminal_reason": "user_requested",
+            },
+        )
     except Exception as e:
         print(f"[!] Warning: failed to mark session stopped in DB: {e}", flush=True)
 
     return {
         "status": "success",
         "scan_id": scan_id,
-        "message": f"تم إيقاف عملية الفحص '{scan_id}' بنجاح."
+        "finalization_in_progress": finalizing,
+        "resume_eligible": not finalizing,
+        "message": (
+            f"تم إرسال أمر إيقاف الفحص '{scan_id}'؛ جاري تنظيف الموارد ونشر النتائج النهائية."
+            if finalizing else f"تم إيقاف عملية الفحص '{scan_id}' بنجاح."
+        ),
     }
 
 
@@ -578,16 +597,6 @@ def resume_scan_endpoint(
     if not status:
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
 
-    current_status = status.get("status") or status.get("current_stage")
-    if current_status == "running":
-        from core.scan_lifecycle import ScanExecutionLease
-        if ScanExecutionLease.is_actively_locked(scan_id, get_session_dir(scan_id)):
-            return {
-                "status": "already_running",
-                "scan_id": scan_id,
-                "message": "عملية الفحص قيد التشغيل بالفعل."
-            }
-
     target_domain = status.get("target_domain")
     if not target_domain:
         session_record = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
@@ -603,28 +612,104 @@ def resume_scan_endpoint(
     except TargetValidationError as ve:
         raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
-    # 1. Safely reset session status to running and clear cancellation
-    resume_scan_session(scan_id)
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    from core.scan_lifecycle import (
+        ExecutionManifestStore,
+        _get_accumulated_consumed_seconds,
+        authorize_manual_resume,
+        compute_adaptive_lifecycle_budget,
+        rollback_manual_resume_dispatch,
+    )
+    from core.tasks import BrokerConnectionError
 
-    # 2. Update DB scan session status if present
+    scan_profile = normalize_sequential_scan_policy(None)
+    profile_cfg = SecurityScanPlanner().get_profile_config(scan_profile)
+    manifest_snapshot = ExecutionManifestStore.load(session_dir, scan_id=scan_id, domain=target_domain)
+    completed_cp = [
+        k for k, v in (manifest_snapshot.get("checkpoints") or {}).items()
+        if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
+    ]
+    budget_plan = compute_adaptive_lifecycle_budget(
+        profile_cfg,
+        session_dir=session_dir,
+        completed_stages=completed_cp,
+        continuations_used=int(manifest_snapshot.get("continuations_used") or 0),
+        consumed_seconds=_get_accumulated_consumed_seconds(session_dir, manifest_snapshot),
+    )
+    new_task_id = str(uuid.uuid4())
+
+    decision = authorize_manual_resume(
+        session_dir=session_dir,
+        scan_id=scan_id,
+        domain=target_domain,
+        task_id=new_task_id,
+        scan_profile=scan_profile,
+        budget_plan=budget_plan,
+        requested_by=str(getattr(current_user, "id", "user")),
+    )
+    if not decision.get("eligible"):
+        if decision.get("reason") == "already_running":
+            return {
+                "status": "already_running",
+                "scan_id": scan_id,
+                "message": "عملية الفحص قيد التشغيل بالفعل.",
+            }
+        reason_map = {
+            "execution_in_progress": "لا يمكن استئناف الفحص بينما لا تزال المحاولة السابقة نشطة أو تحتفظ بالملكية.",
+            "finalization_in_progress": "الفحص قيد تنظيف الموارد ونشر النتائج النهائية؛ يرجى الانتظار حتى اكتمال الإنهاء.",
+            "publication_in_progress": "نشر النتائج ما زال قيد التنفيذ؛ لا يمكن الاستئناف قبل اكتمال النشر.",
+            "continuation_in_progress": "توجد شريحة استكمال تلقائية قيد التسليم بالفعل.",
+            "resume_already_dispatched": "تم إرسال مهمة استئناف بالفعل وهي بانتظار بدء التنفيذ.",
+            "scan_already_completed": "الفحص مكتمل بالفعل ولا يحتاج إلى استئناف.",
+        }
+        rsn = str(decision.get("reason") or "not_eligible")
+        raise HTTPException(status_code=409, detail=reason_map.get(rsn, f"الاستئناف غير متاح حاليًا ({rsn})."))
+
     try:
         session_record = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
         if session_record:
             session_record.status = "running"
+            session_record.completed_at = None
             db.commit()
     except Exception as e:
         print(f"[!] Warning: failed to update DB session status on resume: {e}", flush=True)
 
-    # 3. Enforce unified comprehensive policy on sequential resume
-    from core.security_scan_planner import normalize_sequential_scan_policy
-    scan_profile = normalize_sequential_scan_policy(None)
-
-    # 4. Dispatch scan pipeline with resume=True
-    dispatch_scan_pipeline(target_domain, scan_id, scan_profile=scan_profile, background_tasks=background_tasks, resume=True)
+    try:
+        dispatch_scan_pipeline(
+            target_domain,
+            scan_id,
+            scan_profile=scan_profile,
+            background_tasks=background_tasks,
+            resume=True,
+            pre_recorded_task_id=new_task_id,
+            allow_in_process_fallback=False,
+        )
+    except BrokerConnectionError as disp_exc:
+        rollback_manual_resume_dispatch(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            task_id=new_task_id,
+            previous_status=str(decision.get("previous_status") or "stopped"),
+            previous_progress=decision.get("previous_progress"),
+            reason="resume_broker_unavailable",
+        )
+        try:
+            session_record = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+            if session_record:
+                session_record.status = str(decision.get("previous_status") or "stopped")
+                db.commit()
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=503,
+            detail="تعذر إرسال مهمة الاستئناف إلى Celery/Redis؛ تمت استعادة الحالة السابقة بأمان. يرجى المحاولة لاحقًا.",
+        ) from disp_exc
 
     return {
         "status": "success",
         "scan_id": scan_id,
+        "task_id": new_task_id,
+        "resume_epoch": decision.get("resume_epoch"),
         "target_domain": target_domain,
         "message": f"تم استئناف عملية الفحص '{scan_id}' بنجاح من نقطة التوقف."
     }
@@ -967,6 +1052,18 @@ def get_scan_status(
     authorize_scan_access(db, scan_id, current_user)
 
     status = get_status(scan_id)
+    if isinstance(status, dict) and str(status.get("status") or "").strip().lower() in ("running", "queued", "pending"):
+        try:
+            from core.scan_lifecycle import reconcile_stranded_scan_status
+            _rec = reconcile_stranded_scan_status(
+                get_session_dir(scan_id),
+                scan_id,
+                db_session_factory=SessionLocal,
+            )
+            if isinstance(_rec, dict) and _rec.get("reconciled"):
+                status = get_status(scan_id) or status
+        except Exception:
+            pass
     if not status:
         try:
             db_session = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
@@ -981,12 +1078,19 @@ def get_scan_status(
                         "api_endpoints_count": len([a for a in db_session.assets if a.is_api]),
                         "vulnerabilities_count": len(db_session.findings),
                     }
+                is_term_db = db_session.status in ("completed", "failed", "stopped", "cancelled", "partial", "timed_out", "blocked_no_targets", "interrupted")
                 status = {
                     "scan_id": db_session.scan_id,
                     "target_domain": db_session.target.domain_name if db_session.target else "unknown",
                     "current_stage": db_session.current_stage or db_session.status,
+                    "current_tool": "none" if is_term_db else (stats.get("current_tool") if isinstance(stats, dict) else "none"),
                     "progress_percentage": db_session.progress,
                     "is_completed": db_session.status in ("completed", "failed", "stopped", "cancelled", "partial", "timed_out", "blocked_no_targets"),
+                    "execution_finished": is_term_db,
+                    "scan_completed_fully": db_session.status == "completed",
+                    "active_attempt_id": None if is_term_db else (stats.get("active_attempt_id") if isinstance(stats, dict) else None),
+                    "published_attempt_id": stats.get("published_attempt_id") if isinstance(stats, dict) else None,
+                    "terminal_reason": stats.get("terminal_reason") if isinstance(stats, dict) else None,
                     "status": db_session.status,
                     "stats": stats,
                     "created_at": db_session.started_at.isoformat() if db_session.started_at else "",
@@ -997,6 +1101,18 @@ def get_scan_status(
 
     if not status:
         raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
+
+    # Normalize terminal identity/tool consistency on read without mutating non-terminal scans
+    try:
+        st_name = str(status.get("status") or "").strip().lower()
+        if st_name in ("completed", "failed", "stopped", "cancelled", "partial", "timed_out", "blocked_no_targets", "interrupted"):
+            status["current_tool"] = "none"
+            from core.scan_lifecycle import ExecutionManifestStore
+            cur_manifest = ExecutionManifestStore.load(get_session_dir(scan_id), scan_id=scan_id)
+            if cur_manifest.get("active_attempt_id") is None:
+                status["active_attempt_id"] = None
+    except Exception:
+        pass
 
     # Enrich status with real-time WAF bypass intelligence
     try:

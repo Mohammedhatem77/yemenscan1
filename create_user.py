@@ -32,10 +32,9 @@ from core.security import get_password_hash
 
 
 def get_postgres_engine():
-    db_url = os.getenv(
-        "DATABASE_URL",
-        "postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@localhost:5432/yemenscan_db"
-    )
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is required")
     if db_url.startswith("postgresql://"):
         db_url = db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     return create_engine(db_url, connect_args={"connect_timeout": 5})

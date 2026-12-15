@@ -21,10 +21,9 @@ if not TEST_REDIS_URL.rstrip("/").endswith("/15"):
 
 os.environ.setdefault("CELERY_BROKER_URL", TEST_REDIS_URL)
 os.environ.setdefault("REDIS_URL", TEST_REDIS_URL)
-os.environ.setdefault(
-    "DATABASE_URL",
-    os.getenv("TEST_DATABASE_URL", "postgresql+psycopg://yemenscan_user:yemenscan_secure_password123@localhost:5432/yemenscan_test_db"),
-)
+from tests.pg_test_utils import get_test_postgres_url
+
+os.environ["DATABASE_URL"] = get_test_postgres_url()
 
 import redis
 from celery import Celery

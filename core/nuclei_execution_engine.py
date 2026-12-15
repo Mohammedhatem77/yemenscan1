@@ -84,15 +84,34 @@ from core.nuclei_shared import (
     parse_nuclei_json_output,
 )
 from core.runner import (
+    _ACTIVE_ATTEMPT_PROCS,
     _ACTIVE_CONTAINERS,
     _ACTIVE_PROCS,
     _LOCK as RUNNER_LOCK,
+    ScanCancelledException,
+    _looks_like_error_or_warning,
+    _normalize_output_line_pattern,
     _snapshot_dir_activity,
+    check_active_lifecycle,
+    get_active_execution_context,
+    get_active_lease_manager,
     get_docker_cmd,
     get_docker_volume_path,
     is_docker_available,
+    is_lifecycle_abort_exception,
     is_scan_cancelled,
+    is_soft_time_limit_exception,
     mark_scan_cancelled,
+    report_lifecycle_error_noise,
+    report_lifecycle_liveness,
+    report_lifecycle_progress,
+)
+from core.scan_lifecycle import OwnershipLostError, ScanStalledError
+from core.runtime_diagnostics import (
+    GLOBAL_RESOURCE_MANAGER,
+    classify_operational_error,
+    finalize_container_termination,
+    remove_container_safely,
 )
 from core.sequential_execution_planner import (
     BlockedTemplateEntry,
@@ -717,6 +736,8 @@ def probe_docker_egress_controller_live(
             timeout=8.0,
         )
     except Exception as exc:
+        if is_lifecycle_abort_exception(exc):
+            raise
         return False, f"egress_controller_inspect_error:{exc}"
     if insp.returncode != 0:
         return False, f"egress_controller_not_running:{(insp.stderr or '').strip()[:140]}"
@@ -963,6 +984,8 @@ print('OK:positive_and_negative_egress_controls_verified')
             timeout=25.0,
         )
     except Exception as exc:
+        if is_lifecycle_abort_exception(exc):
+            raise
         return False, f"egress_probe_container_error:{exc}"
 
     out_line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
@@ -1008,6 +1031,8 @@ class EgressIsolationVerifier:
                 timeout=8.0,
             )
         except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             return None, f"docker_network_inspect_error:{exc}"
         if proc.returncode != 0:
             return None, f"docker_network_inspect_failed:{(proc.stderr or '').strip()[:160]}"
@@ -1396,9 +1421,11 @@ class BatchExecutionEvidence:
     artifact_metadata: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     evidence_complete: bool = False
+    container_termination: Optional[Dict[str, Any]] = None
+    operational_error: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "batch_id": self.batch_id,
             "parent_group_id": self.parent_group_id,
             "status": self.status.value,
@@ -1423,6 +1450,11 @@ class BatchExecutionEvidence:
             "errors": list(self.errors),
             "evidence_complete": self.evidence_complete,
         }
+        if self.container_termination is not None:
+            out["container_termination"] = dict(self.container_termination)
+        if self.operational_error is not None:
+            out["operational_error"] = dict(self.operational_error)
+        return out
 
 
 @dataclass
@@ -1895,6 +1927,8 @@ class ExecutionSecurityValidator:
                 select(ScanSessions).where(ScanSessions.scan_id == ctx.scan_job_id)
             ).scalar_one_or_none()
         except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             if ctx.require_db_scan_session:
                 raise ExecutionAuthorizationError(
                     f"Failed verifying trusted DB ScanSessions record for {ctx.scan_job_id!r}: {exc}"
@@ -2004,6 +2038,8 @@ class ExecutionSecurityValidator:
                 active_db = SessionLocal()
                 owns_db = True
             except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
                 raise RepositoryUnavailableError(
                     f"Cannot verify trusted catalog repository state: {exc}"
                 ) from exc
@@ -2058,7 +2094,17 @@ class ExecutionSecurityValidator:
                     allow_loopback_for_tests=ctx.allow_loopback_for_tests,
                     session_dir=ctx.session_dir,
                 )
-                for entry in contract.planned_templates:
+                total_seq_t = len(contract.planned_templates)
+                for e_idx, entry in enumerate(contract.planned_templates):
+                    if e_idx % 200 == 0:
+                        check_active_lifecycle(ctx.scan_job_id)
+                        report_lifecycle_progress(
+                            ctx.scan_job_id,
+                            stage="phase3_vulnerabilities",
+                            tool="nuclei_validation",
+                            work_done=e_idx + 1,
+                            work_total=total_seq_t,
+                        )
                     av_req = seq_av_svc.inspect_template(
                         template_id=entry.template_id,
                         relative_path=entry.relative_path,
@@ -2103,6 +2149,8 @@ class ExecutionSecurityValidator:
         try:
             ver_rec = get_version(contract.repository_version_id, db=db)
         except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             raise RepositoryUnavailableError(f"Trusted repository version lookup failed: {exc}") from exc
 
         if ver_rec is None:
@@ -2467,8 +2515,9 @@ class SharedCancellationCoordinator:
             try:
                 if self._external_check(scan_job_id):
                     return True, "external_cancellation_signal"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         if self._db is not None:
             try:
@@ -2477,8 +2526,9 @@ class SharedCancellationCoordinator:
                 ).scalar_one_or_none()
                 if row and str(row).lower() in ("stopped", "cancelled"):
                     return True, f"db_scan_session_status:{row}"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         rc = self._get_redis()
         if rc is not None:
@@ -2487,13 +2537,35 @@ class SharedCancellationCoordinator:
                 if val is not None:
                     decoded = val.decode("utf-8", errors="replace") if isinstance(val, bytes) else str(val)
                     return True, decoded or "redis_cancellation_signal"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         if is_scan_cancelled(scan_job_id):
             return True, "runner_in_process_cancelled"
 
         return False, None
+
+    def check_lifecycle_abort(
+        self,
+        scan_job_id: str,
+        lease_manager: Optional[Any] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Evaluates user cancellation, lease ownership loss, and stall state distinctly
+        without ever conflating stall/ownership_lost with user cancellation.
+        """
+        lm = lease_manager or get_active_lease_manager(scan_job_id)
+        if lm is not None:
+            if lm.lease.ownership_lost or not lm.has_ownership():
+                return "ownership_lost", lm.lease.loss_reason or "ownership_lost"
+            abort_kind, abort_reason = lm.get_abort_state()
+            if abort_kind == "stalled":
+                return "stalled", abort_reason or "stalled"
+        canc, c_reason = self.is_cancelled(scan_job_id)
+        if canc:
+            return "cancelled", c_reason or "cancelled"
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -2517,6 +2589,7 @@ class ContainerRunRequest:
     egress_isolation_mode: str = "unrestricted_bridge"
     egress_verification_proof: Optional[str] = None
     required_protocols: Tuple[str, ...] = ()
+    execution_attempt_id: Optional[str] = None
 
 
 @dataclass
@@ -2528,6 +2601,13 @@ class ContainerRunResult:
     cancelled: bool = False
     duration_seconds: float = 0.0
     error_message: Optional[str] = None
+    container_id: Optional[str] = None
+    oom_killed: Optional[bool] = None
+    ownership_lost: bool = False
+    termination_reason: Optional[str] = None
+    cleanup_status: Optional[str] = None
+    container_termination: Optional[Dict[str, Any]] = None
+    operational_error: Optional[Dict[str, Any]] = None
 
 
 class ContainerExecutionBackend(Protocol):
@@ -2619,29 +2699,75 @@ class HardenedDockerBackend:
             except Exception:
                 docker_ok = False
         if not docker_ok:
+            dep_err = classify_operational_error(
+                dependency_missing=True,
+                error_message="Docker daemon unavailable or inaccessible.",
+            )
             return ContainerRunResult(
                 returncode=125,
                 stdout="",
                 stderr="",
                 error_message="Docker daemon unavailable or inaccessible.",
+                termination_reason="runtime_dependency_missing",
+                cleanup_status="not_created",
+                operational_error=dep_err.to_dict(),
             )
 
         cancelled, c_reason = cancellation.is_cancelled(request.scan_job_id)
         if cancelled:
+            can_err = classify_operational_error(cancelled=True, error_message=c_reason or "cancelled")
             return ContainerRunResult(
                 returncode=130,
                 stdout="",
                 stderr="",
                 cancelled=True,
                 error_message=c_reason or "cancelled",
+                termination_reason="user_cancellation",
+                cleanup_status="not_created",
+                operational_error=can_err.to_dict(),
+            )
+
+        lm = get_active_lease_manager(request.scan_job_id)
+        if lm is not None:
+            lm.assert_healthy()
+
+        dcmd = get_docker_cmd()
+        tool_prof = "nuclei_headless" if request.requires_headless else "nuclei"
+        adm = GLOBAL_RESOURCE_MANAGER.admit_and_reserve(
+            allocation_id=request.container_name,
+            image=request.docker_image,
+            volume_dir=request.output_dir,
+            tool_profile=tool_prof,
+            scan_id=request.scan_job_id,
+            docker_cmd=dcmd,
+        )
+        if not adm.admitted:
+            err_msg = f"Insufficient runtime resources for nuclei_batch: {adm.reason}"
+            return ContainerRunResult(
+                returncode=125,
+                stdout="",
+                stderr="",
+                error_message=err_msg,
+                termination_reason="resource_exhaustion",
+                cleanup_status="not_created",
+                operational_error=(adm.operational_error.to_dict() if adm.operational_error else None),
             )
 
         start_ts = time.monotonic()
+        started_at_iso = datetime.now(timezone.utc).isoformat()
         proc: Optional[subprocess.Popen] = None
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         last_activity = [start_ts]
+        last_progress = [start_ts]
+        last_requests = [0]
+        last_matched = [0]
+        last_percent = [-1]
+        last_norm_line = [""]
+        repeat_count = [0]
+        error_spam_active = [False]
         act_lock = threading.Lock()
+        finalized = False
 
         def _drain(stream, sink: List[str]) -> None:
             if stream is None:
@@ -2649,8 +2775,64 @@ class HardenedDockerBackend:
             try:
                 for line in iter(stream.readline, ""):
                     sink.append(line)
-                    with act_lock:
-                        last_activity[0] = time.monotonic()
+                    now_l = time.monotonic()
+                    s_line = line.strip()
+                    handled_stats = False
+                    if s_line.startswith("{") and s_line.endswith("}"):
+                        try:
+                            obj = json.loads(s_line)
+                            if isinstance(obj, dict) and ("requests" in obj or "matched" in obj or "percent" in obj):
+                                handled_stats = True
+                                req_n = int(float(obj.get("requests") or 0))
+                                mat_n = int(float(obj.get("matched") or 0))
+                                pct_n = int(float(obj.get("percent") or -1))
+                                advanced = False
+                                with act_lock:
+                                    last_activity[0] = now_l
+                                    if req_n > last_requests[0] or mat_n > last_matched[0] or pct_n > last_percent[0]:
+                                        last_requests[0] = max(last_requests[0], req_n)
+                                        last_matched[0] = max(last_matched[0], mat_n)
+                                        last_percent[0] = max(last_percent[0], pct_n)
+                                        last_progress[0] = now_l
+                                        error_spam_active[0] = False
+                                        repeat_count[0] = 0
+                                        advanced = True
+                                if lm is not None:
+                                    if advanced:
+                                        lm.record_progress(
+                                            stage="phase3_vulnerabilities",
+                                            tool="nuclei",
+                                            work_done=req_n,
+                                            state="progressing",
+                                        )
+                                    else:
+                                        lm.record_liveness(state="running_silent")
+                        except Exception:
+                            handled_stats = False
+                    if not handled_stats:
+                        norm = _normalize_output_line_pattern(line)
+                        is_spam = False
+                        meaningful_line = False
+                        with act_lock:
+                            last_activity[0] = now_l
+                            if norm:
+                                if norm == last_norm_line[0]:
+                                    repeat_count[0] += 1
+                                else:
+                                    last_norm_line[0] = norm
+                                    repeat_count[0] = 1
+                                if repeat_count[0] >= 5 and (_looks_like_error_or_warning(line) or repeat_count[0] >= 12):
+                                    is_spam = True
+                                    error_spam_active[0] = True
+                                else:
+                                    error_spam_active[0] = False
+                                    last_progress[0] = now_l
+                                    meaningful_line = True
+                        if lm is not None:
+                            if is_spam:
+                                lm.record_error_noise()
+                            elif meaningful_line:
+                                lm.record_activity(is_meaningful_progress=True)
             except Exception:
                 pass
             finally:
@@ -2659,24 +2841,16 @@ class HardenedDockerBackend:
                 except Exception:
                     pass
 
-        def _force_kill_container() -> None:
+        def _stop_host_proc() -> None:
             if proc is not None:
                 try:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                subprocess.run(
-                    [get_docker_cmd(), "rm", "-f", request.container_name],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                )
-            except Exception:
-                pass
 
         try:
+            if lm is not None:
+                lm.assert_healthy()
             proc = subprocess.Popen(
                 request.docker_command,
                 stdin=subprocess.DEVNULL,
@@ -2689,6 +2863,8 @@ class HardenedDockerBackend:
             with RUNNER_LOCK:
                 _ACTIVE_PROCS.setdefault(request.scan_job_id, set()).add(proc)
                 _ACTIVE_CONTAINERS.setdefault(request.scan_job_id, set()).add(request.container_name)
+                if request.execution_attempt_id:
+                    _ACTIVE_ATTEMPT_PROCS.setdefault((request.scan_job_id, request.execution_attempt_id), set()).add(proc)
 
             t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
             t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
@@ -2701,7 +2877,24 @@ class HardenedDockerBackend:
             while proc.poll() is None:
                 c_hit, c_msg = cancellation.is_cancelled(request.scan_job_id)
                 if c_hit:
-                    _force_kill_container()
+                    _stop_host_proc()
+                    term_info, op_err = finalize_container_termination(
+                        container_name=request.container_name,
+                        tool_name="nuclei_batch",
+                        scan_id=request.scan_job_id,
+                        attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                        proc_returncode=130,
+                        cancelled=True,
+                        started_at_iso=started_at_iso,
+                        finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                        elapsed_seconds=time.monotonic() - start_ts,
+                        stderr="".join(stderr_chunks),
+                        error_message=c_msg or "cancelled",
+                        docker_cmd=dcmd,
+                        kill_first=True,
+                    )
+                    finalized = True
                     t_out.join(timeout=1.0)
                     t_err.join(timeout=1.0)
                     return ContainerRunResult(
@@ -2711,19 +2904,100 @@ class HardenedDockerBackend:
                         cancelled=True,
                         duration_seconds=time.monotonic() - start_ts,
                         error_message=c_msg,
+                        container_id=term_info.container_id,
+                        oom_killed=term_info.oom_killed,
+                        termination_reason=term_info.termination_reason,
+                        cleanup_status=term_info.cleanup_status,
+                        container_termination=term_info.to_dict(),
+                        operational_error=(op_err.to_dict() if op_err else None),
                     )
+
+                if lm is not None:
+                    try:
+                        lm.assert_healthy()
+                    except (OwnershipLostError, ScanStalledError, ScanCancelledException) as lc_exc:
+                        _stop_host_proc()
+                        is_own = isinstance(lc_exc, OwnershipLostError)
+                        is_stl = isinstance(lc_exc, ScanStalledError)
+                        is_can = isinstance(lc_exc, ScanCancelledException)
+                        term_info, op_err = finalize_container_termination(
+                            container_name=request.container_name,
+                            tool_name="nuclei_batch",
+                            scan_id=request.scan_job_id,
+                            attempt_id=request.execution_attempt_id,
+                            expected_role="nuclei_batch",
+                            proc_returncode=130 if is_can else None,
+                            timed_out=is_stl,
+                            cancelled=is_can,
+                            ownership_lost=is_own,
+                            started_at_iso=started_at_iso,
+                            finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                            elapsed_seconds=time.monotonic() - start_ts,
+                            stderr="".join(stderr_chunks),
+                            error_message=str(lc_exc),
+                            exception=lc_exc,
+                            docker_cmd=dcmd,
+                            kill_first=True,
+                        )
+                        finalized = True
+                        t_out.join(timeout=1.0)
+                        t_err.join(timeout=1.0)
+                        if is_can:
+                            return ContainerRunResult(
+                                returncode=130,
+                                stdout="".join(stdout_chunks),
+                                stderr="".join(stderr_chunks),
+                                cancelled=True,
+                                duration_seconds=time.monotonic() - start_ts,
+                                error_message=str(lc_exc),
+                                container_id=term_info.container_id,
+                                oom_killed=term_info.oom_killed,
+                                termination_reason=term_info.termination_reason,
+                                cleanup_status=term_info.cleanup_status,
+                                container_termination=term_info.to_dict(),
+                                operational_error=(op_err.to_dict() if op_err else None),
+                            )
+                        raise
 
                 now = time.monotonic()
                 if now - last_disk_check >= 3.0:
                     last_disk_check = now
                     cur_snap = _snapshot_dir_activity(request.output_dir)
-                    if cur_snap != prev_snap:
+                    if cur_snap[0] > prev_snap[0] or cur_snap[2] > prev_snap[2]:
                         prev_snap = cur_snap
                         with act_lock:
                             last_activity[0] = now
+                            last_progress[0] = now
+                            error_spam_active[0] = False
+                            repeat_count[0] = 0
+                        if lm is not None:
+                            lm.record_activity(is_meaningful_progress=True)
+                    else:
+                        with act_lock:
+                            spam_on = error_spam_active[0]
+                        if not spam_on and lm is not None:
+                            lm.record_liveness(state="running_silent")
 
                 if request.timeout_seconds > 0 and (now - start_ts) >= request.timeout_seconds:
-                    _force_kill_container()
+                    _stop_host_proc()
+                    to_msg = f"Batch hard timeout exceeded ({request.timeout_seconds}s)"
+                    term_info, op_err = finalize_container_termination(
+                        container_name=request.container_name,
+                        tool_name="nuclei_batch",
+                        scan_id=request.scan_job_id,
+                        attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                        proc_returncode=124,
+                        timed_out=True,
+                        started_at_iso=started_at_iso,
+                        finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                        elapsed_seconds=now - start_ts,
+                        stderr="".join(stderr_chunks),
+                        error_message=to_msg,
+                        docker_cmd=dcmd,
+                        kill_first=True,
+                    )
+                    finalized = True
                     t_out.join(timeout=1.0)
                     t_err.join(timeout=1.0)
                     return ContainerRunResult(
@@ -2732,14 +3006,38 @@ class HardenedDockerBackend:
                         stderr="".join(stderr_chunks),
                         timed_out=True,
                         duration_seconds=now - start_ts,
-                        error_message=f"Batch hard timeout exceeded ({request.timeout_seconds}s)",
+                        error_message=to_msg,
+                        container_id=term_info.container_id,
+                        oom_killed=term_info.oom_killed,
+                        termination_reason=term_info.termination_reason,
+                        cleanup_status=term_info.cleanup_status,
+                        container_termination=term_info.to_dict(),
+                        operational_error=(op_err.to_dict() if op_err else None),
                     )
 
                 if request.idle_timeout_seconds and request.idle_timeout_seconds > 0:
                     with act_lock:
                         idle_elapsed = now - last_activity[0]
                     if idle_elapsed >= request.idle_timeout_seconds:
-                        _force_kill_container()
+                        _stop_host_proc()
+                        idle_msg = f"Batch idle watchdog exceeded ({request.idle_timeout_seconds}s)"
+                        term_info, op_err = finalize_container_termination(
+                            container_name=request.container_name,
+                            tool_name="nuclei_batch",
+                            scan_id=request.scan_job_id,
+                            attempt_id=request.execution_attempt_id,
+                            expected_role="nuclei_batch",
+                            proc_returncode=124,
+                            timed_out=True,
+                            started_at_iso=started_at_iso,
+                            finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                            elapsed_seconds=now - start_ts,
+                            stderr="".join(stderr_chunks),
+                            error_message=idle_msg,
+                            docker_cmd=dcmd,
+                            kill_first=True,
+                        )
+                        finalized = True
                         t_out.join(timeout=1.0)
                         t_err.join(timeout=1.0)
                         return ContainerRunResult(
@@ -2748,7 +3046,13 @@ class HardenedDockerBackend:
                             stderr="".join(stderr_chunks),
                             timed_out=True,
                             duration_seconds=now - start_ts,
-                            error_message=f"Batch idle watchdog exceeded ({request.idle_timeout_seconds}s)",
+                            error_message=idle_msg,
+                            container_id=term_info.container_id,
+                            oom_killed=term_info.oom_killed,
+                            termination_reason=term_info.termination_reason,
+                            cleanup_status=term_info.cleanup_status,
+                            container_termination=term_info.to_dict(),
+                            operational_error=(op_err.to_dict() if op_err else None),
                         )
 
                 time.sleep(0.05 if (now - start_ts) < 2.0 else 0.3)
@@ -2757,30 +3061,120 @@ class HardenedDockerBackend:
             t_err.join(timeout=2.0)
             elapsed = time.monotonic() - start_ts
             rc = int(proc.returncode if proc.returncode is not None else 1)
+            raw_stderr = "".join(stderr_chunks)
+            raw_stdout = "".join(stdout_chunks)
             err_txt = None
             if rc != 0:
-                raw_err = ("".join(stderr_chunks) or "".join(stdout_chunks)).strip()
+                raw_err = (raw_stderr or raw_stdout).strip()
                 err_txt = f"Container exited with status {rc}: {raw_err[:400]}"
+            term_info, op_err = finalize_container_termination(
+                container_name=request.container_name,
+                tool_name="nuclei_batch",
+                scan_id=request.scan_job_id,
+                attempt_id=request.execution_attempt_id,
+                expected_role="nuclei_batch",
+                proc_returncode=rc,
+                timed_out=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=elapsed,
+                stderr=raw_stderr,
+                error_message=err_txt,
+                docker_cmd=dcmd,
+                kill_first=False,
+            )
+            finalized = True
             return ContainerRunResult(
                 returncode=rc,
-                stdout="".join(stdout_chunks),
-                stderr="".join(stderr_chunks),
+                stdout=raw_stdout,
+                stderr=raw_stderr,
                 duration_seconds=elapsed,
                 error_message=err_txt,
+                container_id=term_info.container_id,
+                oom_killed=term_info.oom_killed,
+                termination_reason=term_info.termination_reason,
+                cleanup_status=term_info.cleanup_status,
+                container_termination=term_info.to_dict(),
+                operational_error=(op_err.to_dict() if op_err else None),
             )
         except Exception as exc:
-            _force_kill_container()
+            _stop_host_proc()
+            if is_lifecycle_abort_exception(exc):
+                is_own = isinstance(exc, OwnershipLostError)
+                is_stl = isinstance(exc, ScanStalledError) or is_soft_time_limit_exception(exc)
+                is_can = isinstance(exc, ScanCancelledException)
+                finalize_container_termination(
+                    container_name=request.container_name,
+                    tool_name="nuclei_batch",
+                    scan_id=request.scan_job_id,
+                    attempt_id=request.execution_attempt_id,
+                    expected_role="nuclei_batch",
+                    proc_returncode=130 if is_can else None,
+                    timed_out=is_stl,
+                    cancelled=is_can,
+                    ownership_lost=is_own,
+                    started_at_iso=started_at_iso,
+                    finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                    elapsed_seconds=time.monotonic() - start_ts,
+                    stderr="".join(stderr_chunks),
+                    error_message=str(exc),
+                    exception=exc,
+                    docker_cmd=dcmd,
+                    kill_first=True,
+                )
+                finalized = True
+                raise
+            term_info, op_err = finalize_container_termination(
+                container_name=request.container_name,
+                tool_name="nuclei_batch",
+                scan_id=request.scan_job_id,
+                attempt_id=request.execution_attempt_id,
+                expected_role="nuclei_batch",
+                proc_returncode=1,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=time.monotonic() - start_ts,
+                stderr="".join(stderr_chunks),
+                error_message=f"Docker invocation exception: {exc}",
+                exception=exc,
+                docker_cmd=dcmd,
+                kill_first=True,
+            )
+            finalized = True
             return ContainerRunResult(
                 returncode=1,
                 stdout="".join(stdout_chunks),
                 stderr="".join(stderr_chunks),
                 duration_seconds=time.monotonic() - start_ts,
                 error_message=f"Docker invocation exception: {exc}",
+                container_id=term_info.container_id,
+                oom_killed=term_info.oom_killed,
+                termination_reason=term_info.termination_reason,
+                cleanup_status=term_info.cleanup_status,
+                container_termination=term_info.to_dict(),
+                operational_error=(op_err.to_dict() if op_err else None),
             )
         finally:
+            if not finalized:
+                try:
+                    remove_container_safely(
+                        request.container_name,
+                        dcmd,
+                        expected_scan_id=request.scan_job_id,
+                        expected_attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                    )
+                except Exception:
+                    pass
+            GLOBAL_RESOURCE_MANAGER.release(request.container_name)
             if proc is not None:
                 with RUNNER_LOCK:
                     _ACTIVE_PROCS.get(request.scan_job_id, set()).discard(proc)
+                    if request.execution_attempt_id:
+                        key_a = (request.scan_job_id, request.execution_attempt_id)
+                        _ACTIVE_ATTEMPT_PROCS.get(key_a, set()).discard(proc)
+                        if key_a in _ACTIVE_ATTEMPT_PROCS and not _ACTIVE_ATTEMPT_PROCS[key_a]:
+                            _ACTIVE_ATTEMPT_PROCS.pop(key_a, None)
                     _ACTIVE_CONTAINERS.get(request.scan_job_id, set()).discard(request.container_name)
 
 
@@ -3103,11 +3497,43 @@ class RuntimeEnvironmentManager:
             (out_dir, _CONTAINER_OUTPUT_MOUNT, "rw"),
         ]
 
+        act_ctx = get_active_execution_context()
+        attempt_id = (
+            str(act_ctx["attempt_id"])
+            if act_ctx.get("attempt_id") and act_ctx.get("scan_id") == context.scan_job_id
+            else None
+        )
+        batch_labels = {
+            "yemenscan.managed": "true",
+            "yemenscan.ephemeral": "true",
+            "yemenscan.role": "nuclei_batch",
+            "yemenscan.scan_id": context.scan_job_id,
+        }
+        if attempt_id:
+            batch_labels["yemenscan.attempt_id"] = attempt_id
+
+        cpu_env_name = "YEMENSCAN_TOOL_NUCLEI_HEADLESS_CPUS" if batch.requires_headless else "YEMENSCAN_TOOL_NUCLEI_CPUS"
+        eff_batch_cpu = self._hl_cfg.cpu_limit
+        raw_cpu_env = (os.getenv(cpu_env_name) or "").strip()
+        if raw_cpu_env:
+            try:
+                parsed_cpu = float(raw_cpu_env)
+            except ValueError as exc:
+                raise ExecutionConfigurationError(
+                    f"Invalid numeric CPU limit in {cpu_env_name}: {raw_cpu_env!r}"
+                ) from exc
+            if not (parsed_cpu > 0.0):
+                raise ExecutionConfigurationError(f"Invalid positive CPU limit in {cpu_env_name}: {raw_cpu_env!r}")
+            eff_batch_cpu = parsed_cpu
+
         dargs = build_hardened_docker_run_args(
             config=self._hl_cfg,
             volume_mounts=mounts,
             network_mode=net_mode,
             container_name=container_name,
+            extra_labels=batch_labels,
+            auto_remove=False,
+            cpu_limit=eff_batch_cpu,
         )
 
         if batch.requires_headless:
@@ -3138,6 +3564,7 @@ class RuntimeEnvironmentManager:
             egress_isolation_mode=egress_mode,
             egress_verification_proof=egress_proof,
             required_protocols=tuple(sorted(str(p).lower() for p in batch.protocols)),
+            execution_attempt_id=attempt_id,
         )
 
 
@@ -3491,6 +3918,8 @@ class ResultEvidenceCollector:
             artifact_metadata=artifact_meta,
             errors=err_lines[:20],
             evidence_complete=evidence_complete,
+            container_termination=run_res.container_termination,
+            operational_error=run_res.operational_error,
         )
         return ev, verified_findings, parser_counts
 
@@ -3757,8 +4186,25 @@ class NucleiExecutionEngine:
         run_egress_mode = egress_res.egress_isolation_mode
         run_egress_enforced = egress_res.verified
 
+        lm_exec = get_active_lease_manager(ctx.scan_job_id)
+
+        def _abort_or_cancel_check() -> Tuple[bool, Optional[str]]:
+            is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+            if is_canc:
+                return True, c_msg or "cancelled"
+            if lm_exec is not None:
+                try:
+                    lm_exec.assert_healthy()
+                except ScanCancelledException as ce:
+                    return True, str(ce)
+            return False, None
+
         # 3. Split validated groups cleanly into bounded batches (0 lost/duplicate pairs)
-        batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
+        canc_pre, _ = _abort_or_cancel_check()
+        if not canc_pre:
+            batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
+        else:
+            batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
 
         def _shred_dir_files(dpath: str) -> None:
             for root_p, _, files_p in os.walk(dpath):
@@ -3808,7 +4254,7 @@ class NucleiExecutionEngine:
 
         try:
             for b_idx, batch in enumerate(batches):
-                is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+                is_canc, c_msg = _abort_or_cancel_check()
                 if is_canc:
                     cancelled_flag = True
                     cancel_reason = c_msg or "cancelled"
@@ -3881,7 +4327,7 @@ class NucleiExecutionEngine:
                     attempts_used = 0
 
                     for attempt in range(1, max_attempts + 1):
-                        is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+                        is_canc, c_msg = _abort_or_cancel_check()
                         if is_canc:
                             cancelled_flag = True
                             cancel_reason = c_msg or "cancelled"
@@ -3943,10 +4389,22 @@ class NucleiExecutionEngine:
                             cancelled_flag = True
                             cancel_reason = last_run_res.error_message or "cancelled_during_batch"
                             break
+                        if last_run_res.ownership_lost:
+                            raise OwnershipLostError(last_run_res.error_message or "Execution lease lost during batch")
+                        is_canc_post, c_msg_post = _abort_or_cancel_check()
+                        if is_canc_post:
+                            cancelled_flag = True
+                            cancel_reason = c_msg_post or "cancelled_after_batch"
+                            break
                         if last_run_res.returncode == 0 or last_run_res.timed_out:
                             break
                         if attempt < max_attempts:
                             time.sleep(0.2)
+                            is_canc_sleep, c_msg_sleep = _abort_or_cancel_check()
+                            if is_canc_sleep:
+                                cancelled_flag = True
+                                cancel_reason = c_msg_sleep or "cancelled_before_retry"
+                                break
 
                     if last_run_res is None:
                         if budget_exhausted:
@@ -4007,14 +4465,42 @@ class NucleiExecutionEngine:
                             seen_finding_keys.add(fk)
                             all_findings.append(f_item)
 
+                    if (
+                        len(ev.verified_executed_template_ids) > 0
+                        or len(b_findings) > 0
+                        or ev.status == BatchExecutionStatus.COMPLETED
+                    ):
+                        report_lifecycle_progress(
+                            ctx.scan_job_id,
+                            stage="phase3_vulnerabilities",
+                            tool="nuclei",
+                            work_done=len(verified_exec_ids_all),
+                            work_total=len(contract.planned_templates),
+                            state="progressing",
+                        )
+                    elif ev.status in (BatchExecutionStatus.FAILED, BatchExecutionStatus.TIMED_OUT):
+                        report_lifecycle_error_noise(ctx.scan_job_id)
+
                     if cancelled_flag:
                         break
+                except Exception as se:
+                    if isinstance(se, ScanStalledError) or is_soft_time_limit_exception(se):
+                        setattr(se, "partial_findings", list(all_findings))
+                        setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+                    raise
                 finally:
                     # Securely shred temp batch inputs AND outputs before deleting directories
                     _shred_dir_files(b_in_dir)
                     _shred_dir_files(b_out_dir)
                     shutil.rmtree(b_in_dir, ignore_errors=True)
                     shutil.rmtree(b_out_dir, ignore_errors=True)
+        except Exception as se:
+            if isinstance(se, ScanStalledError) or is_soft_time_limit_exception(se):
+                if not hasattr(se, "partial_findings"):
+                    setattr(se, "partial_findings", list(all_findings))
+                if not hasattr(se, "verified_executed_count"):
+                    setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+            raise
         finally:
             _shred_dir_files(work_root)
             shutil.rmtree(work_root, ignore_errors=True)

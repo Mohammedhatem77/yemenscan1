@@ -36,6 +36,8 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -279,6 +281,7 @@ class ExternalEgressControllerRuntime:
         dns_port: int = DEFAULT_DNS_PORT,
         upstream_dns: str = DEFAULT_UPSTREAM_DNS,
         test_upstream_map: Optional[Dict[str, str]] = None,
+        dns_timeout_seconds: float = 3.0,
     ) -> None:
         self.controller_id = controller_id
         self.network_name = network_name
@@ -291,10 +294,25 @@ class ExternalEgressControllerRuntime:
         self.upstream_dns_host = up_h.strip()
         self.upstream_dns_port = int(up_p.strip())
         self.test_upstream_map = dict(test_upstream_map or {})
+        self.dns_upstream_timeout_seconds = max(0.05, float(dns_timeout_seconds or 3.0))
         self.allowed_connections_total = 0
         self.blocked_connections_total = 0
         self.dns_queries_allowed = 0
         self.dns_queries_blocked = 0
+        self._dns_lock = threading.Lock()
+        self.dns_outcomes: Dict[str, int] = {
+            "dns_success": 0,
+            "policy_refusal": 0,
+            "upstream_servfail": 0,
+            "upstream_nxdomain": 0,
+            "upstream_dns_error": 0,
+            "upstream_timeout": 0,
+            "upstream_communication_failure": 0,
+            "invalid_dns_response": 0,
+            "unexpected_internal_error": 0,
+        }
+        self.dns_upstream_rcodes: Dict[str, int] = {}
+        self._dns_log_counts: Dict[str, int] = {}
 
     def _validate_target(self, host: str, port: int) -> Tuple[bool, Optional[str], str]:
         ok, ip_s, reason = validate_and_resolve_external_target(
@@ -308,6 +326,78 @@ class ExternalEgressControllerRuntime:
         else:
             self.blocked_connections_total += 1
         return ok, ip_s, reason
+
+    @staticmethod
+    def _sanitize_dns_qname(qname: Optional[str]) -> str:
+        clean = "".join(ch for ch in str(qname or "") if ch.isalnum() or ch in ".-_*").strip(".")
+        return (clean[:128] or "<empty>")
+
+    def _record_dns_outcome(
+        self,
+        outcome: str,
+        *,
+        qname: Optional[str] = None,
+        qtype: Optional[int] = None,
+        client_rcode: int = 0,
+        upstream_rcode: Optional[int] = None,
+        elapsed_ms: float = 0.0,
+        error_type: Optional[str] = None,
+        os_errno: Optional[int] = None,
+        count_blocked: bool = False,
+        count_allowed: bool = False,
+    ) -> None:
+        with self._dns_lock:
+            if count_blocked:
+                self.dns_queries_blocked += 1
+            if count_allowed:
+                self.dns_queries_allowed += 1
+            self.dns_outcomes[outcome] = self.dns_outcomes.get(outcome, 0) + 1
+            if upstream_rcode is not None:
+                rc_key = str(int(upstream_rcode))
+                self.dns_upstream_rcodes[rc_key] = self.dns_upstream_rcodes.get(rc_key, 0) + 1
+            log_n = self._dns_log_counts.get(outcome, 0) + 1
+            self._dns_log_counts[outcome] = log_n
+
+        if outcome == "dns_success":
+            return
+        if log_n <= 5 or (log_n % 25) == 0:
+            payload = {
+                "event": "egress_dns_outcome",
+                "controller_id": self.controller_id,
+                "outcome": outcome,
+                "qname": self._sanitize_dns_qname(qname),
+                "qtype": qtype,
+                "client_rcode": client_rcode,
+                "upstream_rcode": upstream_rcode,
+                "elapsed_ms": round(elapsed_ms, 2),
+                "error_type": error_type,
+                "errno": os_errno,
+                "occurrence": log_n,
+            }
+            if outcome in ("upstream_timeout", "upstream_communication_failure", "invalid_dns_response", "unexpected_internal_error"):
+                logger.warning("DNS_EVENT %s", json.dumps(payload, ensure_ascii=False))
+            else:
+                logger.info("DNS_EVENT %s", json.dumps(payload, ensure_ascii=False))
+
+    def get_dns_diagnostics(self) -> Dict[str, Any]:
+        with self._dns_lock:
+            return {
+                "outcomes": dict(self.dns_outcomes),
+                "upstream_rcodes": dict(self.dns_upstream_rcodes),
+                "queries_allowed": int(self.dns_queries_allowed),
+                "queries_blocked": int(self.dns_queries_blocked),
+            }
+
+    @staticmethod
+    def _validate_dns_response(query_packet: bytes, resp_packet: bytes) -> Tuple[bool, Optional[int], str]:
+        if not isinstance(resp_packet, (bytes, bytearray)) or len(resp_packet) < 12:
+            return False, None, "response_too_short"
+        if len(query_packet) >= 2 and resp_packet[:2] != query_packet[:2]:
+            return False, None, "txid_mismatch"
+        flags = struct.unpack("!H", resp_packet[2:4])[0]
+        if ((flags >> 15) & 1) != 1:
+            return False, None, "not_a_dns_response"
+        return True, (flags & 0x000F), "ok"
 
     def build_health_payload(self) -> Dict[str, Any]:
         return {
@@ -327,6 +417,7 @@ class ExternalEgressControllerRuntime:
             "blocked_connections_total": self.blocked_connections_total,
             "dns_queries_allowed": self.dns_queries_allowed,
             "dns_queries_blocked": self.dns_queries_blocked,
+            "dns_diagnostics": self.get_dns_diagnostics(),
         }
 
     async def handle_control(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -530,28 +621,142 @@ class ExternalEgressControllerRuntime:
                     pass
 
     def handle_dns_packet_sync(self, packet: bytes) -> bytes:
-        qname, qtype, _ = _parse_dns_qname(packet)
-        if not qname or not host_matches_authorized_scopes(qname, self.authorized_scopes):
-            self.dns_queries_blocked += 1
-            return _build_dns_refused_response(packet, rcode=5)
-
-        self.dns_queries_allowed += 1
-        norm_q = _normalize_host(qname)
-        if qtype == 1 and norm_q in self.test_upstream_map:
-            mapped_ip = self.test_upstream_map[norm_q]
-            if _is_safe_dev_test_ip(mapped_ip):
-                return _build_dns_a_response(packet, mapped_ip)
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(3.0)
+        t0 = time.monotonic()
+        qname: Optional[str] = None
+        qtype: Optional[int] = None
         try:
-            sock.sendto(packet, (self.upstream_dns_host, self.upstream_dns_port))
-            resp, _ = sock.recvfrom(4096)
+            qname, qtype, _ = _parse_dns_qname(packet)
+            if not qname or not host_matches_authorized_scopes(qname, self.authorized_scopes):
+                self._record_dns_outcome(
+                    "policy_refusal",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=5,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    count_blocked=True,
+                )
+                return _build_dns_refused_response(packet, rcode=5)
+
+            norm_q = _normalize_host(qname)
+            if qtype == 1 and norm_q in self.test_upstream_map:
+                mapped_ip = self.test_upstream_map[norm_q]
+                if _is_safe_dev_test_ip(mapped_ip):
+                    self._record_dns_outcome(
+                        "dns_success",
+                        qname=qname,
+                        qtype=qtype,
+                        client_rcode=0,
+                        upstream_rcode=0,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                        count_allowed=True,
+                    )
+                    return _build_dns_a_response(packet, mapped_ip)
+
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(self.dns_upstream_timeout_seconds)
+            try:
+                sock.connect((self.upstream_dns_host, self.upstream_dns_port))
+                sock.send(packet)
+                resp = sock.recv(4096)
+            except socket.timeout as to_exc:
+                self._record_dns_outcome(
+                    "upstream_timeout",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=2,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    error_type=type(to_exc).__name__,
+                    count_allowed=True,
+                )
+                return _build_dns_refused_response(packet, rcode=2)
+            except OSError as os_exc:
+                self._record_dns_outcome(
+                    "upstream_communication_failure",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=2,
+                    elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    error_type=type(os_exc).__name__,
+                    os_errno=getattr(os_exc, "errno", None),
+                    count_allowed=True,
+                )
+                return _build_dns_refused_response(packet, rcode=2)
+            finally:
+                sock.close()
+
+            valid, up_rcode, inv_reason = self._validate_dns_response(packet, resp)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if not valid:
+                self._record_dns_outcome(
+                    "invalid_dns_response",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=2,
+                    elapsed_ms=elapsed_ms,
+                    error_type=inv_reason,
+                    count_allowed=True,
+                )
+                return _build_dns_refused_response(packet, rcode=2)
+
+            if up_rcode == 2:
+                self._record_dns_outcome(
+                    "upstream_servfail",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=2,
+                    upstream_rcode=2,
+                    elapsed_ms=elapsed_ms,
+                    count_allowed=True,
+                )
+                return resp
+
+            if up_rcode == 3:
+                self._record_dns_outcome(
+                    "upstream_nxdomain",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=3,
+                    upstream_rcode=3,
+                    elapsed_ms=elapsed_ms,
+                    count_allowed=True,
+                )
+                return resp
+
+            if up_rcode is not None and int(up_rcode) != 0:
+                self._record_dns_outcome(
+                    "upstream_dns_error",
+                    qname=qname,
+                    qtype=qtype,
+                    client_rcode=int(up_rcode),
+                    upstream_rcode=int(up_rcode),
+                    elapsed_ms=elapsed_ms,
+                    count_allowed=True,
+                )
+                return resp
+
+            self._record_dns_outcome(
+                "dns_success",
+                qname=qname,
+                qtype=qtype,
+                client_rcode=0,
+                upstream_rcode=up_rcode,
+                elapsed_ms=elapsed_ms,
+                count_allowed=True,
+            )
             return resp
-        except Exception:
-            return _build_dns_refused_response(packet, rcode=2)
-        finally:
-            sock.close()
+        except Exception as exc:
+            self._record_dns_outcome(
+                "unexpected_internal_error",
+                qname=qname,
+                qtype=qtype,
+                client_rcode=2,
+                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                error_type=type(exc).__name__,
+            )
+            try:
+                return _build_dns_refused_response(packet, rcode=2)
+            except Exception:
+                return b""
 
     async def handle_dns_tcp(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -698,6 +903,9 @@ def start_external_egress_controller(
     if not scopes_list:
         raise ValueError("authorized_scopes is required to start external egress controller.")
 
+    from core.runner import check_active_lifecycle, report_lifecycle_waiting_resource
+    check_active_lifecycle(scan_job_id)
+
     docker_cmd = get_docker_cmd()
     run_cmd = [
         docker_cmd, "run", "-d",
@@ -758,6 +966,11 @@ def start_external_egress_controller(
 
         ready = False
         for _ in range(30):
+            check_active_lifecycle(scan_job_id)
+            report_lifecycle_waiting_resource(
+                scan_job_id,
+                resource_kind="external_egress_controller_ready",
+            )
             chk = subprocess.run(
                 [docker_cmd, "exec", ctrl_name, "python3", "-c", f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{DEFAULT_CONTROL_PORT}/health', timeout=1)"],
                 capture_output=True, text=True, timeout=5.0,
@@ -771,7 +984,10 @@ def start_external_egress_controller(
             logs = subprocess.run([docker_cmd, "logs", ctrl_name], capture_output=True, text=True, timeout=5.0)
             raise RuntimeError(f"Controller {ctrl_name} failed health readiness: {(logs.stderr or logs.stdout)[-240:]}")
     except Exception:
-        subprocess.run([docker_cmd, "rm", "-f", ctrl_name], capture_output=True, text=True, timeout=8.0)
+        try:
+            subprocess.run([docker_cmd, "rm", "-f", ctrl_name], capture_output=True, text=True, timeout=8.0)
+        except Exception:
+            pass
         raise
 
     spec = EgressControllerSpec(
@@ -855,6 +1071,14 @@ async def _serve_forever() -> None:
     try:
         await stop_event.wait()
     finally:
+        try:
+            logger.info(
+                "External egress controller %s shutdown DNS summary: %s",
+                controller_id,
+                json.dumps(runtime.get_dns_diagnostics(), ensure_ascii=False),
+            )
+        except Exception:
+            pass
         dns_udp_transport.close()
         for srv in (srv_ctrl, srv_http, srv_socks, srv_dns_tcp):
             srv.close()

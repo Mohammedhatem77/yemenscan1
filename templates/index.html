@@ -2503,11 +2503,12 @@
             }
         }
 
+        let isResumeRequestInFlight = false;
         async function resumeCurrentScan() {
-            if (!currentScanId) {
-                alert('لا توجد عملية فحص محددة لإكمالها.');
+            if (!currentScanId || isResumeRequestInFlight) {
                 return;
             }
+            isResumeRequestInFlight = true;
 
             const resumeBtn = document.getElementById('resumeScanBtn');
             const progressResumeBtn = document.getElementById('progressResumeBtn');
@@ -2547,6 +2548,8 @@
                 alert('خطأ أثناء إرسال أمر الاستئناف: ' + err.message);
                 showResumeButton(true);
                 setScanRunningUI(false);
+            } finally {
+                isResumeRequestInFlight = false;
             }
         }
 
@@ -2698,7 +2701,14 @@
                     
                     const statusText = document.getElementById('currentStatusText');
                     const sVal = d.status || d.current_stage || '';
-                    if (sVal === 'stopped' || d.current_stage === 'stopped') {
+                    const isFinalizing = d.finalization_in_progress === true
+                        || d.publication_state === 'publishing_files'
+                        || d.publication_state === 'publishing_db'
+                        || (d.execution_finished === false && (sVal === 'stopped' || d.current_stage === 'stopped'));
+                    if (isFinalizing) {
+                        statusText.textContent = `⏳ جاري إنهاء الفحص ونشر النتائج النهائية... ${d.logs[d.logs.length - 1] || ''}`;
+                        statusText.style.color = '#fbbf24';
+                    } else if (sVal === 'stopped' || d.current_stage === 'stopped') {
                         statusText.textContent = `🛑 متوقف: ${d.logs[d.logs.length - 1] || 'تم إيقاف الفحص بواسطة المستخدم.'}`;
                         statusText.style.color = '#f87171';
                     } else if (sVal === 'failed' || (d.has_error && !d.is_completed)) {
@@ -2811,13 +2821,28 @@
                     logsBox.innerHTML = (d.logs || []).map(l => `<div>${_escLog(l)}</div>`).join('');
                     logsBox.scrollTop = logsBox.scrollHeight;
 
-                    // If completed, stopped, or error, stop polling and fetch full results
+                    // Keep polling during stop finalization/publication; show Resume only when backend marks it eligible
                     const isRunning = !d.is_completed && !d.has_error && d.current_stage !== 'stopped' && sVal !== 'stopped' && sVal !== 'failed' && sVal !== 'partial';
+                    if (isFinalizing) {
+                        setScanRunningUI(true);
+                        const _sb = document.getElementById('stopScanBtn');
+                        const _psb = document.getElementById('progressStopBtn');
+                        if (_sb) _sb.disabled = true;
+                        if (_psb) _psb.disabled = true;
+                        if (!pollTimer) pollTimer = setInterval(pollStatus, 3000);
+                        return true;
+                    }
                     if (!isRunning) {
                         if (pollTimer) clearInterval(pollTimer);
                         setScanRunningUI(false);
                         fetchScanDetails();
-                        if (sVal === 'stopped' || d.current_stage === 'stopped') {
+                        const canResume = (d.resume_eligible === true) || (
+                            (sVal === 'stopped' || d.current_stage === 'stopped')
+                            && d.execution_finished !== false
+                            && d.publication_state !== 'publishing_files'
+                            && d.publication_state !== 'publishing_db'
+                        );
+                        if (canResume) {
                             showResumeButton(true);
                         } else {
                             showResumeButton(false);

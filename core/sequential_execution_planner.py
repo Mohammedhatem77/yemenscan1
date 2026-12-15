@@ -79,6 +79,10 @@ from core.nuclei_shared import (
     normalize_matched_url,
     normalize_target_origin,
 )
+from core.runner import (
+    check_active_lifecycle,
+    report_lifecycle_progress,
+)
 from core.target_validator import (
     TargetValidationError,
     extract_normalized_host,
@@ -2076,6 +2080,7 @@ class SequentialExecutionPlanner:
                     f"Immutable template snapshot directory missing on disk: {snap_dir}"
                 )
 
+            check_active_lifecycle(scan_job_id)
             snapshot_verified = False
             if verify_snapshot:
                 ok_snap, snap_details = verify_snapshot_integrity(version_info.version_id, db=db)
@@ -2084,6 +2089,14 @@ class SequentialExecutionPlanner:
                         f"Snapshot cryptographic verification failed: {snap_details}"
                     )
                 snapshot_verified = True
+            check_active_lifecycle(scan_job_id)
+            report_lifecycle_progress(
+                scan_job_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei_planning",
+                work_done=0,
+                work_total=1,
+            )
 
             # 3. Query catalog stats & ALL sequential-eligible templates (no tech/severity/budget narrowing!)
             catalog_stats = self._query_catalog_version_stats(db, version_info.version_id)
@@ -2117,7 +2130,16 @@ class SequentialExecutionPlanner:
                 )
 
             # 5. Query server-verified Headless readiness & initialize shared readiness analyzers
+            check_active_lifecycle(scan_job_id)
             headless_report = self._headless_service.check_readiness(force_refresh=verify_server_headless)
+            check_active_lifecycle(scan_job_id)
+            report_lifecycle_progress(
+                scan_job_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei_planning",
+                work_done=0,
+                work_total=len(eligible_templates),
+            )
             headless_available = bool(getattr(headless_report, "ready", False))
             headless_block_reasons = list(getattr(headless_report, "blocking_reasons", []) or [])
 
@@ -2144,7 +2166,17 @@ class SequentialExecutionPlanner:
             GroupKey = Tuple[Tuple[str, ...], str, str, bool, bool, Tuple[str, ...]]
             grouped_buckets: Dict[GroupKey, Dict[str, Any]] = {}
 
-            for t in eligible_templates:
+            total_eligible_n = len(eligible_templates)
+            for t_idx, t in enumerate(eligible_templates):
+                if t_idx % 200 == 0:
+                    check_active_lifecycle(scan_job_id)
+                    report_lifecycle_progress(
+                        scan_job_id,
+                        stage="phase3_vulnerabilities",
+                        tool="nuclei_planning",
+                        work_done=t_idx + 1,
+                        work_total=total_eligible_n,
+                    )
                 tags_low = [str(tg).lower() for tg in (t.tags or [])]
                 protos_norm = sorted({str(p).lower() for p in (t.protocols or []) if str(p).strip()})
                 protos_set = set(protos_norm)
@@ -2472,6 +2504,7 @@ class SequentialExecutionPlanner:
                 staging_blocked=is_staging,
                 staging_block_reason=staging_reason,
             )
+            check_active_lifecycle(scan_job_id)
             return plan.finalize()
         finally:
             if owns:
@@ -2514,6 +2547,8 @@ def validate_plan_for_execution(
          compatible authorized inventory, no duplicate `(template_id, input_key)` pairs, live scope & SSRF,
          and optional live Headless readiness verification when required.
     """
+    check_active_lifecycle(plan.scan_job_id)
+
     if plan.manifest_hash != plan.compute_manifest_hash():
         raise PlanIntegrityError("Plan manifest_hash failed canonical integrity verification.")
 
@@ -2626,6 +2661,7 @@ def validate_plan_for_execution(
                 f"Execution plan integrity error: blocked templates present in planned_templates: {sorted(overlap_blocked)[:5]}"
             )
 
+        check_active_lifecycle(plan.scan_job_id)
         try:
             db_tpl_rows = active_db.execute(
                 select(NucleiTemplate).where(
@@ -2639,7 +2675,17 @@ def validate_plan_for_execution(
             ) from exc
 
         db_tpl_map: Dict[str, NucleiTemplate] = {str(r.template_id): r for r in db_tpl_rows}
-        for tid, entry in planned_map.items():
+        total_planned_n = len(planned_map)
+        for p_idx, (tid, entry) in enumerate(planned_map.items()):
+            if p_idx % 200 == 0:
+                check_active_lifecycle(plan.scan_job_id)
+                report_lifecycle_progress(
+                    plan.scan_job_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei_validation",
+                    work_done=p_idx + 1,
+                    work_total=total_planned_n,
+                )
             db_row = db_tpl_map.get(tid)
             if db_row is None:
                 raise PlanIntegrityError(
@@ -2708,6 +2754,7 @@ def validate_plan_for_execution(
         oast_avail = bool(plan.execution_requirements.get("oast_available", False))
 
         for grp in plan.planned_execution_groups:
+            check_active_lifecycle(plan.scan_job_id)
             if not grp.template_ids or len(grp.template_ids) != len(set(grp.template_ids)):
                 raise PlanIntegrityError(f"Group {grp.group_id} has empty or duplicate template_ids.")
 
@@ -2879,8 +2926,10 @@ def validate_plan_for_execution(
             if not bool(plan.execution_requirements.get("headless_available", False)):
                 raise PlanIntegrityError("Plan includes headless execution group while headless_available=False.")
             if verify_live_headless or headless_service is not None:
+                check_active_lifecycle(plan.scan_job_id)
                 hl_svc = headless_service or HeadlessReadinessService()
                 hl_rep = hl_svc.check_readiness(force_refresh=True)
+                check_active_lifecycle(plan.scan_job_id)
                 if not bool(getattr(hl_rep, "ready", False)):
                     raise PlanIntegrityError(
                         f"Headless runtime readiness failed at execution time: {getattr(hl_rep, 'blocking_reasons', [])}"

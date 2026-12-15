@@ -133,7 +133,7 @@ def _safe_ingest_terminal_outcome(
                 replace_existing_findings=True,
                 override_final_status=final_status,
                 override_stage=final_status,
-                override_progress=100 if final_status in ("completed", "stopped", "cancelled", "blocked_no_targets", "partial", "timed_out", "failed") else None,
+                override_progress=100 if final_status in ("completed", "blocked_no_targets") else None,
             )
     except Exception:
         _safe_set_db_terminal_status(scan_id, final_status, fencing_token=identity.fencing_token)
@@ -159,6 +159,7 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
         ScanExecutionLease,
         ScanSliceBudgetExceeded,
         ScanStalledError,
+        _get_accumulated_consumed_seconds,
         acquire_owned_attempt,
         compute_adaptive_lifecycle_budget,
         default_worker_owner,
@@ -237,7 +238,15 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
         session_dir=session_dir,
         completed_stages=completed_cp,
         continuations_used=int(manifest.get("continuations_used") or 0),
+        consumed_seconds=_get_accumulated_consumed_seconds(session_dir, manifest),
     )
+    applied_b = manifest.get("applied_slice_budget") if isinstance(manifest.get("applied_slice_budget"), dict) else {}
+    if applied_b.get("task_id") == task_id:
+        budget_plan = {
+            **budget_plan,
+            "slice_soft_limit": int(applied_b.get("soft_time_limit") or budget_plan["slice_soft_limit"]),
+            "slice_hard_limit": int(applied_b.get("hard_time_limit") or budget_plan["slice_hard_limit"]),
+        }
 
     # Acquire exclusive ownership atomically BEFORE allocating attempt/fencing token
     acquired, identity, lease, holder = acquire_owned_attempt(
@@ -268,6 +277,8 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
             session_dir, scan_id, SessionLocal, ingest_scan_from_directory, lease_or_mgr=lease
         )
 
+    from core.scan_lifecycle import reconcile_stranded_scan_status
+
     def _on_lease_abort(reason: str) -> None:
         logger.warning("[Celery Worker] Lease abort triggered for %s (attempt=%s): %s", scan_id, identity.attempt_id, reason)
         cleanup_scan_containers(scan_id, attempt_id=identity.attempt_id)
@@ -284,174 +295,363 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
         scan_id, identity.attempt_id, identity.fencing_token, decision.effective_resume, task_id, redelivered,
     )
 
-    with hb_mgr:
-        try:
-            _verify_worker_session_target(scan_id, domain)
-            outcome = run_full_pipeline(
-                domain,
-                scan_id,
-                scan_profile=scan_profile,
-                resume=decision.effective_resume,
-                attempt_context=identity,
-                lease_manager=hb_mgr,
-                budget_plan=budget_plan,
-                db_ingest_fn=(SessionLocal, ingest_scan_from_directory),
-            )
-            final_st = str(
-                (outcome.get("status") if isinstance(outcome, dict) else None)
-                or (get_status(scan_id) or {}).get("status")
-                or "completed"
-            ).strip().lower()
-
-            if final_st in ("stopped", "cancelled"):
-                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled", reason="pipeline_cancelled")
-                if hb_mgr.has_ownership():
-                    _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
-                return {
-                    "status": "stopped",
-                    "final_status": "stopped",
-                    "scan_id": scan_id,
-                    "attempt_id": identity.attempt_id,
-                    "fencing_token": identity.fencing_token,
-                }
-
-            if final_st in ("failed", "partial", "timed_out"):
-                err_txt = outcome.get("error") if isinstance(outcome, dict) else None
-                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st, reason=err_txt)
-                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
-                if cur_manifest.get("published_attempt_id") != identity.attempt_id and hb_mgr.has_ownership():
-                    _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, final_st)
-                return {
-                    "status": final_st,
-                    "final_status": final_st,
-                    "error": err_txt,
-                    "scan_id": scan_id,
-                    "attempt_id": identity.attempt_id,
-                    "fencing_token": identity.fencing_token,
-                }
-
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st)
-            return {
-                "status": "success" if final_st == "completed" else final_st,
-                "final_status": final_st,
-                "scan_id": scan_id,
-                "attempt_id": identity.attempt_id,
-                "fencing_token": identity.fencing_token,
-                "domain": domain,
-                "scan_profile": scan_profile,
-                "resume": decision.effective_resume,
-            }
-        except ScanSliceBudgetExceeded:
-            latest_m = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
-            cur_cont = int(latest_m.get("continuations_used") or 0) + 1
-            next_task_id = str(uuid.uuid4())
-            comp_now = [
-                k for k, v in (latest_m.get("checkpoints") or {}).items()
-                if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
-            ]
-            next_budget = compute_adaptive_lifecycle_budget(
-                profile_cfg,
-                session_dir=session_dir,
-                completed_stages=comp_now,
-                continuations_used=cur_cont,
-            )
-            ExecutionManifestStore.record_dispatch(
-                session_dir,
-                scan_id,
-                domain,
-                task_id=next_task_id,
-                scan_profile=scan_profile,
-                resume=True,
-                budget_plan=next_budget,
-                continuations_used=cur_cont,
-                from_attempt_id=identity.attempt_id,
-                is_continuation=True,
-            )
-            # Enqueue continuation BEFORE releasing lease (never run synchronous fallback inside Celery worker)
+    reconcile_ctx: Optional[Dict[str, Any]] = None
+    try:
+        with hb_mgr:
             try:
-                dispatch_scan_pipeline(
+                _verify_worker_session_target(scan_id, domain)
+                outcome = run_full_pipeline(
                     domain,
                     scan_id,
                     scan_profile=scan_profile,
-                    resume=True,
-                    pre_recorded_task_id=next_task_id,
-                    allow_in_process_fallback=False,
+                    resume=decision.effective_resume,
+                    attempt_context=identity,
+                    lease_manager=hb_mgr,
+                    budget_plan=budget_plan,
+                    db_ingest_fn=(SessionLocal, ingest_scan_from_directory),
                 )
-            except Exception as disp_exc:
-                ExecutionManifestStore.update_pending_continuation_state(
-                    session_dir, next_task_id, "dispatch_failed", detail=str(disp_exc)
-                )
-                ExecutionManifestStore.mark_attempt_status(
-                    session_dir, identity.attempt_id, "interrupted", reason=f"continuation_dispatch_failed:{disp_exc}"
-                )
-                ExecutionManifestStore.mark_manual_recovery_required(
-                    session_dir, scan_id, reason=f"continuation_dispatch_failed:{disp_exc}", task_id=next_task_id
-                )
-                if hb_mgr.has_ownership():
-                    update_status(
-                        scan_id,
-                        status="interrupted",
-                        stage="interrupted",
-                        is_completed=False,
-                        has_error=True,
-                        attempt_id=identity.attempt_id,
-                        fencing_token=identity.fencing_token,
-                        error="تعذر إرسال شريحة الاستكمال إلى قائمة الانتظار؛ الجلسة محفوظة بحالة interrupted للاستئناف الصريح.",
-                        extra_fields={"manual_recovery_required": True},
-                        force_transition=True,
-                    )
-                    _safe_set_db_terminal_status(scan_id, "interrupted", fencing_token=identity.fencing_token)
+                final_st = str(
+                    (outcome.get("status") if isinstance(outcome, dict) else None)
+                    or (get_status(scan_id) or {}).get("status")
+                    or "completed"
+                ).strip().lower()
+
+                if final_st in ("stopped", "cancelled"):
+                    ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled", reason="pipeline_cancelled")
+                    cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id and hb_mgr.has_ownership():
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
+                    out_dict = outcome if isinstance(outcome, dict) else {}
+                    return {
+                        "status": "stopped",
+                        "final_status": "stopped",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": out_dict.get("published_attempt_id") or cur_manifest.get("published_attempt_id"),
+                        "findings_count": out_dict.get("findings_count", 0),
+                        "progress_percentage": out_dict.get("progress_percentage"),
+                        "terminal_reason": out_dict.get("terminal_reason") or "user_requested",
+                    }
+
+                if final_st in ("failed", "partial", "timed_out"):
+                    err_txt = outcome.get("error") if isinstance(outcome, dict) else None
+                    ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st, reason=err_txt)
+                    cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id and hb_mgr.has_ownership():
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, final_st)
+                    out_dict = outcome if isinstance(outcome, dict) else {}
+                    return {
+                        "status": final_st,
+                        "final_status": final_st,
+                        "error": err_txt,
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": out_dict.get("published_attempt_id") or cur_manifest.get("published_attempt_id"),
+                        "findings_count": out_dict.get("findings_count", 0),
+                        "progress_percentage": out_dict.get("progress_percentage"),
+                        "terminal_reason": out_dict.get("terminal_reason") or final_st,
+                    }
+
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st)
+                out_dict = outcome if isinstance(outcome, dict) else {}
                 return {
-                    "status": "interrupted",
-                    "reason": "continuation_dispatch_failed",
+                    "status": "success" if final_st == "completed" else final_st,
+                    "final_status": final_st,
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "fencing_token": identity.fencing_token,
+                    "published_attempt_id": out_dict.get("published_attempt_id"),
+                    "findings_count": out_dict.get("findings_count", 0),
+                    "progress_percentage": out_dict.get("progress_percentage"),
+                    "terminal_reason": out_dict.get("terminal_reason") or final_st,
+                    "domain": domain,
+                    "scan_profile": scan_profile,
+                    "resume": decision.effective_resume,
+                }
+            except ScanSliceBudgetExceeded:
+                latest_m = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                cur_cont = int(latest_m.get("continuations_used") or 0) + 1
+                next_task_id = str(uuid.uuid4())
+                comp_now = [
+                    k for k, v in (latest_m.get("checkpoints") or {}).items()
+                    if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
+                ]
+                next_budget = compute_adaptive_lifecycle_budget(
+                    profile_cfg,
+                    session_dir=session_dir,
+                    completed_stages=comp_now,
+                    continuations_used=cur_cont,
+                    consumed_seconds=_get_accumulated_consumed_seconds(session_dir, latest_m),
+                )
+                if not next_budget.get("can_continue"):
+                    ExecutionManifestStore.mark_attempt_status(
+                        session_dir, identity.attempt_id, "timed_out", reason="adaptive_global_budget_exhausted"
+                    )
+                    _publish_budget_exhausted_outcome(
+                        scan_id, domain, session_dir, identity, hb_mgr,
+                        "adaptive_global_budget_exhausted",
+                    )
+                    return {
+                        "status": "timed_out",
+                        "final_status": "timed_out",
+                        "terminal_reason": "adaptive_global_budget_exhausted",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                    }
+                ExecutionManifestStore.record_dispatch(
+                    session_dir,
+                    scan_id,
+                    domain,
+                    task_id=next_task_id,
+                    scan_profile=scan_profile,
+                    resume=True,
+                    budget_plan=next_budget,
+                    continuations_used=cur_cont,
+                    from_attempt_id=identity.attempt_id,
+                    is_continuation=True,
+                )
+                # Enqueue continuation BEFORE releasing lease (never run synchronous fallback inside Celery worker)
+                try:
+                    dispatch_scan_pipeline(
+                        domain,
+                        scan_id,
+                        scan_profile=scan_profile,
+                        resume=True,
+                        pre_recorded_task_id=next_task_id,
+                        allow_in_process_fallback=False,
+                    )
+                except Exception as disp_exc:
+                    ExecutionManifestStore.update_pending_continuation_state(
+                        session_dir, next_task_id, "dispatch_failed", detail=str(disp_exc)
+                    )
+                    ExecutionManifestStore.mark_attempt_status(
+                        session_dir, identity.attempt_id, "interrupted", reason=f"continuation_dispatch_failed:{disp_exc}"
+                    )
+                    ExecutionManifestStore.mark_manual_recovery_required(
+                        session_dir, scan_id, reason=f"continuation_dispatch_failed:{disp_exc}", task_id=next_task_id
+                    )
+                    if hb_mgr.has_ownership():
+                        update_status(
+                            scan_id,
+                            status="interrupted",
+                            stage="interrupted",
+                            is_completed=False,
+                            has_error=True,
+                            attempt_id=identity.attempt_id,
+                            fencing_token=identity.fencing_token,
+                            error="تعذر إرسال شريحة الاستكمال إلى قائمة الانتظار؛ الجلسة محفوظة بحالة interrupted للاستئناف الصريح.",
+                            extra_fields={"manual_recovery_required": True},
+                            force_transition=True,
+                        )
+                        _safe_set_db_terminal_status(scan_id, "interrupted", fencing_token=identity.fencing_token)
+                    return {
+                        "status": "interrupted",
+                        "reason": "continuation_dispatch_failed",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "next_task_id": next_task_id,
+                    }
+
+                ExecutionManifestStore.update_pending_continuation_state(session_dir, next_task_id, "enqueued")
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir, identity.attempt_id, "continued", reason="slice_budget_checkpoint"
+                )
+                return {
+                    "status": "continued",
                     "scan_id": scan_id,
                     "attempt_id": identity.attempt_id,
                     "next_task_id": next_task_id,
+                    "continuations_used": cur_cont,
                 }
+            except OwnershipLostError as ole:
+                abort_snap = hb_mgr.get_snapshot() if hasattr(hb_mgr, "get_snapshot") else {}
+                p_cause = getattr(ole, "primary_cause", None) or abort_snap.get("primary_abort_kind")
+                p_reason = getattr(ole, "primary_reason", None) or abort_snap.get("primary_abort_reason")
+                sec_reason = (
+                    getattr(ole, "secondary_ownership_loss_reason", None)
+                    or abort_snap.get("secondary_ownership_loss_reason")
+                    or str(ole)
+                )
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "ownership_lost",
+                    reason=str(ole),
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                        "secondary_ownership_loss_reason": sec_reason,
+                    },
+                )
+                reconcile_ctx = {
+                    "primary_cause": p_cause or "ownership_lost",
+                    "primary_reason": p_reason or str(ole),
+                    "secondary_ownership_loss_reason": sec_reason,
+                }
+                logger.warning(
+                    "[Celery Worker] Ownership lost for %s attempt=%s (primary=%s); aborting cleanly without DB overwrite.",
+                    scan_id, identity.attempt_id, p_cause,
+                )
+                return {
+                    "status": "aborted_ownership_lost",
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "primary_cause": p_cause,
+                }
+            except ScanCancelledException:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled")
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
+                else:
+                    reconcile_ctx = {
+                        "primary_cause": "cancelled",
+                        "primary_reason": "user_requested",
+                        "secondary_ownership_loss_reason": "ownership_lost_before_cancelled_publish",
+                    }
+                return {"status": "stopped", "final_status": "stopped", "scan_id": scan_id, "attempt_id": identity.attempt_id}
+            except (ScanStalledError, _CelerySoftTimeout) as te:
+                abort_snap = hb_mgr.get_snapshot() if hasattr(hb_mgr, "get_snapshot") else {}
+                p_cause = abort_snap.get("primary_abort_kind") or ("stalled" if isinstance(te, ScanStalledError) else "soft_time_limit_exceeded")
+                p_reason = abort_snap.get("primary_abort_reason") or str(te)
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "timed_out",
+                    reason=str(te) or p_reason,
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                    },
+                )
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "timed_out")
+                    return {
+                        "status": "timed_out",
+                        "final_status": "timed_out",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": cur_manifest.get("published_attempt_id"),
+                        "terminal_reason": p_cause,
+                    }
+                reconcile_ctx = {
+                    "primary_cause": p_cause,
+                    "primary_reason": p_reason or str(te),
+                    "secondary_ownership_loss_reason": abort_snap.get("secondary_ownership_loss_reason") or "ownership_lost_before_timed_out_publish",
+                }
+                return {
+                    "status": "aborted_ownership_lost",
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "primary_cause": p_cause,
+                }
+            except Exception as e:
+                disk_st = str((get_status(scan_id) or {}).get("status") or "").strip().lower()
+                terminal_st = disk_st if disk_st in ("partial", "failed") else "failed"
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, terminal_st, reason=str(e))
+                logger.error("[Celery Worker] Error in full scan %s attempt=%s: %s", scan_id, identity.attempt_id, e)
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, terminal_st)
+                else:
+                    reconcile_ctx = {
+                        "primary_cause": terminal_st,
+                        "primary_reason": str(e),
+                        "secondary_ownership_loss_reason": "ownership_lost_before_error_publish",
+                    }
+                raise
+    finally:
+        if reconcile_ctx is not None:
+            try:
+                reconcile_stranded_scan_status(
+                    session_dir,
+                    scan_id,
+                    expected_attempt_id=identity.attempt_id,
+                    expected_fencing_token=identity.fencing_token,
+                    primary_cause=reconcile_ctx.get("primary_cause"),
+                    primary_reason=reconcile_ctx.get("primary_reason"),
+                    secondary_ownership_loss_reason=reconcile_ctx.get("secondary_ownership_loss_reason"),
+                    db_session_factory=SessionLocal,
+                )
+            except Exception as rec_exc:
+                logger.warning("[Celery Worker] Stranded scan reconciliation skipped/failed for %s: %s", scan_id, rec_exc)
 
-            ExecutionManifestStore.update_pending_continuation_state(session_dir, next_task_id, "enqueued")
-            ExecutionManifestStore.mark_attempt_status(
-                session_dir, identity.attempt_id, "continued", reason="slice_budget_checkpoint"
-            )
-            return {
-                "status": "continued",
-                "scan_id": scan_id,
-                "attempt_id": identity.attempt_id,
-                "next_task_id": next_task_id,
-                "continuations_used": cur_cont,
-            }
-        except OwnershipLostError as ole:
-            ExecutionManifestStore.mark_attempt_status(
-                session_dir, identity.attempt_id, "ownership_lost", reason=str(ole)
-            )
-            logger.warning("[Celery Worker] Ownership lost for %s attempt=%s; aborting cleanly without DB overwrite.", scan_id, identity.attempt_id)
-            return {
-                "status": "aborted_ownership_lost",
-                "scan_id": scan_id,
-                "attempt_id": identity.attempt_id,
-            }
-        except ScanCancelledException:
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled")
-            if hb_mgr.has_ownership():
-                _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
-            return {"status": "stopped", "final_status": "stopped", "scan_id": scan_id, "attempt_id": identity.attempt_id}
-        except (ScanStalledError, _CelerySoftTimeout) as te:
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "timed_out", reason=str(te))
-            if hb_mgr.has_ownership():
-                _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "timed_out")
-            raise
-        except Exception as e:
-            disk_st = str((get_status(scan_id) or {}).get("status") or "").strip().lower()
-            terminal_st = disk_st if disk_st in ("partial", "failed") else "failed"
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, terminal_st, reason=str(e))
-            logger.error("[Celery Worker] Error in full scan %s attempt=%s: %s", scan_id, identity.attempt_id, e)
-            if hb_mgr.has_ownership():
-                _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, terminal_st)
-            raise
+
+def _publish_budget_exhausted_outcome(
+    scan_id: str,
+    domain: str,
+    session_dir: str,
+    identity: Any,
+    hb_mgr: Any,
+    reason: str,
+) -> None:
+    """Publishes verified partial findings as timed_out when the global adaptive budget is exhausted."""
+    from core.pipeline import _collect_verified_findings_for_terminal_publish
+    from core.scan_lifecycle import AttemptResultPublisher
+    from core.stage3_vulnerabilities import unify_and_save_vulnerabilities
+
+    if not hb_mgr.has_ownership():
+        return
+    try:
+        nuc_f, wap_f, _ = _collect_verified_findings_for_terminal_publish(
+            session_dir, scan_id, identity.attempt_id, {}
+        )
+        unified = unify_and_save_vulnerabilities(
+            session_dir, scan_id, nuc_f, wap_f,
+            write_canonical=False, update_session_status=False, allow_network_probes=False,
+        ) or []
+        publisher = AttemptResultPublisher(session_dir, scan_id, identity)
+        publisher.publish_atomic(
+            domain=domain,
+            final_status="timed_out",
+            tool_statuses={},
+            scan_profile="comprehensive",
+            unified_findings=unified,
+            metadata_dict={"terminal_reason": reason, "budget_exhausted": True},
+            lease_or_mgr=hb_mgr,
+            db_session_factory=SessionLocal,
+            ingest_fn=ingest_scan_from_directory,
+            terminal_reason=reason,
+        )
+        update_status(
+            scan_id,
+            status="timed_out",
+            stage="timed_out",
+            tool="none",
+            is_completed=True,
+            has_error=True,
+            error="استُنفد السقف الزمني الإجمالي للفحص؛ تم نشر النتائج الموثقة المتاحة.",
+            attempt_id=identity.attempt_id,
+            fencing_token=identity.fencing_token,
+            clear_active_attempt=True,
+            extra_fields={"terminal_reason": reason, "execution_finished": True, "resume_eligible": True},
+            force_transition=True,
+        )
+    except Exception as exc:
+        logger.warning("[Lifecycle] Budget-exhausted publication failed for %s: %s", scan_id, exc)
 
 
 def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
-    from core.scan_lifecycle import ExecutionManifestStore, LeaseHeartbeatManager, acquire_owned_attempt, default_worker_owner
+    from core.runner import (
+        clear_active_execution_context,
+        set_active_execution_context,
+    )
+    from core.scan_lifecycle import (
+        ExecutionManifestStore,
+        LeaseHeartbeatManager,
+        OwnershipLostError,
+        ScanStalledError,
+        acquire_owned_attempt,
+        default_worker_owner,
+        reconcile_stranded_scan_status,
+    )
     session_dir = get_session_dir(scan_id)
     os.makedirs(session_dir, exist_ok=True)
     task_id = str(getattr(getattr(task_obj, "request", None), "id", None) or f"stage-{uuid.uuid4().hex[:8]}")
@@ -464,14 +664,81 @@ def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
     )
     if not acquired or identity is None or lease is None:
         return {"status": "skipped", "reason": "already_running_active_lease", "holder": holder, "scan_id": scan_id}
-    with LeaseHeartbeatManager(lease=lease, on_abort=lambda _: cleanup_scan_containers(scan_id, attempt_id=identity.attempt_id)):
-        try:
-            res = fn()
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "completed")
-            return res
-        except Exception as exc:
-            ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "failed", reason=str(exc))
-            raise
+    hb_stage = LeaseHeartbeatManager(
+        lease=lease,
+        on_abort=lambda _: cleanup_scan_containers(scan_id, attempt_id=identity.attempt_id),
+    )
+    stage_reconcile_ctx: Optional[Dict[str, Any]] = None
+    set_active_execution_context(scan_id, identity.attempt_id, lease_manager=hb_stage)
+    try:
+        with hb_stage:
+            try:
+                res = fn()
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "completed")
+                return res
+            except OwnershipLostError as ole:
+                snap = hb_stage.get_snapshot() if hasattr(hb_stage, "get_snapshot") else {}
+                p_cause = getattr(ole, "primary_cause", None) or snap.get("primary_abort_kind")
+                p_reason = getattr(ole, "primary_reason", None) or snap.get("primary_abort_reason")
+                sec_reason = (
+                    getattr(ole, "secondary_ownership_loss_reason", None)
+                    or snap.get("secondary_ownership_loss_reason")
+                    or str(ole)
+                )
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "ownership_lost",
+                    reason=str(ole),
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                        "secondary_ownership_loss_reason": sec_reason,
+                    },
+                )
+                stage_reconcile_ctx = {
+                    "primary_cause": p_cause or "ownership_lost",
+                    "primary_reason": p_reason or str(ole),
+                    "secondary_ownership_loss_reason": sec_reason,
+                }
+                return {"status": "aborted_ownership_lost", "scan_id": scan_id, "attempt_id": identity.attempt_id}
+            except ScanStalledError as se:
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "timed_out",
+                    reason=str(se),
+                    extra={"original_abort_cause": "stalled", "original_abort_reason": str(se)},
+                )
+                if not hb_stage.has_ownership():
+                    stage_reconcile_ctx = {
+                        "primary_cause": "stalled",
+                        "primary_reason": str(se),
+                        "secondary_ownership_loss_reason": "ownership_lost_before_stage_timeout",
+                    }
+                raise
+            except ScanCancelledException as ce:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled", reason=str(ce))
+                raise
+            except Exception as exc:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "failed", reason=str(exc))
+                raise
+    finally:
+        clear_active_execution_context(scan_id)
+        if stage_reconcile_ctx is not None:
+            try:
+                reconcile_stranded_scan_status(
+                    session_dir,
+                    scan_id,
+                    expected_attempt_id=identity.attempt_id,
+                    expected_fencing_token=identity.fencing_token,
+                    primary_cause=stage_reconcile_ctx.get("primary_cause"),
+                    primary_reason=stage_reconcile_ctx.get("primary_reason"),
+                    secondary_ownership_loss_reason=stage_reconcile_ctx.get("secondary_ownership_loss_reason"),
+                    db_session_factory=SessionLocal,
+                )
+            except Exception:
+                pass
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
@@ -763,7 +1030,7 @@ def dispatch_scan_pipeline(
     `allow_in_process_fallback=True`.
     """
     from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
-    from core.scan_lifecycle import ExecutionManifestStore, compute_adaptive_lifecycle_budget
+    from core.scan_lifecycle import ExecutionManifestStore, _get_accumulated_consumed_seconds, compute_adaptive_lifecycle_budget
     scan_profile = normalize_sequential_scan_policy(scan_profile)
     planner = SecurityScanPlanner()
     profile_cfg = planner.get_profile_config(scan_profile)
@@ -778,7 +1045,8 @@ def dispatch_scan_pipeline(
         k for k, v in (manifest.get("checkpoints") or {}).items()
         if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
     ]
-    if pre_recorded_task_id and isinstance(manifest.get("budget_plan"), dict):
+    applied_b = manifest.get("applied_slice_budget") if isinstance(manifest.get("applied_slice_budget"), dict) else {}
+    if pre_recorded_task_id and isinstance(manifest.get("budget_plan"), dict) and applied_b.get("task_id") == pre_recorded_task_id:
         budget_plan = dict(manifest["budget_plan"])
     else:
         budget_plan = compute_adaptive_lifecycle_budget(
@@ -786,6 +1054,7 @@ def dispatch_scan_pipeline(
             session_dir=sess_dir,
             completed_stages=completed_cp,
             continuations_used=cont_used,
+            consumed_seconds=_get_accumulated_consumed_seconds(sess_dir, manifest),
         )
     soft_tl = int(budget_plan["slice_soft_limit"])
     hard_tl = int(budget_plan["slice_hard_limit"])

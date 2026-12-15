@@ -7,7 +7,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: yemenscan_user
-      POSTGRES_PASSWORD: yemenscan_secure_password123
+      POSTGRES_PASSWORD: ${YEMSCAN_POSTGRES_PASSWORD:?Required}
       POSTGRES_DB: yemenscan_db
     ports:
       - "5432:5432"
@@ -41,7 +41,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
+      - DATABASE_URL=${YEMSCAN_DOCKER_DATABASE_URL:?Required}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
@@ -82,7 +82,7 @@ services:
     restart: unless-stopped
     command: celery -A core.celery_app worker -E --loglevel=info --concurrency=2
     environment:
-      - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
+      - DATABASE_URL=${YEMSCAN_DOCKER_DATABASE_URL:?Required}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
@@ -122,7 +122,7 @@ services:
     restart: unless-stopped
     command: celery -A core.celery_app beat --loglevel=info --schedule /tmp/celerybeat-schedule
     environment:
-      - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
+      - DATABASE_URL=${YEMSCAN_DOCKER_DATABASE_URL:?Required}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
@@ -146,7 +146,7 @@ services:
     ports:
       - "5555:5555"
     environment:
-      - DATABASE_URL=postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@db:5432/yemenscan_db
+      - DATABASE_URL=${YEMSCAN_DOCKER_DATABASE_URL:?Required}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0

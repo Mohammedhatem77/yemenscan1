@@ -34,6 +34,17 @@ def _bind_scan_job_to_target_spec(
     return spec_copy
 
 
+_TERMINAL_SCAN_STATUSES = frozenset({
+    "completed",
+    "partial",
+    "stopped",
+    "cancelled",
+    "timed_out",
+    "failed",
+    "interrupted",
+    "blocked_no_targets",
+})
+
 def create_scan_session(
     domain: str,
     owner_id: Optional[int] = None,
@@ -97,9 +108,14 @@ def create_scan_session(
         "has_error": False,
         "error_message": None,
         "active_attempt_id": None,
+        "last_attempt_id": None,
         "active_fencing_token": 0,
+        "last_fencing_token": 0,
         "published_attempt_id": None,
         "cancellation_reason": None,
+        "terminal_reason": None,
+        "execution_finished": False,
+        "scan_completed_fully": False,
     }
     
     status_file = os.path.join(session_dir, "status.json")
@@ -142,6 +158,7 @@ def update_status(
     fencing_token: Optional[int] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
     force_transition: bool = False,
+    clear_active_attempt: bool = False,
 ) -> None:
     """Updates session status file atomically and safely with fencing + lock, preventing invalid/stale overrides."""
     session_dir = get_session_dir(scan_id)
@@ -182,9 +199,19 @@ def update_status(
                 return
 
         if fencing_token is not None:
-            status_dict["active_fencing_token"] = int(fencing_token)
-        if attempt_id is not None:
+            status_dict["active_fencing_token"] = max(cur_token, int(fencing_token))
+        if clear_active_attempt:
+            hist_attempt = attempt_id or status_dict.get("active_attempt_id") or status_dict.get("last_attempt_id")
+            if hist_attempt:
+                status_dict["last_attempt_id"] = hist_attempt
+            if fencing_token is not None:
+                status_dict["last_fencing_token"] = int(fencing_token)
+            elif status_dict.get("active_fencing_token") is not None:
+                status_dict["last_fencing_token"] = int(status_dict.get("active_fencing_token") or 0)
+            status_dict["active_attempt_id"] = None
+        elif attempt_id is not None:
             status_dict["active_attempt_id"] = attempt_id
+            status_dict["last_attempt_id"] = attempt_id
         if isinstance(extra_fields, dict):
             for ek, ev in extra_fields.items():
                 status_dict[ek] = ev
@@ -195,8 +222,27 @@ def update_status(
             status_dict["status"] = status
         if stage is not None:
             status_dict["current_stage"] = stage
+        eff_status = str(status_dict.get("status") or "").strip().lower()
         if tool is not None:
             status_dict["current_tool"] = tool
+        elif eff_status in _TERMINAL_SCAN_STATUSES:
+            status_dict["current_tool"] = "none"
+        if eff_status in _TERMINAL_SCAN_STATUSES:
+            if not isinstance(extra_fields, dict) or "execution_finished" not in extra_fields:
+                status_dict["execution_finished"] = True
+            if not isinstance(extra_fields, dict) or "scan_completed_fully" not in extra_fields:
+                status_dict["scan_completed_fully"] = (eff_status == "completed")
+            if not isinstance(extra_fields, dict) or "finalization_in_progress" not in extra_fields:
+                status_dict["finalization_in_progress"] = False
+            if not isinstance(extra_fields, dict) or "resume_eligible" not in extra_fields:
+                status_dict["resume_eligible"] = eff_status in (
+                    "stopped", "cancelled", "interrupted", "partial", "failed", "timed_out"
+                )
+        elif eff_status == "running":
+            status_dict["execution_finished"] = False
+            status_dict["scan_completed_fully"] = False
+            if not isinstance(extra_fields, dict) or "resume_eligible" not in extra_fields:
+                status_dict["resume_eligible"] = False
         if tool_status:
             if "tool_statuses" not in status_dict:
                 status_dict["tool_statuses"] = {}
@@ -268,26 +314,76 @@ def list_all_scans() -> List[Dict[str, Any]]:
 def stop_scan_session(scan_id: str, reason: str = "user_requested") -> bool:
     """
     Marks a scan session as stopped across processes, triggers process and container termination
-    strictly scoped to `scan_id`, records cancellation in execution_manifest, and updates status.json.
+    strictly scoped to `scan_id`, records cancellation idempotently, and tracks finalization progress
+    while the owning worker is still cleaning up and publishing partial results.
     """
-    from core.runner import mark_scan_cancelled
-    mark_scan_cancelled(scan_id, reason=reason)
+    from core.runner import mark_scan_cancelled, is_lifecycle_abort_exception
+    from core.scan_lifecycle import ExecutionManifestStore, ScanExecutionLease
+
     session_dir = get_session_dir(scan_id)
+    status = get_status(scan_id) or {}
+    if not status:
+        return False
+    cur_st = str(status.get("status") or "").strip().lower()
+    manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+    lease_active = ScanExecutionLease.is_actively_locked(scan_id, session_dir)
+    pub_state = str(manifest.get("publication_state") or "none").strip().lower()
+    already_finished = (
+        cur_st in ("completed", "failed", "partial", "timed_out", "blocked_no_targets", "interrupted")
+        or (
+            cur_st == "stopped"
+            and status.get("execution_finished") is True
+            and pub_state not in ("publishing_files", "publishing_db")
+        )
+    )
+    if already_finished and not lease_active:
+        return True
+
+    mark_scan_cancelled(scan_id, reason=reason)
     if os.path.isdir(session_dir):
         try:
-            from core.scan_lifecycle import ExecutionManifestStore
             ExecutionManifestStore.record_cancellation(session_dir, reason=reason, requested_by="user")
-        except Exception:
-            pass
-    update_status(
-        scan_id,
-        status="stopped",
-        stage="stopped",
-        tool="none",
-        is_completed=True,
-        extra_fields={"cancellation_reason": reason},
-        log_message="🛑 تم إرسال أمر إيقاف عملية الفحص بواسطة المستخدم."
-    )
+        except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
+
+    manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+    lease_active = ScanExecutionLease.is_actively_locked(scan_id, session_dir)
+    if lease_active:
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool="none",
+            is_completed=False,
+            extra_fields={
+                "cancellation_reason": reason,
+                "terminal_reason": reason,
+                "execution_finished": False,
+                "finalization_in_progress": True,
+                "resume_eligible": False,
+                "publication_state": manifest.get("publication_state") or "none",
+            },
+            log_message="🛑 تم إرسال أمر إيقاف عملية الفحص؛ جاري تنظيف الموارد ونشر النتائج النهائية قبل إتاحة الاستئناف."
+        )
+    else:
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool="none",
+            is_completed=True,
+            clear_active_attempt=True,
+            extra_fields={
+                "cancellation_reason": reason,
+                "terminal_reason": reason,
+                "execution_finished": True,
+                "finalization_in_progress": False,
+                "resume_eligible": True,
+                "publication_state": manifest.get("publication_state") or "none",
+            },
+            log_message="🛑 تم إيقاف عملية الفحص بواسطة المستخدم."
+        )
     return True
 
 def resume_scan_session(scan_id: str) -> bool:
@@ -411,9 +507,14 @@ def create_standalone_session(
         "has_error": False,
         "error_message": None,
         "active_attempt_id": None,
+        "last_attempt_id": None,
         "active_fencing_token": 0,
+        "last_fencing_token": 0,
         "published_attempt_id": None,
         "cancellation_reason": None,
+        "terminal_reason": None,
+        "execution_finished": False,
+        "scan_completed_fully": False,
     }
 
     status_file = os.path.join(session_dir, "status.json")

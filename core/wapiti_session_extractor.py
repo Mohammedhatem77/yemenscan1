@@ -224,18 +224,23 @@ def _collect_openapi_full_paths(doc: Dict[str, Any], origin: str) -> Tuple[Set[s
 
 
 def _default_http_get(url: str, timeout: float = 5.0, verify_ssl: bool = False) -> Optional[Tuple[int, Dict[str, str], str]]:
-    resp = requests.get(
-        url,
-        timeout=timeout,
-        verify=verify_ssl,
-        allow_redirects=False,
-        headers={"User-Agent": "YemScan-OpenAPI-Check/1.0", "Accept": "application/json, text/yaml, application/javascript, text/html"},
-    )
-    try:
-        hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-        return int(resp.status_code), hdrs, resp.text or ""
-    finally:
-        resp.close()
+    """Backward-compatible wrapper around direct authorized HTTP GET helper."""
+    from core.authorized_http_helper import _default_direct_http_get
+    return _default_direct_http_get(url, timeout=timeout, verify_ssl=verify_ssl)
+
+
+def _looks_like_unparsed_spec_candidate(probe_url: str, content_type: str, body: str) -> bool:
+    ct_low = (content_type or "").lower()
+    txt = (body or "").lstrip()
+    if "html" in ct_low or txt[:400].lower().startswith(("<!doctype html", "<html")):
+        return False
+    low_u = (probe_url or "").lower().split("?", 1)[0]
+    if low_u.endswith((".json", ".yaml", ".yml")):
+        return True
+    if any(tok in ct_low for tok in ("json", "yaml", "openapi")):
+        return True
+    low_b = txt[:512].lower()
+    return any(tok in low_b for tok in ('"openapi"', '"swagger"', "openapi:", "swagger:", "swaggerdoc"))
 
 
 def discover_in_scope_openapi_spec_for_origin(
@@ -250,32 +255,103 @@ def discover_in_scope_openapi_spec_for_origin(
     verify_ssl: bool = False,
     timeout: float = 5.0,
     http_get_fn: Optional[Callable[[str, float, bool], Optional[Tuple[int, Dict[str, str], str]]]] = None,
+    scan_id: Optional[str] = None,
+    diagnostics_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Probe same-origin OpenAPI/Swagger endpoints for `origin`, validate authorization,
     extract JSON OpenAPI 2.0/3.0 documents (including Swagger UI embedded `swaggerDoc`),
     and save to `output_path` for `wapiti --swagger`.
+
+    HTTP transport is delegated to `core.authorized_http_helper.AuthorizedHttpFetcher`
+    so isolated local_lab targets execute strictly inside the verified isolated lab
+    Docker network rather than failing silently from the Worker process.
     """
+    from core.authorized_http_helper import AuthorizedHttpFetcher
+
+    def _emit_diag(diag: Dict[str, Any]) -> None:
+        if isinstance(diagnostics_out, dict):
+            diagnostics_out.clear()
+            diagnostics_out.update(diag)
+        outcome = diag.get("outcome")
+        if outcome in ("spec_discovered", "not_found"):
+            logger.info(
+                "OpenAPI helper origin=%s outcome=%s transport=%s probes=%d http_responses=%d errors=%d",
+                diag.get("origin"),
+                outcome,
+                diag.get("transport"),
+                diag.get("probes_attempted", 0),
+                diag.get("http_responses_received", 0),
+                diag.get("network_errors_count", 0),
+            )
+        else:
+            logger.warning(
+                "OpenAPI helper origin=%s outcome=%s transport=%s categories=%s reasons=%s",
+                diag.get("origin"),
+                outcome,
+                diag.get("transport"),
+                diag.get("error_categories"),
+                diag.get("error_reasons"),
+            )
+
     norm_origin = (origin or "").strip().rstrip("/")
     if not norm_origin:
+        _emit_diag({
+            "origin": origin,
+            "outcome": "authorization_blocked",
+            "transport": "blocked",
+            "probes_attempted": 0,
+            "http_responses_received": 0,
+            "network_errors_count": 0,
+            "parse_failures_count": 0,
+            "error_categories": ["egress_policy_denial"],
+            "error_reasons": ["empty_origin"],
+            "egress_controller_active": False,
+        })
         return None
     sp_orig = urlsplit(norm_origin)
     orig_host = (sp_orig.hostname or "").lower().rstrip(".")
     if not orig_host:
+        _emit_diag({
+            "origin": norm_origin,
+            "outcome": "authorization_blocked",
+            "transport": "blocked",
+            "probes_attempted": 0,
+            "http_responses_received": 0,
+            "network_errors_count": 0,
+            "parse_failures_count": 0,
+            "error_categories": ["egress_policy_denial"],
+            "error_reasons": ["missing_origin_host"],
+            "egress_controller_active": False,
+        })
         return None
 
-    scopes = [str(s).strip() for s in authorized_scopes if str(s).strip()] or [orig_host]
-    ok_host, _ = is_host_authorized_for_session_assets(
-        orig_host,
-        target_domain=target_domain or orig_host,
-        authorized_scopes=scopes,
+    fetcher = AuthorizedHttpFetcher(
+        origin=norm_origin,
+        authorized_scopes=authorized_scopes,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        target_domain=target_domain,
         session_dir=session_dir,
         exec_ctx=exec_ctx,
-        allow_loopback_for_tests=allow_loopback_for_tests,
-        verify_lab_network=True,
-        ssrf_check_fn=is_safe_host_or_ip,
+        verify_ssl=verify_ssl,
+        timeout=timeout,
+        scan_id=scan_id,
+        custom_http_get_fn=http_get_fn,
     )
-    if not ok_host:
+
+    if not fetcher.origin_authorized:
+        _emit_diag({
+            "origin": norm_origin,
+            "outcome": "authorization_blocked",
+            "transport": fetcher.transport_mode,
+            "probes_attempted": 0,
+            "http_responses_received": 0,
+            "network_errors_count": 0,
+            "parse_failures_count": 0,
+            "error_categories": ["egress_policy_denial"],
+            "error_reasons": [fetcher.auth_block_reason or "target_policy_rejected"],
+            "egress_controller_active": fetcher.egress_controller_active,
+        })
         return None
 
     queue: List[str] = []
@@ -295,20 +371,35 @@ def discover_in_scope_openapi_spec_for_origin(
     for rel_path in WELL_KNOWN_OPENAPI_PATHS:
         _enqueue(f"{norm_origin}{rel_path}")
 
-    fetcher = http_get_fn or _default_http_get
     max_probes = 16
     probes = 0
+    if fetcher.transport_mode == "isolated_lab_docker" and queue:
+        fetcher.prefetch(queue[:max_probes])
+
+    http_responses = 0
+    network_errors = 0
+    parse_failures = 0
+    isolation_blocked = False
+    err_categories: Set[str] = set()
+    err_reasons: List[str] = []
 
     while queue and probes < max_probes:
         probe_url = queue.pop(0)
         probes += 1
-        try:
-            res = fetcher(probe_url, timeout, verify_ssl)
-        except Exception:
+        fres = fetcher.fetch(probe_url)
+        if not fres.ok or fres.status_code is None:
+            network_errors += 1
+            if fres.error_category:
+                err_categories.add(fres.error_category)
+            if fres.error_reason and len(err_reasons) < 5 and fres.error_reason not in err_reasons:
+                err_reasons.append(fres.error_reason)
+            if fres.error_category == "egress_policy_denial" or fres.transport == "blocked":
+                isolation_blocked = True
+                break
             continue
-        if not res or len(res) < 3:
-            continue
-        status_code, hdrs, body = int(res[0]), dict(res[1] or {}), str(res[2] or "")
+
+        http_responses += 1
+        status_code, hdrs, body = int(fres.status_code), dict(fres.headers or {}), str(fres.body or "")
 
         if status_code in (301, 302, 303, 307, 308):
             loc = hdrs.get("location") or ""
@@ -330,6 +421,19 @@ def discover_in_scope_openapi_spec_for_origin(
                 os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
                 with open(out_file, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(doc, fh, ensure_ascii=False, indent=2)
+            _emit_diag({
+                "origin": norm_origin,
+                "outcome": "spec_discovered",
+                "source_url": probe_url,
+                "transport": fres.transport or fetcher.transport_mode,
+                "probes_attempted": probes,
+                "http_responses_received": http_responses,
+                "network_errors_count": network_errors,
+                "parse_failures_count": parse_failures,
+                "error_categories": sorted(err_categories),
+                "error_reasons": err_reasons,
+                "egress_controller_active": fetcher.egress_controller_active,
+            })
             return {
                 "spec_path": out_file,
                 "source_url": probe_url,
@@ -344,7 +448,30 @@ def discover_in_scope_openapi_spec_for_origin(
                 if ref_url not in seen:
                     seen.add(ref_url)
                     queue.insert(0, ref_url)
+        elif _looks_like_unparsed_spec_candidate(probe_url, ct, body):
+            parse_failures += 1
 
+    if isolation_blocked:
+        outcome = "isolation_blocked"
+    elif parse_failures > 0:
+        outcome = "parse_failed"
+    elif http_responses == 0 and network_errors > 0:
+        outcome = "unreachable"
+    else:
+        outcome = "not_found"
+
+    _emit_diag({
+        "origin": norm_origin,
+        "outcome": outcome,
+        "transport": fetcher.transport_mode,
+        "probes_attempted": probes,
+        "http_responses_received": http_responses,
+        "network_errors_count": network_errors,
+        "parse_failures_count": parse_failures,
+        "error_categories": sorted(err_categories),
+        "error_reasons": err_reasons,
+        "egress_controller_active": fetcher.egress_controller_active,
+    })
     return None
 
 

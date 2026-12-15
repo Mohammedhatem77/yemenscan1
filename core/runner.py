@@ -8,10 +8,25 @@ import threading
 import uuid
 import atexit
 from collections import OrderedDict
-from typing import Any, List, Tuple, Optional, Dict, Set
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Callable, List, Tuple, Optional, Dict, Set
+
+_REAL_SUBPROCESS_POPEN = subprocess.Popen
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+from core.runtime_diagnostics import (
+    GLOBAL_RESOURCE_MANAGER,
+    ContainerTerminationInfo,
+    classify_operational_error,
+    finalize_container_termination,
+    infer_tool_profile_name,
+    remove_container_safely,
+)
 
 # Active processes and containers tracking per scan_id (Sets allow concurrent tools per scan without collision)
 _ACTIVE_PROCS: Dict[str, Set[subprocess.Popen]] = {}
+_ACTIVE_ATTEMPT_PROCS: Dict[Tuple[str, str], Set[subprocess.Popen]] = {}
 _ACTIVE_CONTAINERS: Dict[str, Set[str]] = {}
 _CANCELLED_SCANS: Set[str] = set()
 _CANCEL_REDIS_CLIENT: Optional[Any] = None
@@ -48,10 +63,166 @@ def get_active_execution_context() -> Dict[str, Any]:
     }
 
 
-def clear_active_execution_context() -> None:
+def clear_active_execution_context(scan_id: Optional[str] = None) -> None:
+    if scan_id is not None and getattr(_THREAD_EXEC_STATE, "active_scan_id", None) not in (None, scan_id):
+        return
     _THREAD_EXEC_STATE.active_scan_id = None
     _THREAD_EXEC_STATE.active_attempt_id = None
     _THREAD_EXEC_STATE.lease_manager = None
+
+
+def capture_active_execution_context() -> Dict[str, Any]:
+    """Captures a shallow snapshot of the current thread's active execution context."""
+    return get_active_execution_context()
+
+
+@contextmanager
+def execution_context_scope(
+    scan_id: Optional[str],
+    attempt_id: Optional[str] = None,
+    lease_manager: Optional[Any] = None,
+):
+    """Binds execution identity + lease manager onto the current thread and restores prior state on exit."""
+    prev = get_active_execution_context()
+    set_active_execution_context(scan_id, attempt_id=attempt_id, lease_manager=lease_manager)
+    try:
+        yield
+    finally:
+        set_active_execution_context(
+            prev.get("scan_id"),
+            attempt_id=prev.get("attempt_id"),
+            lease_manager=prev.get("lease_manager"),
+        )
+
+
+def submit_with_execution_context(executor: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any):
+    """Submits `fn` to a ThreadPoolExecutor propagating the caller thread's execution context."""
+    ctx = capture_active_execution_context()
+
+    def _wrapped():
+        with execution_context_scope(
+            ctx.get("scan_id"),
+            attempt_id=ctx.get("attempt_id"),
+            lease_manager=ctx.get("lease_manager"),
+        ):
+            return fn(*args, **kwargs)
+
+    return executor.submit(_wrapped)
+
+
+def is_soft_time_limit_exception(exc: BaseException) -> bool:
+    """Returns True for Celery/billiard SoftTimeLimitExceeded without importing Celery at module load."""
+    soft_types: Tuple[type, ...] = ()
+    try:
+        from celery.exceptions import SoftTimeLimitExceeded as _CelerySoft
+        soft_types += (_CelerySoft,)
+    except Exception:
+        pass
+    try:
+        from billiard.exceptions import SoftTimeLimitExceeded as _BilliardSoft
+        if _BilliardSoft not in soft_types:
+            soft_types += (_BilliardSoft,)
+    except Exception:
+        pass
+    return bool(soft_types) and isinstance(exc, soft_types)
+
+
+def is_lifecycle_abort_exception(exc: BaseException) -> bool:
+    """Returns True for lifecycle abort exceptions that must NEVER be swallowed by generic except handlers."""
+    if isinstance(exc, ScanCancelledException) or is_soft_time_limit_exception(exc):
+        return True
+    try:
+        from core.scan_lifecycle import OwnershipLostError, ScanSliceBudgetExceeded, ScanStalledError
+        return isinstance(exc, (OwnershipLostError, ScanStalledError, ScanSliceBudgetExceeded))
+    except Exception:
+        return False
+
+
+def get_active_lease_manager(scan_id: Optional[str] = None) -> Optional[Any]:
+    """Returns active thread's LeaseHeartbeatManager only when bound to the matching scan_id."""
+    ctx = get_active_execution_context()
+    lm = ctx.get("lease_manager")
+    if lm is None:
+        return None
+    if scan_id and ctx.get("scan_id") != scan_id:
+        return None
+    return lm
+
+
+def check_active_lifecycle(scan_id: Optional[str] = None) -> Optional[Any]:
+    """
+    Fail-closed lifecycle checkpoint usable across planning, readiness, helper fetches,
+    container launch, retries, and batch loops.
+    Raises `OwnershipLostError`, `ScanCancelledException`, or `ScanStalledError` immediately.
+    """
+    lm = get_active_lease_manager(scan_id)
+    if lm is not None:
+        lm.assert_healthy()
+        return lm
+    if scan_id and is_scan_cancelled(scan_id):
+        raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
+    return None
+
+
+def report_lifecycle_progress(
+    scan_id: Optional[str] = None,
+    *,
+    stage: Optional[str] = None,
+    tool: Optional[str] = None,
+    work_done: Optional[int] = None,
+    work_total: Optional[int] = None,
+    state: str = "progressing",
+) -> None:
+    lm = get_active_lease_manager(scan_id)
+    if lm is None:
+        return
+    try:
+        lm.record_progress(
+            stage=stage,
+            tool=tool,
+            work_done=work_done,
+            work_total=work_total,
+            state=state,
+        )
+    except Exception:
+        pass
+
+
+def report_lifecycle_liveness(
+    scan_id: Optional[str] = None,
+    state: Optional[str] = "running_silent",
+) -> None:
+    lm = get_active_lease_manager(scan_id)
+    if lm is None:
+        return
+    try:
+        lm.record_liveness(state=state)
+    except Exception:
+        pass
+
+
+def report_lifecycle_error_noise(scan_id: Optional[str] = None) -> None:
+    lm = get_active_lease_manager(scan_id)
+    if lm is None:
+        return
+    try:
+        lm.record_error_noise()
+    except Exception:
+        pass
+
+
+def report_lifecycle_waiting_resource(
+    scan_id: Optional[str] = None,
+    reason: str = "waiting_resource",
+    resource_kind: Optional[str] = None,
+) -> None:
+    lm = get_active_lease_manager(scan_id)
+    if lm is None:
+        return
+    try:
+        lm.mark_waiting_resource(reason=resource_kind or reason)
+    except Exception:
+        pass
 
 
 def _prune_execution_history_locked(now_mono: float) -> None:
@@ -229,7 +400,9 @@ def _is_cross_process_cancelled(scan_id: str) -> Tuple[Optional[bool], bool]:
         try:
             if rc.get(f"yemenscan:scan:cancel:{scan_id}"):
                 return True, True
-        except Exception:
+        except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             redis_unreachable = True
     elif redis_enabled:
         redis_unreachable = True
@@ -246,7 +419,9 @@ def _is_cross_process_cancelled(scan_id: str) -> Tuple[Optional[bool], bool]:
                     r_ep = int(((mdata.get("last_resume") or {}).get("clears_cancellation_epoch")) or 0)
                     if c_ep > 0 and r_ep < c_ep:
                         return True, True
-            except Exception:
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
                 return True, False
 
         status_path = os.path.join(sdir, "status.json")
@@ -258,7 +433,9 @@ def _is_cross_process_cancelled(scan_id: str) -> Tuple[Optional[bool], bool]:
                     st = str(sdata.get("status") or "").strip().lower()
                     if st in ("stopped", "cancelled"):
                         return True, True
-            except Exception:
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
                 return True, False
 
         if redis_unreachable:
@@ -291,13 +468,70 @@ def _is_protected_container_name(name: str) -> bool:
     return any(clean.startswith(pref) for pref in _PROTECTED_CONTAINER_PREFIXES)
 
 
+def register_attempt_subprocess(
+    scan_id: Optional[str],
+    attempt_id: Optional[str],
+    proc: Optional[subprocess.Popen],
+) -> None:
+    """Registers a host subprocess strictly under `(scan_id, attempt_id)` for scoped cleanup."""
+    if not scan_id or proc is None:
+        return
+    with _LOCK:
+        _ACTIVE_PROCS.setdefault(scan_id, set()).add(proc)
+        if attempt_id:
+            _ACTIVE_ATTEMPT_PROCS.setdefault((scan_id, str(attempt_id)), set()).add(proc)
+
+
+def unregister_attempt_subprocess(
+    scan_id: Optional[str],
+    attempt_id: Optional[str],
+    proc: Optional[subprocess.Popen],
+) -> None:
+    """Unregisters a host subprocess after completion/cleanup."""
+    if not scan_id or proc is None:
+        return
+    with _LOCK:
+        if scan_id in _ACTIVE_PROCS:
+            _ACTIVE_PROCS[scan_id].discard(proc)
+            if not _ACTIVE_PROCS[scan_id]:
+                _ACTIVE_PROCS.pop(scan_id, None)
+        if attempt_id:
+            key = (scan_id, str(attempt_id))
+            if key in _ACTIVE_ATTEMPT_PROCS:
+                _ACTIVE_ATTEMPT_PROCS[key].discard(proc)
+                if not _ACTIVE_ATTEMPT_PROCS[key]:
+                    _ACTIVE_ATTEMPT_PROCS.pop(key, None)
+
+
+def terminate_attempt_processes(scan_id: str, attempt_id: Optional[str] = None) -> int:
+    """Terminates tracked host child processes strictly scoped to `(scan_id, attempt_id)` (or `scan_id`)."""
+    if not scan_id:
+        return 0
+    killed = 0
+    with _LOCK:
+        if attempt_id:
+            procs = list(_ACTIVE_ATTEMPT_PROCS.get((scan_id, attempt_id), set()))
+        else:
+            procs = list(_ACTIVE_PROCS.get(scan_id, set()))
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                killed += 1
+        except Exception:
+            pass
+    return killed
+
+
 def cleanup_scan_containers(scan_id: str, attempt_id: Optional[str] = None) -> List[str]:
     """
-    Safely stops and removes ONLY temporary YemScan containers labeled for `scan_id`
-    (and optionally `attempt_id`). Never removes permanent containers or shared networks.
+    Safely stops and removes ONLY temporary host child processes & YemScan containers
+    labeled for `scan_id` (and optionally `attempt_id`). Never removes permanent containers
+    or other attempts' processes/containers.
     """
     if not scan_id:
         return []
+    terminate_attempt_processes(scan_id, attempt_id=attempt_id)
     docker_cmd = get_docker_cmd()
     filters = [
         "--filter", "label=yemenscan.managed=true",
@@ -396,6 +630,8 @@ def clear_scan_cancelled(scan_id: str) -> None:
     with _LOCK:
         _CANCELLED_SCANS.discard(scan_id)
         _ACTIVE_PROCS.pop(scan_id, None)
+        for k in [k for k in _ACTIVE_ATTEMPT_PROCS if k[0] == scan_id]:
+            _ACTIVE_ATTEMPT_PROCS.pop(k, None)
         _ACTIVE_CONTAINERS.pop(scan_id, None)
     _clear_cross_process_cancel(scan_id)
 
@@ -528,8 +764,11 @@ def _communicate_with_idle_watchdog(
     Never treats repeated error noise as forward progress and never prematurely kills
     a healthy silent tool prior to `silent_grace_timeout` / `hard_timeout`.
     """
-    if not isinstance(proc, subprocess.Popen):
-        return proc.communicate(timeout=hard_timeout)
+    if not isinstance(proc, _REAL_SUBPROCESS_POPEN):
+        check_active_lifecycle(scan_id)
+        out_m, err_m = proc.communicate(timeout=hard_timeout)
+        check_active_lifecycle(scan_id)
+        return out_m, err_m
 
     stdout_chunks: List[str] = []
     stderr_chunks: List[str] = []
@@ -615,26 +854,28 @@ def _communicate_with_idle_watchdog(
         check_interval = min(check_interval, max(0.2, eff_silent_grace / 3.0))
 
     while proc.poll() is None:
-        if scan_id and is_scan_cancelled(scan_id):
-            raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
-
-        ctx = get_active_execution_context()
-        lm = ctx.get("lease_manager")
-        if lm is not None and (not scan_id or ctx.get("scan_id") == scan_id):
+        lm = get_active_lease_manager(scan_id) or parent_lm
+        if lm is not None:
             lm.assert_healthy()
+        elif scan_id and is_scan_cancelled(scan_id):
+            raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
 
         now = time.monotonic()
         if now - last_disk_check >= check_interval:
             last_disk_check = now
             cur_snap = _snapshot_dir_activity(volume_dir)
-            if cur_snap[0] != prev_snap[0] or cur_snap[2] != prev_snap[2] or cur_snap[1] > prev_snap[1]:
+            if (
+                cur_snap[0] != prev_snap[0]
+                or cur_snap[2] != prev_snap[2]
+                or (cur_snap[1] > prev_snap[1] and cur_snap[2] > 0)
+            ):
                 prev_snap = cur_snap
                 with act_lock:
                     last_progress[0] = now
                     last_liveness[0] = now
                     error_spam_active[0] = False
                     repeat_count[0] = 0
-                if lm is not None and (not scan_id or ctx.get("scan_id") == scan_id):
+                if lm is not None:
                     try:
                         lm.record_activity()
                     except Exception:
@@ -642,7 +883,7 @@ def _communicate_with_idle_watchdog(
             else:
                 with act_lock:
                     spam_on = error_spam_active[0]
-                if not spam_on and lm is not None and (not scan_id or ctx.get("scan_id") == scan_id):
+                if not spam_on and lm is not None:
                     try:
                         if hasattr(lm, "record_liveness"):
                             lm.record_liveness(state="running_silent")
@@ -718,6 +959,9 @@ def run_docker_tool(
     exec_meta: Optional[Dict[str, Any]] = None,
     enforce_timeout: bool = False,
     total_budget_seconds: Optional[float] = None,
+    resource_profile: Optional[str] = None,
+    resource_overrides: Optional[Dict[str, Any]] = None,
+    resource_manager: Optional[Any] = None,
 ) -> Tuple[bool, str]:
     """
     Executes a security tool inside a temporary Docker container mounting volume_dir to /data
@@ -727,8 +971,19 @@ def run_docker_tool(
     """
     invocation_id = uuid.uuid4().hex
     clear_thread_docker_execution()
+    tool_name = infer_tool_profile_name(image, explicit_profile=resource_profile)
+    _early_ctx = get_active_execution_context()
+    _early_attempt_id = (
+        _early_ctx.get("attempt_id")
+        if (not scan_id or _early_ctx.get("scan_id") == scan_id)
+        else None
+    )
 
     if scan_id and is_scan_cancelled(scan_id):
+        cancel_err = classify_operational_error(
+            cancelled=True,
+            error_message=f"Scan {scan_id} has been cancelled by user.",
+        )
         _record_last_docker_execution(
             invocation_id,
             {
@@ -741,10 +996,22 @@ def run_docker_tool(
                 "stderr": "",
                 "elapsed_seconds": 0.0,
                 "timeout_seconds": timeout,
+                "container_termination": ContainerTerminationInfo(
+                    tool_name=tool_name,
+                    scan_id=scan_id,
+                    execution_attempt_id=_early_attempt_id,
+                    cancelled=True,
+                    termination_reason="user_cancellation",
+                    cleanup_status="not_created",
+                ).to_dict(),
+                "resource_limits": None,
+                "operational_error": cancel_err.to_dict(),
             },
             exec_meta=exec_meta,
         )
         raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
+
+    check_active_lifecycle(scan_id)
 
     # Fail-closed check when isolated network mode (local_lab or closed none) is required
     verified_net_mode: Optional[str] = None
@@ -757,6 +1024,7 @@ def run_docker_tool(
             ok_net, net_msg, _ = verify_lab_network_isolation(net_s)
             if not ok_net:
                 err_msg = f"تعذر التحقق من العزل الشبكي للحاوية ({net_s}): {net_msg}"
+                eg_err = classify_operational_error(egress_denied=True, error_message=err_msg)
                 _record_last_docker_execution(
                     invocation_id,
                     {
@@ -770,6 +1038,15 @@ def run_docker_tool(
                         "error": err_msg,
                         "elapsed_seconds": 0.0,
                         "timeout_seconds": timeout,
+                        "container_termination": ContainerTerminationInfo(
+                            tool_name=tool_name,
+                            scan_id=scan_id,
+                            execution_attempt_id=_early_attempt_id,
+                            termination_reason="egress_policy_denial",
+                            cleanup_status="not_created",
+                        ).to_dict(),
+                        "resource_limits": None,
+                        "operational_error": eg_err.to_dict(),
                     },
                     exec_meta=exec_meta,
                 )
@@ -815,6 +1092,7 @@ def run_docker_tool(
     # 2. Strict Docker Execution
     if not is_docker_available():
         err_msg = "محرك Docker غير متاح أو لا يمتلك صلاحية تشغيل الحاويات المعزولة."
+        dep_err = classify_operational_error(dependency_missing=True, error_message=err_msg)
         _record_last_docker_execution(
             invocation_id,
             {
@@ -828,11 +1106,21 @@ def run_docker_tool(
                 "error": err_msg,
                 "elapsed_seconds": 0.0,
                 "timeout_seconds": timeout,
+                "container_termination": ContainerTerminationInfo(
+                    tool_name=tool_name,
+                    scan_id=scan_id,
+                    execution_attempt_id=_early_attempt_id,
+                    termination_reason="runtime_dependency_missing",
+                    cleanup_status="not_created",
+                ).to_dict(),
+                "resource_limits": None,
+                "operational_error": dep_err.to_dict(),
             },
             exec_meta=exec_meta,
         )
         return False, err_msg
 
+    rmgr = resource_manager or GLOBAL_RESOURCE_MANAGER
     attempts = 1 + max(0, retries)
     last_res: Tuple[bool, str] = (False, "Execution failed.")
     call_started = time.monotonic()
@@ -840,18 +1128,26 @@ def run_docker_tool(
     def _can_retry(attempt_idx: int) -> bool:
         if attempt_idx >= attempts - 1 or (scan_id and is_scan_cancelled(scan_id)):
             return False
+        lm_now = get_active_lease_manager(scan_id)
+        if lm_now is not None and lm_now.is_aborted():
+            return False
         if total_budget_seconds is not None:
             rem_after = float(total_budget_seconds) - (time.monotonic() - call_started)
             if rem_after < 2.0:
                 return False
             time.sleep(min(2.0, max(0.0, rem_after - 1.0)))
+            lm_after = get_active_lease_manager(scan_id)
+            if lm_after is not None and lm_after.is_aborted():
+                return False
             return (float(total_budget_seconds) - (time.monotonic() - call_started)) > 0.0
         time.sleep(2)
+        lm_after = get_active_lease_manager(scan_id)
+        if lm_after is not None and lm_after.is_aborted():
+            return False
         return True
 
     for attempt in range(attempts):
-        if scan_id and is_scan_cancelled(scan_id):
-            raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
+        check_active_lifecycle(scan_id)
         if total_budget_seconds is not None:
             rem_call = float(total_budget_seconds) - (time.monotonic() - call_started)
             if rem_call <= 0.0:
@@ -876,43 +1172,101 @@ def run_docker_tool(
                 return last_res
 
         vol_path = get_docker_volume_path(volume_dir)
-        cmd = [get_docker_cmd(), "run", "--rm"]
-
+        docker_cmd = get_docker_cmd()
         # Generate a unique container name with random hex suffix to prevent Docker name collisions
         container_suffix = uuid.uuid4().hex[:6]
         clean_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in scan_id) if scan_id else "tool"
         container_name = f"ys_{clean_name}_{container_suffix}"
-        cmd.extend(["--name", container_name])
-        cmd.extend(["--label", "yemenscan.managed=true", "--label", "yemenscan.ephemeral=true"])
-        if scan_id:
-            cmd.extend(["--label", f"yemenscan.scan_id={scan_id}"])
-        _act_ctx = get_active_execution_context()
-        if _act_ctx.get("attempt_id") and (not scan_id or _act_ctx.get("scan_id") == scan_id):
-            cmd.extend(["--label", f"yemenscan.attempt_id={_act_ctx['attempt_id']}"])
-        if verified_net_mode is not None:
-            cmd.extend(["--network", verified_net_mode])
-        else:
-            docker_network = os.getenv("YEMENSCAN_DOCKER_NETWORK", "").strip()
-            if docker_network:
-                cmd.extend(["--network", docker_network])
-        cmd.extend(["-v", f"{vol_path}:{container_mount}"])
-        if extra_volumes:
-            for host_p, cont_p in extra_volumes:
-                cmd.extend(["-v", f"{get_docker_volume_path(host_p)}:{cont_p}"])
-        if extra_hosts and verified_net_mode is None:
-            from core.target_validator import is_safe_ip_address
-            for host_name, host_ip in extra_hosts.items():
-                if host_name and host_ip and is_safe_ip_address(str(host_ip)):
-                    cmd.extend(["--add-host", f"{host_name}:{host_ip}"])
-        cmd.append(image)
-        
-        # Tool-specific CLI sanitization for isolated Docker containers
-        tool_args = _sanitize_nuclei_args(list(args)) if "nuclei" in image.lower() else list(args)
 
-        cmd.extend(tool_args)
-        
+        _act_ctx = get_active_execution_context()
+        attempt_id = (
+            _act_ctx.get("attempt_id")
+            if (not scan_id or _act_ctx.get("scan_id") == scan_id)
+            else None
+        )
+
+        check_active_lifecycle(scan_id)
+        admission = rmgr.admit_and_reserve(
+            allocation_id=container_name,
+            image=image,
+            volume_dir=volume_dir,
+            tool_profile=resource_profile,
+            overrides=resource_overrides,
+            scan_id=scan_id,
+            docker_cmd=docker_cmd,
+        )
+        if not admission.admitted:
+            res_msg = f"Insufficient runtime resources for {tool_name}: {admission.reason}"
+            _record_last_docker_execution(
+                invocation_id,
+                {
+                    "image": image,
+                    "scan_id": scan_id,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "partial": False,
+                    "return_code": None,
+                    "stderr": "",
+                    "error": res_msg,
+                    "elapsed_seconds": round(time.monotonic() - call_started, 3),
+                    "timeout_seconds": timeout,
+                    "container_termination": ContainerTerminationInfo(
+                        container_name=container_name,
+                        tool_name=tool_name,
+                        scan_id=scan_id,
+                        execution_attempt_id=attempt_id,
+                        termination_reason="resource_exhaustion",
+                        cleanup_status="not_created",
+                    ).to_dict(),
+                    "resource_limits": admission.to_dict(),
+                    "operational_error": (admission.operational_error.to_dict() if admission.operational_error else None),
+                },
+                exec_meta=exec_meta,
+            )
+            return False, res_msg
+
+        applied_limits_dict = admission.limits.to_dict() if admission.limits is not None else None
         proc: Optional[subprocess.Popen] = None
+        started_at_iso = datetime.now(timezone.utc).isoformat()
+        finalized = False
         try:
+            # Do NOT pass --rm so container state (OOMKilled, ExitCode, timestamps) can be
+            # inspected before explicit ownership-scoped removal.
+            cmd = [docker_cmd, "run", "--name", container_name]
+            cmd.extend([
+                "--label", "yemenscan.managed=true",
+                "--label", "yemenscan.ephemeral=true",
+                "--label", f"yemenscan.tool={tool_name}",
+            ])
+            if scan_id:
+                cmd.extend(["--label", f"yemenscan.scan_id={scan_id}"])
+            if attempt_id:
+                cmd.extend(["--label", f"yemenscan.attempt_id={attempt_id}"])
+            if verified_net_mode is not None:
+                cmd.extend(["--network", verified_net_mode])
+            else:
+                docker_network = os.getenv("YEMENSCAN_DOCKER_NETWORK", "").strip()
+                if docker_network:
+                    cmd.extend(["--network", docker_network])
+            if admission.limits is not None:
+                cmd.extend(admission.limits.to_docker_flags())
+            cmd.extend(["-v", f"{vol_path}:{container_mount}"])
+            if extra_volumes:
+                for host_p, cont_p in extra_volumes:
+                    cmd.extend(["-v", f"{get_docker_volume_path(host_p)}:{cont_p}"])
+            if extra_hosts and verified_net_mode is None:
+                from core.target_validator import is_safe_ip_address
+                for host_name, host_ip in extra_hosts.items():
+                    if host_name and host_ip and is_safe_ip_address(str(host_ip)):
+                        cmd.extend(["--add-host", f"{host_name}:{host_ip}"])
+            cmd.append(image)
+
+            # Tool-specific CLI sanitization for isolated Docker containers
+            tool_args = _sanitize_nuclei_args(list(args)) if "nuclei" in image.lower() else list(args)
+
+            cmd.extend(tool_args)
+
+            check_active_lifecycle(scan_id)
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -926,6 +1280,8 @@ def run_docker_tool(
                 with _LOCK:
                     _ACTIVE_PROCS.setdefault(scan_id, set()).add(proc)
                     _ACTIVE_CONTAINERS.setdefault(scan_id, set()).add(container_name)
+                    if attempt_id:
+                        _ACTIVE_ATTEMPT_PROCS.setdefault((scan_id, attempt_id), set()).add(proc)
 
             disable_timeout = False if enforce_timeout else (os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes"))
             effective_timeout: Optional[float] = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else float(timeout)
@@ -959,8 +1315,27 @@ def run_docker_tool(
 
             if scan_id and is_scan_cancelled(scan_id):
                 raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
+            check_active_lifecycle(scan_id)
 
             elapsed_s = round(time.time() - attempt_started, 3)
+            finished_at_iso = datetime.now(timezone.utc).isoformat()
+            term_info, op_err = finalize_container_termination(
+                container_name=container_name,
+                tool_name=tool_name,
+                scan_id=scan_id,
+                attempt_id=attempt_id,
+                proc_returncode=proc.returncode,
+                timed_out=False,
+                cancelled=False,
+                ownership_lost=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=finished_at_iso,
+                elapsed_seconds=elapsed_s,
+                stderr=stderr,
+                docker_cmd=docker_cmd,
+                kill_first=False,
+            )
+            finalized = True
             if proc.returncode == 0:
                 _record_last_docker_execution(
                     invocation_id,
@@ -970,10 +1345,13 @@ def run_docker_tool(
                         "timed_out": False,
                         "cancelled": False,
                         "partial": False,
-                        "return_code": 0,
+                        "return_code": term_info.exit_code if term_info.exit_code is not None else 0,
                         "stderr": stderr or "",
                         "elapsed_seconds": elapsed_s,
                         "timeout_seconds": effective_timeout,
+                        "container_termination": term_info.to_dict(),
+                        "resource_limits": applied_limits_dict,
+                        "operational_error": op_err.to_dict() if op_err else None,
                     },
                     exec_meta=exec_meta,
                 )
@@ -990,16 +1368,21 @@ def run_docker_tool(
                         "timed_out": False,
                         "cancelled": False,
                         "partial": False,
-                        "return_code": proc.returncode,
+                        "return_code": term_info.exit_code if term_info.exit_code is not None else proc.returncode,
                         "stderr": stderr or "",
                         "elapsed_seconds": elapsed_s,
                         "timeout_seconds": effective_timeout,
+                        "container_termination": term_info.to_dict(),
+                        "resource_limits": applied_limits_dict,
+                        "operational_error": op_err.to_dict() if op_err else None,
                     },
                     exec_meta=exec_meta,
                 )
-                last_res = (False, f"Process returned code {proc.returncode}: {err_msg}")
+                eff_rc = term_info.exit_code if term_info.exit_code is not None else proc.returncode
+                last_res = (False, f"Process returned code {eff_rc}: {err_msg}")
                 if _can_retry(attempt):
                     continue
+                check_active_lifecycle(scan_id)
                 return last_res
         except subprocess.TimeoutExpired as te:
             if proc:
@@ -1007,16 +1390,33 @@ def run_docker_tool(
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                subprocess.run([get_docker_cmd(), "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-            except Exception:
-                pass
             partial_stdout = getattr(te, "stdout", None) or te.output or ""
             if isinstance(partial_stdout, bytes):
                 partial_stdout = partial_stdout.decode("utf-8", errors="replace")
             partial_stderr = getattr(te, "stderr", None) or ""
             if isinstance(partial_stderr, bytes):
                 partial_stderr = partial_stderr.decode("utf-8", errors="replace")
+
+            elapsed_s = round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None
+            term_info, op_err = finalize_container_termination(
+                container_name=container_name,
+                tool_name=tool_name,
+                scan_id=scan_id,
+                attempt_id=attempt_id,
+                proc_returncode=None,
+                timed_out=True,
+                cancelled=False,
+                ownership_lost=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=elapsed_s,
+                stderr=partial_stderr,
+                error_message=f"Tool execution timed out after {getattr(te, 'timeout', timeout)} seconds",
+                exception=te,
+                docker_cmd=docker_cmd,
+                kill_first=True,
+            )
+            finalized = True
 
             # Check if volume directory produced valid output files before timeout
             has_vol_evidence = False
@@ -1039,9 +1439,12 @@ def run_docker_tool(
                     "partial": has_partial,
                     "return_code": None,
                     "stderr": partial_stderr,
-                    "elapsed_seconds": round(time.time() - attempt_started, 3),
+                    "elapsed_seconds": elapsed_s,
                     "timeout_seconds": getattr(te, "timeout", timeout),
                     "error": f"Tool execution timed out after {getattr(te, 'timeout', timeout)} seconds",
+                    "container_termination": term_info.to_dict(),
+                    "resource_limits": applied_limits_dict,
+                    "operational_error": op_err.to_dict() if op_err else None,
                 },
                 exec_meta=exec_meta,
             )
@@ -1051,16 +1454,31 @@ def run_docker_tool(
             if _can_retry(attempt):
                 continue
             return last_res
-        except ScanCancelledException:
+        except ScanCancelledException as sce:
             if proc:
                 try:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                subprocess.run([get_docker_cmd(), "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-            except Exception:
-                pass
+            elapsed_s = round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None
+            term_info, op_err = finalize_container_termination(
+                container_name=container_name,
+                tool_name=tool_name,
+                scan_id=scan_id,
+                attempt_id=attempt_id,
+                proc_returncode=None,
+                timed_out=False,
+                cancelled=True,
+                ownership_lost=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=elapsed_s,
+                error_message=str(sce),
+                exception=sce,
+                docker_cmd=docker_cmd,
+                kill_first=True,
+            )
+            finalized = True
             _record_last_docker_execution(
                 invocation_id,
                 {
@@ -1071,41 +1489,83 @@ def run_docker_tool(
                     "partial": False,
                     "return_code": None,
                     "stderr": "",
-                    "elapsed_seconds": round(time.time() - attempt_started, 3),
+                    "elapsed_seconds": elapsed_s,
                     "timeout_seconds": timeout,
+                    "container_termination": term_info.to_dict(),
+                    "resource_limits": applied_limits_dict,
+                    "operational_error": op_err.to_dict() if op_err else None,
                 },
                 exec_meta=exec_meta,
             )
             raise
         except Exception as e:
             from core.scan_lifecycle import OwnershipLostError, ScanStalledError
-            if isinstance(e, (OwnershipLostError, ScanStalledError)):
+            elapsed_s = round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None
+            if is_lifecycle_abort_exception(e):
+                is_owner_lost = isinstance(e, OwnershipLostError)
+                is_cancelled = isinstance(e, ScanCancelledException)
+                is_timed_out = isinstance(e, ScanStalledError) or is_soft_time_limit_exception(e)
                 if proc:
                     try:
                         proc.kill()
                     except Exception:
                         pass
-                try:
-                    subprocess.run([get_docker_cmd(), "rm", "-f", container_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-                except Exception:
-                    pass
+                term_info, op_err = finalize_container_termination(
+                    container_name=container_name,
+                    tool_name=tool_name,
+                    scan_id=scan_id,
+                    attempt_id=attempt_id,
+                    proc_returncode=None,
+                    timed_out=is_timed_out,
+                    cancelled=is_cancelled,
+                    ownership_lost=is_owner_lost,
+                    started_at_iso=started_at_iso,
+                    finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                    elapsed_seconds=elapsed_s,
+                    error_message=str(e),
+                    exception=e,
+                    docker_cmd=docker_cmd,
+                    kill_first=True,
+                )
+                finalized = True
                 _record_last_docker_execution(
                     invocation_id,
                     {
                         "image": image,
                         "scan_id": scan_id,
-                        "timed_out": isinstance(e, ScanStalledError),
-                        "cancelled": False,
+                        "timed_out": is_timed_out,
+                        "cancelled": is_cancelled,
                         "partial": False,
                         "return_code": None,
                         "stderr": "",
                         "error": str(e),
-                        "elapsed_seconds": round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None,
+                        "elapsed_seconds": elapsed_s,
                         "timeout_seconds": timeout,
+                        "container_termination": term_info.to_dict(),
+                        "resource_limits": applied_limits_dict,
+                        "operational_error": op_err.to_dict() if op_err else None,
                     },
                     exec_meta=exec_meta,
                 )
                 raise
+            term_info, op_err = finalize_container_termination(
+                container_name=container_name,
+                tool_name=tool_name,
+                scan_id=scan_id,
+                attempt_id=attempt_id,
+                proc_returncode=proc.returncode if proc is not None else None,
+                timed_out=False,
+                cancelled=False,
+                ownership_lost=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=elapsed_s,
+                error_message=str(e),
+                exception=e,
+                docker_cmd=docker_cmd,
+                kill_first=bool(proc is not None and proc.poll() is None),
+            )
+            finalized = True
             _record_last_docker_execution(
                 invocation_id,
                 {
@@ -1117,20 +1577,39 @@ def run_docker_tool(
                     "return_code": None,
                     "stderr": "",
                     "error": str(e),
-                    "elapsed_seconds": round(time.time() - attempt_started, 3) if "attempt_started" in locals() else None,
+                    "elapsed_seconds": elapsed_s,
                     "timeout_seconds": timeout,
+                    "container_termination": term_info.to_dict(),
+                    "resource_limits": applied_limits_dict,
+                    "operational_error": op_err.to_dict() if op_err else None,
                 },
                 exec_meta=exec_meta,
             )
             last_res = (False, f"Exception while running {image}: {str(e)}")
             if _can_retry(attempt):
                 continue
+            check_active_lifecycle(scan_id)
             return last_res
         finally:
+            if not finalized and (subprocess.Popen is _REAL_SUBPROCESS_POPEN and subprocess.run is _REAL_SUBPROCESS_RUN):
+                try:
+                    remove_container_safely(
+                        container_name,
+                        docker_cmd,
+                        expected_scan_id=scan_id,
+                        expected_attempt_id=attempt_id,
+                    )
+                except Exception:
+                    pass
+            rmgr.release(container_name)
             if scan_id and proc:
                 with _LOCK:
                     if scan_id in _ACTIVE_PROCS:
                         _ACTIVE_PROCS[scan_id].discard(proc)
+                    if attempt_id and (scan_id, attempt_id) in _ACTIVE_ATTEMPT_PROCS:
+                        _ACTIVE_ATTEMPT_PROCS[(scan_id, attempt_id)].discard(proc)
+                        if not _ACTIVE_ATTEMPT_PROCS[(scan_id, attempt_id)]:
+                            _ACTIVE_ATTEMPT_PROCS.pop((scan_id, attempt_id), None)
                     if scan_id in _ACTIVE_CONTAINERS:
                         _ACTIVE_CONTAINERS[scan_id].discard(container_name)
 
@@ -1142,12 +1621,12 @@ def run_local_tool(
     timeout: int = 60,
     scan_id: Optional[str] = None
 ) -> Tuple[bool, str]:
-    """Executes a local command line tool with working directory, timeout, and scan cancellation support."""
-    if scan_id and is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} has been cancelled by user.")
+    """Executes a local command line tool with working directory, timeout, and lifecycle cancellation/stall support."""
+    check_active_lifecycle(scan_id)
 
     proc: Optional[subprocess.Popen] = None
     try:
+        check_active_lifecycle(scan_id)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -1164,10 +1643,19 @@ def run_local_tool(
 
         disable_timeout = os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes")
         effective_timeout = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else timeout
-        stdout, stderr = proc.communicate(timeout=effective_timeout)
+        if isinstance(proc, _REAL_SUBPROCESS_POPEN):
+            stdout, stderr = _communicate_with_idle_watchdog(
+                proc=proc,
+                cmd=cmd,
+                volume_dir=cwd,
+                hard_timeout=effective_timeout,
+                idle_timeout=None,
+                scan_id=scan_id,
+            )
+        else:
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
 
-        if scan_id and is_scan_cancelled(scan_id):
-            raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
+        check_active_lifecycle(scan_id)
 
         if proc.returncode == 0:
             return True, stdout
@@ -1185,6 +1673,13 @@ def run_local_tool(
                 pass
         raise
     except Exception as e:
+        if is_lifecycle_abort_exception(e):
+            if proc:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            raise
         return False, f"Exception executing local tool: {str(e)}"
     finally:
         if scan_id and proc:

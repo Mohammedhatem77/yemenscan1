@@ -441,6 +441,7 @@ def verify_single_injection_finding(
     finding: Dict[str, Any],
     probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     probe_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    allow_network_probes: bool = True,
 ) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """
     Runs the 3 deterministic verification gates on a single active injection finding.
@@ -494,6 +495,10 @@ def verify_single_injection_finding(
                 f"(نحو {loc or 'وجهة أخرى'}) ولا تحتوي على أي خطأ من محرك قاعدة البيانات أو LDAP."
             ),
         }
+
+    if not allow_network_probes:
+        finding["verification_status"] = finding.get("verification_status") or "candidate_offline_finalization"
+        return True, None
 
     # ── Gate 2 & 3: Active Canary & Double-Encoded Canary + Structural DOM Diffing ──
     prober = probe_fn or default_canary_probe
@@ -664,6 +669,7 @@ def verify_single_injection_finding(
 def filter_unverified_injection_false_positives(
     findings: List[Dict[str, Any]],
     probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    allow_network_probes: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Runs Layer 3 Proof-Based Verification over Stage 3 findings, isolating
@@ -684,7 +690,7 @@ def filter_unverified_injection_false_positives(
 
     for finding in findings:
         is_real, suppressed_rec = verify_single_injection_finding(
-            finding, probe_fn=probe_fn, probe_cache=probe_cache
+            finding, probe_fn=probe_fn, probe_cache=probe_cache, allow_network_probes=allow_network_probes
         )
         if is_real:
             verified.append(finding)
