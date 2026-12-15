@@ -2208,6 +2208,9 @@
                     </div>
                 </div>
 
+                <!-- Subfinder Interactive Filter, Sources & Chaining Toolbar -->
+                <div id="subfinderToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
+
                 <!-- Dynamic Results Viewport -->
                 <div id="standaloneResultsContainer" style="overflow-x: auto;">
                     <table>
@@ -3986,6 +3989,11 @@
             const resTitle = document.getElementById('standaloneResultsTitle');
             if (resTitle) resTitle.textContent = `نتائج فحص ${cfg.name} المستقل`;
 
+            const sfBar = document.getElementById('subfinderToolbar');
+            if (sfBar && toolKey !== 'subfinder') {
+                sfBar.style.display = 'none';
+            }
+
             if (toolKey === 'nuclei') {
                 initStandaloneNucleiWorkspace(false);
                 syncNucleiScanButtonState();
@@ -4355,6 +4363,12 @@
             if (resTitle) resTitle.textContent = `نتائج فحص ${cfg.name} المستقل`;
             if (metaBadge) metaBadge.textContent = '';
 
+            const sfToolbarEl = document.getElementById('subfinderToolbar');
+            if (sfToolbarEl && tool !== 'subfinder') {
+                sfToolbarEl.style.display = 'none';
+                sfToolbarEl.innerHTML = '';
+            }
+
             if (tool === 'nuclei') {
                 const findings = data.findings || [];
                 if (countBadge) countBadge.textContent = `${findings.length} ثغرة`;
@@ -4456,28 +4470,110 @@
                 }).join('');
 
             } else if (tool === 'subfinder') {
-                const subdomains = data.subdomains || [];
-                if (countBadge) countBadge.textContent = `${subdomains.length} نطاق فرعي`;
+                const rawSubs = Array.isArray(data.subdomains) ? data.subdomains : [];
+                const rawDetails = Array.isArray(data.subdomain_details) && data.subdomain_details.length
+                    ? data.subdomain_details
+                    : rawSubs.map(h => ({
+                        host: String(h || ''),
+                        category: 'web',
+                        category_label: 'عام / ويب',
+                        priority: 'normal',
+                        sources: (data.subdomain_sources && data.subdomain_sources[h]) ? data.subdomain_sources[h] : [],
+                        dns_status: 'unknown',
+                        is_live: null,
+                        resolved_ips: [],
+                        is_internal_ip: false,
+                    }));
+
+                const sourcesSummary = (data.sources_summary && typeof data.sources_summary === 'object') ? data.sources_summary : {};
+                const liveCount = Number(data.live_count || rawDetails.filter(d => d.dns_status === 'live').length || 0);
+                const unresolvedCount = Number(data.unresolved_count || rawDetails.filter(d => d.dns_status === 'unresolved').length || 0);
+                const wildcardCount = Number(data.wildcard_count || rawDetails.filter(d => d.dns_status === 'wildcard').length || 0);
+                const highCount = Number(data.high_priority_count || rawDetails.filter(d => d.priority === 'high').length || 0);
+                const internalLeaks = Number(data.internal_ip_leaks_count || rawDetails.filter(d => d.is_internal_ip).length || 0);
+                const rawCount = Number(data.raw_count || rawSubs.length || 0);
+                const invalidCount = Number(data.invalid_count || 0);
+                const dupCount = Number(data.duplicate_count || 0);
+
+                if (countBadge) {
+                    countBadge.textContent = rawDetails.length > 0
+                        ? `${rawDetails.length} نطاق فرعي`
+                        : '0 نطاق فرعي (اكتمل الفحص)';
+                }
+                if (metaBadge && rawDetails.length > 0) {
+                    const metaParts = [`🟢 نشط DNS: ${liveCount}`, `⚪ غير نشط: ${unresolvedCount}`];
+                    if (wildcardCount > 0) metaParts.push(`⚠️ Wildcard DNS: ${wildcardCount}`);
+                    if (highCount > 0) metaParts.push(`🔥 عالي الأهمية: ${highCount}`);
+                    if (internalLeaks > 0) metaParts.push(`⚠️ تسريب IP داخلي: ${internalLeaks}`);
+                    metaBadge.textContent = metaParts.join(' | ');
+                }
+
                 header.innerHTML = `
-                    <th style="width: 70px; text-align: center;">#</th>
-                    <th>النطاق الفرعي المكتشف</th>
-                    <th>الرابط المباشر</th>
-                    <th style="width: 120px; text-align: center;">إجراء</th>
+                    <th style="width: 55px; text-align: center;">#</th>
+                    <th>النطاق الفرعي والتصنيف</th>
+                    <th style="width: 210px;">حالة DNS وعنوان IP</th>
+                    <th style="width: 200px;">مصادر الاكتشاف</th>
+                    <th style="width: 195px;">الرابط المباشر</th>
+                    <th style="width: 95px; text-align: center;">إجراء</th>
                 `;
-                if (!subdomains.length) {
-                    body.innerHTML = `<tr><td colspan="4" class="empty-state">لم يتم العثور على نطاقات فرعية لهذا النطاق.</td></tr>`;
+
+                window._subfinderViewState = {
+                    items: rawDetails,
+                    filterMode: 'all',
+                    searchQuery: '',
+                    visibleLimit: 200,
+                };
+
+                if (!rawDetails.length) {
+                    if (sfToolbarEl) {
+                        sfToolbarEl.style.display = 'none';
+                        sfToolbarEl.innerHTML = '';
+                    }
+                    const auditSummary = data.summary
+                        ? escapeHtml(data.summary)
+                        : `اكتمل فحص Subfinder السلبي للنطاق ${escapeHtml(data.target_domain || standaloneLastTarget || '')} بنجاح دون العثور على نطاقات فرعية عامة مسجّلة.`;
+                    const auditStats = `🔍 تم فحص المصادر السلبية (Docker Subfinder) • سطور خام: ${rawCount} • مستبعدة (جذري/wildcard): ${invalidCount} • مكررة: ${dupCount}`;
+                    body.innerHTML = `
+                        <tr>
+                            <td style="text-align: center;">✅</td>
+                            <td colspan="5" style="padding: 1rem;">
+                                <div style="color: #e2e8f0; font-size: 0.88rem; margin-bottom: 5px;">${auditSummary}</div>
+                                <div style="color: #94a3b8; font-size: 0.78rem;">${auditStats}</div>
+                            </td>
+                        </tr>
+                    `;
                     return;
                 }
-                body.innerHTML = subdomains.map((sub, idx) => `
-                    <tr>
-                        <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
-                        <td><strong style="color: #38bdf8; font-family: monospace;">${sub}</strong></td>
-                        <td><a href="http://${sub}" target="_blank" style="color: #818cf8; text-decoration: underline;">http://${sub} ↗</a></td>
-                        <td style="text-align: center;">
-                            <button class="export-btn" onclick="navigator.clipboard.writeText('${sub}'); alert('تم نسخ النطاق!');" style="padding: 4px 8px; font-size: 0.75rem;">📋 نسخ</button>
-                        </td>
-                    </tr>
-                `).join('');
+
+                if (sfToolbarEl) {
+                    const srcEntries = Object.entries(sourcesSummary).slice(0, 10);
+                    const sourcesHtml = srcEntries.length
+                        ? `<div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:0.75rem;">
+                               <span style="color:#94a3b8;">المصادر:</span>
+                               ${srcEntries.map(([src, cnt]) => `<span class="badge badge-info" style="font-size:0.72rem;">${escapeHtml(src)}: ${Number(cnt)}</span>`).join('')}
+                           </div>`
+                        : '';
+
+                    sfToolbarEl.style.display = 'block';
+                    sfToolbarEl.innerHTML = `
+                        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; flex:1; min-width:240px;">
+                                <input id="subfinderSearchInput" type="text" placeholder="🔍 ابحث بالاسم أو IP أو المصدر..." oninput="updateSubfinderFilter(this.value, null)"
+                                    style="flex:1; min-width:200px; max-width:340px; padding:7px 12px; border-radius:8px; border:1px solid var(--border-color); background:#0f172a; color:#e2e8f0; font-size:0.82rem;" />
+                                <button type="button" class="export-btn sf-filter-btn" data-mode="all" onclick="updateSubfinderFilter(null, 'all')" style="padding:5px 10px; font-size:0.76rem; border:1px solid #38bdf8; color:#38bdf8;">الكل (${rawDetails.length})</button>
+                                <button type="button" class="export-btn sf-filter-btn" data-mode="live" onclick="updateSubfinderFilter(null, 'live')" style="padding:5px 10px; font-size:0.76rem;">🟢 النشطة (${liveCount})</button>
+                                <button type="button" class="export-btn sf-filter-btn" data-mode="high" onclick="updateSubfinderFilter(null, 'high')" style="padding:5px 10px; font-size:0.76rem;">🔥 عالية الأهمية (${highCount})</button>
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button type="button" id="btnCopySubfinderPlain" class="export-btn" onclick="copySubfinderPlainList(this)" style="padding:6px 11px; font-size:0.78rem; background:#1e293b; border:1px solid var(--border-color);">📋 نسخ القائمة (نص)</button>
+                                <button type="button" class="export-btn" onclick="sendSubfinderToHttpx()" style="padding:6px 12px; font-size:0.78rem; background:linear-gradient(135deg,#0284c7,#2563eb); color:#fff; border:none;">🌐 فحص النشطة بـ HTTPX</button>
+                            </div>
+                        </div>
+                        ${sourcesHtml}
+                    `;
+                }
+
+                renderSubfinderFilteredRows();
 
             } else if (tool === 'naabu') {
                 const ports = data.open_ports || [];
@@ -4746,6 +4842,197 @@
                         </td>
                     </tr>
                 `;
+            }
+        }
+
+        function getFilteredSubfinderItems() {
+            const st = window._subfinderViewState;
+            if (!st || !Array.isArray(st.items)) return [];
+            const q = (st.searchQuery || '').trim().toLowerCase();
+            return st.items.filter(item => {
+                if (st.filterMode === 'live' && item.dns_status !== 'live') return false;
+                if (st.filterMode === 'high' && item.priority !== 'high') return false;
+                if (q) {
+                    const haystack = [
+                        item.host || '',
+                        item.category_label || '',
+                        item.category || '',
+                        ...(item.resolved_ips || []),
+                        ...(item.sources || []),
+                    ].join(' ').toLowerCase();
+                    if (!haystack.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function updateSubfinderFilter(queryVal, modeVal) {
+            if (!window._subfinderViewState) return;
+            if (queryVal !== null && queryVal !== undefined) {
+                window._subfinderViewState.searchQuery = String(queryVal);
+            }
+            if (modeVal !== null && modeVal !== undefined) {
+                window._subfinderViewState.filterMode = String(modeVal);
+                document.querySelectorAll('.sf-filter-btn').forEach(btn => {
+                    const active = btn.dataset.mode === modeVal;
+                    btn.style.borderColor = active ? '#38bdf8' : '';
+                    btn.style.color = active ? '#38bdf8' : '';
+                });
+            }
+            window._subfinderViewState.visibleLimit = 200;
+            renderSubfinderFilteredRows();
+        }
+
+        function loadMoreSubfinderRows() {
+            if (!window._subfinderViewState) return;
+            window._subfinderViewState.visibleLimit = (window._subfinderViewState.visibleLimit || 200) + 200;
+            renderSubfinderFilteredRows();
+        }
+
+        function renderSubfinderFilteredRows() {
+            const body = document.getElementById('standaloneTableBody');
+            if (!body) return;
+            const filtered = getFilteredSubfinderItems();
+            if (!filtered.length) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state">لا توجد نطاقات فرعية مطابقة لشرط البحث أو الفلترة الحالي.</td></tr>`;
+                return;
+            }
+            const limit = (window._subfinderViewState && window._subfinderViewState.visibleLimit) || 200;
+            const visibleItems = filtered.slice(0, limit);
+            const remainingCount = filtered.length - visibleItems.length;
+
+            const rowsHtml = visibleItems.map((item, idx) => {
+                const host = String(item.host || '');
+                const safeHost = escapeHtml(host);
+                const prio = String(item.priority || 'normal');
+                const catLabel = escapeHtml(item.category_label || 'عام / ويب');
+                const catBadgeCls = prio === 'high' ? 'badge-high' : (prio === 'medium' ? 'badge-medium' : 'badge-info');
+                const prioIcon = prio === 'high' ? '🔥 ' : '';
+
+                let dnsHtml = `<span class="badge badge-info">غير مفحوص</span>`;
+                if (item.dns_status === 'live') {
+                    const ipsStr = (item.resolved_ips || []).map(ip => escapeHtml(ip)).join(', ');
+                    const intWarn = item.is_internal_ip
+                        ? `<div style="color:#fbbf24; font-size:0.72rem; margin-top:3px;">⚠️ تسريب عنوان IP داخلي</div>`
+                        : '';
+                    dnsHtml = `
+                        <div><span class="badge badge-low">🟢 نشط DNS</span></div>
+                        <div style="margin-top:4px;"><code style="color:#cbd5e1; font-size:0.76rem;">${ipsStr}</code></div>
+                        ${intWarn}
+                    `;
+                } else if (item.dns_status === 'wildcard') {
+                    const ipsStr = (item.resolved_ips || []).map(ip => escapeHtml(ip)).join(', ');
+                    dnsHtml = `
+                        <div><span class="badge badge-medium">⚠️ Wildcard DNS</span></div>
+                        ${ipsStr ? `<div style="margin-top:4px;"><code style="color:#94a3b8; font-size:0.74rem;">${ipsStr}</code></div>` : ''}
+                    `;
+                } else if (item.dns_status === 'unresolved') {
+                    dnsHtml = `<span class="badge badge-unknown">⚪ غير نشط (NXDOMAIN)</span>`;
+                } else if (item.dns_status === 'skipped_limit') {
+                    dnsHtml = `<span class="badge badge-info">⏭️ خارج حد DNS</span>`;
+                }
+
+                const srcs = Array.isArray(item.sources) ? item.sources : [];
+                const srcsHtml = srcs.length
+                    ? srcs.slice(0, 5).map(s => `<span class="badge badge-info" style="font-size:0.7rem; margin:1px;">${escapeHtml(s)}</span>`).join(' ')
+                    : `<span style="color:#64748b; font-size:0.78rem;">passive</span>`;
+
+                return `
+                    <tr>
+                        <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
+                        <td>
+                            <div><strong style="color: #38bdf8; font-family: monospace; font-size: 0.9rem;">${safeHost}</strong></div>
+                            <div style="margin-top: 4px;"><span class="badge ${catBadgeCls}" style="font-size:0.71rem;">${prioIcon}${catLabel}</span></div>
+                        </td>
+                        <td>${dnsHtml}</td>
+                        <td>${srcsHtml}</td>
+                        <td>
+                            <a href="https://${safeHost}" target="_blank" rel="noopener noreferrer" style="color: #818cf8; text-decoration: underline; font-size: 0.82rem;">https://${safeHost} ↗</a>
+                        </td>
+                        <td style="text-align: center;">
+                            <button type="button" class="export-btn" data-copy-host="${safeHost}" onclick="copySubfinderSingleHost(this)" style="padding: 4px 9px; font-size: 0.75rem;">📋 نسخ</button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            const loadMoreHtml = remainingCount > 0
+                ? `<tr>
+                       <td colspan="6" style="text-align:center; padding: 14px;">
+                           <button type="button" class="export-btn" onclick="loadMoreSubfinderRows()" style="padding: 7px 18px; font-size: 0.82rem; border: 1px solid #38bdf8; color: #38bdf8;">
+                               ⬇️ عرض المزيد (عرض ${visibleItems.length} من ${filtered.length} — تبقّى ${remainingCount} نطاق)
+                           </button>
+                       </td>
+                   </tr>`
+                : '';
+
+            body.innerHTML = rowsHtml + loadMoreHtml;
+        }
+
+        function copySubfinderSingleHost(btnEl) {
+            const host = btnEl && btnEl.dataset ? btnEl.dataset.copyHost : '';
+            if (!host) return;
+            navigator.clipboard.writeText(host).then(() => {
+                const orig = btnEl.textContent;
+                btnEl.textContent = '✅ تم';
+                setTimeout(() => { btnEl.textContent = orig; }, 1400);
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function copySubfinderPlainList(btnEl) {
+            const filtered = getFilteredSubfinderItems();
+            if (!filtered.length) {
+                alert('لا توجد نطاقات فرعية لنسخها حالياً.');
+                return;
+            }
+            const plainText = filtered.map(item => item.host).filter(Boolean).join('\n');
+            navigator.clipboard.writeText(plainText).then(() => {
+                if (btnEl) {
+                    const orig = btnEl.textContent;
+                    btnEl.textContent = `✅ تم نسخ ${filtered.length} نطاق`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 1800);
+                }
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function sendSubfinderToHttpx() {
+            const filtered = getFilteredSubfinderItems();
+            if (!filtered.length) {
+                alert('لا توجد نطاقات فرعية لإرسالها إلى HTTPX.');
+                return;
+            }
+            const liveOnly = filtered.filter(item => item.dns_status === 'live');
+            const selected = (liveOnly.length ? liveOnly : filtered).slice(0, 50);
+            const urlsText = selected.map(item => `https://${item.host}`).join(', ');
+            selectStandaloneTool('httpx');
+
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const header = document.getElementById('standaloneTableHeader');
+            const body = document.getElementById('standaloneTableBody');
+            if (countBadge) countBadge.textContent = `${selected.length} هدف جاهز`;
+            if (metaBadge) metaBadge.textContent = 'منقول من Subfinder';
+            if (header) {
+                header.innerHTML = `
+                    <th style="width: 100px;">كود الحالة</th>
+                    <th>رابط الخدمة المكتشف</th>
+                    <th>عنوان الصفحة (Title)</th>
+                    <th>التقنيات المكتشفة (Tech Stack)</th>
+                `;
+            }
+            if (body) {
+                body.innerHTML = `<tr><td colspan="4" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> نطاقاً فرعياً نشطاً من Subfinder في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء الفحص.</td></tr>`;
+            }
+
+            const input = document.getElementById('standaloneTargetInput');
+            if (input) {
+                input.value = urlsText;
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
             }
         }
 

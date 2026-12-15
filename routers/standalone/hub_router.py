@@ -174,9 +174,76 @@ def save_standalone_to_db_endpoint(
         extra_stats = {}
 
         if tool_lower == "subfinder":
-            subdomains = req.results.get("subdomains", [])
-            save_discovered_assets(db, scan_id, subdomains, [])
-            saved_assets_count = len(subdomains)
+            subdomain_details = req.results.get("subdomain_details") or []
+            subdomains = req.results.get("subdomains") or []
+            sources_summary = req.results.get("sources_summary") or {}
+            diagnosis = req.results.get("diagnosis_status") or (
+                "subdomains_found" if (subdomain_details or subdomains) else "no_subdomains_found"
+            )
+            summary_txt = req.results.get("summary") or ""
+
+            subfinder_assets = []
+            if isinstance(subdomain_details, list) and subdomain_details:
+                for entry in subdomain_details:
+                    if not isinstance(entry, dict):
+                        continue
+                    host_val = str(entry.get("host") or "").strip()
+                    if not host_val:
+                        continue
+                    cat_key = str(entry.get("category") or "web")
+                    cat_lbl = str(entry.get("category_label") or cat_key)
+                    prio = str(entry.get("priority") or "normal")
+                    dns_st = str(entry.get("dns_status") or "unknown")
+                    srcs = [str(s) for s in (entry.get("sources") or [])[:4]]
+                    ips = [str(ip) for ip in (entry.get("resolved_ips") or [])[:2]]
+                    is_int = bool(entry.get("is_internal_ip", False))
+                    badge_txt = (
+                        f"Internal DNS Leak ({', '.join(ips)})"
+                        if is_int
+                        else (f"Live DNS ({', '.join(ips)})" if dns_st == "live" else f"DNS: {dns_st}")
+                    )
+                    subfinder_assets.append({
+                        "url": f"https://{host_val}",
+                        "title": f"Subdomain: {host_val} ({cat_lbl})",
+                        "tech": ["Subfinder", cat_key, f"priority:{prio}", f"dns:{dns_st}", *srcs, *ips],
+                        "provider": "Internal DNS Leak" if is_int else "Passive Subdomain Discovery",
+                        "hosting_type": "live_subdomain" if dns_st == "live" else "passive_subdomain",
+                        "scope_badge": badge_txt,
+                    })
+            elif isinstance(subdomains, list) and subdomains:
+                for host_raw in subdomains:
+                    host_val = str(host_raw or "").strip()
+                    if not host_val:
+                        continue
+                    subfinder_assets.append({
+                        "url": f"https://{host_val}",
+                        "title": f"Subdomain: {host_val}",
+                        "tech": ["Subfinder"],
+                        "provider": "Passive Subdomain Discovery",
+                        "hosting_type": "passive_subdomain",
+                    })
+
+            if not subfinder_assets:
+                subfinder_assets.append({
+                    "url": f"https://{domain_part}",
+                    "title": f"Subfinder Audit: {domain_part} ({diagnosis})",
+                    "tech": ["Subfinder-Audit", diagnosis],
+                    "provider": "Passive Subdomain Discovery",
+                    "hosting_type": "subfinder_audit",
+                    "scope_badge": summary_txt or "0 subdomains discovered",
+                })
+
+            save_discovered_assets(db, scan_id, subfinder_assets, [])
+            saved_assets_count = len(subfinder_assets)
+            extra_stats = {
+                "diagnosis_status": diagnosis,
+                "raw_count": int(req.results.get("raw_count") or len(subdomains)),
+                "valid_count": int(req.results.get("subdomains_count") or len(subdomains)),
+                "live_count": int(req.results.get("live_count") or 0),
+                "unresolved_count": int(req.results.get("unresolved_count") or 0),
+                "high_priority_count": int(req.results.get("high_priority_count") or 0),
+                "sources_count": len(sources_summary) if isinstance(sources_summary, dict) else 0,
+            }
         elif tool_lower == "naabu":
             open_ports = req.results.get("open_ports", [])
             save_discovered_assets(db, scan_id, open_ports, [])
