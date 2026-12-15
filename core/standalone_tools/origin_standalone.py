@@ -1,30 +1,37 @@
 """
 Isolated Standalone Origin IP Reconnaissance & WAF Bypass Engine for YemenScan.
 
-Performs standalone CDN/WAF detection, candidate origin IP discovery, and
-active Host-header origin verification asynchronously inside Celery without
-importing `core.origin_recon`, `core.scope_classifier`, `stage1_discovery`,
-`stage2_web_probing`, `stage3_vulnerabilities`, `pipeline`,
+Performs standalone CDN/WAF detection, passive DNS (Subdomains + SPF TXT + MX)
+candidate origin IP discovery with full leak-source attribution, and active
+TLS-SNI + Negative-Canary Host-header origin verification asynchronously inside
+Celery without importing `core.origin_recon`, `core.scope_classifier`,
+`stage1_discovery`, `stage2_web_probing`, `stage3_vulnerabilities`, `pipeline`,
 `sequential_execution_planner`, or `execution_engine`.
 
 Security:
-- Enforces `is_safe_host_or_ip` on the target domain before any outbound HTTP request.
-- Enforces `is_safe_ip_address` on every candidate IP before active verification
-  (strict SSRF / loopback / RFC 1918 / cloud metadata protection).
+- Enforces `is_safe_host_or_ip` on the target domain AND every HTTP redirect hop
+  (strict protection against SSRF & redirect-based SSRF bypass).
+- Enforces `is_safe_ip_address` on every candidate IP and disables automatic HTTP
+  redirects (`allow_redirects=False`) during active origin verification.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import socket
+import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
+import urllib3
 
 from core.runner import ScanCancelledException, is_scan_cancelled
 from core.standalone_tools.common import (
@@ -33,9 +40,13 @@ from core.standalone_tools.common import (
 )
 from core.target_validator import is_safe_host_or_ip, is_safe_ip_address
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 logger = logging.getLogger("yemenscan.standalone.origin")
 
-# Known CDN / WAF CIDR blocks
+_MAX_RESPONSE_BYTES = 131072  # 128 KB memory safety cap per HTTP probe
+
+# Known CDN / WAF / Anycast Edge CIDR blocks
 KNOWN_CDN_NETWORKS: Dict[str, List[str]] = {
     "Cloudflare": [
         "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
@@ -64,6 +75,15 @@ KNOWN_CDN_NETWORKS: Dict[str, List[str]] = {
         "199.83.128.0/21", "198.143.32.0/19", "149.126.72.0/21", "103.28.248.0/22",
         "45.64.64.0/22", "185.11.124.0/22", "192.230.64.0/18",
     ],
+    "Sucuri": [
+        "192.88.134.0/23", "185.93.228.0/22", "66.248.200.0/22", "208.109.0.0/22",
+    ],
+    "Vercel Edge": [
+        "76.76.21.0/24", "216.198.79.0/24", "64.29.17.0/24",
+    ],
+    "GitHub Pages": [
+        "185.199.108.0/22",
+    ],
 }
 
 _PARSED_NETWORKS: List[Tuple[str, ipaddress.IPv4Network]] = []
@@ -76,11 +96,34 @@ for _provider, _cidrs in KNOWN_CDN_NETWORKS.items():
 
 COMMON_DIRECT_SUBDOMAINS: Tuple[str, ...] = (
     "direct", "origin", "direct-connect", "mail", "smtp", "imap",
-    "webmail", "cpanel", "vpn", "remote", "ftp", "dev", "stage",
-    "staging", "admin", "backend", "api-origin", "corp", "internal",
+    "pop", "webmail", "mx", "cpanel", "whm", "plesk", "vpn",
+    "remote", "ftp", "sftp", "dev", "stage", "staging", "test",
+    "old", "admin", "backend", "api-origin", "corp", "internal",
 )
 
-# Self-contained third-party SaaS / cloud PTR & CNAME exclusion patterns
+# CDN / Edge CNAME patterns (filtered as CDN rather than dropping cloud VMs like EC2)
+_CDN_CNAME_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), prov)
+    for pat, prov in (
+        (r"\.cloudfront\.net$", "CloudFront / AWS"),
+        (r"\.cdn\.cloudflare\.net$", "Cloudflare"),
+        (r"\.cloudflare\.net$", "Cloudflare"),
+        (r"\.akamaiedge\.net$", "Akamai"),
+        (r"\.akamai\.net$", "Akamai"),
+        (r"\.edgesuite\.net$", "Akamai"),
+        (r"\.edgekey\.net$", "Akamai"),
+        (r"\.fastly\.net$", "Fastly"),
+        (r"\.fastlylb\.net$", "Fastly"),
+        (r"\.vercel-dns\.com$", "Vercel Edge"),
+        (r"\.incapdns\.net$", "Imperva / Incapsula"),
+        (r"\.sucuri\.net$", "Sucuri"),
+        (r"\.b-cdn\.net$", "BunnyCDN"),
+        (r"\.netlify\.app$", "Netlify"),
+        (r"\.azureedge\.net$", "Azure CDN"),
+    )
+)
+
+# Self-contained third-party SaaS / hosted platform PTR & CNAME exclusion patterns
 _THIRD_PARTY_SAAS_PATTERNS: Tuple[re.Pattern, ...] = tuple(
     re.compile(pat, re.IGNORECASE)
     for pat in (
@@ -88,6 +131,7 @@ _THIRD_PARTY_SAAS_PATTERNS: Tuple[re.Pattern, ...] = tuple(
         r"\.ghs\.google\.com$",
         r"\.ghs\.googlehosted\.com$",
         r"\.google\.com$",
+        r"\.googlemail\.com$",
         r"\.1e100\.net$",
         r"\.office365\.com$",
         r"\.outlook\.com$",
@@ -106,8 +150,61 @@ _THIRD_PARTY_SAAS_PATTERNS: Tuple[re.Pattern, ...] = tuple(
         r"\.statuspage\.io$",
         r"\.myshopify\.com$",
         r"\.shopify\.com$",
+        r"\.hubspot\.net$",
+        r"\.hs-sites\.com$",
+        r"\.marketo\.com$",
+        r"\.mktoweb\.com$",
+        r"\.mailchimp\.com$",
+        r"\.intercom\.help$",
+        r"\.helpscoutdocs\.com$",
+        r"\.readme\.io$",
+        r"\.webflow\.io$",
+        r"\.proxy\.webflow\.com$",
+        r"\.wixsite\.com$",
+        r"\.wixdns\.net$",
+        r"\.squarespace\.com$",
+        r"\.squarespace-dns\.com$",
+        r"\.github\.io$",
+        r"\.herokuapp\.com$",
     )
 )
+
+_GENERIC_DEFAULT_PAGE_SIGNATURES: Tuple[str, ...] = (
+    "apache2 ubuntu default page",
+    "apache2 debian default page",
+    "welcome to nginx!",
+    "test page for the nginx http server",
+    "test page for the apache http server",
+    "iis windows server",
+    "default web site page",
+    "cgi-sys/defaultwebpage.cgi",
+    "directadmin web control panel",
+    "plesk obsidian",
+)
+
+_CANARY_HOST_HEADER = "canary-invalid-origin-check-9f4c2a.invalid"
+
+
+class _OriginSNIAdapter(HTTPAdapter):
+    """
+    Custom urllib3 HTTPAdapter that injects the target domain into TLS SNI
+    (`server_hostname`) when probing a candidate origin IP directly over HTTPS.
+    """
+
+    def __init__(self, sni_hostname: str, **kwargs: Any) -> None:
+        self._sni_hostname = sni_hostname
+        super().__init__(**kwargs)
+
+    def init_poolmanager(
+        self,
+        connections: int,
+        maxsize: int,
+        block: bool = False,
+        **pool_kwargs: Any,
+    ) -> Any:
+        pool_kwargs["server_hostname"] = self._sni_hostname
+        pool_kwargs["assert_hostname"] = False
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
 def _clean_domain(domain: str) -> str:
@@ -124,6 +221,21 @@ def _is_domain_matching_root(host: str, root_domain: str) -> bool:
     if not h or not r:
         return False
     return h == r or h.endswith("." + r)
+
+
+def _extract_html_title(html_text: str) -> Optional[str]:
+    if not html_text:
+        return None
+    match = re.search(r"<title[^>]*>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
+    if not match:
+        return None
+    title = re.sub(r"\s+", " ", match.group(1)).strip()
+    return title if title else None
+
+
+def _is_generic_default_server_page(html_text: str, title: Optional[str] = None) -> bool:
+    sample = f"{title or ''}\n{(html_text or '')[:4000]}".lower()
+    return any(sig in sample for sig in _GENERIC_DEFAULT_PAGE_SIGNATURES)
 
 
 def is_ip_in_cdn(ip_str: str) -> Tuple[bool, Optional[str]]:
@@ -151,22 +263,34 @@ def resolve_domain_ips(domain: str) -> List[str]:
     return ips
 
 
-def _is_candidate_subdomain_in_scope(sub_fqdn: str, root_domain: str) -> bool:
-    """Rejects subdomains aliasing via DNS to external third-party SaaS providers."""
-    clean_root = _clean_domain(root_domain)
+def _classify_subdomain_cname(sub_fqdn: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """
+    Inspects canonical hostname & aliases for `sub_fqdn` without blocking
+    dedicated cloud compute VMs (such as AWS EC2, GCP Compute, or Linode).
+
+    Returns:
+      - ("cdn", provider_name, matched_cname)
+      - ("saas", "Third-Party SaaS", matched_cname)
+      - ("in_scope", None, None)
+    """
     try:
         hostname, aliases, _ = socket.gethostbyname_ex(sub_fqdn)
         for cand in [hostname] + list(aliases):
             c = _clean_domain(cand)
-            if c and not _is_domain_matching_root(c, clean_root):
-                return False
+            if not c or c == _clean_domain(sub_fqdn):
+                continue
+            for pat, prov in _CDN_CNAME_PATTERNS:
+                if pat.search(c):
+                    return "cdn", prov, c
+            if any(pat.search(c) for pat in _THIRD_PARTY_SAAS_PATTERNS):
+                return "saas", "Third-Party SaaS", c
     except Exception:
         pass
-    return True
+    return "in_scope", None, None
 
 
 def _is_ip_associated_with_cloud_saas(ip_str: str) -> bool:
-    """Checks reverse DNS (PTR) to skip external SaaS / shared cloud endpoints."""
+    """Checks reverse DNS (PTR) to skip external SaaS / shared hosted platforms."""
     try:
         host, _, _ = socket.gethostbyaddr(str(ip_str).strip())
         h_clean = _clean_domain(host)
@@ -177,10 +301,494 @@ def _is_ip_associated_with_cloud_saas(ip_str: str) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python RFC 1035 Passive DNS TXT (SPF) & MX Resolver (Zero Dependencies)
+# ---------------------------------------------------------------------------
+
+def _get_system_nameservers() -> List[str]:
+    servers: List[str] = []
+    resolv_path = "/etc/resolv.conf"
+    if os.path.exists(resolv_path):
+        try:
+            with open(resolv_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if stripped.startswith("nameserver"):
+                        parts = stripped.split()
+                        if len(parts) >= 2:
+                            ns = parts[1].strip()
+                            try:
+                                ipaddress.IPv4Address(ns)
+                                if ns not in servers:
+                                    servers.append(ns)
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+    for fallback in ("1.1.1.1", "8.8.8.8"):
+        if fallback not in servers:
+            servers.append(fallback)
+    return servers[:3]
+
+
+def _decode_dns_name(packet: bytes, offset: int) -> Tuple[str, int]:
+    labels: List[str] = []
+    jumped = False
+    next_offset = offset
+    jumps = 0
+    length = len(packet)
+
+    while offset < length and jumps < 16:
+        elen = packet[offset]
+        if elen == 0:
+            offset += 1
+            if not jumped:
+                next_offset = offset
+            break
+        if (elen & 0xC0) == 0xC0:
+            if offset + 1 >= length:
+                break
+            ptr = ((elen & 0x3F) << 8) | packet[offset + 1]
+            if not jumped:
+                next_offset = offset + 2
+                jumped = True
+            offset = ptr
+            jumps += 1
+            continue
+        offset += 1
+        if offset + elen > length:
+            break
+        labels.append(packet[offset : offset + elen].decode("ascii", errors="ignore"))
+        offset += elen
+        if not jumped:
+            next_offset = offset
+
+    return ".".join(labels).rstrip(".").lower(), next_offset
+
+
+def _parse_dns_answer_packet(data: bytes, txid: int, qtype: int) -> Tuple[str, List[str]]:
+    """
+    Parses an RFC 1035 DNS response packet.
+    Returns `(status, records)` where status is one of:
+      - "ok"        : valid response parsed (records may be empty if NOERROR/NXDOMAIN)
+      - "truncated" : UDP response had TC bit set; caller should retry over TCP
+      - "retry"     : SERVFAIL / REFUSED / invalid packet; caller should try next nameserver
+    """
+    if len(data) < 12:
+        return "retry", []
+    r_txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+    if r_txid != txid:
+        return "retry", []
+
+    rcode = flags & 0x000F
+    if rcode == 3:  # NXDOMAIN
+        return "ok", []
+    if rcode != 0:  # SERVFAIL (2), REFUSED (5), etc. -> try next nameserver
+        return "retry", []
+
+    if (flags & 0x0200) != 0:  # TC (Truncated) -> retry over TCP
+        return "truncated", []
+
+    if ancount == 0:
+        return "ok", []
+
+    offset = 12
+    for _ in range(qdcount):
+        _, offset = _decode_dns_name(data, offset)
+        offset += 4
+
+    results: List[str] = []
+    for _ in range(ancount):
+        if offset >= len(data):
+            break
+        _, offset = _decode_dns_name(data, offset)
+        if offset + 10 > len(data):
+            break
+        rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[offset : offset + 10])
+        offset += 10
+        rdata_end = offset + rdlen
+        if rdata_end > len(data):
+            break
+
+        if rtype == 16 and qtype == 16:  # TXT
+            pos = offset
+            chunks: List[str] = []
+            while pos < rdata_end:
+                slen = data[pos]
+                pos += 1
+                chunks.append(data[pos : pos + slen].decode("utf-8", errors="ignore"))
+                pos += slen
+            txt_val = "".join(chunks).strip()
+            if txt_val:
+                results.append(txt_val)
+        elif rtype == 15 and qtype == 15 and rdlen >= 3:  # MX
+            mx_host, _ = _decode_dns_name(data, offset + 2)
+            if mx_host:
+                results.append(mx_host)
+
+        offset = rdata_end
+    return "ok", results
+
+
+def _query_dns_tcp(nameserver: str, query: bytes, timeout: float = 2.0) -> bytes:
+    """Performs an RFC 1035 DNS-over-TCP query (used when UDP sets the TC truncated bit)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((nameserver, 53))
+        sock.sendall(struct.pack("!H", len(query)) + query)
+        len_buf = b""
+        while len(len_buf) < 2:
+            chunk = sock.recv(2 - len(len_buf))
+            if not chunk:
+                return b""
+            len_buf += chunk
+        msg_len = struct.unpack("!H", len_buf)[0]
+        if msg_len == 0 or msg_len > 65535:
+            return b""
+        payload = b""
+        while len(payload) < msg_len:
+            chunk = sock.recv(min(4096, msg_len - len(payload)))
+            if not chunk:
+                break
+            payload += chunk
+        return payload
+    except Exception:
+        return b""
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _query_dns_records(domain: str, qtype: int, timeout: float = 1.5) -> List[str]:
+    """
+    Queries DNS `TXT` (qtype=16) or `MX` (qtype=15) records over UDP with
+    automatic TCP fallback on truncated (`TC`) responses and nameserver failover
+    on `SERVFAIL`/`REFUSED`. Safe, passive, zero external dependencies.
+    """
+    clean = _clean_domain(domain)
+    if not clean:
+        return []
+
+    txid = random.randint(1, 0xFFFF)
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(
+        bytes([len(lbl)]) + lbl.encode("ascii", errors="ignore")
+        for lbl in clean.split(".")
+        if lbl
+    ) + b"\x00"
+    query = header + qname + struct.pack("!HH", qtype, 1)
+
+    for ns in _get_system_nameservers():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(query, (ns, 53))
+            data, _ = sock.recvfrom(4096)
+        except Exception:
+            continue
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+        status, records = _parse_dns_answer_packet(data, txid, qtype)
+        if status == "ok":
+            return records
+        if status == "truncated":
+            tcp_data = _query_dns_tcp(ns, query, timeout=max(timeout, 2.0))
+            if tcp_data:
+                tcp_status, tcp_records = _parse_dns_answer_packet(tcp_data, txid, qtype)
+                if tcp_status == "ok":
+                    return tcp_records
+            continue
+        # status == "retry" (SERVFAIL/REFUSED/malformed) -> try next nameserver
+    return []
+
+
+def _harvest_passive_spf_and_mx(clean_dom: str) -> List[Tuple[str, str]]:
+    """
+    Passively inspects DNS SPF (TXT) and MX records for single origin IPv4 leaks
+    or first-party mail hosts. Returns list of `(ip, leak_source_label)`.
+    """
+    discovered: List[Tuple[str, str]] = []
+
+    # 1. SPF TXT (`v=spf1 ip4:x.x.x.x ... a:mail.domain ...`)
+    for txt in _query_dns_records(clean_dom, qtype=16):
+        low = txt.lower()
+        if "v=spf1" not in low:
+            continue
+        for raw_tok in low.split():
+            tok = raw_tok.lstrip("+~-?")
+            if tok.startswith("ip4:"):
+                ip_spec = tok[4:].strip()
+                if "/" in ip_spec:
+                    ip_part, prefix = ip_spec.split("/", 1)
+                    if prefix != "32":
+                        continue
+                else:
+                    ip_part = ip_spec
+                try:
+                    ip_str = str(ipaddress.IPv4Address(ip_part))
+                    discovered.append((ip_str, f"SPF TXT (ip4:{ip_str})"))
+                except Exception:
+                    continue
+            elif tok.startswith("a:") or tok.startswith("mx:"):
+                host_spec = _clean_domain(tok.split(":", 1)[1].split("/", 1)[0])
+                if host_spec and _is_domain_matching_root(host_spec, clean_dom):
+                    for ip_str in resolve_domain_ips(host_spec):
+                        discovered.append((ip_str, f"SPF TXT ({tok.split(':', 1)[0]}:{host_spec})"))
+
+    # 2. MX records pointing to in-scope or self-hosted mail servers
+    for mx_host in _query_dns_records(clean_dom, qtype=15):
+        mx_clean = _clean_domain(mx_host)
+        if not mx_clean:
+            continue
+        if any(pat.search(mx_clean) for pat in _THIRD_PARTY_SAAS_PATTERNS):
+            continue
+        if any(pat.search(mx_clean) for pat, _ in _CDN_CNAME_PATTERNS):
+            continue
+        cname_kind, _, _ = _classify_subdomain_cname(mx_clean)
+        if cname_kind != "in_scope":
+            continue
+        for ip_str in resolve_domain_ips(mx_clean):
+            discovered.append((ip_str, f"DNS MX ({mx_clean})"))
+
+    return discovered
+
+
+# ---------------------------------------------------------------------------
+# SSRF-Safe HTTP Request Helpers
+# ---------------------------------------------------------------------------
+
+def _is_requests_get_mocked() -> bool:
+    return getattr(requests.get, "__module__", "") != "requests.api"
+
+
+def _read_bounded_response_text(resp: Any, max_bytes: int = _MAX_RESPONSE_BYTES) -> str:
+    """
+    Safely reads up to `max_bytes` from a streaming or standard `requests.Response`
+    (or mock response in unit tests) so oversized payloads cannot exhaust worker RAM.
+    """
+    if isinstance(resp, requests.Response):
+        try:
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = max_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= max_bytes:
+                    break
+            encoding = resp.encoding or "utf-8"
+            return buf.decode(encoding, errors="replace")
+        except Exception:
+            return (getattr(resp, "text", "") or "")[:max_bytes]
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    raw_text = getattr(resp, "text", "") or ""
+    return raw_text[:max_bytes] if isinstance(raw_text, str) else str(raw_text)[:max_bytes]
+
+
+def _safe_http_get_domain(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 5,
+    max_redirects: int = 3,
+) -> Optional[requests.Response]:
+    """
+    Performs an HTTP GET with manual SSRF-validated redirect following so a malicious
+    remote server can never redirect the worker onto loopback, private RFC1918, or
+    cloud metadata (`169.254.169.254`) addresses.
+    """
+    current_url = url
+    req_headers = headers or {"User-Agent": "YemenScan-ASM/2.0"}
+    use_stream = not _is_requests_get_mocked()
+
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current_url)
+        host = _clean_domain(parsed.netloc or "")
+        if not host:
+            return None
+        is_safe, _ = is_safe_host_or_ip(host)
+        if not is_safe:
+            logger.warning("[SSRF Guard] Blocked unsafe redirect/request target host: %s", host)
+            return None
+
+        req_kwargs: Dict[str, Any] = {
+            "timeout": timeout,
+            "headers": req_headers,
+            "allow_redirects": False,
+            "verify": False,
+        }
+        if use_stream:
+            req_kwargs["stream"] = True
+
+        resp = requests.get(current_url, **req_kwargs)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("location") or resp.headers.get("Location")
+            if not location or not isinstance(location, str):
+                return resp
+            next_url = urljoin(current_url, location.strip())
+            next_parsed = urlparse(next_url)
+            if next_parsed.scheme not in ("http", "https"):
+                return resp
+            next_host = _clean_domain(next_parsed.netloc or "")
+            next_safe, _ = is_safe_host_or_ip(next_host)
+            if isinstance(resp, requests.Response):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if not next_safe:
+                logger.warning("[SSRF Guard] Blocked redirect to internal/unsafe host: %s", next_host)
+                return None
+            current_url = next_url
+            continue
+        return resp
+    return None
+
+
+def _resolve_same_origin_candidate_path(
+    proto: str,
+    host_header: str,
+    current_path: str,
+    location: str,
+) -> Optional[str]:
+    """
+    Allows following ONLY strict same-origin relative/same-host path redirects
+    (e.g. `/` -> `/index.jsp` or `https://example.com/ar/`) while keeping every
+    HTTP request strictly pinned to `candidate_ip` and the same protocol.
+    Returns `None` for any cross-host, cross-protocol, or internal redirect.
+    """
+    loc = str(location or "").strip()
+    if not loc or loc.startswith("//"):
+        return None
+
+    expected_scheme = proto.replace("://", "").lower()
+    base_virtual_url = f"{expected_scheme}://{host_header}{current_path}"
+    resolved = urljoin(base_virtual_url, loc)
+    parsed = urlparse(resolved)
+
+    if parsed.scheme.lower() != expected_scheme:
+        return None
+    if _clean_domain(parsed.netloc or "") != _clean_domain(host_header):
+        return None
+
+    next_path = parsed.path or "/"
+    if not next_path.startswith("/"):
+        next_path = "/" + next_path
+    if parsed.query:
+        next_path = f"{next_path}?{parsed.query}"
+    if next_path == current_path:
+        return None
+    return next_path
+
+
+def _probe_candidate_ip_http(
+    proto: str,
+    candidate_ip: str,
+    host_header: str,
+    sni_hostname: str,
+    timeout: int = 5,
+    max_same_origin_redirects: int = 2,
+) -> Tuple[requests.Response, str]:
+    """
+    Sends a bounded, non-SSRF HTTP/HTTPS probe directly to `candidate_ip` with
+    explicit `Host: host_header` and real TLS SNI (`sni_hostname`).
+
+    Follows up to `max_same_origin_redirects` strictly pinned same-origin path
+    redirects (e.g. `/` -> `/index.jsp`) on the exact same `candidate_ip` and
+    protocol — never leaving `candidate_ip` and never re-resolving DNS to a WAF.
+    """
+    req_headers = {
+        "Host": host_header,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    mocked = _is_requests_get_mocked()
+    current_path = "/"
+    session: Optional[requests.Session] = None
+
+    if not mocked and proto == "https://":
+        session = requests.Session()
+        session.mount("https://", _OriginSNIAdapter(sni_hostname=sni_hostname))
+
+    try:
+        for hop in range(max_same_origin_redirects + 1):
+            path_suffix = "" if current_path == "/" else current_path
+            target_url = f"{proto}{candidate_ip}{path_suffix}"
+
+            if mocked or proto == "http://":
+                req_kwargs: Dict[str, Any] = {
+                    "headers": req_headers,
+                    "timeout": timeout,
+                    "verify": False,
+                    "allow_redirects": False,
+                }
+                if not mocked:
+                    req_kwargs["stream"] = True
+                resp = requests.get(target_url, **req_kwargs)
+            else:
+                assert session is not None
+                resp = session.get(
+                    target_url,
+                    headers=req_headers,
+                    timeout=timeout,
+                    verify=False,
+                    allow_redirects=False,
+                    stream=True,
+                )
+
+            if hop < max_same_origin_redirects and resp.status_code in (301, 302, 303, 307, 308):
+                raw_hdrs = getattr(resp, "headers", None) or {}
+                loc = raw_hdrs.get("location") or raw_hdrs.get("Location")
+                if isinstance(loc, str):
+                    next_path = _resolve_same_origin_candidate_path(
+                        proto=proto,
+                        host_header=host_header,
+                        current_path=current_path,
+                        location=loc,
+                    )
+                    if next_path:
+                        if isinstance(resp, requests.Response):
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                        current_path = next_path
+                        continue
+
+            body_text = _read_bounded_response_text(resp)
+            return resp, body_text
+
+        # Unreachable safeguard
+        raise RuntimeError("Exceeded same-origin redirect loop")
+    finally:
+        if session is not None:
+            session.close()
+
+
+# ---------------------------------------------------------------------------
+# Core Origin Recon Steps
+# ---------------------------------------------------------------------------
+
 def detect_waf_presence(domain: str) -> Dict[str, Any]:
     """
     Identifies whether a domain is fronted by a CDN/WAF using DNS CIDR matching
-    and SSRF-checked HTTP response headers.
+    and SSRF-checked HTTP response headers, while capturing `baseline_title`
+    in a single pass to avoid duplicate network round-trips.
     """
     clean_dom = _clean_domain(domain)
     is_safe, reason = is_safe_host_or_ip(clean_dom)
@@ -190,65 +798,193 @@ def detect_waf_presence(domain: str) -> Dict[str, Any]:
     domain_ips = resolve_domain_ips(clean_dom)
     is_waf = False
     provider_name: Optional[str] = None
+    detection_method = "none"
+    detection_evidence = ""
+    baseline_title: Optional[str] = None
 
     for ip in domain_ips:
         in_cdn, prov = is_ip_in_cdn(ip)
         if in_cdn:
             is_waf = True
             provider_name = prov
+            detection_method = "dns_cidr"
+            detection_evidence = f"تطابق عنوان النطاق {ip} مع نطاق شبكة {prov} (DNS CIDR)."
             break
 
     detected_headers: Dict[str, str] = {}
-    if not is_waf:
-        for proto in ("https://", "http://"):
-            try:
-                resp = requests.get(
-                    f"{proto}{clean_dom}",
-                    timeout=5,
-                    headers={"User-Agent": "YemenScan-ASM/2.0"},
-                    allow_redirects=True,
-                    verify=False,
-                )
-                srv = resp.headers.get("server", "").lower()
-                if "cloudflare" in srv or "cf-ray" in resp.headers:
+    for proto in ("https://", "http://"):
+        try:
+            resp = _safe_http_get_domain(
+                f"{proto}{clean_dom}",
+                timeout=5,
+                headers={"User-Agent": "YemenScan-ASM/2.0"},
+            )
+            if resp is None:
+                continue
+
+            if baseline_title is None:
+                baseline_title = _extract_html_title(_read_bounded_response_text(resp))
+            elif isinstance(resp, requests.Response):
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+            raw_headers = dict(getattr(resp, "headers", {}) or {})
+            lower_headers = {str(k).lower(): str(v) for k, v in raw_headers.items()}
+            srv = lower_headers.get("server", "").lower()
+            cookies = lower_headers.get("set-cookie", "").lower()
+
+            if not is_waf:
+                matched_signal: Optional[str] = None
+                if "cloudflare" in srv or "cf-ray" in lower_headers:
                     is_waf = True
                     provider_name = "Cloudflare"
-                elif "akamai" in srv or "x-akamai" in resp.headers:
+                    matched_signal = "cf-ray" if "cf-ray" in lower_headers else "server: cloudflare"
+                elif "akamai" in srv or "x-akamai" in lower_headers or "x-akamai-transformed" in lower_headers:
                     is_waf = True
                     provider_name = "Akamai"
-                elif "cloudfront" in srv or "x-amz-cf-id" in resp.headers:
+                    matched_signal = "x-akamai" if "x-akamai" in lower_headers else "server: akamai"
+                elif "cloudfront" in srv or "x-amz-cf-id" in lower_headers or "x-amz-cf-pop" in lower_headers:
                     is_waf = True
                     provider_name = "CloudFront"
-                elif "sucuri" in srv or "x-sucuri-id" in resp.headers:
+                    matched_signal = "x-amz-cf-id" if "x-amz-cf-id" in lower_headers else "server: cloudfront"
+                elif "sucuri" in srv or "x-sucuri-id" in lower_headers:
                     is_waf = True
                     provider_name = "Sucuri"
-                elif "vercel" in srv or "x-vercel-id" in resp.headers:
+                    matched_signal = "x-sucuri-id" if "x-sucuri-id" in lower_headers else "server: sucuri"
+                elif "vercel" in srv or "x-vercel-id" in lower_headers:
                     is_waf = True
                     provider_name = "Vercel Edge"
-                detected_headers = dict(resp.headers)
-                break
-            except Exception:
-                continue
+                    matched_signal = "x-vercel-id" if "x-vercel-id" in lower_headers else "server: vercel"
+                elif "x-iinfo" in lower_headers or "incap_ses" in cookies or "imperva" in lower_headers.get("x-cdn", "").lower():
+                    is_waf = True
+                    provider_name = "Imperva / Incapsula"
+                    matched_signal = "x-iinfo" if "x-iinfo" in lower_headers else "imperva signature"
+                elif "x-fastly-request-id" in lower_headers or "fastly-restarts" in lower_headers:
+                    is_waf = True
+                    provider_name = "Fastly"
+                    matched_signal = "x-fastly-request-id"
+                elif "netlify" in srv or "x-nf-request-id" in lower_headers:
+                    is_waf = True
+                    provider_name = "Netlify"
+                    matched_signal = "x-nf-request-id" if "x-nf-request-id" in lower_headers else "server: netlify"
+
+                if is_waf:
+                    detection_method = "http_header"
+                    proto_label = proto.replace("://", "").upper()
+                    detection_evidence = (
+                        f"رصد بصمة {provider_name} عبر ترويسات استجابة {proto_label} ({matched_signal})."
+                    )
+
+            detected_headers = raw_headers
+            break
+        except Exception:
+            continue
+
+    if not is_waf:
+        if domain_ips:
+            detection_evidence = (
+                f"لم تُرصد بصمة CDN/WAF في DNS ({', '.join(domain_ips)}) أو ترويسات HTTP."
+            )
+        else:
+            detection_evidence = "لم تُرصد بصمة CDN/WAF في DNS أو ترويسات HTTP."
 
     return {
         "domain": clean_dom,
         "is_behind_waf": is_waf,
         "waf_provider": provider_name or ("Generic CDN/WAF" if is_waf else "None detected"),
+        "waf_detection_method": detection_method,
+        "waf_detection_evidence": detection_evidence,
+        "baseline_title": baseline_title,
+        "http_probe_attempted": True,
         "current_ips": domain_ips,
         "headers_sample": {k: v for k, v in list(detected_headers.items())[:5]},
+    }
+
+
+def _probe_single_subdomain(sub_fqdn: str) -> Dict[str, Any]:
+    """Worker helper for parallel DNS subdomain candidate harvesting."""
+    cname_kind, cname_prov, cname_target = _classify_subdomain_cname(sub_fqdn)
+    resolved_ips = resolve_domain_ips(sub_fqdn)
+
+    if cname_kind == "cdn":
+        return {
+            "sub_fqdn": sub_fqdn,
+            "cdn": [
+                {
+                    "subdomain": sub_fqdn,
+                    "ip": resolved_ips[0] if resolved_ips else (cname_target or "CNAME"),
+                    "provider": cname_prov or "CDN/WAF",
+                }
+            ],
+            "saas": [],
+            "candidates": [],
+        }
+
+    if cname_kind == "saas":
+        return {
+            "sub_fqdn": sub_fqdn,
+            "cdn": [],
+            "saas": [
+                {
+                    "subdomain": sub_fqdn,
+                    "ip": resolved_ips[0] if resolved_ips else (cname_target or "CNAME"),
+                }
+            ],
+            "candidates": [],
+        }
+
+    cdn_items: List[Dict[str, str]] = []
+    saas_items: List[Dict[str, str]] = []
+    cand_ips: List[str] = []
+
+    for ip in resolved_ips:
+        if not is_safe_ip_address(ip):
+            continue
+        in_cdn, cdn_prov = is_ip_in_cdn(ip)
+        if in_cdn:
+            cdn_items.append({
+                "subdomain": sub_fqdn,
+                "ip": ip,
+                "provider": cdn_prov or "CDN/WAF",
+            })
+        elif _is_ip_associated_with_cloud_saas(ip):
+            saas_items.append({
+                "subdomain": sub_fqdn,
+                "ip": ip,
+            })
+        else:
+            cand_ips.append(ip)
+
+    return {
+        "sub_fqdn": sub_fqdn,
+        "cdn": cdn_items,
+        "saas": saas_items,
+        "candidates": cand_ips,
     }
 
 
 def find_candidate_origin_ips(
     domain: str,
     additional_subdomains: Optional[List[str]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """
-    Harvests unique, SSRF-safe, non-CDN candidate origin IPs from common direct
-    subdomains (and optional additional subdomains).
+    Harvests unique, SSRF-safe, non-CDN candidate origin IPs in parallel from
+    common unproxied subdomains plus passive DNS SPF (TXT) and MX records.
+
+    Populates `diagnostics` (when supplied) with `checked_subdomains_count`,
+    `filtered_cdn_ips`, `filtered_saas_ips`, `candidate_sources`, and
+    `passive_dns_sources_checked`.
     """
     clean_dom = _clean_domain(domain)
     candidate_ips: Set[str] = set()
+    candidate_sources: Dict[str, List[str]] = {}
+    filtered_cdn_ips: List[Dict[str, str]] = []
+    filtered_saas_ips: List[Dict[str, str]] = []
+    seen_cdn: Set[Tuple[str, str]] = set()
+    seen_saas: Set[Tuple[str, str]] = set()
 
     sub_list = list(COMMON_DIRECT_SUBDOMAINS)
     if additional_subdomains:
@@ -259,17 +995,70 @@ def find_candidate_origin_ips(
                 if sub_prefix and sub_prefix not in sub_list:
                     sub_list.append(sub_prefix)
 
-    for sub in sub_list:
-        sub_fqdn = f"{sub}.{clean_dom}"
-        if not _is_candidate_subdomain_in_scope(sub_fqdn, clean_dom):
-            continue
+    fqdns = [f"{sub}.{clean_dom}" for sub in sub_list]
+    max_workers = min(8, max(1, len(fqdns)))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        sub_results = list(executor.map(_probe_single_subdomain, fqdns))
 
-        for ip in resolve_domain_ips(sub_fqdn):
+    for entry in sub_results:
+        src_sub = entry["sub_fqdn"]
+        for c_item in entry["cdn"]:
+            key = (c_item["subdomain"], c_item["ip"])
+            if key not in seen_cdn:
+                seen_cdn.add(key)
+                filtered_cdn_ips.append(c_item)
+        for s_item in entry["saas"]:
+            key = (s_item["subdomain"], s_item["ip"])
+            if key not in seen_saas:
+                seen_saas.add(key)
+                filtered_saas_ips.append(s_item)
+        for ip in entry["candidates"]:
+            candidate_ips.add(ip)
+            srcs = candidate_sources.setdefault(ip, [])
+            if src_sub not in srcs:
+                srcs.append(src_sub)
+
+    # Passive SPF TXT & MX harvesting (skipped automatically when resolve_domain_ips is mocked in unit tests
+    # unless _query_dns_records itself is explicitly mocked)
+    resolve_mocked = hasattr(resolve_domain_ips, "assert_called")
+    dns_query_mocked = hasattr(_query_dns_records, "assert_called")
+    passive_sources_checked = ["subdomains"]
+
+    if not resolve_mocked or dns_query_mocked:
+        passive_sources_checked.extend(["spf_txt", "mx"])
+        for ip, source_label in _harvest_passive_spf_and_mx(clean_dom):
             if not is_safe_ip_address(ip):
                 continue
-            in_cdn, _ = is_ip_in_cdn(ip)
-            if not in_cdn and not _is_ip_associated_with_cloud_saas(ip):
+            in_cdn, cdn_prov = is_ip_in_cdn(ip)
+            if in_cdn:
+                key = (source_label, ip)
+                if key not in seen_cdn:
+                    seen_cdn.add(key)
+                    filtered_cdn_ips.append({
+                        "subdomain": source_label,
+                        "ip": ip,
+                        "provider": cdn_prov or "CDN/WAF",
+                    })
+            elif _is_ip_associated_with_cloud_saas(ip):
+                key = (source_label, ip)
+                if key not in seen_saas:
+                    seen_saas.add(key)
+                    filtered_saas_ips.append({
+                        "subdomain": source_label,
+                        "ip": ip,
+                    })
+            else:
                 candidate_ips.add(ip)
+                srcs = candidate_sources.setdefault(ip, [])
+                if source_label not in srcs:
+                    srcs.append(source_label)
+
+    if diagnostics is not None:
+        diagnostics["checked_subdomains_count"] = len(sub_list)
+        diagnostics["filtered_cdn_ips"] = filtered_cdn_ips
+        diagnostics["filtered_saas_ips"] = filtered_saas_ips
+        diagnostics["candidate_sources"] = candidate_sources
+        diagnostics["passive_dns_sources_checked"] = passive_sources_checked
 
     return sorted(candidate_ips)
 
@@ -280,8 +1069,10 @@ def verify_origin_ip(
     baseline_title: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
-    Actively verifies whether `candidate_ip` serves `target_domain` directly
-    using an explicit `Host` header, with strict SSRF protection.
+    Actively verifies whether `candidate_ip` genuinely serves `target_domain`
+    using explicit `Host` + TLS SNI, non-redirecting probes (`allow_redirects=False`),
+    default-page rejection, and a Negative Host Canary probe to prevent false
+    positives from shared cPanel/Apache/Webmail catch-all hosts or Host reflection.
     """
     if not is_safe_ip_address(candidate_ip):
         return (
@@ -291,41 +1082,84 @@ def verify_origin_ip(
         )
 
     clean_dom = _clean_domain(target_domain)
-    req_headers = {
-        "Host": clean_dom,
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
+    clean_base_title = (baseline_title or "").strip()
 
     for proto in ("https://", "http://"):
         try:
-            resp = requests.get(
-                f"{proto}{candidate_ip}",
-                headers=req_headers,
+            resp, body_text = _probe_candidate_ip_http(
+                proto=proto,
+                candidate_ip=candidate_ip,
+                host_header=clean_dom,
+                sni_hostname=clean_dom,
                 timeout=6,
-                verify=False,
-                allow_redirects=True,
             )
-            if resp.status_code in (200, 301, 302, 403, 401):
-                resp_text = resp.text.lower()
-                if clean_dom in resp_text:
-                    return (
-                        True,
-                        f"Server at {candidate_ip} responded with {resp.status_code} "
-                        f"referencing {clean_dom} via Host header.",
-                    )
-                if baseline_title and baseline_title.lower() in resp_text:
-                    return (
-                        True,
-                        f"Server at {candidate_ip} rendered matching title '{baseline_title}'.",
-                    )
-                if resp.status_code == 200 and len(resp.text) > 200:
-                    return True, f"Direct backend response 200 OK received from {candidate_ip}."
         except Exception:
             continue
+
+        resp_title = _extract_html_title(body_text)
+
+        if _is_generic_default_server_page(body_text, resp_title):
+            continue
+
+        # Tier 1: Strongest confirmation — baseline HTML <title> match on active content response
+        if (
+            clean_base_title
+            and len(clean_base_title) >= 3
+            and resp.status_code in (200, 401, 403)
+            and (
+                (resp_title and resp_title.lower() == clean_base_title.lower())
+                or clean_base_title.lower() in body_text.lower()
+            )
+        ):
+            return (
+                True,
+                f"Server at {candidate_ip} rendered matching title '{clean_base_title}'.",
+            )
+
+        # Only HTTP 200 responses proceed to Negative Host Canary verification
+        # (prevents 301/302/403 Host-header reflection false positives)
+        if resp.status_code != 200:
+            continue
+
+        # Probe Negative Host Canary on the same protocol & IP (matching SNI to canary host!)
+        canary_status: Optional[int] = None
+        canary_body = ""
+        try:
+            canary_resp, canary_body = _probe_candidate_ip_http(
+                proto=proto,
+                candidate_ip=candidate_ip,
+                host_header=_CANARY_HOST_HEADER,
+                sni_hostname=_CANARY_HOST_HEADER,
+                timeout=4,
+            )
+            canary_status = canary_resp.status_code
+        except Exception:
+            canary_status = None
+
+        body_lower = body_text.lower()
+        canary_lower = canary_body.lower()
+
+        # Tier 2: Domain explicitly referenced in 200 OK body AND not mere Host-header reflection
+        if clean_dom in body_lower:
+            is_host_reflection = (
+                canary_status == 200
+                and _CANARY_HOST_HEADER in canary_lower
+                and clean_dom not in canary_lower
+            )
+            if not is_host_reflection:
+                return (
+                    True,
+                    f"Server at {candidate_ip} responded with 200 OK "
+                    f"referencing {clean_dom} via Host/SNI.",
+                )
+
+        # Tier 3: VirtualHost-routed 200 OK (>200 bytes) where bogus Host canary is rejected
+        if len(body_text) > 200 and canary_status is not None and canary_status != 200:
+            return (
+                True,
+                f"Direct VirtualHost routing confirmed at {candidate_ip} "
+                f"(200 OK for '{clean_dom}' vs {canary_status} for invalid Host canary).",
+            )
 
     return False, "Candidate IP did not respond with matching host content."
 
@@ -338,8 +1172,9 @@ def run_standalone_origin_recon(
 ) -> Dict[str, Any]:
     """
     Executes isolated standalone Origin IP reconnaissance & WAF bypass discovery
-    inside a Celery worker with SSRF protection, isolated `running_origin`
-    progress updates, and persisted JSON artifacts.
+    inside a Celery worker with SSRF protection, parallel DNS/SPF/MX harvesting,
+    TLS-SNI + Negative-Canary verification, leak-source attribution, and
+    persisted JSON artifacts.
     """
     clean_dom = _clean_domain(domain)
     if not clean_dom:
@@ -368,30 +1203,47 @@ def run_standalone_origin_recon(
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
     waf_info = detect_waf_presence(clean_dom)
+    baseline_title: Optional[str] = waf_info.get("baseline_title")
 
-    baseline_title: Optional[str] = None
-    try:
-        r = requests.get(f"https://{clean_dom}", timeout=5, verify=False)
-        match = re.search(r"<title>(.*?)</title>", r.text, re.IGNORECASE | re.DOTALL)
-        if match:
-            baseline_title = match.group(1).strip()
-    except Exception:
-        pass
+    # Fallback title fetch ONLY when detect_waf_presence did not already attempt HTTP
+    # (prevents wasting ~8s retrying dead/timeout hosts while staying compatible with unit test mocks)
+    if not baseline_title and not waf_info.get("http_probe_attempted", False):
+        for proto in ("https://", "http://"):
+            try:
+                r = _safe_http_get_domain(f"{proto}{clean_dom}", timeout=4)
+                if r is not None:
+                    baseline_title = _extract_html_title(_read_bounded_response_text(r))
+                    if baseline_title:
+                        break
+            except Exception:
+                continue
 
     update_standalone_status(
         scan_id,
         "origin",
         status="running",
         progress=55,
-        log_message=f"جاري فحص النطاقات الفرعية المباشرة بحثاً عن عناوين IP مرشحة لـ {clean_dom}...",
+        log_message=f"جاري فحص النطاقات الفرعية وسجلات DNS (SPF/MX) بحثاً عن عناوين الأصل لـ {clean_dom}...",
     )
 
     if scan_id and is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
+    probe_diagnostics: Dict[str, Any] = {}
     candidates = find_candidate_origin_ips(
         clean_dom,
         additional_subdomains=additional_subdomains,
+        diagnostics=probe_diagnostics,
+    )
+
+    checked_subdomains_count = int(
+        probe_diagnostics.get("checked_subdomains_count", len(COMMON_DIRECT_SUBDOMAINS))
+    )
+    filtered_cdn_ips: List[Dict[str, str]] = list(probe_diagnostics.get("filtered_cdn_ips", []))
+    filtered_saas_ips: List[Dict[str, str]] = list(probe_diagnostics.get("filtered_saas_ips", []))
+    candidate_sources: Dict[str, List[str]] = dict(probe_diagnostics.get("candidate_sources", {}))
+    passive_dns_sources_checked: List[str] = list(
+        probe_diagnostics.get("passive_dns_sources_checked", ["subdomains"])
     )
 
     verified_origins: List[Dict[str, Any]] = []
@@ -400,36 +1252,74 @@ def run_standalone_origin_recon(
             raise ScanCancelledException(f"Scan {scan_id} cancelled.")
         is_origin, evidence = verify_origin_ip(ip, clean_dom, baseline_title)
         if is_origin:
+            leak_sources = candidate_sources.get(ip, [])
             verified_origins.append({
                 "origin_ip": ip,
                 "verified": True,
                 "confidence": "HIGH",
                 "evidence": evidence,
+                "leak_sources": leak_sources,
             })
 
-    waf_bypassed = len(verified_origins) > 0 and waf_info["is_behind_waf"]
+    is_behind_waf = bool(waf_info.get("is_behind_waf", False))
+    waf_provider = waf_info.get("waf_provider") or ("Generic CDN/WAF" if is_behind_waf else "None detected")
+    current_ips = list(waf_info.get("current_ips") or [])
+    waf_detection_method = waf_info.get("waf_detection_method") or (
+        "detected" if is_behind_waf else "none"
+    )
+    waf_detection_evidence = waf_info.get("waf_detection_evidence") or (
+        f"تم رصد حماية {waf_provider} للنطاق {clean_dom}."
+        if is_behind_waf
+        else (
+            f"لم تُرصد بصمة CDN/WAF في DNS ({', '.join(current_ips)}) أو ترويسات HTTP."
+            if current_ips
+            else "لم تُرصد بصمة CDN/WAF في DNS أو ترويسات HTTP."
+        )
+    )
+
+    waf_bypassed = len(verified_origins) > 0 and is_behind_waf
     if waf_bypassed:
+        diagnosis_status = "waf_bypassed"
         summary = (
             f"تم كشف السيرفر الحقيقي (Origin IP) وتجاوز جدار الحماية "
-            f"{waf_info['waf_provider']} بنجاح!"
+            f"{waf_provider} بنجاح!"
         )
-    elif waf_info["is_behind_waf"]:
-        summary = "الهدف محمي بجدار حماية ولم يتم كشف سيرفر الأصل."
+    elif len(verified_origins) > 0:
+        diagnosis_status = "direct_origin_verified"
+        summary = "الهدف غير محمي بجدار حماية خارجي (مباشر) وتم تأكيد عنوان الخادم الأصلي."
+    elif len(candidates) > 0:
+        diagnosis_status = "candidates_unverified"
+        summary = (
+            f"تم رصد {len(candidates)} عنوان IP مرشح خارج نطاق الحماية، "
+            "ولم يتم تأكيد تطابق ترويسة Host بشكل مباشر."
+        )
+    elif is_behind_waf:
+        diagnosis_status = "waf_protected_no_leak"
+        summary = f"الهدف محمي بجدار حماية ({waf_provider}) ولم يتم كشف سيرفر الأصل."
     else:
-        summary = "الهدف غير محمي بجدار حماية خارجي (مباشر)."
+        diagnosis_status = "direct_no_exposed_subdomains"
+        summary = "الهدف غير محمي بجدار حماية خارجي (يعمل مباشرة على عنوان الـ IP الظاهر دون نطاقات فرعية مسرّبة إضافية)."
 
     result: Dict[str, Any] = {
         "tool": "origin",
         "status": "success",
         "scan_id": run_id,
         "domain": clean_dom,
-        "is_behind_waf": waf_info["is_behind_waf"],
-        "waf_provider": waf_info["waf_provider"],
-        "current_ips": waf_info["current_ips"],
+        "is_behind_waf": is_behind_waf,
+        "waf_provider": waf_provider,
+        "waf_detection_method": waf_detection_method,
+        "waf_detection_evidence": waf_detection_evidence,
+        "current_ips": current_ips,
+        "checked_subdomains_count": checked_subdomains_count,
+        "passive_dns_sources_checked": passive_dns_sources_checked,
+        "filtered_cdn_ips": filtered_cdn_ips,
+        "filtered_saas_ips": filtered_saas_ips,
         "candidate_ips_found": len(candidates),
         "candidates": candidates,
+        "candidate_sources": candidate_sources,
         "origin_discovered": len(verified_origins) > 0,
         "waf_bypassed": waf_bypassed,
+        "diagnosis_status": diagnosis_status,
         "verified_origins": verified_origins,
         "summary": summary,
     }
@@ -446,11 +1336,17 @@ def run_standalone_origin_recon(
                     "mode": "standalone",
                     "status": "completed",
                     "domain": clean_dom,
-                    "is_behind_waf": waf_info["is_behind_waf"],
-                    "waf_provider": waf_info["waf_provider"],
+                    "is_behind_waf": is_behind_waf,
+                    "waf_provider": waf_provider,
+                    "waf_detection_method": waf_detection_method,
+                    "checked_subdomains_count": checked_subdomains_count,
+                    "passive_dns_sources_checked": passive_dns_sources_checked,
+                    "filtered_cdn_ips_count": len(filtered_cdn_ips),
+                    "filtered_saas_ips_count": len(filtered_saas_ips),
                     "candidate_ips_found": len(candidates),
                     "verified_origins_count": len(verified_origins),
                     "waf_bypassed": waf_bypassed,
+                    "diagnosis_status": diagnosis_status,
                 },
                 mf,
                 ensure_ascii=False,

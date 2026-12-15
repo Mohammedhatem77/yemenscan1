@@ -3889,6 +3889,8 @@
         let currentStandaloneTool = 'nuclei';
         let standaloneLastData = null;
         let standaloneLastTarget = '';
+        let standaloneLastTool = '';
+        let standaloneActivePollTimer = null;
 
         const STANDALONE_CONFIG = {
             nuclei: {
@@ -4142,7 +4144,10 @@
                             }
                             standaloneLastData = resData;
                             standaloneLastTarget = target;
-                            renderStandaloneResults('nuclei', resData);
+                            standaloneLastTool = 'nuclei';
+                            if (currentStandaloneTool === 'nuclei') {
+                                renderStandaloneResults('nuclei', resData);
+                            }
                         } else {
                             const elapsed = Math.round((Date.now() - pollStart) / 1000);
                             if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص Nuclei في الخلفية (${elapsed} ثانية - الحالة: ${stData.status})...`;
@@ -4170,7 +4175,12 @@
                 return executeStandaloneNucleiScan(target);
             }
 
-            const cfg = STANDALONE_CONFIG[currentStandaloneTool];
+            const launchedTool = currentStandaloneTool;
+            const cfg = STANDALONE_CONFIG[launchedTool];
+            if (standaloneActivePollTimer) {
+                clearInterval(standaloneActivePollTimer);
+                standaloneActivePollTimer = null;
+            }
             const btn = document.getElementById('runStandaloneBtn');
             const loading = document.getElementById('standaloneLoading');
             const loadingText = document.getElementById('standaloneLoadingText');
@@ -4187,7 +4197,7 @@
             if (currentStandaloneTool === 'subfinder') {
                 let cleanDom = target;
                 if (cleanDom.includes('://')) cleanDom = cleanDom.split('://')[1];
-                cleanDom = cleanDom.split('/')[0].split(':')[0];
+                cleanDom = cleanDom.split(/[/?#]/)[0].split(':')[0];
                 payload = { domain: cleanDom };
             } else if (currentStandaloneTool === 'naabu') {
                 const ports = document.getElementById('standalonePortsInput') ? document.getElementById('standalonePortsInput').value.trim() : '';
@@ -4213,7 +4223,7 @@
             } else if (currentStandaloneTool === 'origin') {
                 let cleanDom = target.trim();
                 if (cleanDom.includes('://')) cleanDom = cleanDom.split('://')[1];
-                cleanDom = cleanDom.split('/')[0].split(':')[0];
+                cleanDom = cleanDom.split(/[/?#]/)[0].split(':')[0];
                 payload = { domain: cleanDom };
             }
 
@@ -4239,34 +4249,71 @@
                     if (loadingText) loadingText.textContent = `⏳ تمت جدولة فحص ${cfg.name} (المعرف: ${scanId}) عبر عامل Celery... جاري المتابعة`;
 
                     const pollStartTime = Date.now();
-                    const pollInterval = setInterval(async () => {
+                    const MAX_POLL_MS = 15 * 60 * 1000;
+                    let consecutiveFailures = 0;
+
+                    standaloneActivePollTimer = setInterval(async () => {
                         try {
-                            const statRes = await fetch(`${API_BASE}/api/tools/${scanId}/status`);
-                            if (!statRes.ok) return;
+                            const elapsedMs = Date.now() - pollStartTime;
+                            if (elapsedMs > MAX_POLL_MS) {
+                                clearInterval(standaloneActivePollTimer);
+                                standaloneActivePollTimer = null;
+                                if (loading) loading.style.display = 'none';
+                                if (btn) btn.disabled = false;
+                                if (body && currentStandaloneTool === launchedTool) {
+                                    body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ انتهت مهلة انتظار نتيجة الفحص في الخلفية.</td></tr>`;
+                                }
+                                return;
+                            }
+
+                            const statRes = await fetch(`${API_BASE}/api/tools/${encodeURIComponent(scanId)}/status`);
+                            if (!statRes.ok) {
+                                consecutiveFailures += 1;
+                                if (consecutiveFailures >= 5) {
+                                    clearInterval(standaloneActivePollTimer);
+                                    standaloneActivePollTimer = null;
+                                    if (loading) loading.style.display = 'none';
+                                    if (btn) btn.disabled = false;
+                                    if (body && currentStandaloneTool === launchedTool) {
+                                        body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ تعذر متابعة حالة الفحص من الخادم (HTTP ${statRes.status}).</td></tr>`;
+                                    }
+                                }
+                                return;
+                            }
+                            consecutiveFailures = 0;
                             const statData = await statRes.json();
 
                             if (statData.is_completed) {
-                                clearInterval(pollInterval);
+                                clearInterval(standaloneActivePollTimer);
+                                standaloneActivePollTimer = null;
                                 if (loading) loading.style.display = 'none';
                                 if (btn) btn.disabled = false;
 
                                 if (statData.has_error || statData.status === 'failed' || statData.status === 'scheduling_failed') {
                                     const failMsg = statData.error_message || 'فشل تشغيل الأداة في الخلفية.';
-                                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(failMsg)}</td></tr>`;
+                                    if (body && currentStandaloneTool === launchedTool) {
+                                        body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(failMsg)}</td></tr>`;
+                                    }
                                     return;
                                 }
 
                                 // Retrieve finalized findings
-                                const resRes = await fetch(`${API_BASE}/api/tools/${scanId}/results`);
+                                const resRes = await fetch(`${API_BASE}/api/tools/${encodeURIComponent(scanId)}/results`);
                                 const resData = await resRes.json();
                                 standaloneLastData = resData;
                                 standaloneLastTarget = target;
-                                renderStandaloneResults(currentStandaloneTool, resData);
+                                standaloneLastTool = launchedTool;
+                                if (currentStandaloneTool === launchedTool) {
+                                    renderStandaloneResults(launchedTool, resData);
+                                }
                             } else {
-                                const elapsed = Math.round((Date.now() - pollStartTime) / 1000);
-                                if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص ${cfg.name} في الخلفية (${elapsed} ثانية)... يرجى الانتظار`;
+                                const elapsed = Math.round(elapsedMs / 1000);
+                                if (loadingText && currentStandaloneTool === launchedTool) {
+                                    loadingText.textContent = `⏳ جاري تنفيذ فحص ${cfg.name} في الخلفية (${elapsed} ثانية)... يرجى الانتظار`;
+                                }
                             }
                         } catch (pollErr) {
+                            consecutiveFailures += 1;
                             console.error('Polling error:', pollErr);
                         }
                     }, 1500);
@@ -4279,9 +4326,12 @@
 
                 standaloneLastData = data;
                 standaloneLastTarget = target;
+                standaloneLastTool = launchedTool;
 
                 if (data.status === 'success') {
-                    renderStandaloneResults(currentStandaloneTool, data);
+                    if (currentStandaloneTool === launchedTool) {
+                        renderStandaloneResults(launchedTool, data);
+                    }
                 } else {
                     if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(data.detail || data.message || 'خطأ غير معروف')}</td></tr>`;
                 }
@@ -4535,40 +4585,164 @@
             } else if (tool === 'origin') {
                 const origins = data.verified_origins || [];
                 const candidates = data.candidates || [];
-                const isWaf = data.is_behind_waf;
-                const wafBypassed = data.waf_bypassed;
-                if (countBadge) countBadge.textContent = `${origins.length} أصل مؤكد`;
+                const candidateSources = data.candidate_sources || {};
+                const passiveSources = data.passive_dns_sources_checked || [];
+                const currentIps = data.current_ips || [];
+                const filteredCdn = data.filtered_cdn_ips || [];
+                const filteredSaas = data.filtered_saas_ips || [];
+                const checkedSubs = (data.checked_subdomains_count !== undefined && data.checked_subdomains_count !== null)
+                    ? Number(data.checked_subdomains_count)
+                    : null;
+                const isWaf = Boolean(data.is_behind_waf);
+                const wafBypassed = Boolean(data.waf_bypassed);
+                const wafProvider = escapeHtml(data.waf_provider || (isWaf ? 'WAF/CDN' : 'بدون WAF'));
+                const wafEvidence = data.waf_detection_evidence ? escapeHtml(data.waf_detection_evidence) : '';
+                const summaryText = data.summary ? escapeHtml(data.summary) : '';
+
+                if (countBadge) {
+                    if (origins.length > 0) {
+                        countBadge.textContent = `${origins.length} أصل مؤكد`;
+                    } else if (candidates.length > 0) {
+                        countBadge.textContent = `0 أصل مؤكد (${candidates.length} مرشح)`;
+                    } else if (isWaf) {
+                        countBadge.textContent = `محمي (0 تسريب)`;
+                    } else {
+                        countBadge.textContent = `مباشر (0 تسريب إضافي)`;
+                    }
+                }
+
                 header.innerHTML = `
-                    <th style="width: 140px;">حالة الجدار (WAF)</th>
-                    <th style="width: 160px;">السيرفر الحقيقي (Origin IP)</th>
+                    <th style="width: 155px;">حالة الجدار (WAF)</th>
+                    <th style="width: 185px;">السيرفر الحقيقي (Origin IP)</th>
                     <th style="width: 110px; text-align: center;">مستوى الثقة</th>
-                    <th>الإثبات والتحقق (Proof of Bypass)</th>
-                    <th>عناوين الـ IP المرشحة</th>
+                    <th>الإثبات والتحقق (Proof & Audit)</th>
+                    <th style="width: 210px;">العناوين المرشحة / المرصودة</th>
                 `;
-                const wafBadge = isWaf 
-                    ? `<span class="badge ${wafBypassed ? 'badge-critical' : 'badge-high'}">جدار حماية (${data.waf_provider})</span>`
+
+                const wafBadge = isWaf
+                    ? `<span class="badge ${wafBypassed ? 'badge-critical' : (origins.length === 0 && candidates.length === 0 ? 'badge-low' : 'badge-high')}">🛡️ جدار حماية (${wafProvider})</span>`
                     : `<span class="badge badge-info">اتصال مباشر (بدون WAF)</span>`;
-                
-                if (!origins.length && !candidates.length) {
-                    body.innerHTML = `<tr><td colspan="5" class="empty-state">لم يتم كشف أي عناوين خوادم أصلية للنطاق ${data.domain}.</td></tr>`;
+
+                const auditNotes = [];
+                if (wafEvidence) auditNotes.push(wafEvidence);
+                if (checkedSubs !== null && !Number.isNaN(checkedSubs)) {
+                    const spfExtra = (passiveSources.includes('spf_txt') || passiveSources.includes('mx'))
+                        ? ' + سجلات SPF/MX'
+                        : '';
+                    auditNotes.push(`🔍 تم فحص ${checkedSubs} نطاقاً فرعياً${spfExtra}`);
+                }
+                if (filteredCdn.length > 0) {
+                    const cdnSample = filteredCdn
+                        .slice(0, 3)
+                        .map(item => `${escapeHtml(item.subdomain || '')} → ${escapeHtml(item.ip || '')}`)
+                        .join('، ');
+                    auditNotes.push(`🛡️ استبعاد ${filteredCdn.length} عنوان CDN (${cdnSample})`);
+                }
+                if (filteredSaas.length > 0) {
+                    auditNotes.push(`☁️ استبعاد ${filteredSaas.length} عنوان سحابي طرف ثالث (SaaS)`);
+                }
+                const auditMetaHtml = auditNotes.length
+                    ? `<div style="color: #94a3b8; font-size: 0.78rem; margin-top: 6px; line-height: 1.55;">${auditNotes.join(' • ')}</div>`
+                    : '';
+
+                const currentIpsHtml = currentIps.length
+                    ? `<code style="color: #94a3b8;">${currentIps.map(ip => escapeHtml(ip)).join(', ')}</code>`
+                    : `<span style="color: #64748b;">—</span>`;
+
+                const formatCandidateWithSource = (ip) => {
+                    const srcs = candidateSources[ip] || [];
+                    const srcHtml = srcs.length
+                        ? `<span style="color:#64748b; font-size:0.73rem;"> (${srcs.map(s => escapeHtml(s)).join('، ')})</span>`
+                        : '';
+                    return `<div><code style="color: #94a3b8;">${escapeHtml(ip)}</code>${srcHtml}</div>`;
+                };
+
+                if (origins.length > 0) {
+                    body.innerHTML = origins.map(o => {
+                        const leakSrcs = (Array.isArray(o.leak_sources) && o.leak_sources.length)
+                            ? o.leak_sources
+                            : (candidateSources[o.origin_ip] || []);
+                        const leakHtml = leakSrcs.length
+                            ? `<div style="color: #fbbf24; font-size: 0.76rem; margin-top: 4px;">📍 مصدر التسريب: ${leakSrcs.map(s => escapeHtml(s)).join('، ')}</div>`
+                            : '';
+                        return `
+                            <tr>
+                                <td>${wafBadge}</td>
+                                <td>
+                                    <strong style="color: #ef4444; font-family: monospace; font-size: 0.95rem;">🔓 ${escapeHtml(o.origin_ip)}</strong>
+                                    ${leakHtml}
+                                </td>
+                                <td style="text-align: center;"><span class="badge badge-critical">${escapeHtml(o.confidence || 'HIGH')}</span></td>
+                                <td>
+                                    <div style="color: #38bdf8; font-size: 0.85rem;">${escapeHtml(o.evidence)}</div>
+                                    ${auditMetaHtml}
+                                </td>
+                                <td>${candidates.length ? candidates.map(formatCandidateWithSource).join('') : '-'}</td>
+                            </tr>
+                        `;
+                    }).join('');
                     return;
                 }
-                
-                const rowsHtml = origins.map(o => `
+
+                if (candidates.length > 0) {
+                    body.innerHTML = `
+                        <tr>
+                            <td>${wafBadge}</td>
+                            <td><strong style="color: #fbbf24; font-size: 0.88rem;">⚠️ مرشح غير مؤكد</strong></td>
+                            <td style="text-align: center;"><span class="badge badge-medium">مرشح</span></td>
+                            <td>
+                                <div style="color: #f59e0b; font-size: 0.85rem;">
+                                    تم العثور على <strong>${candidates.length}</strong> عنوان IP مرشح خارج نطاق الحماية، ولكن لم يتم تأكيد تطابق ترويسة Host بشكل مباشر.
+                                </div>
+                                ${auditMetaHtml}
+                            </td>
+                            <td>${candidates.map(formatCandidateWithSource).join('')}</td>
+                        </tr>
+                    `;
+                    return;
+                }
+
+                if (isWaf) {
+                    body.innerHTML = `
+                        <tr>
+                            <td>${wafBadge}</td>
+                            <td><strong style="color: #34d399; font-size: 0.9rem;">🔒 لا يوجد تسريب مكشوف</strong></td>
+                            <td style="text-align: center;"><span class="badge badge-low">محمي</span></td>
+                            <td>
+                                <div style="color: #e2e8f0; font-size: 0.86rem;">
+                                    ✅ ${summaryText || `الهدف محمي بجدار حماية (${wafProvider}) ولم يتم كشف سيرفر الأصل للنطاق ${escapeHtml(data.domain || '')}.`}
+                                </div>
+                                ${auditMetaHtml}
+                            </td>
+                            <td>
+                                <div style="font-size: 0.78rem; color: #34d399; margin-bottom: 3px;">0 عناوين خارج الحماية</div>
+                                <div style="font-size: 0.75rem; color: #64748b;">عناوين الحماية الحالية:</div>
+                                ${currentIpsHtml}
+                            </td>
+                        </tr>
+                    `;
+                    return;
+                }
+
+                body.innerHTML = `
                     <tr>
                         <td>${wafBadge}</td>
-                        <td><strong style="color: #ef4444; font-family: monospace; font-size: 0.95rem;">🔓 ${o.origin_ip}</strong></td>
-                        <td style="text-align: center;"><span class="badge badge-critical">${o.confidence || 'HIGH'}</span></td>
-                        <td><div style="color: #38bdf8; font-size: 0.85rem;">${o.evidence}</div></td>
-                        <td><code style="color: #94a3b8;">${candidates.join(', ') || '-'}</code></td>
-                    </tr>
-                `).join('');
-                
-                body.innerHTML = rowsHtml || `
-                    <tr>
-                        <td>${wafBadge}</td>
-                        <td colspan="4" style="color: #f59e0b; padding: 1.2rem;">
-                            ⚠️ تم العثور على <strong>${candidates.length}</strong> عنوان IP مرشح (${candidates.join(', ')}) غير تابع لجدار الحماية، ولكن لم يتم تأكيد تطابق الـ Host header بشكل مباشر.
+                        <td>
+                            ${currentIps.length
+                                ? `<strong style="color: #38bdf8; font-family: monospace; font-size: 0.9rem;">🌐 ${escapeHtml(currentIps[0])}</strong><div style="color: #94a3b8; font-size: 0.75rem;">خادم مباشر ظاهر للعامة</div>`
+                                : `<span style="color: #94a3b8; font-size: 0.85rem;">غير مكشوف عبر نطاقات فرعية</span>`
+                            }
+                        </td>
+                        <td style="text-align: center;"><span class="badge badge-info">مباشر</span></td>
+                        <td>
+                            <div style="color: #e2e8f0; font-size: 0.86rem;">
+                                ℹ️ ${summaryText || `النطاق ${escapeHtml(data.domain || '')} يعمل باتصال مباشر بدون جدار حماية خارجي ولم يتم رصد نطاقات فرعية إضافية مسرّبة.`}
+                            </div>
+                            ${auditMetaHtml}
+                        </td>
+                        <td>
+                            <div style="font-size: 0.78rem; color: #94a3b8; margin-bottom: 3px;">0 نطاقات إضافية</div>
+                            ${currentIpsHtml}
                         </td>
                     </tr>
                 `;
@@ -4593,11 +4767,12 @@
                 alert('لا توجد نتائج لتصديرها حالياً!');
                 return;
             }
+            const toolToExport = standaloneLastTool || currentStandaloneTool;
             const blob = new Blob([JSON.stringify(standaloneLastData, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `yemenscan_${currentStandaloneTool}_${new Date().toISOString().slice(0, 10)}.json`;
+            a.download = `yemenscan_${toolToExport}_${new Date().toISOString().slice(0, 10)}.json`;
             a.click();
             URL.revokeObjectURL(url);
         }
@@ -4607,6 +4782,7 @@
                 alert('يرجى تشغيل فحص مستقل أولاً للحصول على نتائج لحفظها!');
                 return;
             }
+            const toolToSave = standaloneLastTool || currentStandaloneTool;
             const btn = document.getElementById('btnSaveToDb');
             if (btn) btn.disabled = true;
 
@@ -4615,7 +4791,7 @@
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        tool: currentStandaloneTool,
+                        tool: toolToSave,
                         target: standaloneLastTarget,
                         results: standaloneLastData
                     })

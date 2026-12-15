@@ -10,7 +10,7 @@ Shared Standalone Security Tools Hub API Router:
 import json
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -169,24 +169,133 @@ def save_standalone_to_db_endpoint(
         create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
 
         tool_lower = req.tool.lower().strip()
+        saved_assets_count = 0
+        saved_vulns_count = 0
+        extra_stats = {}
+
         if tool_lower == "subfinder":
             subdomains = req.results.get("subdomains", [])
             save_discovered_assets(db, scan_id, subdomains, [])
+            saved_assets_count = len(subdomains)
         elif tool_lower == "naabu":
             open_ports = req.results.get("open_ports", [])
             save_discovered_assets(db, scan_id, open_ports, [])
+            saved_assets_count = len(open_ports)
         elif tool_lower == "httpx":
             web_targets = req.results.get("web_targets", [])
             active_urls = req.results.get("active_urls", [])
-            save_discovered_assets(db, scan_id, web_targets or active_urls, [])
+            items = web_targets or active_urls
+            save_discovered_assets(db, scan_id, items, [])
+            saved_assets_count = len(items)
         elif tool_lower == "kiterunner":
             api_endpoints = req.results.get("api_endpoints", [])
             save_discovered_assets(db, scan_id, [], api_endpoints)
+            saved_assets_count = len(api_endpoints)
         elif tool_lower in ("nuclei", "wapiti"):
             findings = req.results.get("findings", [])
             ingest_vulnerabilities(db, scan_id, findings)
+            saved_vulns_count = len(findings)
+        elif tool_lower == "origin":
+            verified_origins = req.results.get("verified_origins") or []
+            candidate_sources = req.results.get("candidate_sources") or {}
+            is_waf = bool(req.results.get("is_behind_waf", False))
+            waf_prov = req.results.get("waf_provider") or ("WAF/CDN" if is_waf else "Direct")
+            waf_bypassed = bool(req.results.get("waf_bypassed", False))
+            diagnosis = req.results.get("diagnosis_status") or "origin_audit"
+            summary_txt = req.results.get("summary") or ""
 
-        complete_scan_session(db, scan_id, status="completed")
+            origin_assets = []
+            for item in verified_origins:
+                ip_val = (item.get("origin_ip") or "").strip()
+                if not ip_val:
+                    continue
+                sources = item.get("leak_sources") or candidate_sources.get(ip_val) or []
+                origin_assets.append({
+                    "url": f"http://{ip_val}",
+                    "title": f"Origin IP for {domain_part} ({item.get('confidence', 'HIGH')})",
+                    "webserver": waf_prov,
+                    "tech": ["Origin-Server", diagnosis, *sources[:5]],
+                    "cdn": is_waf,
+                    "cdn_name": waf_prov if is_waf else None,
+                    "provider": "Exposed Origin Behind WAF" if waf_bypassed else "Verified Direct Origin",
+                    "hosting_type": "origin_waf_bypass" if waf_bypassed else "direct_origin",
+                    "scope_badge": item.get("evidence") or summary_txt,
+                })
+
+            if not origin_assets:
+                current_ips = req.results.get("current_ips") or []
+                origin_assets.append({
+                    "url": f"https://{domain_part}",
+                    "title": f"Origin Recon Audit: {domain_part} ({diagnosis})",
+                    "webserver": waf_prov,
+                    "tech": ["Origin-Recon-Audit", diagnosis, *current_ips[:4]],
+                    "cdn": is_waf,
+                    "cdn_name": waf_prov if is_waf else None,
+                    "provider": waf_prov if is_waf else "Direct Hosting",
+                    "hosting_type": "waf_protected" if is_waf else "direct_server",
+                    "scope_badge": req.results.get("waf_detection_evidence") or summary_txt,
+                })
+
+            save_discovered_assets(db, scan_id, origin_assets, [])
+            saved_assets_count = len(origin_assets)
+            extra_stats = {
+                "is_behind_waf": is_waf,
+                "waf_provider": waf_prov,
+                "waf_bypassed": waf_bypassed,
+                "diagnosis_status": diagnosis,
+                "verified_origins_count": len(verified_origins),
+                "candidate_ips_found": int(req.results.get("candidate_ips_found") or len(req.results.get("candidates") or [])),
+            }
+
+            if waf_bypassed and verified_origins:
+                bypass_findings = []
+                for item in verified_origins:
+                    ip_val = (item.get("origin_ip") or "").strip()
+                    if not ip_val:
+                        continue
+                    sources = item.get("leak_sources") or candidate_sources.get(ip_val) or []
+                    src_note = f" (Leak sources: {', '.join(sources)})" if sources else ""
+                    bypass_findings.append({
+                        "title": f"Origin Server IP Exposure / WAF Bypass ({waf_prov})",
+                        "severity": "High",
+                        "tool": "Origin Recon",
+                        "source": "Origin Recon",
+                        "category": "Security Misconfiguration",
+                        "cwe_id": "CWE-200",
+                        "owasp_category": "A05:2021 - Security Misconfiguration",
+                        "affected_url": f"https://{domain_part}",
+                        "url": f"https://{domain_part}",
+                        "description": (
+                            f"The origin server IP ({ip_val}) for {domain_part} is directly reachable "
+                            f"from the internet, allowing attackers to bypass {waf_prov} WAF protections{src_note}."
+                        ),
+                        "evidence": f"{item.get('evidence', '')}{src_note}",
+                        "remediation": (
+                            f"Restrict direct HTTP/HTTPS ingress on origin server {ip_val} at the host/cloud "
+                            f"firewall level so only {waf_prov} IP ranges (or Authenticated Origin Pulls / mTLS) "
+                            "are permitted, and rotate the exposed origin IP."
+                        ),
+                    })
+                if bypass_findings:
+                    try:
+                        with db.begin_nested():
+                            ingest_vulnerabilities(db, scan_id, bypass_findings)
+                        saved_vulns_count = len(bypass_findings)
+                    except Exception:
+                        pass
+
+        standalone_stats = {
+            "tool": tool_lower,
+            "mode": "standalone",
+            "total_assets": saved_assets_count,
+            "in_scope_assets": saved_assets_count,
+            "third_party_assets": 0,
+            "total_vulnerabilities": saved_vulns_count,
+            "vulnerability_count": saved_vulns_count,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            **extra_stats,
+        }
+        complete_scan_session(db, scan_id, status="completed", stats_summary=standalone_stats)
         return {
             "status": "success",
             "scan_id": scan_id,
