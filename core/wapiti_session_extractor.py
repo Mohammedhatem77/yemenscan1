@@ -59,6 +59,28 @@ _HTTP_METHODS_LOWER: frozenset[str] = frozenset({
     "get", "post", "put", "patch", "delete", "head", "options",
 })
 
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:m?js|css|map|png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|avi|mov|zip|gz|tar|pdf)$",
+    re.IGNORECASE,
+)
+
+
+def is_static_asset_url(url: str, method: str = "GET", has_body: bool = False) -> bool:
+    """
+    Returns True only for plain parameterless GET/HEAD static browser asset paths.
+    Dynamic endpoints or API routes with static-looking suffixes (e.g. `/api/export.js?format=json`
+    or `POST /api/report.js`) remain actionable DAST inputs.
+    """
+    if str(method or "GET").strip().upper() not in ("GET", "HEAD") or has_body:
+        return False
+    try:
+        parsed = urlsplit((url or "").strip())
+        if parsed.query:
+            return False
+        return bool(_STATIC_ASSET_EXT_RE.search(parsed.path or ""))
+    except Exception:
+        return False
+
 
 def _same_origin(url_a: str, url_b: str) -> bool:
     try:
@@ -488,8 +510,6 @@ def _canonical_swagger_path_match(url_path: str, swagger_paths: Set[str]) -> boo
     for sp in swagger_paths:
         if "{" not in sp:
             continue
-        pat = "^" + re.sub(r"\{[^}]+\}", r"[^/]+", re.escape(sp)).replace(r"\{", "{").replace(r"\}", "}") + "$"
-        # Build clean regex directly from segments
         segs = []
         for part in sp.split("/"):
             if part.startswith("{") and part.endswith("}"):
@@ -542,6 +562,7 @@ def extract_original_wapiti_inputs(
         "incomplete_records_skipped": 0,
         "out_of_scope_skipped": 0,
         "sensitive_values_redacted": 0,
+        "static_assets_skipped": 0,
     }
 
     if not sess_sub_dir or not os.path.isdir(sess_sub_dir):
@@ -742,6 +763,11 @@ def extract_original_wapiti_inputs(
                 norm_path = parsed.path or "/"
                 norm_url = urlunsplit((scheme, netloc_norm, norm_path, final_query, ""))
 
+                has_request_body = bool(raw_body or post_pairs or file_params)
+                if is_static_asset_url(norm_url, method=method, has_body=has_request_body):
+                    stats["static_assets_skipped"] += 1
+                    continue
+
                 body_str = ""
                 hdrs: Dict[str, str] = {}
                 if raw_body is not None:
@@ -765,6 +791,20 @@ def extract_original_wapiti_inputs(
                 has_query = bool(final_query)
                 has_body = bool(body_str.strip())
                 is_json_api = bool("json" in enctype.lower() or (raw_body or "").strip().startswith(("{", "[")))
+                if is_swagger:
+                    input_kind = "swagger_operation"
+                elif is_json_api:
+                    input_kind = "json_body"
+                elif is_form:
+                    input_kind = "html_form"
+                elif has_query:
+                    input_kind = "query_url"
+                elif has_body:
+                    input_kind = "body_request"
+                elif method != "GET":
+                    input_kind = "api_route"
+                else:
+                    input_kind = "page"
 
                 rec = {
                     "url": norm_url,
@@ -782,6 +822,7 @@ def extract_original_wapiti_inputs(
                     "has_file_upload": bool(file_params),
                     "param_names": param_names_set,
                     "discovery_source": disc_source,
+                    "input_kind": input_kind,
                     "classification": "Confirmed",
                     "confidence": 0.9 if is_swagger else 0.85,
                     "evil": False,

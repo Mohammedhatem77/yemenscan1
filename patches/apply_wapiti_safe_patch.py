@@ -35,13 +35,15 @@ def apply_patch(target_dir: str):
         help="Disallow form submissions and non-idempotent HTTP methods during crawl (Safe/Read-only Profile)"
     )"""
 
-    if target1 in cmd_content:
+    if '"--no-form-submission"' in cmd_content:
+        print("  [=] parsers/commandline.py already patched")
+    elif target1 in cmd_content:
         cmd_content = cmd_content.replace(target1, replacement1)
         with open(cmd_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(cmd_content)
         print("  [+] Patched parsers/commandline.py")
     else:
-        print("  [-] Note: target1 already patched or not found in commandline.py")
+        print("  [-] Note: target1 not found in commandline.py")
 
     # 2. net/classes.py
     classes_file = os.path.join(target_dir, "net/classes.py")
@@ -384,12 +386,170 @@ def apply_patch(target_dir: str):
     else:
         print("  [-] Note: target7 already patched or not found in main/wapiti.py")
 
+    # 8. net/intercepting_explorer.py — Headless MITM scope guard + safe click/method guard
+    intercept_file = os.path.join(target_dir, "net/intercepting_explorer.py")
+    with open(intercept_file, "r", encoding="utf-8") as f:
+        intercept_content = f.read()
+
+    t8_import = "from mitmproxy.http import Request as MitmRequest"
+    r8_import = "from mitmproxy.http import Request as MitmRequest, Response as MitmResponse"
+
+    t8_addon = """class MitmFlowToWapitiRequests:
+    def __init__(self, data_queue: asyncio.Queue, headers: httpx.Headers, scope: Scope, drop_cookies: bool = False):
+        self._queue = data_queue
+        self._headers = headers
+        self._drop_cookies = drop_cookies
+        self._scope = scope
+
+    async def request(self, flow):
+        for key, value in self._headers.items():
+            # This will use our user-agent too
+            flow.request.headers[key] = value
+
+    async def response(self, flow):
+        if flow.request.method.upper() == "CONNECT":
+            return"""
+
+    r8_addon = """class MitmFlowToWapitiRequests:
+    def __init__(self, data_queue: asyncio.Queue, headers: httpx.Headers, scope: Scope, drop_cookies: bool = False, stats: Optional[dict] = None, allowed_methods: Optional[set] = None):
+        self._queue = data_queue
+        self._headers = headers
+        self._drop_cookies = drop_cookies
+        self._scope = scope
+        self._stats = stats if stats is not None else {}
+        self._allowed_methods = allowed_methods
+
+    async def request(self, flow):
+        method = flow.request.method.upper()
+        if method != "CONNECT" and not self._scope.check(flow.request.pretty_url):
+            self._stats["blocked_out_of_scope"] = self._stats.get("blocked_out_of_scope", 0) + 1
+            logging.warning("[!] Headless out-of-scope request blocked: %s", flow.request.pretty_url)
+            flow.response = MitmResponse.make(
+                403,
+                b"YemScan headless scope guard: out-of-scope request blocked",
+                {"content-type": "text/plain"},
+            )
+            return
+        if self._allowed_methods is not None and method not in self._allowed_methods:
+            self._stats["blocked_method"] = self._stats.get("blocked_method", 0) + 1
+            logging.warning("[!] Headless method %s blocked by safe crawl guard: %s", method, flow.request.pretty_url)
+            flow.response = MitmResponse.make(
+                403,
+                b"YemScan headless safety guard: HTTP method blocked",
+                {"content-type": "text/plain"},
+            )
+            return
+        for key, value in self._headers.items():
+            # This will use our user-agent too
+            flow.request.headers[key] = value
+
+    async def response(self, flow):
+        if flow.request.method.upper() == "CONNECT" or not self._scope.check(flow.request.pretty_url):
+            return"""
+
+    t8_proxy = """        proxy: Optional[str] = None,
+        drop_cookies: bool = False,
+):"""
+    r8_proxy = """        proxy: Optional[str] = None,
+        drop_cookies: bool = False,
+        stats: Optional[dict] = None,
+        allowed_methods: Optional[set] = None,
+):"""
+
+    t8_proxy_add = "    master.addons.add(MitmFlowToWapitiRequests(data_queue, headers, scope, drop_cookies))"
+    r8_proxy_add = "    master.addons.add(MitmFlowToWapitiRequests(data_queue, headers, scope, drop_cookies, stats=stats, allowed_methods=allowed_methods))"
+
+    t8_click_sig = "async def click_in_webpage(page, request: Request, wait_time: float, timeout: float):"
+    r8_click_sig = "async def click_in_webpage(page, request: Request, wait_time: float, timeout: float, allow_form_submission: bool = True):"
+
+    t8_click_loop = """            try:
+                await button.click(timeout=timeout * 1000)"""
+    r8_click_loop = """            if not allow_form_submission:
+                try:
+                    if await button.evaluate("el => el.type === 'submit' || !!el.closest('form')"):
+                        continue
+                except PlaywrightError:
+                    continue
+            try:
+                await button.click(timeout=timeout * 1000)"""
+
+    t8_launch_sig = """        visibility: str = "hidden",
+        wait_time: float = 2.,
+        max_depth: int = 20,
+):"""
+    r8_launch_sig = """        visibility: str = "hidden",
+        wait_time: float = 2.,
+        max_depth: int = 20,
+        allow_form_submission: bool = True,
+):"""
+
+    t8_click_call = "await click_in_webpage(page, request, wait_time, timeout=crawler.timeout.connect)"
+    r8_click_call = "await click_in_webpage(page, request, wait_time, timeout=crawler.timeout.connect, allow_form_submission=allow_form_submission)"
+
+    t8_init = """        self._headless_task = None
+        self._mitm_task = None
+        self._queue = None"""
+    r8_init = """        self._headless_task = None
+        self._mitm_task = None
+        self._queue = None
+        self._proxy_stats: Dict[str, int] = {}"""
+
+    t8_launch_call = """                proxy=self._proxy,
+                drop_cookies=self._drop_cookies,
+            )"""
+    r8_launch_call = """                proxy=self._proxy,
+                drop_cookies=self._drop_cookies,
+                stats=self._proxy_stats,
+                allowed_methods=getattr(self, "allowed_methods", None),
+            )"""
+
+    t8_explore_call = """                    visibility=self._headless,
+                    wait_time=self._wait_time,
+                    max_depth=self._max_depth,
+                )"""
+    r8_explore_call = """                    visibility=self._headless,
+                    wait_time=self._wait_time,
+                    max_depth=self._max_depth,
+                    allow_form_submission=getattr(self, "allow_form_submission", True),
+                )"""
+
+    t8_clean = """        self._final_cookies = await self._mitm_task
+        await self._crawler.close()"""
+    r8_clean = """        self._final_cookies = await self._mitm_task
+        if self._proxy_stats:
+            log_blue(
+                "[+] Headless safety guard blocked {} out-of-scope request(s) and {} disallowed method(s).",
+                self._proxy_stats.get("blocked_out_of_scope", 0),
+                self._proxy_stats.get("blocked_method", 0),
+            )
+        await self._crawler.close()"""
+
+    anchors8 = (
+        t8_import, t8_addon, t8_proxy, t8_proxy_add, t8_click_sig,
+        t8_click_loop, t8_launch_sig, t8_click_call, t8_init,
+        t8_launch_call, t8_explore_call, t8_clean,
+    )
+    if all(a in intercept_content for a in anchors8):
+        for old, new in zip(anchors8, (
+            r8_import, r8_addon, r8_proxy, r8_proxy_add, r8_click_sig,
+            r8_click_loop, r8_launch_sig, r8_click_call, r8_init,
+            r8_launch_call, r8_explore_call, r8_clean,
+        )):
+            intercept_content = intercept_content.replace(old, new)
+        with open(intercept_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write(intercept_content)
+        print("  [+] Patched net/intercepting_explorer.py")
+    else:
+        missing8 = [a.splitlines()[0] for a in anchors8 if a not in intercept_content]
+        print(f"  [-] Note: intercepting_explorer.py anchors not matched: {missing8}")
+
     # Compile all patched files
     for f in [
         "parsers/commandline.py",
         "net/classes.py",
         "net/crawler.py",
         "net/explorer.py",
+        "net/intercepting_explorer.py",
         "controller/wapiti.py",
         "report/reportgenerator.py",
         "main/wapiti.py"

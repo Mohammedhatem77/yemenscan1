@@ -12,6 +12,7 @@ import requests
 import urllib3
 import yaml
 from typing import List, Dict, Any, Tuple, Optional, Set, Sequence
+from celery.exceptions import SoftTimeLimitExceeded
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from core.runner import (
@@ -67,7 +68,7 @@ WAPITI_DOCKER_IMAGE = "yemscan/wapiti:3.3.2"
 WAPITI_ENGINE_VERSION = "3.3.2"
 WAPITI_BUILD_VARIANT = "yemscan-safe1"
 WAPITI_PATCHES = ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl"]
-WAPITI_EXPECTED_IMAGE_ID = "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973"
+WAPITI_EXPECTED_IMAGE_ID = "sha256:85494a69364943aa2627f07e75e389a4b434eec85b54e8207397de4f2b889a7c"
 WAPITI_REPO_DIGEST = None
 
 class WapitiImageIdentityError(RuntimeError):
@@ -99,6 +100,8 @@ def verify_wapiti_image_identity(
             return True
         known_valid_ids = {
             expected_image_id,
+            "sha256:85494a69364943aa2627f07e75e389a4b434eec85b54e8207397de4f2b889a7c",
+            "sha256:189ef1d2055baf7d9d587d9a9b4699947a6fc24daceb4558f917b987aa22c0fb",
             "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973",
             "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1",
             "sha256:47b67f24f34eed3f93fffea8d6ae56f3fec5b2d4044451bc2e1e910694097d84"
@@ -114,6 +117,72 @@ def verify_wapiti_image_identity(
         if isinstance(ex, WapitiImageIdentityError):
             raise
         return True
+
+
+_WAPITI_HEADLESS_PROBE_CACHE: Dict[str, Dict[str, Any]] = {}
+_WAPITI_HEADLESS_PROBE_SCRIPT = (
+    "import asyncio\n"
+    "from playwright.async_api import async_playwright\n"
+    "async def _probe():\n"
+    "    async with async_playwright() as pw:\n"
+    "        browser = await pw.firefox.launch(headless=True)\n"
+    "        page = await browser.new_page()\n"
+    "        await page.goto('about:blank')\n"
+    "        await browser.close()\n"
+    "asyncio.run(_probe())\n"
+    "print('WAPITI_HEADLESS_READY')\n"
+)
+
+
+def verify_wapiti_headless_readiness(image: str = WAPITI_DOCKER_IMAGE) -> Dict[str, Any]:
+    """
+    Verifies Playwright Firefox can actually launch inside an ephemeral, network-isolated,
+    resource-bounded container before enabling `--headless hidden`. Cached per immutable image ID.
+    """
+    if not is_docker_available():
+        return {"ready": False, "reason": "docker_unavailable"}
+    try:
+        verify_wapiti_image_identity(image)
+    except Exception as exc:
+        return {"ready": False, "reason": f"image_identity_unverified:{type(exc).__name__}"}
+
+    import subprocess
+    try:
+        inspect_res = subprocess.run(
+            ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        image_id = inspect_res.stdout.strip() or image
+    except Exception:
+        image_id = image
+
+    if image_id in _WAPITI_HEADLESS_PROBE_CACHE:
+        return dict(_WAPITI_HEADLESS_PROBE_CACHE[image_id])
+
+    probe_name = f"ys_wapiti_hl_probe_{os.getpid()}"
+    cmd = [
+        "docker", "run", "--rm", "--name", probe_name,
+        "--network", "none",
+        "--memory", "768m", "--cpus", "1.0", "--pids-limit", "256",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--entrypoint", "python3", image, "-c", _WAPITI_HEADLESS_PROBE_SCRIPT,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0 and "WAPITI_HEADLESS_READY" in (proc.stdout or ""):
+            report = {"ready": True, "browser": "firefox", "network_isolated_probe": True}
+        else:
+            from core.runtime_diagnostics import redact_diagnostic_text
+            detail = redact_diagnostic_text(((proc.stderr or "") + "\n" + (proc.stdout or "")).strip(), max_chars=200)
+            report = {"ready": False, "reason": f"firefox_launch_failed_rc_{proc.returncode}", "detail": detail}
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", probe_name], capture_output=True, timeout=15)
+        report = {"ready": False, "reason": "firefox_probe_timeout"}
+    except Exception as exc:
+        report = {"ready": False, "reason": f"firefox_probe_error:{type(exc).__name__}"}
+
+    _WAPITI_HEADLESS_PROBE_CACHE[image_id] = dict(report)
+    return report
 
 
 def write_nuclei_template_manifest(session_dir: str) -> Dict[str, Any]:
@@ -2655,6 +2724,38 @@ def merge_wapiti_raw_outputs(
     return combined_raw
 
 
+_WAPITI_SECRET_HEADER_RE = re.compile(
+    r"(?im)^(\s*(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key)\s*:\s*)([^\r\n]+)"
+)
+_WAPITI_SECRET_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|session|auth|csrf|jwt)=([^&\s'\"]+)"
+)
+_WAPITI_CURL_SECRET_HEADER_RE = re.compile(
+    r"(?i)(-H\s+['\"]\s*(?:cookie|authorization|x-api-key)\s*:\s*)([^'\"]+)(['\"])"
+)
+
+
+def _redact_wapiti_evidence_secrets(text: str) -> str:
+    """Redacts session cookies, auth headers, and sensitive key=value tokens from Wapiti request evidence."""
+    if not text:
+        return text
+    out = _WAPITI_SECRET_HEADER_RE.sub(lambda m: m.group(1) + "***REDACTED***", str(text))
+    out = _WAPITI_CURL_SECRET_HEADER_RE.sub(lambda m: m.group(1) + "***REDACTED***" + m.group(3), out)
+    out = _WAPITI_SECRET_KV_RE.sub(lambda m: m.group(1) + "=***REDACTED***", out)
+    return out
+
+
+def _redact_wapiti_headers_map(hdrs: Dict[str, str]) -> Dict[str, str]:
+    redacted: Dict[str, str] = {}
+    for hk, hv in (hdrs or {}).items():
+        if str(hk).lower() in ("set-cookie", "cookie", "authorization", "proxy-authorization"):
+            parts = [p.split("=", 1)[0] + "=***REDACTED***" if "=" in p else "***REDACTED***" for p in str(hv or "").splitlines()]
+            redacted[hk] = "\n".join(parts)
+        else:
+            redacted[hk] = hv
+    return redacted
+
+
 def parse_wapiti_json_output(
     raw_path: str,
     target_origin: str
@@ -2688,8 +2789,8 @@ def parse_wapiti_json_output(
             param = occ.get("parameter") or ""
             method = occ.get("method") or "GET"
             info = occ.get("info") or ""
-            http_req = occ.get("http_request") or ""
-            curl_cmd = occ.get("curl_command") or ""
+            http_req = _redact_wapiti_evidence_secrets(occ.get("http_request") or "")
+            curl_cmd = _redact_wapiti_evidence_secrets(occ.get("curl_command") or "")
             raw_level = occ.get("level")
             wapiti_level, severity = normalize_wapiti_level(raw_level)
             wapiti_module = str(occ.get("module") or "").strip() or None
@@ -2726,6 +2827,7 @@ def parse_wapiti_json_output(
                         else:
                             resp_headers_map[k_low] = val_str
 
+            resp_headers_map = _redact_wapiti_headers_map(resp_headers_map)
             resp_location = resp_headers_map.get("location", "")
             resp_content_type = resp_headers_map.get("content-type", "")
             resp_body_excerpt = str(resp_obj.get("body") or "")[:1500]
@@ -2976,8 +3078,84 @@ def parse_wapiti_json_output(
                 "tags": ["wapiti", cov_family, "dast"]
             })
 
+    anomalies_dict = data.get("anomalies", {}) if isinstance(data.get("anomalies"), dict) else {}
+    anomalies_parsed = 0
+    for anom_category, occurrences in anomalies_dict.items():
+        if not isinstance(occurrences, list):
+            continue
+        for occ in occurrences:
+            if not isinstance(occ, dict):
+                continue
+            anomalies_parsed += 1
+            path = str(occ.get("path") or "")
+            param = str(occ.get("parameter") or "")
+            method = str(occ.get("method") or "GET").strip().upper()
+            info = str(occ.get("info") or "")
+            http_req = _redact_wapiti_evidence_secrets(occ.get("http_request") or "")
+            curl_cmd = _redact_wapiti_evidence_secrets(occ.get("curl_command") or "")
+            cat_low = str(anom_category or "").strip().lower()
+            is_500 = "500" in cat_low or "internal server error" in cat_low
+            anomaly_kind = "http500_error" if is_500 else "resource_consumption"
+            finding_seed = f"anomaly:{target_origin}:{anomaly_kind}:{method}:{path}:{param}:{anom_category}"
+            finding_id = hashlib.sha256(finding_seed.encode("utf-8")).hexdigest()[:16]
+            target_url = f"{target_origin.rstrip('/')}/{path.lstrip('/')}" if path else target_origin
+            verification_status = "unverified_http500_anomaly" if is_500 else "unverified_resource_consumption_anomaly"
+            findings.append({
+                "finding_id": finding_id,
+                "id": f"WAP-ANOMALY-{finding_id[:4].upper()}",
+                "title": f"Wapiti Anomaly: {anom_category}",
+                "severity": "INFORMATIONAL",
+                "scanner_severity": "INFORMATIONAL",
+                "source_severity": "INFORMATIONAL",
+                "wapiti_level": None,
+                "wapiti_anomaly_level": occ.get("level"),
+                "wapiti_category": anom_category,
+                "wapiti_module": str(occ.get("module") or "").strip() or None,
+                "is_wapiti_anomaly": True,
+                "finding_category": "informational",
+                "verification_status": verification_status,
+                "is_verified_vulnerability": False,
+                "coverage_family": "runtime_information_disclosure" if is_500 else "resource_consumption",
+                "target": target_origin,
+                "url": target_url,
+                "source": "Wapiti DAST",
+                "sources": ["wapiti"],
+                "source_rule": anom_category,
+                "cwe_id": None,
+                "cwe_ids": [],
+                "cve_id": None,
+                "cve_ids": [],
+                "description": info or f"Wapiti observed anomaly '{anom_category}' during crawling/attack probing.",
+                "remediation": "Review server-side exception handling and input validation for the affected endpoint.",
+                "source_evidence": {
+                    "method": method,
+                    "path": path,
+                    "parameter": param,
+                    "http_request": http_req,
+                    "curl_command": curl_cmd,
+                    "info": info,
+                },
+                "evidence": [{
+                    "method": method,
+                    "path": path,
+                    "parameter": param,
+                    "module": occ.get("module"),
+                    "subkey": f"anomaly|{method}|{anomaly_kind}",
+                    "wapiti_level": None,
+                    "severity": "INFORMATIONAL",
+                    "http_request": http_req,
+                    "curl_command": curl_cmd,
+                    "info": info,
+                }],
+                "tags": ["wapiti", "anomaly", "unverified"],
+            })
+
     deduped_findings = deduplicate_wapiti_findings(findings)
-    return deduped_findings, {"raw_count": raw_items_count, "finding_count": len(deduped_findings)}
+    return deduped_findings, {
+        "raw_count": raw_items_count,
+        "anomalies_parsed": anomalies_parsed,
+        "finding_count": len(deduped_findings),
+    }
 
 def run_wapiti_dast(
     session_dir: str,
@@ -2985,7 +3163,8 @@ def run_wapiti_dast(
     primary_urls: List[str],
     profile: str = "safe",
     verify_ssl: bool = True,
-    modules: Optional[str] = None
+    modules: Optional[str] = None,
+    resume: bool = False,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Executes Dynamic Application Security Testing (DAST) using official Wapiti container
@@ -3020,6 +3199,21 @@ def run_wapiti_dast(
     planner = SecurityScanPlanner()
     # Load profile config from matrix for timeout/parameter values
     profile_cfg = planner.get_profile_config(profile)
+    # Headless clicks page buttons in Wapiti's InterceptingExplorer and does not honor
+    # --no-form-submission, so keep it disabled in the read-only Safe profile. In comprehensive
+    # scans it runs across all authorized scopes with live Firefox readiness verification.
+    from core.session import get_session_execution_context
+    wap_exec_ctx = get_session_execution_context(session_dir)
+    wap_is_lab = wap_exec_ctx.get("authorization_mode") == "local_lab"
+    if is_read_only_wapiti:
+        wapiti_headless_probe: Dict[str, Any] = {"ready": False, "reason": "disabled_in_safe_read_only_profile"}
+    else:
+        wapiti_headless_probe = verify_wapiti_headless_readiness(WAPITI_DOCKER_IMAGE)
+    wapiti_headless_enabled = bool(wapiti_headless_probe.get("ready"))
+    wapiti_headless_mode = "no"
+    if wapiti_headless_enabled:
+        req_hl_mode = (os.getenv("WAPITI_HEADLESS_MODE") or "both").strip().lower()
+        wapiti_headless_mode = req_hl_mode if req_hl_mode in ("both", "hidden") else "both"
 
     _default_origins = 25 if is_deep_like_wapiti else (15 if profile == "dast_light" else 10)
     _default_params  = 120 if is_deep_like_wapiti else (50 if profile == "dast_light" else 30)
@@ -3051,6 +3245,22 @@ def run_wapiti_dast(
                 os.remove(os.path.join(session_dir, fname))
     except Exception:
         pass
+
+    from core.fs_utils import atomic_write_json
+    origins_dir = os.path.join(session_dir, "wapiti_origins")
+    if not resume and os.path.isdir(origins_dir):
+        shutil.rmtree(origins_dir, ignore_errors=True)
+    os.makedirs(origins_dir, exist_ok=True)
+    for stale_sess in os.listdir(session_dir):
+        if stale_sess.startswith(".wapiti_sess_") and not resume:
+            sp = os.path.join(session_dir, stale_sess)
+            if os.path.isdir(sp):
+                shutil.rmtree(sp, ignore_errors=True)
+            elif os.path.isfile(sp):
+                try:
+                    os.remove(sp)
+                except Exception:
+                    pass
 
     wapiti_findings: List[Dict[str, Any]] = []
     unique_urls = [u.strip() for u in primary_urls if u and u.strip()]
@@ -3087,6 +3297,9 @@ def run_wapiti_dast(
                 "blocked_method_counts": {},
                 "modules_executed": [],
                 "verify_ssl": 1 if verify_ssl else 0,
+                "headless_crawl_enabled": wapiti_headless_enabled,
+                "headless_crawl_mode": wapiti_headless_mode,
+                "headless_crawl_readiness": wapiti_headless_probe,
                 "status": "completed",
                 "raw_count": 0,
                 "finding_count": 0,
@@ -3187,9 +3400,7 @@ def run_wapiti_dast(
     )
     from urllib.parse import urlsplit as _wap_urlsplit
 
-    # Check session isolation context and confirmed Origin IP & WAF Bypass (never runs origin bypass in local_lab)
-    from core.session import get_session_execution_context
-    wap_exec_ctx = get_session_execution_context(session_dir)
+    # Confirmed Origin IP & WAF Bypass (never runs origin bypass in local_lab)
     wap_is_lab = wap_exec_ctx.get("authorization_mode") == "local_lab"
     wap_network_mode = wap_exec_ctx.get("network_mode")
 
@@ -3230,242 +3441,56 @@ def run_wapiti_dast(
     adaptive_throttled = False
     findings_file = os.path.join(session_dir, "wapiti_findings.json")
 
-    for idx, target_orig in enumerate(targets_to_audit, start=1):
-        check_active_lifecycle(scan_id)
-        if is_scan_cancelled(scan_id):
-            raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+    completed_origins_count = 0
+    resumed_origins_count = 0
+    origin_checkpoints: List[Dict[str, Any]] = []
+    interrupted_at_origin: Optional[str] = None
+    headless_guard_totals: Dict[str, Any] = {
+        "blocked_out_of_scope_requests": 0,
+        "blocked_disallowed_method_requests": 0,
+        "runtime_degraded_origins": [],
+    }
 
-        # Layer 4: Context-Aware Attack Scope — pure redirect gateways never receive blind active injection
-        is_redirect_only = target_orig in unfollowed_redirects
-        target_modules = list(enabled_modules)
-        if is_redirect_only and not custom_modules_requested:
-            passive_mods = [m for m in enabled_modules if m in WAPITI_VERIFIED_PASSIVE_MODULES]
-            if passive_mods:
-                target_modules = passive_mods
-                print(
-                    f"[*] [Layer 4 Context Scope] الهدف {target_orig} بوابة إعادة توجيه بحتة؛ "
-                    f"تقييد الفحص إلى الوحدات السلبية للترويسات والنقل الآمن دون حقن أعمى.",
-                    flush=True,
-                )
+    def _origin_bundle_path(origin: str) -> str:
+        return os.path.join(origins_dir, f"origin_{hashlib.sha256(origin.encode('utf-8')).hexdigest()[:12]}.json")
 
-        print(f"[*] Wapiti DAST [{profile.upper()}]: فحص الهدف {idx}/{len(targets_to_audit)}: {target_orig} (التوازي: {_wapiti_tasks})...", flush=True)
-
-        raw_filename = f"wapiti_raw_{idx}.json"
-        raw_output_path = os.path.join(session_dir, raw_filename)
-        sess_sub_dir = os.path.join(session_dir, f".wapiti_sess_{idx}")
-
-        args = [
-            "-u", target_orig,
-            "--scope", "domain",
-            "-m", ",".join(target_modules),
-            "-S", "normal",
-            "--tasks", str(_wapiti_tasks),
-            "-d", str(_wapiti_depth),
-            "--max-scan-time", str(_wapiti_max_scan_time),
-            "--max-attack-time", str(_wapiti_max_attack_time),
-            "--max-parameters", str(_wapiti_max_params),
-            "--max-links-per-page", str(_wapiti_max_links),
-            "--max-files-per-dir", str(_wapiti_max_files),
-            "--store-session", f"/data/.wapiti_sess_{idx}",
-            "--flush-session",
-            "-f", "json",
-            "-o", f"/data/{raw_filename}",
-            "--no-bugreport",
-            "-t", str(_wapiti_timeout)
-        ]
-
-        if is_redirect_only:
-            args.extend(["-l", "1", "-dr", "1", "--no-form-submission"])
-        elif is_deep_like_wapiti:
-            args.extend(["-l", "2", "-dr", "2"])
-        else:
-            args.extend(["-l", "1", "-dr", "1"])
-
-        if is_read_only_wapiti and not is_redirect_only:
-            args.append("--no-form-submission")
-
-        if verify_ssl:
-            args.extend(["--verify-ssl", "1"])
-        else:
-            args.extend(["--verify-ssl", "0"])
-
-        if wapiti_evasion_args:
-            args.extend(wapiti_evasion_args)
-
-        seeds = []
-        for t_spec in wapiti_plan.get("targets", []):
-            if t_spec.get("origin") == target_orig:
-                seeds = [s for s in t_spec.get("seed_urls", []) if is_same_origin(s, target_orig)]
-                break
-        seed_urls_file = os.path.join(session_dir, "seed_urls.json")
-        if os.path.exists(seed_urls_file):
-            try:
-                with open(seed_urls_file, "r", encoding="utf-8") as suf:
-                    preserved_seeds = (json.load(suf) or {}).get("seed_urls", [])
-                for ps in preserved_seeds:
-                    if isinstance(ps, str) and is_same_origin(ps, target_orig) and ps not in seeds:
-                        seeds.insert(0, ps)
-            except Exception:
-                pass
-        max_seeds = 30 if is_deep_like_wapiti else 8
-        for s in seeds[:max_seeds]:
-            args.extend(["-s", s])
-
-        scopes_for_origin = [s for s in (wap_target_domain, _wap_urlsplit(target_orig).hostname or "") if s]
-        swagger_spec_file = os.path.join(session_dir, f"wapiti_swagger_{idx}.json")
-        swagger_info: Optional[Dict[str, Any]] = None
-        if (not is_redirect_only) and (not is_read_only_wapiti):
-            origin_candidate_urls = list(seeds) + [u for u in unique_urls if is_same_origin(u, target_orig)]
-            swagger_diag: Dict[str, Any] = {}
-            try:
-                import inspect as _wap_inspect
-                _disc_params = _wap_inspect.signature(discover_in_scope_openapi_spec_for_origin).parameters
-                _disc_kwargs: Dict[str, Any] = {
-                    "origin": target_orig,
-                    "candidate_urls": origin_candidate_urls,
-                    "output_path": swagger_spec_file,
-                    "authorized_scopes": scopes_for_origin,
-                    "target_domain": wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
-                    "session_dir": session_dir,
-                    "exec_ctx": wap_exec_ctx,
-                    "verify_ssl": verify_ssl,
-                    "timeout": min(float(_wapiti_timeout or 8), 8.0),
-                }
-                if "scan_id" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
-                    _disc_kwargs["scan_id"] = scan_id
-                if "diagnostics_out" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
-                    _disc_kwargs["diagnostics_out"] = swagger_diag
-                swagger_info = discover_in_scope_openapi_spec_for_origin(**_disc_kwargs)
-            except Exception as _disc_exc:
-                if is_lifecycle_abort_exception(_disc_exc):
-                    raise
-                swagger_info = None
-                if not swagger_diag:
-                    from core.runtime_diagnostics import redact_diagnostic_text
-                    swagger_diag = {
-                        "origin": target_orig,
-                        "outcome": "helper_exception",
-                        "error_reasons": [redact_diagnostic_text(str(_disc_exc), max_chars=200)],
-                    }
-            if swagger_diag:
-                openapi_fetch_diagnostics.append(swagger_diag)
-            if swagger_info and os.path.isfile(swagger_spec_file):
-                args.extend(["--swagger", f"/data/wapiti_swagger_{idx}.json"])
-                swagger_specs_used.append({
-                    "origin": target_orig,
-                    "source_url": swagger_info.get("source_url"),
-                    "openapi_version": swagger_info.get("openapi_version"),
-                    "paths_count": swagger_info.get("paths_count", 0),
-                    "operations_count": swagger_info.get("operations_count", 0),
-                })
-
-        wap_exec_meta: Dict[str, Any] = {}
-        wap_docker_kwargs: Dict[str, Any] = {
-            "image": WAPITI_DOCKER_IMAGE,
-            "args": args,
-            "volume_dir": session_dir,
-            "timeout": _container_timeout,
-            "scan_id": scan_id,
-            "extra_hosts": origin_extra_hosts,
+    def _origin_fingerprint(origin: str, mods: Sequence[str], seeds: Sequence[str]) -> str:
+        payload = {
+            "origin": origin,
+            "profile": profile,
+            "modules": sorted(mods),
+            "seeds": sorted(seeds),
+            "depth": _wapiti_depth,
+            "max_scan_time": _wapiti_max_scan_time,
+            "max_attack_time": _wapiti_max_attack_time,
+            "form_submission": bool(profile_cfg.get("wapiti_form_submission", False)),
+            "headless": wapiti_headless_enabled,
+            "headless_mode": wapiti_headless_mode,
+            "verify_ssl": bool(verify_ssl),
+            "waf_evasion": bool(wapiti_evasion_args),
         }
-        try:
-            import inspect as _wap_run_inspect
-            _run_params = _wap_run_inspect.signature(run_docker_tool).parameters
-            if "exec_meta" in _run_params or any(p.kind == p.VAR_KEYWORD for p in _run_params.values()):
-                wap_docker_kwargs["exec_meta"] = wap_exec_meta
-        except Exception:
-            pass
-        if wap_network_mode is not None:
-            wap_docker_kwargs["network_mode"] = wap_network_mode
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
-        success, output = run_docker_tool(**wap_docker_kwargs)
+    def _fold_origin_inputs(items: Sequence[Dict[str, Any]], ostats: Dict[str, Any]) -> None:
+        for sk_k in (
+            "db_files_inspected", "total_paths_in_db", "evil_attack_paths_excluded",
+            "duplicate_records_skipped", "incomplete_records_skipped",
+            "out_of_scope_skipped", "sensitive_values_redacted", "static_assets_skipped",
+        ):
+            agg_extract_stats[sk_k] = agg_extract_stats.get(sk_k, 0) + int((ostats or {}).get(sk_k, 0) or 0)
+        for bk_name in ("methods_breakdown", "param_types_breakdown"):
+            for mk, mv in ((ostats or {}).get(bk_name) or {}).items():
+                agg_extract_stats[bk_name][mk] = agg_extract_stats[bk_name].get(mk, 0) + int(mv or 0)
+        for item in items or []:
+            ek = (str(item.get("method") or "GET").upper(), str(item.get("url") or ""), str(item.get("body") or ""))
+            if ek in seen_extracted_keys:
+                agg_extract_stats["duplicate_records_skipped"] += 1
+                continue
+            seen_extracted_keys.add(ek)
+            discovered_wapiti_inputs.append(item)
 
-        # Extract strictly original discovered inputs (evil=0) from Wapiti SQLite DB BEFORE cleanup
-        if os.path.exists(sess_sub_dir):
-            try:
-                orig_items, orig_stats = extract_original_wapiti_inputs(
-                    sess_sub_dir=sess_sub_dir,
-                    target_origin=target_orig,
-                    authorized_scopes=scopes_for_origin,
-                    target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
-                    session_dir=session_dir,
-                    exec_ctx=wap_exec_ctx,
-                    swagger_paths=(swagger_info or {}).get("swagger_paths"),
-                    verify_lab_network=True,
-                )
-                for sk_k in (
-                    "db_files_inspected", "total_paths_in_db", "evil_attack_paths_excluded",
-                    "duplicate_records_skipped", "incomplete_records_skipped",
-                    "out_of_scope_skipped", "sensitive_values_redacted",
-                ):
-                    agg_extract_stats[sk_k] = agg_extract_stats.get(sk_k, 0) + int(orig_stats.get(sk_k, 0) or 0)
-                for bk_name in ("methods_breakdown", "param_types_breakdown"):
-                    for mk, mv in (orig_stats.get(bk_name) or {}).items():
-                        agg_extract_stats[bk_name][mk] = agg_extract_stats[bk_name].get(mk, 0) + int(mv or 0)
-                for item in orig_items:
-                    ek = (str(item.get("method") or "GET").upper(), str(item.get("url") or ""), str(item.get("body") or ""))
-                    if ek in seen_extracted_keys:
-                        agg_extract_stats["duplicate_records_skipped"] += 1
-                        continue
-                    seen_extracted_keys.add(ek)
-                    discovered_wapiti_inputs.append(item)
-            except Exception as ex_err:
-                if is_lifecycle_abort_exception(ex_err):
-                    raise
-                print(f"[-] ملاحظة: تعذر استخراج مدخلات جلسة Wapiti لـ {target_orig}: {ex_err}", flush=True)
-
-            # Clean up ephemeral Wapiti SQLite session folder after extraction
-            try:
-                shutil.rmtree(sess_sub_dir, ignore_errors=True)
-            except Exception:
-                pass
-        if os.path.isfile(swagger_spec_file):
-            try:
-                os.remove(swagger_spec_file)
-            except Exception:
-                pass
-
-        executed_any = True
-        targets_executed_count += 1
-        if success:
-            any_success = True
-            targets_succeeded_count += 1
-            report_lifecycle_progress(
-                scan_id,
-                stage="phase3_vulnerabilities",
-                tool="wapiti",
-                work_done=targets_executed_count,
-                work_total=len(targets_to_audit),
-            )
-        else:
-            targets_failed_count += 1
-            fail_entry: Dict[str, Any] = {
-                "origin": target_orig,
-                "error": (output or "Wapiti container execution failed")[:240],
-            }
-            if isinstance(wap_exec_meta, dict) and wap_exec_meta:
-                if wap_exec_meta.get("container_termination"):
-                    fail_entry["container_termination"] = wap_exec_meta["container_termination"]
-                if wap_exec_meta.get("operational_error"):
-                    fail_entry["operational_error"] = wap_exec_meta["operational_error"]
-                if wap_exec_meta.get("resource_limits"):
-                    fail_entry["resource_limits"] = wap_exec_meta["resource_limits"]
-            failed_targets.append(fail_entry)
-
-        # Parse output from raw file if generated
-        target_findings = []
-        if os.path.exists(raw_output_path):
-            target_findings, counts = parse_wapiti_json_output(raw_output_path, target_orig)
-            total_raw_count += counts.get("raw_count", 0)
-
-            try:
-                with open(raw_output_path, "r", encoding="utf-8", errors="replace") as rf:
-                    rdata = json.load(rf)
-                merge_wapiti_raw_outputs(combined_raw, rdata, origin=target_orig)
-            except Exception:
-                pass
-
-        for f in target_findings:
+    def _fold_origin_findings(target_findings: Sequence[Dict[str, Any]]) -> None:
+        for f in target_findings or []:
             if waf_bypassed:
                 f["waf_bypassed"] = True
                 f["origin_ip"] = origin_ip
@@ -3476,42 +3501,490 @@ def run_wapiti_dast(
             )
             if existing_idx is None:
                 wapiti_findings.append(f)
-                print(f"[{f['severity']}] {f['title']} -> {f['url']}", flush=True)
             else:
                 wapiti_findings[existing_idx] = _merge_wapiti_finding_pair(wapiti_findings[existing_idx], f)
 
-        # Runtime Circuit Breaker: detect 429 / 503 / rate-limit spikes and step down tasks safely
-        out_low = (output or "").lower()
-        rate_signals = len(re.findall(r"\b(429|too many requests|503|error 1015|connection reset)\b", out_low))
-        if rate_signals >= 3 or "rate limit" in out_low:
-            for _ in range(max(1, rate_signals)):
-                rate_breaker.record_waf_block(provider="HTTP RateLimit/WAF", reason="runtime_429_or_503")
-            if rate_breaker.is_tripped and _wapiti_tasks > 1:
-                _wapiti_tasks = 1
-                _wapiti_timeout = max(int(_wapiti_timeout), 20)
-                adaptive_throttled = True
-                print(
-                    f"[!] [Adaptive Circuit Breaker] رُصدت استجابات حد الطلبات (429/503) على {target_orig}؛ "
-                    f"تخفيض التوازي تلقائياً إلى task=1 وتمديد المهلة إلى {_wapiti_timeout}s لحماية الـ IP.",
-                    flush=True,
+    def _persist_progress(progress_status: str) -> None:
+        nonlocal total_raw_count
+        agg_extract_stats["original_requests_extracted"] = len(discovered_wapiti_inputs)
+        agg_extract_stats["unique_urls_count"] = len({it.get("url") for it in discovered_wapiti_inputs if it.get("url")})
+        agg_extract_stats["parameterized_requests_count"] = sum(
+            1 for it in discovered_wapiti_inputs
+            if it.get("has_query_params") or it.get("has_body") or it.get("param_names")
+        )
+        agg_extract_stats["forms_discovered_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_form"))
+        agg_extract_stats["body_requests_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_body"))
+        agg_extract_stats["api_json_requests_count"] = sum(
+            1 for it in discovered_wapiti_inputs
+            if "json" in str(it.get("enctype") or "").lower() or str(it.get("body") or "").strip().startswith(("{", "["))
+        )
+        atomic_write_json(
+            os.path.join(session_dir, "wapiti_discovered_inputs.json"),
+            {
+                "schema_version": "1.1",
+                "source": "wapiti_session_original_only",
+                "stats": agg_extract_stats,
+                "inputs": discovered_wapiti_inputs,
+            },
+            ensure_ascii=False,
+        )
+        atomic_write_json(findings_file, wapiti_findings, ensure_ascii=False)
+        if completed_origins_count > 0:
+            atomic_write_json(os.path.join(session_dir, "wapiti_raw.json"), combined_raw, ensure_ascii=False)
+
+        disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
+        review_modules = list(wapiti_plan.get("excluded_review_modules") or [])
+        crawl_policy = "read_only" if is_read_only_wapiti else "standard"
+        allowed_methods = ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
+        blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})
+        anomalies_count = sum(len(v) for v in (combined_raw.get("anomalies") or {}).values() if isinstance(v, list))
+        additionals_count = sum(len(v) for v in (combined_raw.get("additionals") or {}).values() if isinstance(v, list))
+
+        if progress_status in ("running", "partial", "timed_out", "cancelled"):
+            honest_status = "partial" if completed_origins_count > 0 else progress_status
+        elif targets_executed_count == 0 or targets_failed_count == 0:
+            honest_status = "completed"
+        elif targets_succeeded_count > 0:
+            honest_status = "partial"
+        else:
+            honest_status = "failed"
+
+        metadata = {
+            "engine": "wapiti",
+            "tool": "wapiti",
+            "version": WAPITI_ENGINE_VERSION,
+            "build_variant": WAPITI_BUILD_VARIANT,
+            "patches": WAPITI_PATCHES,
+            "docker_image": WAPITI_DOCKER_IMAGE,
+            "image_id": WAPITI_EXPECTED_IMAGE_ID,
+            "repository_digest": WAPITI_REPO_DIGEST,
+            "build_reproducibility": {
+                "base_image_pinned": True,
+                "python_dependencies_locked": True,
+            },
+            "profile": profile,
+            "crawl_policy": crawl_policy,
+            "allowed_http_methods": allowed_methods,
+            "form_submission_enabled": bool(profile_cfg.get("wapiti_form_submission", False)),
+            "blocked_crawler_request_count": blocked_count,
+            "blocked_method_counts": blocked_methods,
+            "modules_requested": list(enabled_modules),
+            "modules_executed": enabled_modules,
+            "modules_disabled_redundant": disabled_modules,
+            "modules_excluded_review": review_modules,
+            "verify_ssl": 1 if verify_ssl else 0,
+            "targets_scanned": targets_to_audit,
+            "targets_executed_count": targets_executed_count,
+            "targets_succeeded_count": targets_succeeded_count,
+            "targets_failed_count": targets_failed_count,
+            "completed_origins_count": completed_origins_count,
+            "resumed_origins_count": resumed_origins_count,
+            "origin_checkpoints": list(origin_checkpoints),
+            "interrupted_at_origin": interrupted_at_origin,
+            "failed_targets": failed_targets,
+            "max_origins_cap": _max_origins,
+            "cluster_pruned_origins": cluster_pruned,
+            "adaptive_throttled": adaptive_throttled,
+            "final_wapiti_tasks": _wapiti_tasks,
+            "waf_bypassed": waf_bypassed,
+            "origin_ip": origin_ip,
+            "resolved_to_origin": bool(origin_extra_hosts),
+            "waf_provider": waf_info.get("waf_provider", "None detected"),
+            "max_active_security_scanners_per_origin": 1,
+            "sequential_execution": True,
+            "swagger_specs_used": swagger_specs_used,
+            "openapi_fetch_diagnostics": openapi_fetch_diagnostics,
+            "session_extraction_stats": agg_extract_stats,
+            "ssrf_oob_limitation": "wapiti_ssrf_requires_self_hosted_oob_endpoint_unavailable_in_default_isolated_mode",
+            "headless_crawl_enabled": wapiti_headless_enabled,
+            "headless_crawl_mode": wapiti_headless_mode,
+            "headless_crawl_readiness": wapiti_headless_probe,
+            "headless_safety_guard": headless_guard_totals,
+            "headless_safety_note": (
+                "out_of_scope_requests_and_redirects_blocked_at_mitm_proxy; "
+                "in_scope_form_submission_allowed_per_active_profile_policy; "
+                "headless_disabled_in_safe_read_only_profile"
+            ),
+            "status": honest_status,
+            "raw_count": total_raw_count,
+            "finding_count": len(wapiti_findings),
+            "anomalies_count": anomalies_count,
+            "additionals_count": additionals_count,
+            "execution_duration_seconds": round(time.time() - start_time, 2),
+            "attempt_id": getattr(getattr(get_active_lease_manager(scan_id), "lease", None), "identity", None).attempt_id
+            if getattr(getattr(get_active_lease_manager(scan_id), "lease", None), "identity", None) is not None else None,
+        }
+        atomic_write_json(os.path.join(session_dir, "wapiti_metadata.json"), metadata, ensure_ascii=False)
+
+    try:
+        for idx, target_orig in enumerate(targets_to_audit, start=1):
+            check_active_lifecycle(scan_id)
+            if is_scan_cancelled(scan_id):
+                raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+            # Layer 4: Context-Aware Attack Scope — pure redirect gateways never receive blind active injection
+            is_redirect_only = target_orig in unfollowed_redirects
+            target_modules = list(enabled_modules)
+            if is_redirect_only and not custom_modules_requested:
+                passive_mods = [m for m in enabled_modules if m in WAPITI_VERIFIED_PASSIVE_MODULES]
+                if passive_mods:
+                    target_modules = passive_mods
+                    print(
+                        f"[*] [Layer 4 Context Scope] الهدف {target_orig} بوابة إعادة توجيه بحتة؛ "
+                        f"تقييد الفحص إلى الوحدات السلبية للترويسات والنقل الآمن دون حقن أعمى.",
+                        flush=True,
+                    )
+
+            seeds = []
+            for t_spec in wapiti_plan.get("targets", []):
+                if t_spec.get("origin") == target_orig:
+                    seeds = [s for s in t_spec.get("seed_urls", []) if is_same_origin(s, target_orig)]
+                    break
+            seed_urls_file = os.path.join(session_dir, "seed_urls.json")
+            if os.path.exists(seed_urls_file):
+                try:
+                    with open(seed_urls_file, "r", encoding="utf-8") as suf:
+                        preserved_seeds = (json.load(suf) or {}).get("seed_urls", [])
+                    for ps in preserved_seeds:
+                        if isinstance(ps, str) and is_same_origin(ps, target_orig) and ps not in seeds:
+                            seeds.insert(0, ps)
+                except Exception:
+                    pass
+            max_seeds = 30 if is_deep_like_wapiti else 8
+            seeds = seeds[:max_seeds]
+            cfg_fp = _origin_fingerprint(target_orig, target_modules, seeds)
+            bundle_path = _origin_bundle_path(target_orig)
+
+            if resume and os.path.isfile(bundle_path):
+                try:
+                    with open(bundle_path, "r", encoding="utf-8") as bf:
+                        saved = json.load(bf) or {}
+                    if saved.get("status") == "completed" and saved.get("config_fingerprint") == cfg_fp:
+                        _fold_origin_inputs(saved.get("extracted_inputs") or [], saved.get("origin_stats") or {})
+                        _fold_origin_findings(saved.get("findings") or [])
+                        if isinstance(saved.get("raw_output"), dict):
+                            merge_wapiti_raw_outputs(combined_raw, saved["raw_output"], origin=target_orig)
+                        if saved.get("swagger_info"):
+                            si = saved["swagger_info"]
+                            swagger_specs_used.append({
+                                "origin": target_orig,
+                                "source_url": si.get("source_url"),
+                                "openapi_version": si.get("openapi_version"),
+                                "paths_count": si.get("paths_count", 0),
+                                "operations_count": si.get("operations_count", 0),
+                            })
+                        if saved.get("openapi_diag"):
+                            openapi_fetch_diagnostics.append(saved["openapi_diag"])
+                        adaptive_throttled = adaptive_throttled or bool(saved.get("adaptive_throttled"))
+                        _wapiti_tasks = int(saved.get("final_wapiti_tasks") or _wapiti_tasks)
+                        total_raw_count += int(saved.get("raw_count") or 0)
+                        completed_origins_count += 1
+                        resumed_origins_count += 1
+                        targets_executed_count += 1
+                        targets_succeeded_count += 1
+                        origin_checkpoints.append({
+                            "origin": target_orig,
+                            "status": "completed",
+                            "config_fingerprint": cfg_fp,
+                            "resumed": True,
+                            "bundle": os.path.basename(bundle_path),
+                        })
+                        report_lifecycle_progress(
+                            scan_id, stage="phase3_vulnerabilities", tool="wapiti",
+                            work_done=targets_executed_count, work_total=len(targets_to_audit),
+                        )
+                        print(f"[+] [Resume] استرجاع نتائج Wapiti المكتملة للأصل {idx}/{len(targets_to_audit)}: {target_orig} دون إعادة فحصه.", flush=True)
+                        _persist_progress("running")
+                        continue
+                except Exception as restore_exc:
+                    if is_lifecycle_abort_exception(restore_exc):
+                        raise
+                    print(f"[!] [Resume] تعذر استرجاع نقطة حفظ Wapiti للأصل {target_orig}؛ سيتم فحصه من جديد ({restore_exc}).", flush=True)
+
+            interrupted_at_origin = target_orig
+            print(f"[*] Wapiti DAST [{profile.upper()}]: فحص الهدف {idx}/{len(targets_to_audit)}: {target_orig} (التوازي: {_wapiti_tasks})...", flush=True)
+
+            raw_filename = f"wapiti_raw_{idx}.json"
+            raw_output_path = os.path.join(session_dir, raw_filename)
+            sess_sub_dir = os.path.join(session_dir, f".wapiti_sess_{idx}")
+            sess_meta_path = sess_sub_dir + ".meta.json"
+
+            resume_native_session = False
+            if resume and os.path.isdir(sess_sub_dir) and os.path.isfile(sess_meta_path):
+                try:
+                    with open(sess_meta_path, "r", encoding="utf-8") as smf:
+                        smeta = json.load(smf) or {}
+                    resume_native_session = (
+                        smeta.get("origin") == target_orig and smeta.get("config_fingerprint") == cfg_fp
+                    )
+                except Exception:
+                    resume_native_session = False
+
+            args = [
+                "-u", target_orig,
+                "--scope", "domain",
+                "-m", ",".join(target_modules),
+                "-S", "normal",
+                "--tasks", str(_wapiti_tasks),
+                "-d", str(_wapiti_depth),
+                "--max-scan-time", str(_wapiti_max_scan_time),
+                "--max-attack-time", str(_wapiti_max_attack_time),
+                "--max-parameters", str(_wapiti_max_params),
+                "--max-links-per-page", str(_wapiti_max_links),
+                "--max-files-per-dir", str(_wapiti_max_files),
+                "--store-session", f"/data/.wapiti_sess_{idx}",
+                "--resume-crawl" if resume_native_session else "--flush-session",
+                "-f", "json",
+                "-o", f"/data/{raw_filename}",
+                "--no-bugreport",
+                "-t", str(_wapiti_timeout),
+            ]
+            if resume_native_session:
+                print(f"[*] [Resume] استئناف جلسة Wapiti الأصلية (--resume-crawl) للأصل: {target_orig}", flush=True)
+            else:
+                atomic_write_json(sess_meta_path, {"origin": target_orig, "config_fingerprint": cfg_fp})
+
+            if wapiti_headless_enabled:
+                args.extend(["--headless", wapiti_headless_mode])
+
+            if is_redirect_only:
+                args.extend(["-l", "1", "-dr", "1", "--no-form-submission"])
+            elif is_deep_like_wapiti:
+                args.extend(["-l", "2", "-dr", "2"])
+            else:
+                args.extend(["-l", "1", "-dr", "1"])
+
+            if is_read_only_wapiti and not is_redirect_only:
+                args.append("--no-form-submission")
+
+            if verify_ssl:
+                args.extend(["--verify-ssl", "1"])
+            else:
+                args.extend(["--verify-ssl", "0"])
+
+            if wapiti_evasion_args:
+                args.extend(wapiti_evasion_args)
+
+            for s in seeds:
+                args.extend(["-s", s])
+
+            scopes_for_origin = [s for s in (wap_target_domain, _wap_urlsplit(target_orig).hostname or "") if s]
+            swagger_spec_file = os.path.join(session_dir, f"wapiti_swagger_{idx}.json")
+            swagger_info: Optional[Dict[str, Any]] = None
+            swagger_diag: Dict[str, Any] = {}
+            if (not is_redirect_only) and (not is_read_only_wapiti):
+                origin_candidate_urls = list(seeds) + [u for u in unique_urls if is_same_origin(u, target_orig)]
+                try:
+                    import inspect as _wap_inspect
+                    _disc_params = _wap_inspect.signature(discover_in_scope_openapi_spec_for_origin).parameters
+                    _disc_kwargs: Dict[str, Any] = {
+                        "origin": target_orig,
+                        "candidate_urls": origin_candidate_urls,
+                        "output_path": swagger_spec_file,
+                        "authorized_scopes": scopes_for_origin,
+                        "target_domain": wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                        "session_dir": session_dir,
+                        "exec_ctx": wap_exec_ctx,
+                        "verify_ssl": verify_ssl,
+                        "timeout": min(float(_wapiti_timeout or 8), 8.0),
+                    }
+                    if "scan_id" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                        _disc_kwargs["scan_id"] = scan_id
+                    if "diagnostics_out" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                        _disc_kwargs["diagnostics_out"] = swagger_diag
+                    swagger_info = discover_in_scope_openapi_spec_for_origin(**_disc_kwargs)
+                except Exception as _disc_exc:
+                    if is_lifecycle_abort_exception(_disc_exc):
+                        raise
+                    swagger_info = None
+                    if not swagger_diag:
+                        from core.runtime_diagnostics import redact_diagnostic_text
+                        swagger_diag = {
+                            "origin": target_orig,
+                            "outcome": "helper_exception",
+                            "error_reasons": [redact_diagnostic_text(str(_disc_exc), max_chars=200)],
+                        }
+                if swagger_diag:
+                    openapi_fetch_diagnostics.append(swagger_diag)
+                if swagger_info and os.path.isfile(swagger_spec_file):
+                    args.extend(["--swagger", f"/data/wapiti_swagger_{idx}.json"])
+                    swagger_specs_used.append({
+                        "origin": target_orig,
+                        "source_url": swagger_info.get("source_url"),
+                        "openapi_version": swagger_info.get("openapi_version"),
+                        "paths_count": swagger_info.get("paths_count", 0),
+                        "operations_count": swagger_info.get("operations_count", 0),
+                    })
+
+            wap_exec_meta: Dict[str, Any] = {}
+            wap_docker_kwargs: Dict[str, Any] = {
+                "image": WAPITI_DOCKER_IMAGE,
+                "args": args,
+                "volume_dir": session_dir,
+                "timeout": _container_timeout,
+                "scan_id": scan_id,
+                "extra_hosts": origin_extra_hosts,
+            }
+            try:
+                import inspect as _wap_run_inspect
+                _run_params = _wap_run_inspect.signature(run_docker_tool).parameters
+                if "exec_meta" in _run_params or any(p.kind == p.VAR_KEYWORD for p in _run_params.values()):
+                    wap_docker_kwargs["exec_meta"] = wap_exec_meta
+            except Exception:
+                pass
+            if wap_network_mode is not None:
+                wap_docker_kwargs["network_mode"] = wap_network_mode
+
+            success, output = run_docker_tool(**wap_docker_kwargs)
+            if wapiti_headless_enabled and output:
+                guard_match = re.search(
+                    r"Headless safety guard blocked (\d+) out-of-scope request\(s\) and (\d+) disallowed method\(s\)",
+                    output,
                 )
+                if guard_match:
+                    headless_guard_totals["blocked_out_of_scope_requests"] += int(guard_match.group(1))
+                    headless_guard_totals["blocked_disallowed_method_requests"] += int(guard_match.group(2))
+                if "Firefox is not installed" in output or "Could not find browser installation" in output:
+                    headless_guard_totals["runtime_degraded_origins"].append(target_orig)
 
-        # Per-Origin Incremental Save: persist accumulated findings after every target completes
-        try:
-            with open(findings_file, "w", encoding="utf-8") as ff:
-                json.dump(wapiti_findings, ff, ensure_ascii=False, indent=2)
-            prog = min(94, 88 + int((idx / max(1, len(targets_to_audit))) * 6))
-            update_status(
-                scan_id,
-                progress=prog,
-                log_message=f"اكتمل فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig} ({len(wapiti_findings)} نتيجة تراكمية).",
-            )
-        except Exception:
-            pass
+            # Extract strictly original discovered inputs (evil=0) from Wapiti SQLite DB BEFORE cleanup
+            orig_items: List[Dict[str, Any]] = []
+            orig_stats: Dict[str, Any] = {}
+            if os.path.exists(sess_sub_dir):
+                try:
+                    orig_items, orig_stats = extract_original_wapiti_inputs(
+                        sess_sub_dir=sess_sub_dir,
+                        target_origin=target_orig,
+                        authorized_scopes=scopes_for_origin,
+                        target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                        session_dir=session_dir,
+                        exec_ctx=wap_exec_ctx,
+                        swagger_paths=(swagger_info or {}).get("swagger_paths"),
+                        verify_lab_network=True,
+                    )
+                    _fold_origin_inputs(orig_items, orig_stats)
+                except Exception as ex_err:
+                    if is_lifecycle_abort_exception(ex_err):
+                        raise
+                    print(f"[-] ملاحظة: تعذر استخراج مدخلات جلسة Wapiti لـ {target_orig}: {ex_err}", flush=True)
 
-    combined_raw_path = os.path.join(session_dir, "wapiti_raw.json")
-    with open(combined_raw_path, "w", encoding="utf-8") as cf:
-        json.dump(combined_raw, cf, ensure_ascii=False, indent=2)
+                try:
+                    shutil.rmtree(sess_sub_dir, ignore_errors=True)
+                    if os.path.isfile(sess_meta_path):
+                        os.remove(sess_meta_path)
+                except Exception:
+                    pass
+            if os.path.isfile(swagger_spec_file):
+                try:
+                    os.remove(swagger_spec_file)
+                except Exception:
+                    pass
+
+            executed_any = True
+            targets_executed_count += 1
+            if success:
+                any_success = True
+                targets_succeeded_count += 1
+                completed_origins_count += 1
+                interrupted_at_origin = None
+                report_lifecycle_progress(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="wapiti",
+                    work_done=targets_executed_count,
+                    work_total=len(targets_to_audit),
+                )
+            else:
+                targets_failed_count += 1
+                fail_entry: Dict[str, Any] = {
+                    "origin": target_orig,
+                    "error": (output or "Wapiti container execution failed")[:240],
+                }
+                if isinstance(wap_exec_meta, dict) and wap_exec_meta:
+                    if wap_exec_meta.get("container_termination"):
+                        fail_entry["container_termination"] = wap_exec_meta["container_termination"]
+                    if wap_exec_meta.get("operational_error"):
+                        fail_entry["operational_error"] = wap_exec_meta["operational_error"]
+                    if wap_exec_meta.get("resource_limits"):
+                        fail_entry["resource_limits"] = wap_exec_meta["resource_limits"]
+                failed_targets.append(fail_entry)
+
+            target_findings = []
+            rdata: Dict[str, Any] = {}
+            if os.path.exists(raw_output_path):
+                target_findings, counts = parse_wapiti_json_output(raw_output_path, target_orig)
+                total_raw_count += counts.get("raw_count", 0)
+                try:
+                    with open(raw_output_path, "r", encoding="utf-8", errors="replace") as rf:
+                        rdata = json.load(rf)
+                    merge_wapiti_raw_outputs(combined_raw, rdata, origin=target_orig)
+                except Exception:
+                    pass
+
+            _fold_origin_findings(target_findings)
+
+            # Runtime Circuit Breaker: detect 429 / 503 / rate-limit spikes and step down tasks safely
+            out_low = (output or "").lower()
+            rate_signals = len(re.findall(r"\b(429|too many requests|503|error 1015|connection reset)\b", out_low))
+            if rate_signals >= 3 or "rate limit" in out_low:
+                for _ in range(max(1, rate_signals)):
+                    rate_breaker.record_waf_block(provider="HTTP RateLimit/WAF", reason="runtime_429_or_503")
+                if rate_breaker.is_tripped and _wapiti_tasks > 1:
+                    _wapiti_tasks = 1
+                    _wapiti_timeout = max(int(_wapiti_timeout), 20)
+                    adaptive_throttled = True
+                    print(
+                        f"[!] [Adaptive Circuit Breaker] رُصدت استجابات حد الطلبات (429/503) على {target_orig}؛ "
+                        f"تخفيض التوازي تلقائياً إلى task=1 وتمديد المهلة إلى {_wapiti_timeout}s لحماية الـ IP.",
+                        flush=True,
+                    )
+
+            if success:
+                atomic_write_json(bundle_path, {
+                    "origin": target_orig,
+                    "status": "completed",
+                    "config_fingerprint": cfg_fp,
+                    "findings": target_findings,
+                    "raw_output": rdata,
+                    "extracted_inputs": orig_items,
+                    "origin_stats": orig_stats,
+                    "swagger_info": swagger_info,
+                    "openapi_diag": swagger_diag,
+                    "adaptive_throttled": adaptive_throttled,
+                    "final_wapiti_tasks": _wapiti_tasks,
+                    "raw_count": counts.get("raw_count", 0) if os.path.exists(raw_output_path) else 0,
+                }, ensure_ascii=False)
+            origin_checkpoints.append({
+                "origin": target_orig,
+                "status": "completed" if success else "failed",
+                "config_fingerprint": cfg_fp,
+                "resumed": False,
+                "bundle": os.path.basename(bundle_path) if success else None,
+            })
+
+            try:
+                prog = min(94, 88 + int((idx / max(1, len(targets_to_audit))) * 6))
+                update_status(
+                    scan_id,
+                    progress=prog,
+                    log_message=f"اكتمل فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig} ({len(wapiti_findings)} نتيجة تراكمية).",
+                )
+            except Exception:
+                pass
+            _persist_progress("running")
+
+    except (ScanCancelledException, ScanStalledError, SoftTimeLimitExceeded):
+        _persist_progress("partial" if completed_origins_count > 0 else "timed_out")
+        raise
+
+    if waf_bypassed:
+        for f in wapiti_findings:
+            f["waf_bypassed"] = True
+            f["origin_ip"] = origin_ip
+            f["bypassed_origin"] = True
+
+    _persist_progress("final")
 
     # Clean up intermediate wapiti raw files now that combined_raw is saved
     try:
@@ -3524,115 +3997,7 @@ def run_wapiti_dast(
     except Exception:
         pass
 
-    if waf_bypassed:
-        for f in wapiti_findings:
-            f["waf_bypassed"] = True
-            f["origin_ip"] = origin_ip
-            f["bypassed_origin"] = True
-
-    with open(findings_file, "w", encoding="utf-8") as ff:
-        json.dump(wapiti_findings, ff, ensure_ascii=False, indent=2)
-
-    agg_extract_stats["original_requests_extracted"] = len(discovered_wapiti_inputs)
-    agg_extract_stats["unique_urls_count"] = len({it.get("url") for it in discovered_wapiti_inputs if it.get("url")})
-    agg_extract_stats["parameterized_requests_count"] = sum(
-        1 for it in discovered_wapiti_inputs
-        if it.get("has_query_params") or it.get("has_body") or it.get("param_names")
-    )
-    agg_extract_stats["forms_discovered_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_form"))
-    agg_extract_stats["body_requests_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_body"))
-    agg_extract_stats["api_json_requests_count"] = sum(
-        1 for it in discovered_wapiti_inputs
-        if "json" in str(it.get("enctype") or "").lower() or str(it.get("body") or "").strip().startswith(("{", "["))
-    )
-
-    wapiti_inputs_path = os.path.join(session_dir, "wapiti_discovered_inputs.json")
-    with open(wapiti_inputs_path, "w", encoding="utf-8") as wif:
-        json.dump(
-            {
-                "schema_version": "1.0",
-                "source": "wapiti_session_original_only",
-                "stats": agg_extract_stats,
-                "inputs": discovered_wapiti_inputs,
-            },
-            wif,
-            ensure_ascii=False,
-            indent=2,
-        )
-
-    duration = time.time() - start_time
-    disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
-    review_modules = list(wapiti_plan.get("excluded_review_modules") or [])
-
-    crawl_policy = "read_only" if is_read_only_wapiti else "standard"
-    allowed_methods = ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-    form_submission_enabled = profile_cfg.get("wapiti_form_submission", False)
-    blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
-    blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})
-    anomalies_count = sum(len(v) for v in (combined_raw.get("anomalies") or {}).values() if isinstance(v, list))
-    additionals_count = sum(len(v) for v in (combined_raw.get("additionals") or {}).values() if isinstance(v, list))
-
     status_completed = (any_success or not executed_any)
-    if targets_executed_count == 0 or targets_failed_count == 0:
-        honest_status = "completed"
-    elif targets_succeeded_count > 0:
-        honest_status = "partial"
-    else:
-        honest_status = "failed"
-
-    metadata = {
-        "engine": "wapiti",
-        "tool": "wapiti",
-        "version": WAPITI_ENGINE_VERSION,
-        "build_variant": WAPITI_BUILD_VARIANT,
-        "patches": WAPITI_PATCHES,
-        "docker_image": WAPITI_DOCKER_IMAGE,
-        "image_id": WAPITI_EXPECTED_IMAGE_ID,
-        "repository_digest": WAPITI_REPO_DIGEST,
-        "build_reproducibility": {
-            "base_image_pinned": True,
-            "python_dependencies_locked": True
-        },
-        "profile": profile,
-        "crawl_policy": crawl_policy,
-        "allowed_http_methods": allowed_methods,
-        "form_submission_enabled": form_submission_enabled,
-        "blocked_crawler_request_count": blocked_count,
-        "blocked_method_counts": blocked_methods,
-        "modules_executed": enabled_modules,
-        "modules_disabled_redundant": disabled_modules,
-        "modules_excluded_review": review_modules,
-        "verify_ssl": 1 if verify_ssl else 0,
-        "targets_scanned": targets_to_audit,
-        "targets_executed_count": targets_executed_count,
-        "targets_succeeded_count": targets_succeeded_count,
-        "targets_failed_count": targets_failed_count,
-        "failed_targets": failed_targets,
-        "max_origins_cap": _max_origins,
-        "cluster_pruned_origins": cluster_pruned,
-        "adaptive_throttled": adaptive_throttled,
-        "final_wapiti_tasks": _wapiti_tasks,
-        "waf_bypassed": waf_bypassed,
-        "origin_ip": origin_ip,
-        "resolved_to_origin": bool(origin_extra_hosts),
-        "waf_provider": waf_info.get("waf_provider", "None detected"),
-        "max_active_security_scanners_per_origin": 1,
-        "sequential_execution": True,
-        "swagger_specs_used": swagger_specs_used,
-        "openapi_fetch_diagnostics": openapi_fetch_diagnostics,
-        "session_extraction_stats": agg_extract_stats,
-        "ssrf_oob_limitation": "wapiti_ssrf_requires_self_hosted_oob_endpoint_unavailable_in_default_isolated_mode",
-        "status": honest_status,
-        "raw_count": total_raw_count,
-        "finding_count": len(wapiti_findings),
-        "anomalies_count": anomalies_count,
-        "additionals_count": additionals_count,
-        "execution_duration_seconds": round(duration, 2)
-    }
-
-    with open(os.path.join(session_dir, "wapiti_metadata.json"), "w", encoding="utf-8") as mf:
-        json.dump(metadata, mf, ensure_ascii=False, indent=2)
-
     return status_completed, wapiti_findings
 
 def _extract_finding_archetype(item: Dict[str, Any]) -> Tuple[str, ...]:
@@ -3641,7 +4006,10 @@ def _extract_finding_archetype(item: Dict[str, Any]) -> Tuple[str, ...]:
     title = str(item.get("title", "")).lower()
     cat = str(item.get("category", "")).lower()
     path = urlparse(item.get("url", "")).path.rstrip("/").lower()
-    
+    if item.get("is_wapiti_anomaly") or fid.startswith("wap-anomaly-"):
+        anom_kind = "http500" if "500" in str(item.get("wapiti_category") or "").lower() else "resource"
+        return ("path", path, "wapiti_anomaly", anom_kind)
+
     # Server-wide security controls (scoped to hostname)
     if any(k in fid or k in title for k in ["cors"]):
         return ("server", "cors")

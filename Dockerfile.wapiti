@@ -8,9 +8,17 @@ COPY requirements-wapiti.lock /tmp/requirements-wapiti.lock
 RUN pip install --no-cache-dir -r /tmp/requirements-wapiti.lock && \
     rm /tmp/requirements-wapiti.lock
 
-# Copy and apply safe crawl patch (disallow form submissions in Safe profile)
+# Copy and apply safe crawl + headless scope guard patches
 COPY patches/apply_wapiti_safe_patch.py /tmp/apply_wapiti_safe_patch.py
 RUN python3 /tmp/apply_wapiti_safe_patch.py /usr/local/lib/python3.13/site-packages/wapitiCore && \
     rm /tmp/apply_wapiti_safe_patch.py
+
+# Upstream /etc/wapiti lacks the directory search bit (0644), which breaks OpenSSL
+# config loading inside capability-dropped sandboxes (--cap-drop ALL).
+RUN chmod 0755 /etc/wapiti
+
+# Install pinned Playwright Firefox + OS libraries for Wapiti headless crawling
+RUN python3 -m playwright install --with-deps firefox && \
+    rm -rf /var/lib/apt/lists/*
 
 ENTRYPOINT ["wapiti"]

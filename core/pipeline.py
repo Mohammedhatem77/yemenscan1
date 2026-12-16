@@ -356,6 +356,11 @@ def _collect_verified_findings_for_terminal_publish(
                 allowed_uncheckpointed = (
                     "wapiti" in checkpoints
                     or (w_status in ("completed", "success", "partial") and tool_statuses.get("wapiti") in ("success", "partial"))
+                    or (
+                        w_status in ("partial", "cancelled", "timed_out")
+                        and int(wmeta.get("completed_origins_count") or 0) > 0
+                        and isinstance(wmeta.get("origin_checkpoints"), list)
+                    )
                 )
                 if cp_ok and att_match and allowed_uncheckpointed:
                     with open(w_find_path, "r", encoding="utf-8") as wff:
@@ -1222,7 +1227,7 @@ def run_full_pipeline(
             if not wapiti_done:
                 try:
                     current_running_tool = "wapiti"
-                    ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile)
+                    ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile, resume=resume)
                     made_progress = True
                     w_meta_status = None
                     if os.path.exists(wapiti_meta_file):

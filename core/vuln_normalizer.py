@@ -167,6 +167,8 @@ def classify_finding_category(
                                  robots.txt/security.txt/metafile discovery without CVE/CWE
       - 'informational'        : other INFORMATIONAL observations without CVE/CWE
     """
+    if str(title or "").strip().lower().startswith("wapiti anomaly:"):
+        return "informational"
     if cve_id:
         return "vulnerability"
 
@@ -480,8 +482,15 @@ def normalize_vulnerability(
            - Path 2 (`evidence_based_official_owasp_doc`): direct official OWASP docs + evidence.
       6. Produces ZERO fabricated CVSS/EPSS values and ZERO custom risk_priority scores.
     """
+    is_wapiti_anomaly = bool(vuln_data.get("is_wapiti_anomaly")) or str(vuln_data.get("id") or "").startswith("WAP-ANOMALY-")
     cve_id, cve_ids = _extract_cves(vuln_data)
-    cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = _extract_cwes(vuln_data)
+    if is_wapiti_anomaly:
+        cve_id, cve_ids = None, []
+        cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = (
+            None, [], [], None, list(vuln_data.get("cwe_review_notes") or [])
+        )
+    else:
+        cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = _extract_cwes(vuln_data)
     scanner_hints = _extract_scanner_cvss_and_epss(vuln_data)
     http_ctx = extract_http_response_context(vuln_data)
 
@@ -630,7 +639,7 @@ def normalize_vulnerability(
     # Evidence-based official MITRE CWE definition review for non-CVE findings
     # without an approved direct CWE (e.g., git-config -> CWE-527, wildcard CSP -> CWE-942,
     # verified sensitive session cookies -> CWE-614/1004/1275, nginx-eol -> CWE-1104).
-    if not cve_id and not cwe_ids:
+    if not is_wapiti_anomaly and not cve_id and not cwe_ids:
         def_review = evaluate_official_cwe_definition_review(vuln_data)
         if def_review:
             if def_review.get("csp_violation_types"):
@@ -866,7 +875,15 @@ def normalize_vulnerability(
         is_api_context=is_api_ctx,
         finding_category=finding_category,
     )
-    if catalog_row is not None and catalog_row.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
+    if is_wapiti_anomaly:
+        owasp_res["owasp_primary"] = None
+        owasp_res["owasp_2025_categories"] = []
+        owasp_res["owasp_2021_categories"] = []
+        owasp_res["owasp_api_2023"] = None
+        owasp_res["owasp_api_2023_categories"] = []
+        owasp_res["owasp_mappings_detail"] = []
+        owasp_res["owasp_status"] = "NOT_APPLICABLE"
+    elif catalog_row is not None and catalog_row.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
         owasp_res["owasp_status"] = "NOT_APPLICABLE"
     elif (
         cve_id
@@ -1031,7 +1048,9 @@ def compute_operational_finding_stats(items: Any) -> Dict[str, Any]:
             continue
         operational += 1
         cat = item.get("finding_category")
-        if not cat:
+        if item.get("is_wapiti_anomaly") or cat == "wapiti_anomaly" or str(item.get("id") or "").startswith("WAP-ANOMALY-"):
+            cat = "informational"
+        elif not cat:
             cat = classify_finding_category(
                 title=item.get("title"),
                 source_rule=item.get("source_rule") or item.get("id"),
@@ -1040,7 +1059,7 @@ def compute_operational_finding_stats(items: Any) -> Dict[str, Any]:
                 cve_id=item.get("cve_id"),
                 cwe_id=item.get("cwe_id"),
             )
-            item["finding_category"] = cat
+        item["finding_category"] = cat
         s = str(item.get("effective_severity") or item.get("severity") or "unknown").strip().lower()
         if s == "info":
             s = "informational"

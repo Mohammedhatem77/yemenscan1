@@ -385,8 +385,13 @@ def test_06_run_wapiti_dast_honest_partial_status_and_cleanup():
             )
 
         assert ok is True
-        assert len(findings) == 1
-        assert findings[0]["coverage_family"] == "cross_site_scripting"
+        vulns = [f for f in findings if not f.get("is_wapiti_anomaly")]
+        anomalies = [f for f in findings if f.get("is_wapiti_anomaly")]
+        assert len(vulns) == 1
+        assert vulns[0]["coverage_family"] == "cross_site_scripting"
+        assert len(anomalies) == 1
+        assert anomalies[0]["severity"] == "INFORMATIONAL"
+        assert anomalies[0]["verification_status"] == "unverified_resource_consumption_anomaly"
         meta = json.load(open(os.path.join(sdir, "wapiti_metadata.json"), encoding="utf-8"))
         assert meta["status"] == "partial"
         assert meta["targets_executed_count"] == 2

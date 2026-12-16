@@ -421,16 +421,21 @@ class AuthorizedHttpFetcher:
 
             if not parsed_any:
                 meta_err = exec_meta.get("operational_error") if isinstance(exec_meta, dict) else None
-                cat = (
-                    meta_err.get("category")
-                    if isinstance(meta_err, dict) and meta_err.get("category")
-                    else OperationalErrorCategory.UNKNOWN_CAUSE.value
-                )
-                rsn = (
-                    meta_err.get("reason")
-                    if isinstance(meta_err, dict) and meta_err.get("reason")
-                    else redact_diagnostic_text(out_run or f"Isolated helper failed (ok_run={ok_run})", max_chars=240)
-                )
+                if exec_meta.get("cancelled"):
+                    cat = OperationalErrorCategory.USER_CANCELLATION.value
+                    rsn = "isolated_helper_cancelled"
+                elif exec_meta.get("timed_out"):
+                    cat = OperationalErrorCategory.PROCESS_TIMEOUT.value
+                    rsn = "isolated_helper_batch_timeout"
+                elif isinstance(meta_err, dict) and meta_err.get("category"):
+                    cat = str(meta_err.get("category"))
+                    rsn = str(meta_err.get("reason") or "isolated_helper_operational_error")[:240]
+                elif not ok_run:
+                    cat = OperationalErrorCategory.RUNTIME_DEPENDENCY_MISSING.value
+                    rsn = "isolated_helper_container_failed"
+                else:
+                    cat = OperationalErrorCategory.UNKNOWN_CAUSE.value
+                    rsn = "isolated_helper_no_parseable_output"
                 for u in urls:
                     if u not in results:
                         results[u] = HelperFetchResult(

@@ -760,7 +760,7 @@ class SecurityScanPlanner:
             "build_variant": "yemscan-safe1",
             "patches": ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl"],
             "docker_image": "yemscan/wapiti:3.3.2",
-            "image_id": "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973",
+            "image_id": "sha256:85494a69364943aa2627f07e75e389a4b434eec85b54e8207397de4f2b889a7c",
             "repository_digest": None,
             "profile": wapiti_profile,
             "crawl_policy": "read_only" if is_read_only else "standard",
