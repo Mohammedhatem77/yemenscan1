@@ -382,6 +382,8 @@ class DastInputContext:
     rejected_invalid: List[Dict[str, str]] = field(default_factory=list)
     rejected_mutating_methods: List[Dict[str, str]] = field(default_factory=list)
     input_source_mode: str = "independent_user_supplied"
+    # Optional in-memory provenance: record id -> all sources that observed that unique record.
+    record_observed_sources: Dict[int, Set[str]] = field(default_factory=dict, repr=False)
 
     @property
     def has_any_inputs(self) -> bool:
@@ -429,6 +431,15 @@ class DastInputContext:
         return counts
 
     @property
+    def source_observations(self) -> Dict[str, int]:
+        """Unique-record count per observing source (multi-source aware; does not inflate totals)."""
+        counts: Dict[str, int] = {}
+        for rec in self.records:
+            for src in sorted(self.record_observed_sources.get(id(rec)) or {rec.source}):
+                counts[src] = counts.get(src, 0) + 1
+        return counts
+
+    @property
     def recommended_input_mode(self) -> str:
         """Select `jsonl` whenever non-GET methods, bodies, or custom headers exist."""
         if any(r.method != "GET" or r.has_body or r.has_custom_headers or r.has_cookies for r in self.records):
@@ -450,6 +461,7 @@ class DastInputContext:
             "has_bare_url_only": self.has_bare_url_only,
             "recommended_input_mode": self.recommended_input_mode,
             "sources_summary": self.sources_summary,
+            "source_observations": self.source_observations,
             "input_source_mode": self.input_source_mode,
         }
 
@@ -537,8 +549,9 @@ class DastInputCollector:
         try:
             parsed = urlsplit(raw_u)
             parsed_port = parsed.port
-        except Exception as exc:
-            return None, "invalid", f"Unparseable URL {url!r}: {exc}"
+        except Exception:
+            # Parser errors can quote the input. Keep the rejection reason safe.
+            return None, "invalid", "Unparseable URL"
 
         scheme = (parsed.scheme or "").lower()
         if scheme not in ("http", "https"):
@@ -798,12 +811,30 @@ class DastInputCollector:
         allow_mutating_methods: bool = False,
     ) -> DastInputContext:
         """
-        Inspect existing HTTPX (`active_urls.json` / `.txt`) and Kiterunner
-        (`api_endpoints.json` / `.txt`) session outputs read-only without invoking
-        any new crawler or extracting Wapiti outputs.
+        Inspect existing HTTPX (`active_urls.json` / `.txt`), Kiterunner
+        (`api_endpoints.json` / `.txt`), `seed_urls.json`, and Wapiti
+        (`wapiti_discovered_inputs.json`) session outputs read-only without
+        invoking any crawler or scanning tool.
         """
         ctx = DastInputContext(input_source_mode="sequential_discovery")
         seen_keys: Set[Tuple[str, str, str]] = set()
+        # Distinct seen_keys may share a normalized URL. Attribute each
+        # observation to the exact input that created its record.
+        record_by_key: Dict[Tuple[str, str, str], DastInputRecord] = {}
+
+        def _ingest_unique(key: Tuple[str, str, str], source: str, **ingest_kwargs: Any) -> None:
+            if key in seen_keys:
+                prev_rec = record_by_key.get(key)
+                if prev_rec is not None:
+                    ctx.record_observed_sources.setdefault(id(prev_rec), {prev_rec.source}).add(source)
+                return
+            seen_keys.add(key)
+            before_n = len(ctx.records)
+            cls._ingest_item(ctx, source=source, **ingest_kwargs)
+            if len(ctx.records) > before_n:
+                new_rec = ctx.records[-1]
+                record_by_key[key] = new_rec
+                ctx.record_observed_sources.setdefault(id(new_rec), {new_rec.source}).add(source)
 
         from core.session import get_session_execution_context
         session_exec_ctx: Optional[Dict[str, Any]]
@@ -841,13 +872,12 @@ class DastInputCollector:
                             continue
                         method = str(rec.get("method") or "GET").upper()
                         key = (method, url, "")
-                        if url and key not in seen_keys:
-                            seen_keys.add(key)
-                            cls._ingest_item(
-                                ctx,
+                        if url:
+                            _ingest_unique(
+                                key,
+                                "httpx",
                                 url=url,
                                 method=method,
-                                source="httpx",
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
                                 target_domain=eff_target_domain,
@@ -865,13 +895,12 @@ class DastInputCollector:
                 for line in fh:
                     url = line.strip()
                     key = ("GET", url, "")
-                    if url and key not in seen_keys:
-                        seen_keys.add(key)
-                        cls._ingest_item(
-                            ctx,
+                    if url:
+                        _ingest_unique(
+                            key,
+                            "httpx",
                             url=url,
                             method="GET",
-                            source="httpx",
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
                             target_domain=eff_target_domain,
@@ -918,13 +947,12 @@ class DastInputCollector:
                             })
                             continue
                         key = (method, url, "")
-                        if url and key not in seen_keys:
-                            seen_keys.add(key)
-                            cls._ingest_item(
-                                ctx,
+                        if url:
+                            _ingest_unique(
+                                key,
+                                str(ep.get("discovery_source") or ep.get("source") or "kiterunner"),
                                 url=url,
                                 method=method,
-                                source=str(ep.get("discovery_source") or ep.get("source") or "kiterunner"),
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
                                 target_domain=eff_target_domain,
@@ -945,13 +973,12 @@ class DastInputCollector:
                 for line in fh:
                     url = line.strip()
                     key = ("GET", url, "")
-                    if url and key not in seen_keys:
-                        seen_keys.add(key)
-                        cls._ingest_item(
-                            ctx,
+                    if url:
+                        _ingest_unique(
+                            key,
+                            "kiterunner",
                             url=url,
                             method="GET",
-                            source="kiterunner",
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
                             target_domain=eff_target_domain,
@@ -970,13 +997,12 @@ class DastInputCollector:
                 for raw_seed in (seed_entries or []):
                     url = str(raw_seed or "").strip()
                     key = ("GET", url, "")
-                    if url and key not in seen_keys:
-                        seen_keys.add(key)
-                        cls._ingest_item(
-                            ctx,
+                    if url:
+                        _ingest_unique(
+                            key,
+                            "seed_url",
                             url=url,
                             method="GET",
-                            source="seed_url",
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
                             target_domain=eff_target_domain,
@@ -1012,15 +1038,14 @@ class DastInputCollector:
                     body_str = body_raw if isinstance(body_raw, str) else (json.dumps(body_raw) if body_raw is not None else "")
                     hdrs = w_item.get("headers") if isinstance(w_item.get("headers"), dict) else None
                     key = (method, url, body_str)
-                    if url and key not in seen_keys:
-                        seen_keys.add(key)
-                        cls._ingest_item(
-                            ctx,
+                    if url:
+                        _ingest_unique(
+                            key,
+                            str(w_item.get("discovery_source") or w_item.get("source") or "wapiti_crawl"),
                             url=url,
                             method=method,
                             headers=hdrs,
                             body=body_str,
-                            source=str(w_item.get("discovery_source") or w_item.get("source") or "wapiti_crawl"),
                             authorized_scopes=authorized_scopes,
                             allow_loopback_for_tests=allow_loopback_for_tests,
                             target_domain=eff_target_domain,

@@ -258,7 +258,8 @@ def _detect_and_redact_sensitive_url(raw_url: str) -> Tuple[str, bool, List[str]
     try:
         sp = urlsplit(raw_url)
     except Exception:
-        return raw_url, False, []
+        # No part of a malformed URL is safe to display verbatim.
+        return "[REDACTED_INVALID_URL]", True, ["invalid_url_redacted"]
 
     markers: List[str] = []
     redacted_netloc = sp.netloc
@@ -492,8 +493,9 @@ class SequentialAssetInventory:
 class SequentialAssetCollector:
     """
     Collects, normalizes, and scope-validates discovered assets from Stage 1
-    (Subfinder + Naabu) and Stage 2 (HTTPX + Kiterunner) session files without
-    modifying tool behavior or fabricating missing services/parameters.
+    (Subfinder + Naabu), Stage 2 (HTTPX + Kiterunner), and Stage 3 Wapiti
+    (`wapiti_discovered_inputs.json`) session files without modifying tool
+    behavior or fabricating missing services/parameters.
     """
 
     @staticmethod
@@ -532,6 +534,7 @@ class SequentialAssetCollector:
         `protected_input_store` or blocking them into `sensitive_unready`.
         """
         clean_records: List[DastInputRecord] = []
+        clean_observed_sources: Dict[int, Set[str]] = {}
         seen_unready: Set[Tuple[str, str]] = {
             (str(u.get("method") or ""), str(u.get("display_url") or ""))
             for u in sensitive_unready
@@ -539,8 +542,11 @@ class SequentialAssetCollector:
         }
         for rec in raw_dast_ctx.records:
             red_summary, is_sens, markers = _detect_and_redact_dast_record(rec)
+            obs_sources = raw_dast_ctx.record_observed_sources.get(id(rec))
             if not is_sens:
                 clean_records.append(rec)
+                if obs_sources:
+                    clean_observed_sources[id(rec)] = set(obs_sources)
                 continue
 
             disp_u = str(red_summary["display_url"])
@@ -600,9 +606,12 @@ class SequentialAssetCollector:
             if sensitive_record_refs is not None:
                 sensitive_record_refs[id(sanitized_rec)] = (ref_id, raw_ikey)
             clean_records.append(sanitized_rec)
+            if obs_sources:
+                clean_observed_sources[id(sanitized_rec)] = set(obs_sources)
 
         return DastInputContext(
             records=clean_records,
+            record_observed_sources=clean_observed_sources,
             rejected_out_of_scope=[
                 {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
                 for item in raw_dast_ctx.rejected_out_of_scope
@@ -610,6 +619,10 @@ class SequentialAssetCollector:
             rejected_invalid=[
                 {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
                 for item in raw_dast_ctx.rejected_invalid
+            ],
+            rejected_mutating_methods=[
+                {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
+                for item in raw_dast_ctx.rejected_mutating_methods
             ],
             input_source_mode=raw_dast_ctx.input_source_mode,
         )
@@ -1107,6 +1120,8 @@ class SequentialAssetCollector:
             sensitive_record_refs=sensitive_record_refs,
         )
 
+        has_wapiti = os.path.isfile(os.path.join(session_dir, "wapiti_discovered_inputs.json"))
+
         return SequentialAssetInventory(
             primary_target=resolved_target,
             target_type=target_type,
@@ -1130,11 +1145,14 @@ class SequentialAssetCollector:
             sensitive_record_refs=sensitive_record_refs,
             observed_technologies=sorted(observed_tech),
             dast_context=dast_ctx,
+            # File-presence flags (an empty output file still counts as present);
+            # accepted deduplicated contributions are reported in dast_context.to_summary_dict().
             tool_sources_present={
                 "subfinder": has_subfinder,
                 "naabu": has_naabu,
                 "httpx": has_httpx,
                 "kiterunner": has_kiterunner,
+                "wapiti": has_wapiti,
             },
             is_local_lab=is_local_lab,
         )
