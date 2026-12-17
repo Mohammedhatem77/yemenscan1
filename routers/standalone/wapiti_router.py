@@ -32,7 +32,13 @@ def run_standalone_wapiti_endpoint(
     except TargetValidationError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
 
-    prof = req.profile if req.profile in _VALID_PROFILES else "safe"
+    raw_prof = (req.profile or "safe").strip().lower()
+    if raw_prof not in _VALID_PROFILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"بروفايل فحص Wapiti غير صالح: '{req.profile}'. القيم المسموحة هي: safe, dast_light, deep.",
+        )
+    prof = raw_prof
     opts = {"profile": prof}
     try:
         if req.modules is not None and req.modules.strip():

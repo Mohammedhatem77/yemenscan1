@@ -273,13 +273,41 @@ def celery_run_standalone_tool(
                     with open(status_file, "r", encoding="utf-8") as _sf:
                         owner_raw = json.load(_sf).get("owner_id")
                 owner_val = int(owner_raw) if owner_raw is not None else None
-                host_part = _urlparse(str(clean_target)).netloc or str(clean_target)
-                host_part = host_part.split(":")[0].rstrip(".") or "standalone-target"
+                parsed_t = _urlparse(str(clean_target))
+                host_part = (parsed_t.hostname or parsed_t.netloc or str(clean_target)).strip().rstrip(".").lower()[:253] or "standalone-target"
+                raw_findings_list = [f for f in (res.get("findings") or []) if isinstance(f, dict)]
+                max_auto_findings = 500
+                findings_capped = len(raw_findings_list) > max_auto_findings
+                capped_findings = raw_findings_list[:max_auto_findings]
+                auto_stats = {
+                    "tool": tool_clean,
+                    "mode": "standalone",
+                    "total_vulnerabilities": len(capped_findings),
+                    "vulnerability_count": len(capped_findings),
+                    "reported_findings_count": len(raw_findings_list),
+                    "findings_capped": findings_capped,
+                    "profile": res.get("profile"),
+                    "diagnosis_status": res.get("diagnosis_status"),
+                    "crawled_pages": res.get("crawled_pages"),
+                    "severity_counts": res.get("severity_counts") if isinstance(res.get("severity_counts"), dict) else {},
+                }
                 with SessionLocal() as db:
                     create_target_and_session(db, host_part, scan_id, owner_id=owner_val)
-                    if res["findings"]:
-                        ingest_vulnerabilities(db, scan_id, res["findings"])
-                    complete_scan_session(db, scan_id, status=final_status)
+                    if capped_findings:
+                        try:
+                            with db.begin_nested():
+                                ingest_vulnerabilities(db, scan_id, capped_findings)
+                        except Exception as ingest_err:
+                            logger.warning(
+                                "[Celery Worker] Nested vuln ingestion warning for standalone %s %s: %s",
+                                tool_clean,
+                                scan_id,
+                                ingest_err,
+                            )
+                            auto_stats["total_vulnerabilities"] = 0
+                            auto_stats["vulnerability_count"] = 0
+                            auto_stats["vuln_ingest_warning"] = str(ingest_err)[:240]
+                    complete_scan_session(db, scan_id, status=final_status, stats_summary=auto_stats)
             except Exception as db_err:
                 logger.warning("[Celery Worker] DB ingestion warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
 

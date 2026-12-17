@@ -1845,14 +1845,21 @@
                             <input type="text" id="standalonePortsInput" class="scan-input" style="min-width: 240px;" oninput="syncNaabuPresetHighlight()" placeholder="المنافذ (فارغ = 34 افتراضي، أو 80,443 أو top-100)">
                         </div>
 
-                        <!-- Field for Wapiti Modules -->
-                        <div id="wrapperModulesSelect" style="display: none;">
-                            <select id="standaloneModulesSelect" class="scan-input" style="min-width: 200px;">
-                                <option value="">كافة الموديولات الآمنة (All Safe Modules)</option>
-                                <option value="xss,csrf">ثغرات XSS و CSRF</option>
-                                <option value="sql">حقن قواعد البيانات (SQL Injection)</option>
-                                <option value="http_headers,csp">رؤوس الحماية وسياسات CSP</option>
-                                <option value="redirect,cookieflags">إعادة التوجيه وملفات الارتباط</option>
+                        <!-- Fields for Wapiti Profile & Official Modules -->
+                        <div id="wrapperModulesSelect" style="display: none; gap: 8px; flex-wrap: wrap; align-items: center;">
+                            <select id="standaloneWapitiProfileSelect" class="scan-input" style="min-width: 195px;" title="بروفايل الفحص الديناميكي">
+                                <option value="safe" selected>🛡️ آمن قرائي (Safe — بدون نماذج)</option>
+                                <option value="dast_light">⚡ فحص متوسط (DAST Light)</option>
+                                <option value="deep">🔥 فحص عميق (Deep — هجومي شامل)</option>
+                            </select>
+                            <select id="standaloneModulesSelect" class="scan-input" style="min-width: 235px;" onchange="onWapitiModulesPresetChange()" title="حزمة الموديولات الرسمية لـ Wapiti 3.3.2">
+                                <option value="">افتراضي حسب البروفايل (Profile Default)</option>
+                                <option value="http_headers,csp,cookieflags,information_disclosure,stacktrace_disclosure,https_redirect,inconsistent_redirection,unsecure_password">🛡️ حزمة سلبية آمنة (ترويسات/CSP/كوكيز)</option>
+                                <option value="xss,permanentxss,csrf">⚡ ثغرات XSS و CSRF</option>
+                                <option value="sql,timesql">💉 حقن قواعد البيانات (SQL + TimeSQL)</option>
+                                <option value="file,ssrf,crlf,xxe">🔓 ملفات و SSRF و CRLF و XXE</option>
+                                <option value="redirect,cookieflags,http_headers,csp">🔁 إعادة التوجيه والكوكيز والترويسات</option>
+                                <option value="ssl,methods,wapp,backup,htaccess">🔎 SSL وطرق HTTP والبصمة والنسخ</option>
                             </select>
                         </div>
 
@@ -2229,6 +2236,9 @@
 
                 <!-- Kiterunner Interactive Filter, Copy & Tool Chaining Toolbar -->
                 <div id="kiterunnerToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
+
+                <!-- Wapiti Interactive Filter, PoC Copy & Tool Chaining Toolbar -->
+                <div id="wapitiToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
 
                 <!-- Dynamic Results Viewport -->
                 <div id="standaloneResultsContainer" style="overflow-x: auto;">
@@ -3966,8 +3976,8 @@
             wapiti: {
                 name: 'Wapiti',
                 icon: '🕷️',
-                desc: 'الفحص الديناميكي DAST لاكتشاف ثغرات الويب الحركية (XSS, SQLi, CSRF) بنمط الحماية الآمن.',
-                placeholder: 'أدخل رابط الويب المستهدف (مثال: http://example.com)',
+                desc: 'الفحص الديناميكي DAST (Wapiti 3.3.2) لاكتشاف ثغرات الويب الحركية وترويسات الأمان مع 3 بروفايلات (Safe / DAST Light / Deep) ومطابقة CWE/OWASP.',
+                placeholder: 'أدخل رابط الويب المستهدف (مثال: https://example.com أو http://testphp.vulnweb.com)',
                 btnText: '⚡ تشغيل فحص Wapiti فوري',
                 endpoint: '/api/tools/wapiti'
             }
@@ -4025,12 +4035,12 @@
             }
             if (toolKey === 'wapiti') {
                 return `
-                    <th style="width: 100px;">الخطورة</th>
-                    <th>الثغرة المكتشفة</th>
-                    <th>الفئة والموديول</th>
-                    <th>الرابط المتأثر</th>
-                    <th>المعامل (Parameter)</th>
+                    <th style="width: 115px;">الخطورة والمستوى</th>
+                    <th>الثغرة المكتشفة والوصف</th>
+                    <th style="width: 215px;">التصنيف (OWASP / CWE)</th>
+                    <th>الرابط المتأثر والمعامل</th>
                     <th>التوصية الأمنية</th>
+                    <th style="width: 175px; text-align: center;">أدلة وربط</th>
                 `;
             }
             return `
@@ -4074,7 +4084,7 @@
             if (nucWorkspace) nucWorkspace.style.display = (toolKey === 'nuclei') ? 'block' : 'none';
             if (wrapPorts) wrapPorts.style.display = (toolKey === 'naabu') ? 'block' : 'none';
             if (wrapNaabuPresets) wrapNaabuPresets.style.display = (toolKey === 'naabu') ? 'flex' : 'none';
-            if (wrapMods) wrapMods.style.display = (toolKey === 'wapiti') ? 'block' : 'none';
+            if (wrapMods) wrapMods.style.display = (toolKey === 'wapiti') ? 'flex' : 'none';
             if (stopBtn) stopBtn.style.display = (toolKey === 'nuclei' && nucleiState.activeScanId && nucleiState.activePollTimer) ? 'inline-block' : 'none';
 
             const resTitle = document.getElementById('standaloneResultsTitle');
@@ -4098,6 +4108,14 @@
                     krBar.style.display = 'none';
                 } else if (standaloneLastTool === 'kiterunner' && krBar.innerHTML.trim() !== '') {
                     krBar.style.display = 'block';
+                }
+            }
+            const wpBar = document.getElementById('wapitiToolbar');
+            if (wpBar) {
+                if (toolKey !== 'wapiti') {
+                    wpBar.style.display = 'none';
+                } else if (standaloneLastTool === 'wapiti' && wpBar.innerHTML.trim() !== '') {
+                    wpBar.style.display = 'block';
                 }
             }
             if (standaloneLastTool !== toolKey) {
@@ -4315,19 +4333,26 @@
             const nbBar = document.getElementById('naabuToolbar');
             const hxBar = document.getElementById('httpxToolbar');
             const krBar = document.getElementById('kiterunnerToolbar');
+            const wpBar = document.getElementById('wapitiToolbar');
             const tblHeader = document.getElementById('standaloneTableHeader');
             if (lifeBar) lifeBar.style.display = 'none';
             if (sfBar) { sfBar.style.display = 'none'; sfBar.innerHTML = ''; }
             if (nbBar) { nbBar.style.display = 'none'; nbBar.innerHTML = ''; }
             if (hxBar) { hxBar.style.display = 'none'; hxBar.innerHTML = ''; }
             if (krBar) { krBar.style.display = 'none'; krBar.innerHTML = ''; }
+            if (wpBar) { wpBar.style.display = 'none'; wpBar.innerHTML = ''; }
             if (tblHeader) tblHeader.innerHTML = getStandaloneTableHeaderHtml(launchedTool);
             if (metaBadge) metaBadge.textContent = '';
             if (countBadge) countBadge.textContent = 'جاري الفحص...';
 
             if (btn) btn.disabled = true;
             if (loading) loading.style.display = 'block';
-            const extraLoadingHint = (launchedTool === 'kiterunner') ? ' (فحص قاموس routes-small.kite يستغرق عادةً 15-90 ثانية)' : '';
+            let extraLoadingHint = '';
+            if (launchedTool === 'kiterunner') {
+                extraLoadingHint = ' (فحص قاموس routes-small.kite يستغرق عادةً 15-90 ثانية)';
+            } else if (launchedTool === 'wapiti') {
+                extraLoadingHint = ' (فحص Wapiti DAST يستغرق عادةً 1 إلى 5 دقائق حسب البروفايل وعدد الصفحات)';
+            }
             if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص ${cfg.name} على الهدف (${target})${extraLoadingHint}... يرجى الانتظار`;
             if (body) body.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:2rem; color:#38bdf8;">⏳ جاري تنفيذ فحص ${cfg.name} وتحليل النتائج...</td></tr>`;
 
@@ -4361,13 +4386,15 @@
                 }
                 payload = { target_url: url };
             } else if (currentStandaloneTool === 'wapiti') {
-                let url = target;
-                if (!url.startsWith('http')) url = 'http://' + url;
-                const mods = document.getElementById('standaloneModulesSelect') ? document.getElementById('standaloneModulesSelect').value : null;
-                let prof = 'safe';
-                if (mods && (mods.includes('sql') || mods.includes('xss') || mods.includes('csrf') || mods.includes('redirect'))) {
-                    prof = 'deep';
+                let url = target.trim();
+                const hasHttpScheme = /^https?:\/\//i.test(url);
+                const hasOtherScheme = url.includes('://') || /^(javascript|data|vbscript|file|mailto|ftp|telnet):/i.test(url);
+                if (!hasHttpScheme && !hasOtherScheme && !url.startsWith('-')) {
+                    url = 'https://' + url;
                 }
+                const mods = document.getElementById('standaloneModulesSelect') ? document.getElementById('standaloneModulesSelect').value.trim() : '';
+                const profEl = document.getElementById('standaloneWapitiProfileSelect');
+                const prof = profEl && profEl.value ? profEl.value.trim() : 'safe';
                 payload = { target_url: url, modules: mods || null, profile: prof };
             } else if (currentStandaloneTool === 'origin') {
                 let cleanDom = target.trim();
@@ -4440,7 +4467,7 @@
                                 if (loading) loading.style.display = 'none';
                                 if (btn) btn.disabled = false;
 
-                                if (statData.has_error || statData.status === 'failed' || statData.status === 'scheduling_failed') {
+                                if (statData.status === 'failed' || statData.status === 'scheduling_failed' || (statData.has_error && statData.status !== 'partial')) {
                                     const failMsg = statData.error_message || 'فشل تشغيل الأداة في الخلفية.';
                                     if (countBadge && currentStandaloneTool === launchedTool) countBadge.textContent = 'فشل الفحص';
                                     if (metaBadge && currentStandaloneTool === launchedTool) metaBadge.textContent = '';
@@ -4499,7 +4526,7 @@
                 standaloneLastTarget = target;
                 standaloneLastTool = launchedTool;
 
-                if (data.status === 'success') {
+                if (data.status === 'success' || data.status === 'partial') {
                     if (currentStandaloneTool === launchedTool) {
                         renderStandaloneResults(launchedTool, data);
                     }
@@ -4545,6 +4572,11 @@
             if (krToolbarEl && tool !== 'kiterunner') {
                 krToolbarEl.style.display = 'none';
                 krToolbarEl.innerHTML = '';
+            }
+            const wpToolbarEl = document.getElementById('wapitiToolbar');
+            if (wpToolbarEl && tool !== 'wapiti') {
+                wpToolbarEl.style.display = 'none';
+                wpToolbarEl.innerHTML = '';
             }
 
             if (tool === 'nuclei') {
@@ -4618,34 +4650,168 @@
                 }).join('');
 
             } else if (tool === 'wapiti') {
-                const findings = data.findings || [];
-                if (countBadge) countBadge.textContent = `${findings.length} ثغرة`;
-                header.innerHTML = `
-                    <th style="width: 100px;">الخطورة</th>
-                    <th>الثغرة المكتشفة</th>
-                    <th>الفئة والموديول</th>
-                    <th>الرابط المتأثر</th>
-                    <th>المعامل (Parameter)</th>
-                    <th>التوصية الأمنية</th>
-                `;
-                if (!findings.length) {
-                    body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#34d399;">✅ لم يسجل فحص Wapiti DAST أي ثغرات على الهدف.</td></tr>`;
-                    return;
+                const findings = Array.isArray(data.findings) ? data.findings : [];
+                const anomalies = Array.isArray(data.anomalies) ? data.anomalies : [];
+                const additionals = Array.isArray(data.additionals) ? data.additionals : [];
+                const profName = String(data.profile || 'safe').toLowerCase();
+                const modsExec = Array.isArray(data.modules_executed) ? data.modules_executed : [];
+                const crawledPages = (data.crawled_pages !== null && data.crawled_pages !== undefined) ? Number(data.crawled_pages) : null;
+                const durSec = (data.execution_duration_seconds !== null && data.execution_duration_seconds !== undefined)
+                    ? Number(data.execution_duration_seconds)
+                    : null;
+                const diagStatus = String(data.diagnosis_status || (findings.length > 0 ? 'findings_found' : 'no_findings_crawled'));
+                const isPartial = (String(data.status || '').toLowerCase() === 'partial' || diagStatus === 'partial');
+
+                const normSev = s => {
+                    const u = String(s || 'UNKNOWN').trim().toUpperCase();
+                    if (u === 'INFO') return 'INFORMATIONAL';
+                    return u;
+                };
+                const critHighCount = findings.filter(f => {
+                    const u = normSev(f.severity);
+                    return u === 'CRITICAL' || u === 'HIGH';
+                }).length;
+                const medCount = findings.filter(f => normSev(f.severity) === 'MEDIUM').length;
+                const lowInfoCount = findings.filter(f => {
+                    const u = normSev(f.severity);
+                    return u === 'LOW' || u === 'INFORMATIONAL' || u === 'NONE' || u === 'UNKNOWN';
+                }).length;
+
+                if (countBadge) {
+                    if (findings.length > 0) {
+                        countBadge.textContent = isPartial ? `${findings.length} ثغرة (جزئي)` : `${findings.length} ثغرة`;
+                    } else if (diagStatus === 'dns_unresolved') {
+                        countBadge.textContent = '0 ثغرة (فشل DNS)';
+                    } else if (diagStatus === 'crawl_failed_zero_pages') {
+                        countBadge.textContent = '0 ثغرة (0 صفحات مزحوفة)';
+                    } else {
+                        countBadge.textContent = '0 ثغرة (اكتمل الفحص)';
+                    }
                 }
-                body.innerHTML = findings.map(f => {
-                    const sev = (f.severity || 'medium').toLowerCase();
-                    const sevClass = 'badge-' + sev;
-                    return `
+                if (metaBadge) {
+                    const metaParts = [`البروفايل: ${profName}`];
+                    if (modsExec.length > 0) metaParts.push(`الموديولات: ${modsExec.length}`);
+                    if (crawledPages !== null && !Number.isNaN(crawledPages)) metaParts.push(`صفحات مزحوفة: ${crawledPages}`);
+                    if (durSec !== null && !Number.isNaN(durSec) && durSec > 0) metaParts.push(`المدة: ${durSec}s`);
+                    if (anomalies.length > 0) metaParts.push(`⚠️ شذوذات: ${anomalies.length}`);
+                    if (additionals.length > 0) metaParts.push(`🔎 إضافات: ${additionals.length}`);
+                    metaBadge.textContent = metaParts.join(' | ');
+                }
+
+                header.innerHTML = getStandaloneTableHeaderHtml('wapiti');
+
+                window._wapitiViewState = {
+                    items: findings,
+                    filterMode: 'all',
+                    searchQuery: '',
+                    visibleLimit: 200,
+                };
+
+                const buildAuxHtml = () => {
+                    const sections = [];
+                    if (anomalies.length > 0) {
+                        const aList = anomalies.slice(0, 8).map(a =>
+                            `<div style="font-size:0.76rem; color:#fde68a; margin-top:3px;">• <strong>${escapeHtml(a.category || 'Anomaly')}</strong> — <code style="direction:ltr; unicode-bidi:isolate;">${escapeHtml(a.method || 'GET')} ${escapeHtml(a.url || a.path || '')}</code>${a.info ? ` (${escapeHtml(a.info)})` : ''}</div>`
+                        ).join('');
+                        const aMore = anomalies.length > 8
+                            ? `<div style="font-size:0.72rem; color:#94a3b8; margin-top:4px;">… و ${anomalies.length - 8} شذوذ إضافي متاح في تصدير JSON.</div>`
+                            : '';
+                        sections.push(`<div style="margin-top:8px; padding:8px 10px; border-radius:6px; background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25);"><div style="color:#fbbf24; font-size:0.78rem; font-weight:700;">⚠️ الشذوذات المرصودة (Anomalies: ${anomalies.length})</div>${aList}${aMore}</div>`);
+                    }
+                    if (additionals.length > 0) {
+                        const addList = additionals.slice(0, 8).map(ad => {
+                            let infoPretty = '';
+                            const rawInfo = String(ad.info || '').trim();
+                            if (rawInfo.startsWith('{') && rawInfo.endsWith('}')) {
+                                try {
+                                    const parsed = JSON.parse(rawInfo);
+                                    if (parsed && parsed.name) {
+                                        const verStr = (Array.isArray(parsed.versions) && parsed.versions.length) ? ` v${parsed.versions.join(', ')}` : '';
+                                        const cats = Array.isArray(parsed.categories) ? parsed.categories.filter(Boolean) : [];
+                                        const grps = Array.isArray(parsed.groups) ? parsed.groups.filter(Boolean) : [];
+                                        const metaTags = Array.from(new Set([...cats, ...grps])).slice(0, 3);
+                                        const tagPart = metaTags.length ? ` (${metaTags.join(' / ')})` : '';
+                                        infoPretty = `<span style="color:#7dd3fc; font-weight:600; direction:ltr; unicode-bidi:isolate; display:inline-block;">${escapeHtml(String(parsed.name) + verStr)}</span><span style="color:#94a3b8;">${escapeHtml(tagPart)}</span>`;
+                                    }
+                                } catch (_) { /* fallback to plain escaped text */ }
+                            }
+                            if (!infoPretty && rawInfo) {
+                                infoPretty = escapeHtml(rawInfo);
+                            }
+                            return `<div style="font-size:0.76rem; color:#cbd5e1; margin-top:4px;">• <strong>${escapeHtml(ad.category || 'Info')}</strong>${infoPretty ? `: ${infoPretty}` : ''}</div>`;
+                        }).join('');
+                        const addMore = additionals.length > 8
+                            ? `<div style="font-size:0.72rem; color:#94a3b8; margin-top:4px;">… و ${additionals.length - 8} عنصر إضافي متاح في تصدير JSON.</div>`
+                            : '';
+                        sections.push(`<div style="margin-top:8px; padding:8px 10px; border-radius:6px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.25);"><div style="color:#38bdf8; font-size:0.78rem; font-weight:700;">🔎 معلومات وبصمات إضافية (Additionals: ${additionals.length})</div>${addList}${addMore}</div>`);
+                    }
+                    return sections.join('');
+                };
+
+                if (!findings.length) {
+                    if (wpToolbarEl) {
+                        wpToolbarEl.style.display = 'none';
+                        wpToolbarEl.innerHTML = '';
+                    }
+                    const auditSummary = escapeHtml(
+                        data.summary || 'اكتمل فحص Wapiti DAST ولم تُرصد أي ثغرات ضمن النطاق المفحوص.'
+                    );
+                    const modsPreview = modsExec.length ? escapeHtml(modsExec.join(', ')) : 'default';
+                    const auditMetaLine = `🕷️ Wapiti 3.3.2 • البروفايل: ${escapeHtml(profName)} • الموديولات (${modsExec.length}): ${modsPreview}${crawledPages !== null ? ` • صفحات مزحوفة: ${crawledPages}` : ''}${durSec !== null ? ` • المدة: ${durSec}s` : ''}`;
+
+                    let iconHtml = '✅';
+                    let boxStyle = 'color:#86efac; background:rgba(16,185,129,0.1); border:1px solid rgba(16,185,129,0.3);';
+                    let boxTitle = 'ملخص وتدقيق فحص Wapiti DAST:';
+                    if (diagStatus === 'dns_unresolved') {
+                        iconHtml = '🌐';
+                        boxStyle = 'color:#fca5a5; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.35);';
+                        boxTitle = 'تعذر الوصول عبر DNS:';
+                    } else if (diagStatus === 'crawl_failed_zero_pages') {
+                        iconHtml = '⚠️';
+                        boxStyle = 'color:#fdba74; background:rgba(249,115,22,0.12); border:1px solid rgba(249,115,22,0.38);';
+                        boxTitle = 'تحذير — تم زحف 0 صفحة (النتيجة غير حاسمة):';
+                    }
+
+                    body.innerHTML = `
                         <tr>
-                            <td><span class="badge ${sevClass}">${f.severity || 'Medium'}</span></td>
-                            <td><strong>${f.title || f.name}</strong></td>
-                            <td><span style="color:#c084fc;">${f.category || 'DAST'}</span></td>
-                            <td><code style="color:#38bdf8;">${f.affected_url || f.url || ''}</code></td>
-                            <td><code>${f.parameter || f.method || '-'}</code></td>
-                            <td><div class="remediation-box">🛠️ ${f.remediation || 'تطهير المدخلات وتفعيل حمايات المتصفح'}</div></td>
+                            <td style="text-align: center; font-size: 1.15rem;">${iconHtml}</td>
+                            <td colspan="5" style="padding: 1rem;">
+                                <div style="${boxStyle} font-size: 0.88rem; margin-bottom: 6px; padding: 8px 12px; border-radius: 6px;">
+                                    ℹ️ <strong>${boxTitle}</strong> ${auditSummary}
+                                </div>
+                                <div style="color: #94a3b8; font-size: 0.78rem;">${auditMetaLine}</div>
+                                ${buildAuxHtml()}
+                            </td>
                         </tr>
                     `;
-                }).join('');
+                    return;
+                }
+
+                if (wpToolbarEl) {
+                    wpToolbarEl.style.display = 'block';
+                    const partialBannerHtml = isPartial
+                        ? `<div style="margin-bottom:10px; padding:8px 12px; border-radius:6px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.38); color:#fde68a; font-size:0.82rem;">⚠️ <strong>فحص جزئي (Partial):</strong> ${escapeHtml(data.error_message || data.summary || 'انتهت مهلة الحاوية مع حفظ النتائج التي اكتُشفت قبل التوقف.')}</div>`
+                        : '';
+                    wpToolbarEl.innerHTML = `
+                        ${partialBannerHtml}
+                        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; flex:1; min-width:240px;">
+                                <input id="wapitiSearchInput" type="text" placeholder="🔍 ابحث بالثغرة أو الرابط أو المعامل أو CWE أو OWASP..." oninput="updateWapitiFilter(this.value, null)"
+                                    style="flex:1; min-width:190px; max-width:320px; padding:7px 12px; border-radius:8px; border:1px solid var(--border-color); background:#0f172a; color:#e2e8f0; font-size:0.82rem;" />
+                                <button type="button" class="export-btn wp-filter-btn" data-mode="all" onclick="updateWapitiFilter(null, 'all')" style="padding:5px 9px; font-size:0.75rem; border:1px solid #38bdf8; color:#38bdf8;">الكل (${findings.length})</button>
+                                <button type="button" class="export-btn wp-filter-btn" data-mode="crithigh" onclick="updateWapitiFilter(null, 'crithigh')" style="padding:5px 9px; font-size:0.75rem;">🔴 حرج/عالي (${critHighCount})</button>
+                                <button type="button" class="export-btn wp-filter-btn" data-mode="medium" onclick="updateWapitiFilter(null, 'medium')" style="padding:5px 9px; font-size:0.75rem;">🟡 متوسط (${medCount})</button>
+                                <button type="button" class="export-btn wp-filter-btn" data-mode="lowinfo" onclick="updateWapitiFilter(null, 'lowinfo')" style="padding:5px 9px; font-size:0.75rem;">🟢 منخفض/معلوماتي (${lowInfoCount})</button>
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button type="button" id="btnCopyWapitiPlain" class="export-btn" onclick="copyWapitiPlainList(this)" style="padding:6px 11px; font-size:0.78rem; background:#1e293b; border:1px solid var(--border-color);">📋 نسخ الملخص (نص)</button>
+                            </div>
+                        </div>
+                        ${buildAuxHtml()}
+                    `;
+                }
+
+                renderWapitiFilteredRows();
 
             } else if (tool === 'subfinder') {
                 const rawSubs = Array.isArray(data.subdomains) ? data.subdomains : [];
@@ -6205,6 +6371,227 @@
                 input.focus();
                 input.scrollIntoView({ behavior: 'smooth', block: 'center' });
             }
+        }
+
+        function onWapitiModulesPresetChange() {
+            const modsEl = document.getElementById('standaloneModulesSelect');
+            const profEl = document.getElementById('standaloneWapitiProfileSelect');
+            if (!modsEl || !profEl) return;
+            const v = (modsEl.value || '').toLowerCase();
+            if (!v) return;
+            // Active injection presets require form submission (at least dast_light) unless user overrides
+            const isActiveAttackPreset = v.includes('xss') || v.includes('sql') || v.includes('file') || v.includes('ssrf') || v.includes('xxe');
+            if (isActiveAttackPreset && profEl.value === 'safe') {
+                profEl.value = 'dast_light';
+            }
+        }
+
+        function getWapitiSeverityBadge(sevRaw) {
+            const u = String(sevRaw || 'UNKNOWN').trim().toUpperCase();
+            if (u === 'CRITICAL') return { cls: 'badge-critical', label: 'CRITICAL' };
+            if (u === 'HIGH') return { cls: 'badge-high', label: 'HIGH' };
+            if (u === 'MEDIUM') return { cls: 'badge-medium', label: 'MEDIUM' };
+            if (u === 'LOW') return { cls: 'badge-low', label: 'LOW' };
+            if (u === 'INFO' || u === 'INFORMATIONAL') return { cls: 'badge-info', label: 'INFO' };
+            return { cls: 'badge-unknown', label: u || 'UNKNOWN' };
+        }
+
+        function getFilteredWapitiItems() {
+            const st = window._wapitiViewState || { items: [], filterMode: 'all', searchQuery: '' };
+            const q = (st.searchQuery || '').trim().toLowerCase();
+            return (st.items || []).filter(item => {
+                const u = String(item.severity || 'UNKNOWN').trim().toUpperCase();
+                if (st.filterMode === 'crithigh' && u !== 'CRITICAL' && u !== 'HIGH') return false;
+                if (st.filterMode === 'medium' && u !== 'MEDIUM') return false;
+                if (st.filterMode === 'lowinfo' && !['LOW', 'INFO', 'INFORMATIONAL', 'NONE', 'UNKNOWN'].includes(u)) return false;
+                if (q) {
+                    const wstg = Array.isArray(item.wapiti_wstg) ? item.wapiti_wstg.join(' ') : '';
+                    const hay = `${item.title || ''} ${item.severity || ''} ${item.category || ''} ${item.owasp_category || ''} ${item.cwe_id || ''} ${item.wapiti_module || ''} ${wstg} ${item.affected_url || item.url || ''} ${item.parameter || ''} ${item.description || ''}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function updateWapitiFilter(searchVal, filterMode) {
+            if (!window._wapitiViewState) return;
+            if (searchVal !== null && searchVal !== undefined) {
+                window._wapitiViewState.searchQuery = String(searchVal);
+            }
+            if (filterMode) {
+                window._wapitiViewState.filterMode = filterMode;
+                document.querySelectorAll('.wp-filter-btn').forEach(btn => {
+                    const active = btn.dataset.mode === filterMode;
+                    btn.style.borderColor = active ? '#38bdf8' : '';
+                    btn.style.color = active ? '#38bdf8' : '';
+                });
+            }
+            window._wapitiViewState.visibleLimit = 200;
+            renderWapitiFilteredRows();
+        }
+
+        function loadMoreWapitiRows() {
+            if (!window._wapitiViewState) return;
+            window._wapitiViewState.visibleLimit = (window._wapitiViewState.visibleLimit || 200) + 200;
+            renderWapitiFilteredRows();
+        }
+
+        function copyWapitiCurl(btnEl) {
+            const cmd = btnEl && btnEl.dataset ? btnEl.dataset.curlCmd : '';
+            if (!cmd) return;
+            navigator.clipboard.writeText(cmd).then(() => {
+                const orig = btnEl.textContent;
+                btnEl.textContent = '✅ PoC';
+                setTimeout(() => { btnEl.textContent = orig; }, 1400);
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function copyWapitiPlainList(btnEl) {
+            const filtered = getFilteredWapitiItems();
+            if (!filtered.length) {
+                alert('لا توجد نتائج Wapiti لنسخها حالياً.');
+                return;
+            }
+            const plainText = filtered.map(f => {
+                const sev = String(f.severity || 'UNKNOWN').toUpperCase();
+                const title = String(f.title || f.wapiti_category || 'Finding');
+                const u = String(f.affected_url || f.url || '');
+                const param = f.parameter ? ` [param=${f.parameter}]` : '';
+                const cwe = f.cwe_id ? ` (${f.cwe_id})` : '';
+                return `[${sev}] ${title}${cwe} — ${f.method || 'GET'} ${u}${param}`;
+            }).join('\n');
+            navigator.clipboard.writeText(plainText).then(() => {
+                if (btnEl) {
+                    const orig = btnEl.textContent;
+                    btnEl.textContent = `✅ تم نسخ ${filtered.length} نتيجة`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 1800);
+                }
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function chainWapitiUrlToTool(btnEl, targetTool) {
+            const url = btnEl && btnEl.dataset ? btnEl.dataset.chainUrl : '';
+            if (!url || !STANDALONE_CONFIG[targetTool]) return;
+            selectStandaloneTool(targetTool);
+            const cfg = STANDALONE_CONFIG[targetTool];
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const header = document.getElementById('standaloneTableHeader');
+            const body = document.getElementById('standaloneTableBody');
+            if (countBadge) countBadge.textContent = '1 هدف جاهز';
+            if (metaBadge) metaBadge.textContent = 'منقول من Wapiti';
+            if (header) header.innerHTML = getStandaloneTableHeaderHtml(targetTool);
+            if (body) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">${cfg.icon} تم تجهيز الرابط المصاب <code style="direction:ltr; unicode-bidi:isolate;">${escapeHtml(url)}</code> من Wapiti لفحص <strong>${escapeHtml(cfg.name)}</strong> — اضغط زر التشغيل أعلاه للبدء.</td></tr>`;
+            }
+            const input = document.getElementById('standaloneTargetInput');
+            if (input) {
+                input.value = url;
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+
+        function renderWapitiFilteredRows() {
+            const body = document.getElementById('standaloneTableBody');
+            if (!body) return;
+            const st = window._wapitiViewState || { items: [], visibleLimit: 200 };
+            const filtered = getFilteredWapitiItems();
+            if (!filtered.length) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state">لا توجد نتائج Wapiti مطابقة للبحث أو الفلتر المحدد.</td></tr>`;
+                return;
+            }
+
+            const visibleLimit = Math.max(200, Number(st.visibleLimit || 200));
+            const visibleItems = filtered.slice(0, visibleLimit);
+            const remainingCount = filtered.length - visibleItems.length;
+
+            const rowsHtml = visibleItems.map(f => {
+                const sevBadge = getWapitiSeverityBadge(f.severity);
+                const levelPill = (f.wapiti_level !== null && f.wapiti_level !== undefined)
+                    ? `<span class="badge badge-info" style="font-size:0.68rem;">L${escapeHtml(String(f.wapiti_level))}</span>`
+                    : '';
+                const methodStr = String(f.method || 'GET').toUpperCase();
+                const safeTitle = escapeHtml(String(f.title || f.name || f.wapiti_category || 'DAST Finding'));
+                const safeDesc = escapeHtml(String(f.description || ''));
+                const safeOwasp = escapeHtml(String(f.owasp_category || f.category || 'DAST'));
+                const safeCwe = f.cwe_id ? escapeHtml(String(f.cwe_id)) : '';
+                const safeMod = f.wapiti_module ? escapeHtml(String(f.wapiti_module)) : '';
+                const wstgList = Array.isArray(f.wapiti_wstg) ? f.wapiti_wstg.slice(0, 2).map(w => escapeHtml(String(w))) : [];
+                const rawUrl = String(f.affected_url || f.url || '').trim();
+                const isSafeHref = /^https?:\/\//i.test(rawUrl);
+                const safeUrl = escapeHtml(rawUrl);
+                const safeParam = f.parameter ? escapeHtml(String(f.parameter)) : '';
+                const safeRem = escapeHtml(String(f.remediation || 'تطهير المدخلات وتفعيل حمايات المتصفح'));
+
+                const srcEv = (f.source_evidence && typeof f.source_evidence === 'object') ? f.source_evidence : {};
+                const curlCmd = String(srcEv.curl_command || (Array.isArray(f.evidence) && f.evidence[0] ? (f.evidence[0].curl_command || '') : '')).trim();
+                const safeCurl = escapeHtml(curlCmd);
+
+                const urlHtml = isSafeHref
+                    ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8; font-size:0.78rem; font-family:monospace; direction:ltr; unicode-bidi:isolate; display:inline-block; word-break:break-all;">${safeUrl} ↗</a>`
+                    : `<code style="color:#38bdf8; font-size:0.78rem; direction:ltr; unicode-bidi:isolate; display:inline-block; word-break:break-all;">${safeUrl || '-'}</code>`;
+
+                return `
+                    <tr>
+                        <td>
+                            <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                                <span class="badge ${sevBadge.cls}" style="font-size:0.73rem; font-weight:700;">${escapeHtml(sevBadge.label)}</span>
+                                <div style="display:flex; gap:4px; flex-wrap:wrap; direction:ltr; unicode-bidi:isolate;">
+                                    ${levelPill}
+                                    <span class="badge badge-info" style="font-size:0.68rem;">${escapeHtml(methodStr)}</span>
+                                </div>
+                            </div>
+                        </td>
+                        <td>
+                            <div style="font-weight:700; color:#f1f5f9; font-size:0.86rem;">${safeTitle}</div>
+                            ${safeDesc ? `<div style="color:#cbd5e1; font-size:0.75rem; margin-top:4px; line-height:1.45; word-break:break-word; unicode-bidi:plaintext; text-align:start;">${safeDesc}</div>` : ''}
+                        </td>
+                        <td>
+                            <div style="color:#c084fc; font-size:0.78rem; font-weight:600;">${safeOwasp}</div>
+                            <div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:5px;">
+                                ${safeCwe ? `<span class="badge badge-high" style="font-size:0.68rem;">${safeCwe}</span>` : ''}
+                                ${safeMod ? `<span class="badge badge-info" style="font-size:0.68rem;">⚙️ ${safeMod}</span>` : ''}
+                                ${wstgList.map(w => `<span class="badge badge-medium" style="font-size:0.66rem;">${w}</span>`).join('')}
+                            </div>
+                        </td>
+                        <td>
+                            <div>${urlHtml}</div>
+                            ${safeParam ? `<div style="margin-top:4px;"><span class="badge badge-medium" style="font-size:0.7rem; direction:ltr; unicode-bidi:isolate;">param: ${safeParam}</span></div>` : ''}
+                        </td>
+                        <td>
+                            <div class="remediation-box" style="font-size:0.77rem; display:flex; gap:6px; align-items:flex-start;">
+                                <span>🛠️</span>
+                                <span style="unicode-bidi:plaintext; text-align:start; flex:1;">${safeRem}</span>
+                            </div>
+                        </td>
+                        <td style="text-align: center; white-space: nowrap;">
+                            <div style="display:flex; flex-wrap:wrap; gap:4px; justify-content:center;">
+                                ${curlCmd ? `<button type="button" class="export-btn" data-curl-cmd="${safeCurl}" onclick="copyWapitiCurl(this)" style="padding:3px 7px; font-size:0.71rem; border:1px solid rgba(251,191,36,0.45); color:#fbbf24;" title="نسخ أمر curl لإعادة التحقق (PoC)">📋 curl</button>` : `<button type="button" class="export-btn" data-copy-url="${safeUrl}" onclick="copyHttpxSingleUrl(this)" style="padding:3px 7px; font-size:0.71rem;" title="نسخ الرابط">📋</button>`}
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainWapitiUrlToTool(this, 'nuclei')" style="padding:3px 7px; font-size:0.71rem; border:1px solid rgba(56,189,248,0.5); color:#38bdf8;" title="فحص عبر Nuclei">🔬 Nuclei</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainWapitiUrlToTool(this, 'httpx')" style="padding:3px 7px; font-size:0.71rem; border:1px solid rgba(52,211,153,0.5); color:#34d399;" title="فحص الترويسات عبر HTTPX">🌐 HTTPX</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainWapitiUrlToTool(this, 'kiterunner')" style="padding:3px 7px; font-size:0.71rem; border:1px solid rgba(251,191,36,0.5); color:#fbbf24;" title="كشف مسارات API عبر Kiterunner">⚡ API</button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            const loadMoreHtml = remainingCount > 0
+                ? `<tr>
+                       <td colspan="6" style="text-align:center; padding: 14px;">
+                           <button type="button" class="export-btn" onclick="loadMoreWapitiRows()" style="padding: 7px 18px; font-size: 0.82rem; border: 1px solid #38bdf8; color: #38bdf8;">
+                               ⬇️ عرض المزيد (عرض ${visibleItems.length} من ${filtered.length} — تبقّى ${remainingCount} ثغرة)
+                           </button>
+                       </td>
+                   </tr>`
+                : '';
+
+            body.innerHTML = rowsHtml + loadMoreHtml;
         }
 
         function copyStandaloneResults() {

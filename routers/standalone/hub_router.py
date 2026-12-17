@@ -650,10 +650,88 @@ def save_standalone_to_db_endpoint(
                 "diagnostic_reason": diag_reason,
                 "wordlist": wordlist_name,
             }
-        elif tool_lower in ("nuclei", "wapiti"):
+        elif tool_lower == "nuclei":
             findings = req.results.get("findings", [])
             ingest_vulnerabilities(db, scan_id, findings)
             saved_vulns_count = len(findings)
+        elif tool_lower == "wapiti":
+            raw_findings = req.results.get("findings") or []
+            valid_findings = [f for f in raw_findings if isinstance(f, dict)] if isinstance(raw_findings, list) else []
+            max_wapiti_db_findings = 500
+            findings_capped = False
+            if len(valid_findings) > max_wapiti_db_findings:
+                valid_findings = valid_findings[:max_wapiti_db_findings]
+                findings_capped = True
+
+            prof_name = str(req.results.get("profile") or "safe").strip().lower()
+            mods_exec = req.results.get("modules_executed")
+            if not isinstance(mods_exec, list):
+                mods_exec = []
+            mods_clean = [str(m).strip() for m in mods_exec if str(m).strip()]
+            target_url_val = str(req.results.get("target_url") or req.target or f"https://{domain_part}").strip()
+            diagnosis = str(
+                req.results.get("diagnosis_status")
+                or ("findings_found" if valid_findings else "no_findings_crawled")
+            )
+            summary_txt = str(req.results.get("summary") or "").strip()
+            sev_counts = req.results.get("severity_counts") if isinstance(req.results.get("severity_counts"), dict) else {}
+            def _safe_wp_int(val, default=None):
+                if val is None or isinstance(val, bool):
+                    return default
+                try:
+                    parsed_v = int(val)
+                    return parsed_v if parsed_v >= 0 else default
+                except (ValueError, TypeError):
+                    return default
+
+            crawled_pages_val = _safe_wp_int(req.results.get("crawled_pages"), default=None)
+            anomalies_cnt = _safe_wp_int(req.results.get("anomalies_count"), default=0) or 0
+            additionals_cnt = _safe_wp_int(req.results.get("additionals_count"), default=0) or 0
+            dur_raw = req.results.get("execution_duration_seconds")
+            try:
+                dur_val = float(dur_raw) if dur_raw is not None and not isinstance(dur_raw, bool) else 0.0
+            except (ValueError, TypeError):
+                dur_val = 0.0
+
+            audit_host = f"[{domain_part}]" if ":" in domain_part and not domain_part.startswith("[") else domain_part
+            audit_url = target_url_val if target_url_val.startswith(("http://", "https://")) else f"https://{audit_host}"
+            wapiti_audit_asset = [{
+                "url": audit_url,
+                "title": f"Wapiti DAST Audit: {domain_part} ({prof_name} / {diagnosis})",
+                "webserver": "Wapiti DAST",
+                "tech": ["Wapiti", f"profile:{prof_name}", diagnosis, *mods_clean[:6]],
+                "provider": "Dynamic Application Security Testing (DAST)",
+                "hosting_type": "wapiti_dast_audit",
+                "scope_badge": summary_txt or f"{len(valid_findings)} findings ({prof_name})",
+            }]
+            save_discovered_assets(db, scan_id, wapiti_audit_asset, [])
+            saved_assets_count = 1
+
+            vuln_ingest_warning = None
+            if valid_findings:
+                try:
+                    with db.begin_nested():
+                        ingest_vulnerabilities(db, scan_id, valid_findings)
+                    saved_vulns_count = len(valid_findings)
+                except Exception as ingest_err:
+                    vuln_ingest_warning = str(ingest_err)[:240]
+                    saved_vulns_count = 0
+
+            extra_stats = {
+                "profile": prof_name,
+                "modules_executed": mods_clean,
+                "modules_count": len(mods_clean),
+                "diagnosis_status": diagnosis,
+                "crawled_pages": crawled_pages_val,
+                "anomalies_count": anomalies_cnt,
+                "additionals_count": additionals_cnt,
+                "severity_counts": sev_counts,
+                "reported_findings_count": len(raw_findings) if isinstance(raw_findings, list) else 0,
+                "findings_capped": findings_capped,
+                "execution_duration_seconds": dur_val,
+                "summary": summary_txt,
+                **({"vuln_ingest_warning": vuln_ingest_warning} if vuln_ingest_warning else {}),
+            }
         elif tool_lower == "origin":
             verified_origins = req.results.get("verified_origins") or []
             candidate_sources = req.results.get("candidate_sources") or {}
