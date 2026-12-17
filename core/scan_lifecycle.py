@@ -68,6 +68,21 @@ class OwnershipLostError(RuntimeError):
 class ScanStalledError(RuntimeError):
     """Raised when a scan makes zero recorded progress beyond stall_timeout_seconds."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        stall_reason: Optional[str] = None,
+        elapsed_seconds: Optional[float] = None,
+        limit_seconds: Optional[float] = None,
+        secondary_reasons: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.stall_reason = stall_reason
+        self.elapsed_seconds = elapsed_seconds
+        self.limit_seconds = limit_seconds
+        self.secondary_reasons = list(secondary_reasons or [])
+
 
 class ScanSliceBudgetExceeded(RuntimeError):
     """Raised cleanly at a safe boundary when a bounded Celery slice reaches its soft checkpoint window."""
@@ -234,6 +249,13 @@ def _interprocess_manifest_lock(session_dir: Optional[str], create_dir: bool = F
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_utc_now_iso() -> Optional[str]:
+    try:
+        return _utc_now_iso()
+    except Exception:
+        return None
 
 
 def _is_lifecycle_exc(exc: BaseException) -> bool:
@@ -1513,8 +1535,11 @@ class LeaseHeartbeatManager:
         self._thread: Optional[threading.Thread] = None
         self._state_lock = threading.RLock()
         self._start_mono = time.monotonic()
+        self._start_wall = _safe_utc_now_iso()
         self._last_progress_mono = self._start_mono
         self._last_liveness_mono = self._start_mono
+        self._last_progress_wall = self._start_wall
+        self._last_liveness_wall = self._start_wall
         self._error_spam_detected = False
         self._progress_state = "progressing"
         self._current_stage = "initializing"
@@ -1523,6 +1548,13 @@ class LeaseHeartbeatManager:
         self._work_total = 0
         self._stall_detected = False
         self._stall_reason: Optional[str] = None
+        self._stall_elapsed_seconds: Optional[float] = None
+        self._stall_limit_seconds: Optional[float] = None
+        self._stall_detected_mono: Optional[float] = None
+        self._stall_detected_at: Optional[str] = None
+        self._stall_progress_age_at_detection: Optional[float] = None
+        self._stall_liveness_age_at_detection: Optional[float] = None
+        self._secondary_stall_reasons: List[Dict[str, Any]] = []
         self._cancelled_detected = False
         self._abort_reason: Optional[str] = None
         self._primary_abort_kind: Optional[str] = None
@@ -1554,8 +1586,11 @@ class LeaseHeartbeatManager:
     ) -> None:
         with self._state_lock:
             now_m = time.monotonic()
+            now_w = _safe_utc_now_iso()
             self._last_progress_mono = now_m
             self._last_liveness_mono = now_m
+            self._last_progress_wall = now_w
+            self._last_liveness_wall = now_w
             self._error_spam_detected = False
             self._waiting_reason = None
             if stage is not None:
@@ -1573,6 +1608,7 @@ class LeaseHeartbeatManager:
         """Records that the worker/child process is alive without asserting new work output."""
         with self._state_lock:
             self._last_liveness_mono = time.monotonic()
+            self._last_liveness_wall = _safe_utc_now_iso()
             if state is not None and not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
                 self._progress_state = state
 
@@ -1583,6 +1619,7 @@ class LeaseHeartbeatManager:
         """
         with self._state_lock:
             self._last_liveness_mono = time.monotonic()
+            self._last_liveness_wall = _safe_utc_now_iso()
             self._error_spam_detected = True
             if not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
                 self._progress_state = "no_progress_errors"
@@ -1590,9 +1627,12 @@ class LeaseHeartbeatManager:
     def record_activity(self, state: Optional[str] = None, is_meaningful_progress: bool = True) -> None:
         with self._state_lock:
             now_m = time.monotonic()
+            now_w = _safe_utc_now_iso()
             self._last_liveness_mono = now_m
+            self._last_liveness_wall = now_w
             if is_meaningful_progress:
                 self._last_progress_mono = now_m
+                self._last_progress_wall = now_w
                 self._error_spam_detected = False
                 self._waiting_reason = None
             if state is not None and not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
@@ -1606,6 +1646,7 @@ class LeaseHeartbeatManager:
         with self._state_lock:
             now_m = time.monotonic()
             self._last_liveness_mono = now_m
+            self._last_liveness_wall = _safe_utc_now_iso()
             self._waiting_reason = reason
             if not self._stall_detected and not self.lease.ownership_lost and not self._cancelled_detected:
                 self._progress_state = "waiting_resource"
@@ -1641,12 +1682,25 @@ class LeaseHeartbeatManager:
                 "work_done": self._work_done,
                 "work_total": self._work_total,
                 "elapsed_seconds": round(now_m - self._start_mono, 2),
+                "started_at": self._start_wall,
                 "seconds_since_progress": round(now_m - self._last_progress_mono, 2),
                 "seconds_since_liveness": round(now_m - self._last_liveness_mono, 2),
+                "last_progress_at": self._last_progress_wall,
+                "last_liveness_at": self._last_liveness_wall,
+                "last_progress_mono": round(self._last_progress_mono, 6),
+                "last_liveness_mono": round(self._last_liveness_mono, 6),
                 "stall_timeout_seconds": self.stall_timeout_seconds,
                 "no_progress_timeout_seconds": self.no_progress_timeout_seconds,
                 "silent_process_grace_seconds": self.silent_process_grace_seconds,
                 "error_spam_detected": self._error_spam_detected,
+                "stall_detected": self._stall_detected,
+                "stall_reason": self._stall_reason,
+                "stall_elapsed_seconds": self._stall_elapsed_seconds,
+                "stall_limit_seconds": self._stall_limit_seconds,
+                "stall_detected_at": self._stall_detected_at,
+                "stall_progress_age_at_detection": self._stall_progress_age_at_detection,
+                "stall_liveness_age_at_detection": self._stall_liveness_age_at_detection,
+                "secondary_stall_reasons": [dict(item) for item in self._secondary_stall_reasons],
                 "ownership_lost": self.lease.ownership_lost,
                 "loss_reason": self.lease.loss_reason,
                 "abort_reason": self._abort_reason,
@@ -1674,6 +1728,44 @@ class LeaseHeartbeatManager:
             return ("silent_grace_exceeded", no_prog_s, self.silent_process_grace_seconds)
         return None
 
+    def _record_stall_locked(self, stall_hit: Optional[Tuple[str, float, float]], now_m: float) -> None:
+        """Preserves the first stall detection measurement; appends later conditions as secondary."""
+        if stall_hit is None:
+            self._stall_detected = True
+            return
+        reason, elapsed_s, limit_s = stall_hit
+        if not self._stall_detected or self._stall_reason is None:
+            self._stall_detected = True
+            self._stall_reason = reason
+            self._stall_elapsed_seconds = round(max(0.0, float(elapsed_s)), 3)
+            self._stall_limit_seconds = float(limit_s)
+            self._stall_detected_mono = now_m
+            self._stall_detected_at = _safe_utc_now_iso()
+            self._stall_progress_age_at_detection = round(max(0.0, now_m - self._last_progress_mono), 3)
+            self._stall_liveness_age_at_detection = round(max(0.0, now_m - self._last_liveness_mono), 3)
+        elif reason != self._stall_reason and not any(
+            item.get("reason") == reason for item in self._secondary_stall_reasons
+        ):
+            self._secondary_stall_reasons.append(
+                {
+                    "reason": reason,
+                    "elapsed_seconds": round(max(0.0, float(elapsed_s)), 3),
+                    "limit_seconds": float(limit_s),
+                    "observed_at": _safe_utc_now_iso(),
+                    "progress_age_seconds": round(max(0.0, now_m - self._last_progress_mono), 3),
+                    "liveness_age_seconds": round(max(0.0, now_m - self._last_liveness_mono), 3),
+                }
+            )
+
+    def _effective_stall_measure_locked(self, now_m: float) -> Tuple[float, float]:
+        if self._stall_elapsed_seconds is not None and self._stall_limit_seconds is not None:
+            return self._stall_elapsed_seconds, self._stall_limit_seconds
+        if self._stall_reason == "no_progress_repeated_errors":
+            return max(0.0, now_m - self._last_progress_mono), self.no_progress_timeout_seconds
+        if self._stall_reason == "silent_grace_exceeded":
+            return max(0.0, now_m - self._last_progress_mono), self.silent_process_grace_seconds
+        return max(0.0, now_m - self._last_liveness_mono), self.stall_timeout_seconds
+
     def assert_healthy(self) -> None:
         if self.lease.ownership_lost or not self.lease.has_ownership():
             with self._state_lock:
@@ -1698,20 +1790,19 @@ class LeaseHeartbeatManager:
             now_m = time.monotonic()
             stall_hit = self._evaluate_stall_locked(now_m)
             if self._stall_detected or stall_hit is not None:
-                self._stall_detected = True
-                if stall_hit is not None:
-                    self._stall_reason = stall_hit[0]
-                    elapsed_s, limit_s = stall_hit[1], stall_hit[2]
-                else:
-                    elapsed_s = now_m - self._last_progress_mono
-                    limit_s = self.stall_timeout_seconds
+                self._record_stall_locked(stall_hit, now_m)
                 if self._primary_abort_kind is None:
                     self._primary_abort_kind = "stalled"
                     self._primary_abort_reason = self._stall_reason or "stalled"
                 self._progress_state = "stalled"
+                elapsed_s, limit_s = self._effective_stall_measure_locked(now_m)
                 raise ScanStalledError(
                     f"Scan {self.lease.scan_id} {self._stall_reason or 'stalled'} at stage={self._current_stage} "
-                    f"tool={self._current_tool} ({elapsed_s:.1f}s > {limit_s:.1f}s)."
+                    f"tool={self._current_tool} ({elapsed_s:.1f}s > {limit_s:.1f}s).",
+                    stall_reason=self._stall_reason,
+                    elapsed_seconds=elapsed_s,
+                    limit_seconds=limit_s,
+                    secondary_reasons=self._secondary_stall_reasons,
                 )
 
     def _trigger_abort(self, reason: str) -> None:
@@ -1765,15 +1856,15 @@ class LeaseHeartbeatManager:
 
             abort_stall: Optional[str] = None
             with self._state_lock:
-                stall_hit = self._evaluate_stall_locked(time.monotonic())
+                now_m = time.monotonic()
+                stall_hit = self._evaluate_stall_locked(now_m)
                 if stall_hit is not None:
-                    self._stall_detected = True
-                    self._stall_reason = stall_hit[0]
+                    self._record_stall_locked(stall_hit, now_m)
                     self._progress_state = "stalled"
                     if self._primary_abort_kind is None:
                         self._primary_abort_kind = "stalled"
                         self._primary_abort_reason = stall_hit[0]
-                    self._abort_triggered_mono = time.monotonic()
+                    self._abort_triggered_mono = now_m
                     abort_stall = stall_hit[0]
             if abort_stall is not None:
                 self._trigger_abort(abort_stall)
@@ -1784,8 +1875,11 @@ class LeaseHeartbeatManager:
             return self
         with self._state_lock:
             now_m = time.monotonic()
+            now_w = _safe_utc_now_iso()
             self._last_progress_mono = now_m
             self._last_liveness_mono = now_m
+            self._last_progress_wall = now_w
+            self._last_liveness_wall = now_w
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._loop,

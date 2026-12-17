@@ -1350,7 +1350,7 @@ def _build_comprehensive_nuclei_metadata(
     findings: Sequence[Dict[str, Any]],
     exec_reqs: Dict[str, Any],
     cov: Dict[str, Any],
-    start_ts: float,
+    start_ts: Optional[float],
     attempt_id: Optional[str] = None,
     fencing_token: Optional[int] = None,
     extra: Optional[Dict[str, Any]] = None,
@@ -1411,7 +1411,7 @@ def _build_comprehensive_nuclei_metadata(
         "errors": list(run_res.errors or []),
         "error": "; ".join(run_res.errors[:3]) if run_res.errors else None,
         "status": run_res.status.value,
-        "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+        "execution_duration_seconds": _elapsed_seconds_since(start_ts),
     }
     if attempt_id:
         meta["attempt_id"] = attempt_id
@@ -1420,6 +1420,48 @@ def _build_comprehensive_nuclei_metadata(
     if isinstance(extra, dict):
         meta.update(extra)
     return meta
+
+
+def _safe_perf_counter() -> Optional[float]:
+    try:
+        value = float(time.perf_counter())
+        return value if value == value and abs(value) != float("inf") else None
+    except Exception:
+        return None
+
+
+def _safe_monotonic() -> Optional[float]:
+    try:
+        value = float(time.monotonic())
+        return value if value == value and abs(value) != float("inf") else None
+    except Exception:
+        return None
+
+
+def _elapsed_ms_since(start: Optional[float]) -> Optional[float]:
+    end = _safe_perf_counter()
+    if start is None or end is None:
+        return None
+    try:
+        return round(max(0.0, (end - start) * 1000.0), 3)
+    except Exception:
+        return None
+
+
+def _elapsed_seconds_since(start: Optional[float]) -> float:
+    end = _safe_monotonic()
+    if start is None or end is None:
+        return 0.0
+    try:
+        return round(max(0.0, end - start), 2)
+    except Exception:
+        return 0.0
+
+
+def _record_phase_ms(phases: Dict[str, float], name: str, start: Optional[float]) -> None:
+    elapsed = _elapsed_ms_since(start)
+    if elapsed is not None:
+        phases[name] = elapsed
 
 
 def run_comprehensive_sequential_nuclei(
@@ -1465,19 +1507,52 @@ def run_comprehensive_sequential_nuclei(
         SequentialPlanningError,
         StagingExecutionBlockedError,
         persist_execution_manifest,
+        record_pipeline_stage_metrics,
     )
     from core.session import get_session_execution_context
     from core.template_selection_service import ScanMode
     from database import SessionLocal
     from models.scan import ScanSessions
 
-    start_ts = time.monotonic()
+    start_ts = _safe_monotonic()
+    _pipeline_t0 = _safe_perf_counter()
+    _pre_plan_phases: Dict[str, float] = {}
+    _post_plan_phases: Dict[str, float] = {}
+    _pipeline_metrics: Optional[Dict[str, Any]] = None
+    _pipeline_attempt_id: Optional[str] = None
     if scan_id and is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")
 
     scan_profile = normalize_sequential_scan_policy(scan_profile)
     profile_cfg = SecurityScanPlanner().get_profile_config(scan_profile)
     effective_scan_id = scan_id or os.path.basename(os.path.abspath(session_dir))
+    try:
+        from core.runner import get_active_execution_context
+        _pipeline_attempt_id = (get_active_execution_context() or {}).get("attempt_id")
+    except Exception:
+        _pipeline_attempt_id = None
+    if not _pipeline_attempt_id:
+        _pipeline_attempt_id = getattr(
+            getattr(getattr(get_active_lease_manager(effective_scan_id), "lease", None), "identity", None),
+            "attempt_id",
+            None,
+        )
+
+    def _flush_pipeline_metrics(status: str, error_type: Optional[str] = None) -> None:
+        try:
+            if _pipeline_metrics is None:
+                return
+            record_pipeline_stage_metrics(
+                session_dir=session_dir,
+                metrics_payload=_pipeline_metrics,
+                additional_phases_ms=_post_plan_phases,
+                status=status,
+                error_type=error_type,
+                attempt_id=_pipeline_attempt_id,
+                pipeline_started_at=_pipeline_t0,
+            )
+        except Exception:
+            pass
 
     print(
         f"[4/4] جاري تخطيط وتنفيذ فحص Nuclei الشامل المتسلسل (Phase 7.3.3 Comprehensive Planner) [{scan_profile.upper()}]...",
@@ -1498,13 +1573,15 @@ def run_comprehensive_sequential_nuclei(
                 "error": err_msg,
                 "execution_evidence_complete": False,
                 "verified_executed_templates_count": 0,
-                "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                "execution_duration_seconds": _elapsed_seconds_since(start_ts),
             },
         )
         if scan_id:
             update_status(scan_id, stage="phase3_vulnerabilities", tool="nuclei", progress=85, log_message=err_msg)
         return False, []
 
+    _record_phase_ms(_pre_plan_phases, "session_context_ms", _pipeline_t0)
+    _pt = _safe_perf_counter()
     auth_mode = str(session_exec_ctx.get("authorization_mode") or "public").strip().lower()
     is_lab = auth_mode == "local_lab"
     eff_network_mode = session_exec_ctx.get("network_mode")
@@ -1523,6 +1600,8 @@ def run_comprehensive_sequential_nuclei(
         for t in targets:
             tf.write(f"{t}\n")
 
+    _record_phase_ms(_pre_plan_phases, "target_prepare_and_cleanup_ms", _pt)
+    _pt = _safe_perf_counter()
     active_db = db
     owns_db = False
     if active_db is None:
@@ -1555,7 +1634,7 @@ def run_comprehensive_sequential_nuclei(
                     "error": err_msg,
                     "execution_evidence_complete": False,
                     "verified_executed_templates_count": 0,
-                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                 },
             )
             if scan_id:
@@ -1573,6 +1652,7 @@ def run_comprehensive_sequential_nuclei(
         if not target_hint and session_row is not None and getattr(session_row, "target", None) is not None:
             target_hint = str(getattr(session_row.target, "domain_name", None) or "").strip() or None
 
+        _record_phase_ms(_pre_plan_phases, "db_owner_resolve_ms", _pt)
         try:
             hl_svc = getattr(execution_engine, "_hl_svc", None) if execution_engine is not None else None
             planner = SequentialExecutionPlanner(db=active_db, headless_readiness_service=hl_svc)
@@ -1587,8 +1667,14 @@ def run_comprehensive_sequential_nuclei(
                 allow_loopback_for_tests=allow_loopback_for_tests,
                 protected_input_store=protected_store,
                 owner_id=owner_str,
+                attempt_id=_pipeline_attempt_id,
+                pre_plan_phases_ms=_pre_plan_phases,
+                pipeline_started_at=_pipeline_t0,
             )
+            _pt_post = _safe_perf_counter()
             persist_execution_manifest(plan=plan, session_dir=session_dir, scan_id=effective_scan_id)
+            _record_phase_ms(_post_plan_phases, "manifest_persist_ms", _pt_post)
+            _pipeline_metrics = plan.planning_metrics
         except (
             SequentialPlanningError,
             RepositoryUnavailableError,
@@ -1616,7 +1702,7 @@ def run_comprehensive_sequential_nuclei(
                     "error": err_msg,
                     "execution_evidence_complete": False,
                     "verified_executed_templates_count": 0,
-                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                 },
             )
             if scan_id:
@@ -1644,7 +1730,7 @@ def run_comprehensive_sequential_nuclei(
                     "error": err_msg,
                     "execution_evidence_complete": False,
                     "verified_executed_templates_count": 0,
-                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                 },
             )
             if scan_id:
@@ -1706,11 +1792,13 @@ def run_comprehensive_sequential_nuclei(
                     "execution_requirements": exec_reqs,
                     "status": status_val,
                     "error": reason,
-                    "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                 },
             )
+            _flush_pipeline_metrics(status_val)
             return False, []
 
+        _pt_setup = _safe_perf_counter()
         seq_auth_ctx = AuthVarsContext.for_sequential_scan(
             target=primary_target,
             authorized_scopes=auth_scopes,
@@ -1765,11 +1853,13 @@ def run_comprehensive_sequential_nuclei(
                             "verified_executed_templates_count": 0,
                             "coverage_statistics": cov,
                             "execution_requirements": exec_reqs,
-                            "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                            "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                         },
                     )
                     if scan_id:
                         update_status(scan_id, progress=85, log_message=f"تعذر تشغيل وحدة التحكم بالخروج الشبكي الخارجي: {str(eg_exc)[:160]}")
+                    _record_phase_ms(_post_plan_phases, "execution_setup_ms", _pt_setup)
+                    _flush_pipeline_metrics("blocked_pre_execution", type(eg_exc).__name__)
                     return False, []
 
             eff_policy = _build_comprehensive_batch_policy(
@@ -1780,19 +1870,31 @@ def run_comprehensive_sequential_nuclei(
                 batch_policy=batch_policy,
                 external_egress_ctrl=ext_egress_spec,
             )
+            _record_phase_ms(_post_plan_phases, "execution_setup_ms", _pt_setup)
             engine = execution_engine or NucleiExecutionEngine()
+            _pt_exec = _safe_perf_counter()
             try:
-                run_res = engine.execute(
-                    contract,
-                    policy=eff_policy,
-                    db=active_db,
-                    verify_template_hashes=True,
-                    verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
-                )
+                try:
+                    run_res = engine.execute(
+                        contract,
+                        policy=eff_policy,
+                        db=active_db,
+                        verify_template_hashes=True,
+                        verify_live_headless=bool(exec_reqs.get("headless_needed_by_plan", False)),
+                    )
+                finally:
+                    _record_phase_ms(_post_plan_phases, "nuclei_execution_ms", _pt_exec)
             except Exception as stall_exc:
                 from core.runner import is_soft_time_limit_exception
                 if not (isinstance(stall_exc, ScanStalledError) or is_soft_time_limit_exception(stall_exc)):
+                    if isinstance(stall_exc, ScanCancelledException):
+                        _flush_pipeline_metrics("cancelled", type(stall_exc).__name__)
+                    elif is_lifecycle_abort_exception(stall_exc):
+                        _flush_pipeline_metrics("aborted", type(stall_exc).__name__)
+                    else:
+                        _flush_pipeline_metrics("failed", type(stall_exc).__name__)
                     raise
+                _pt_res = _safe_perf_counter()
                 _lm_stall = get_active_lease_manager(effective_scan_id)
                 _raw_partial = list(getattr(stall_exc, "partial_findings", None) or [])
                 _norm_partial = _normalize_nuclei_findings_bounded(_raw_partial, active_db=active_db, max_seconds=8.0)
@@ -1814,12 +1916,14 @@ def run_comprehensive_sequential_nuclei(
                         "partial_findings_preserved": len(_norm_partial),
                         "coverage_statistics": cov,
                         "execution_requirements": exec_reqs,
-                        "execution_duration_seconds": round(time.monotonic() - start_ts, 2),
+                        "execution_duration_seconds": _elapsed_seconds_since(start_ts),
                     }
                     if _stall_lease_id is not None:
                         _stall_meta["attempt_id"] = getattr(_stall_lease_id, "attempt_id", None)
                         _stall_meta["fencing_token"] = getattr(_stall_lease_id, "fencing_token", None)
                     _write_comprehensive_nuclei_outputs(session_dir, _norm_partial, _stall_meta)
+                _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+                _flush_pipeline_metrics("timed_out", type(stall_exc).__name__)
                 raise
         finally:
             if ext_egress_handle is not None:
@@ -1832,6 +1936,7 @@ def run_comprehensive_sequential_nuclei(
         _cur_f_tok = getattr(_lease_id_now, "fencing_token", None)
 
         if run_res.status == ExecutionRunStatus.CANCELLED:
+            _pt_res = _safe_perf_counter()
             _cancel_reason = run_res.cancellation_reason or "user_requested"
             _partial_findings = _normalize_nuclei_findings_bounded(
                 list(run_res.findings or []),
@@ -1867,11 +1972,14 @@ def run_comprehensive_sequential_nuclei(
                     metadata=_cancel_meta,
                     execution_result_summary=run_res.to_summary_dict(),
                 )
+            _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+            _flush_pipeline_metrics("cancelled", "ScanCancelledException")
             cancel_exc = ScanCancelledException(_cancel_reason or f"Scan {effective_scan_id} cancelled.")
             setattr(cancel_exc, "partial_findings", _partial_findings)
             setattr(cancel_exc, "cancellation_reason", _cancel_reason)
             raise cancel_exc
 
+        _pt_res = _safe_perf_counter()
         acct = run_res.template_accounting
         raw_phase733_findings = list(run_res.findings or [])
         findings = _normalize_nuclei_findings_bounded(raw_phase733_findings, active_db=active_db, max_seconds=30.0)
@@ -1926,6 +2034,11 @@ def run_comprehensive_sequential_nuclei(
                 )
             update_status(scan_id, progress=85, log_message=log_msg)
 
+        _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+        _flush_pipeline_metrics(
+            run_res.status.value,
+            None if ok_nuc else f"ExecutionStatus_{getattr(run_res.status, 'name', 'INCOMPLETE')}",
+        )
         return ok_nuc, findings
     finally:
         protected_store.clear()

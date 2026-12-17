@@ -31,14 +31,16 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yaml
@@ -68,7 +70,7 @@ from core.dast_readiness import (
     _record_matches_template_part,
     evaluate_dast_template_inputs,
 )
-from core.fs_utils import atomic_write_bytes
+from core.fs_utils import atomic_write_bytes, atomic_write_json
 from core.headless_readiness import HeadlessReadinessService
 from core.nuclei_repository_service import get_version, verify_snapshot_integrity
 from core.nuclei_shared import (
@@ -106,7 +108,320 @@ from models.template_catalog import NucleiTemplate
 logger = logging.getLogger("yemenscan.sequential_execution_planner")
 
 EXECUTION_MANIFEST_FILENAME = "nuclei_execution_manifest.json"
+PLANNING_METRICS_FILENAME = "nuclei_planning_metrics.json"
 MANIFEST_SCHEMA_VERSION = "1.0.0"
+
+
+class _PlanningMetrics:
+    """
+    Low-overhead, failure-isolated planning timer.
+    `phases_ms` are sequential top-level intervals (non-overlapping);
+    `template_evaluation_nested_ms` are sub-intervals of `template_evaluation_ms`
+    and must never be added to top-level phases. Contains aggregate counts only
+    (no targets, template paths, headers, or secrets).
+    A failed (exception-raising or NaN) clock read at either end of an interval
+    invalidates that measurement entirely: the interval is skipped rather than
+    recorded with a bogus or negative duration.
+    """
+
+    def __init__(self, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock = clock or time.perf_counter
+        self._t0: Optional[float] = None
+        self._pipeline_t0: Optional[float] = None
+        self.phases_ms: Dict[str, float] = {}
+        self.nested_ms: Dict[str, float] = {}
+        self.counters: Dict[str, int] = {}
+        try:
+            self._t0 = self._valid_reading(self._clock())
+        except Exception:
+            self._t0 = None
+
+    def now(self) -> float:
+        """
+        Current clock reading in seconds, or NaN when the clock is unreadable.
+        A NaN reading marks the measurement invalid so no duration is ever
+        computed from a failed start or end read.
+        """
+        try:
+            return float(self._clock())
+        except Exception:
+            return float("nan")
+
+    @staticmethod
+    def _valid_reading(value: Any) -> Optional[float]:
+        try:
+            reading = float(value)
+        except Exception:
+            return None
+        if not math.isfinite(reading):
+            return None
+        return reading
+
+    def add_phase(self, name: str, started_at: float) -> None:
+        start = self._valid_reading(started_at)
+        if start is None:
+            return
+        end = self._valid_reading(self.now())
+        if end is None:
+            return
+        try:
+            delta_ms = max(0.0, (end - start) * 1000.0)
+            self.phases_ms[name] = round(self.phases_ms.get(name, 0.0) + delta_ms, 3)
+        except Exception:
+            pass
+
+    def add_nested(self, name: str, started_at: float) -> None:
+        start = self._valid_reading(started_at)
+        if start is None:
+            return
+        end = self._valid_reading(self.now())
+        if end is None:
+            return
+        try:
+            delta_ms = max(0.0, (end - start) * 1000.0)
+            self.nested_ms[name] = round(self.nested_ms.get(name, 0.0) + delta_ms, 3)
+        except Exception:
+            pass
+
+    def set_counter(self, name: str, value: Any) -> None:
+        try:
+            self.counters[name] = max(0, int(value or 0))
+        except Exception:
+            pass
+
+    def merge_phases(self, phases: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(phases, dict):
+            return
+        for name, value in phases.items():
+            reading = self._valid_reading(value)
+            if reading is None:
+                continue
+            try:
+                delta_ms = max(0.0, float(reading))
+                key = str(name)
+                self.phases_ms[key] = round(self.phases_ms.get(key, 0.0) + delta_ms, 3)
+            except Exception:
+                continue
+
+    def to_dict(
+        self,
+        status: str = "completed",
+        error_type: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        planning_total_ms = 0.0
+        total_ms = 0.0
+        measured = False
+        try:
+            end = self._valid_reading(self.now())
+            measured = self._t0 is not None and end is not None
+            if measured:
+                planning_total_ms = round(max(0.0, (end - self._t0) * 1000.0), 3)
+            if measured and self._pipeline_t0 is not None:
+                total_ms = round(max(0.0, (end - self._pipeline_t0) * 1000.0), 3)
+            else:
+                total_ms = planning_total_ms
+        except Exception:
+            measured = False
+        measured_stages_ms = round(sum(self.phases_ms.values()), 3)
+        total_ms_source = "measured" if measured else "estimated"
+        if not measured:
+            total_ms = measured_stages_ms
+        stages_excess_ms = round(max(0.0, measured_stages_ms - total_ms), 3)
+        if stages_excess_ms > 0.0:
+            logger.debug(
+                "Planning timing inconsistency: measured_stages_total_ms=%.3f exceeds total_ms=%.3f by %.3f",
+                measured_stages_ms,
+                total_ms,
+                stages_excess_ms,
+            )
+        return {
+            "schema_version": "1.0",
+            "clock": "perf_counter",
+            "status": status,
+            "error_type": error_type,
+            "attempt_id": attempt_id,
+            "total_ms": total_ms,
+            "total_ms_source": total_ms_source,
+            "planning_total_ms": planning_total_ms,
+            "measured_stages_total_ms": measured_stages_ms,
+            "timing_diagnostics": {
+                "stages_exceed_total": stages_excess_ms > 0.0,
+                "stages_excess_ms": stages_excess_ms,
+            },
+            "phases_ms": dict(self.phases_ms),
+            "template_evaluation_nested_ms": dict(self.nested_ms),
+            "counters": dict(self.counters),
+        }
+
+
+def _resolve_metrics_attempt_id(session_dir: str, attempt_id: Optional[str] = None) -> Optional[str]:
+    raw = attempt_id
+    if not raw:
+        try:
+            from core.runner import get_active_execution_context
+            ctx = get_active_execution_context() or {}
+            raw = ctx.get("attempt_id")
+        except Exception:
+            raw = None
+    if not raw and session_dir:
+        try:
+            from core.scan_lifecycle import ExecutionManifestStore
+            raw = ExecutionManifestStore.load(session_dir).get("active_attempt_id")
+        except Exception:
+            raw = None
+    if not raw:
+        return None
+    try:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw))[:80]
+        return safe or None
+    except Exception:
+        return None
+
+
+def _write_planning_metrics_sidecar(
+    session_dir: str,
+    metrics_payload: Optional[Dict[str, Any]],
+    attempt_id: Optional[str] = None,
+) -> None:
+    """Best-effort diagnostic sidecar write; never alters planning/execution outcomes."""
+    if not metrics_payload or not session_dir:
+        return
+    try:
+        if not os.path.isdir(session_dir):
+            return
+        aid = _resolve_metrics_attempt_id(session_dir, attempt_id or metrics_payload.get("attempt_id"))
+        payload = {k: v for k, v in metrics_payload.items() if k != "attempts"}
+        prior_attempts: Dict[str, Any] = {}
+        sidecar_path = os.path.join(session_dir, PLANNING_METRICS_FILENAME)
+        if os.path.isfile(sidecar_path):
+            try:
+                with open(sidecar_path, "r", encoding="utf-8") as fh:
+                    existing = json.load(fh)
+                if isinstance(existing, dict):
+                    if isinstance(existing.get("attempts"), dict):
+                        prior_attempts = {
+                            str(k): v for k, v in existing["attempts"].items() if isinstance(v, dict)
+                        }
+                    elif any(
+                        k in existing
+                        for k in ("total_ms", "planning_total_ms", "phases_ms", "template_evaluation_nested_ms", "counters")
+                    ):
+                        legacy_entry = {k: v for k, v in existing.items() if k != "attempts"}
+                        legacy_key = "__legacy__"
+                        prior_attempts[legacy_key] = legacy_entry
+            except Exception:
+                prior_attempts = {}
+
+        if not aid:
+            sidecar_data = dict(payload)
+            if prior_attempts:
+                sidecar_data["attempts"] = prior_attempts
+            atomic_write_json(sidecar_path, sidecar_data, ensure_ascii=False)
+            return
+
+        payload["attempt_id"] = aid
+        prior_attempts[aid] = payload
+        atomic_write_json(
+            os.path.join(session_dir, planning_attempt_metrics_filename(aid)),
+            payload,
+            ensure_ascii=False,
+        )
+        atomic_write_json(
+            sidecar_path,
+            {**payload, "attempts": prior_attempts},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        logger.debug("Could not persist planning metrics sidecar: %s", type(exc).__name__)
+
+
+def planning_attempt_metrics_filename(attempt_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(attempt_id))[:80]
+    return f"nuclei_planning_metrics_{safe}.json"
+
+
+def record_pipeline_stage_metrics(
+    session_dir: str,
+    metrics_payload: Optional[Dict[str, Any]],
+    additional_phases_ms: Optional[Dict[str, Any]] = None,
+    status: Optional[str] = None,
+    error_type: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    pipeline_started_at: Optional[float] = None,
+    clock: Optional[Callable[[], float]] = None,
+) -> None:
+    """Merges post-plan / result-processing phases into an attempt's metrics sidecar."""
+    if not isinstance(metrics_payload, dict) or not session_dir:
+        return
+    try:
+        updated = {k: v for k, v in metrics_payload.items() if k != "attempts"}
+        prior_phases = dict(updated.get("phases_ms") or {})
+        prior_stages_ms = round(
+            sum(v for v in prior_phases.values() if isinstance(v, (int, float)) and math.isfinite(v)),
+            3,
+        )
+        phases = dict(prior_phases)
+        if isinstance(additional_phases_ms, dict):
+            for name, value in additional_phases_ms.items():
+                reading = _PlanningMetrics._valid_reading(value)
+                if reading is None:
+                    continue
+                phases[str(name)] = round(max(0.0, reading), 3)
+        updated["phases_ms"] = phases
+        measured_stages_ms = round(
+            sum(v for v in phases.values() if isinstance(v, (int, float)) and math.isfinite(v)),
+            3,
+        )
+        if _PlanningMetrics._valid_reading(updated.get("planning_total_ms")) is None:
+            planning_total = _PlanningMetrics._valid_reading(updated.get("total_ms"))
+            updated["planning_total_ms"] = planning_total if planning_total is not None else 0.0
+        start = _PlanningMetrics._valid_reading(pipeline_started_at)
+        end: Optional[float] = None
+        try:
+            end = _PlanningMetrics._valid_reading((clock or time.perf_counter)())
+        except Exception:
+            end = None
+        if start is not None and end is not None:
+            total_ms = round(max(0.0, (end - start) * 1000.0), 3)
+            total_ms_source = "measured"
+        else:
+            prior_total = _PlanningMetrics._valid_reading(updated.get("total_ms"))
+            estimated_base = max(prior_total or 0.0, prior_stages_ms)
+            total_ms = round(estimated_base + max(0.0, measured_stages_ms - prior_stages_ms), 3)
+            total_ms_source = "estimated"
+        stages_excess_ms = round(max(0.0, measured_stages_ms - total_ms), 3)
+        if stages_excess_ms > 0.0:
+            logger.debug(
+                "Pipeline timing inconsistency: measured_stages_total_ms=%.3f exceeds total_ms=%.3f by %.3f",
+                measured_stages_ms,
+                total_ms,
+                stages_excess_ms,
+            )
+        updated["total_ms"] = total_ms
+        updated["total_ms_source"] = total_ms_source
+        updated["measured_stages_total_ms"] = measured_stages_ms
+        updated["timing_diagnostics"] = {
+            "stages_exceed_total": stages_excess_ms > 0.0,
+            "stages_excess_ms": stages_excess_ms,
+        }
+        if status is not None:
+            updated["status"] = str(status)
+        if error_type is not None:
+            updated["error_type"] = str(error_type)
+        if isinstance(updated.get("counters"), dict):
+            try:
+                updated["counters"] = {
+                    k: max(0, int(v)) for k, v in updated["counters"].items()
+                }
+            except Exception:
+                pass
+        updated["attempt_id"] = _resolve_metrics_attempt_id(session_dir, attempt_id or updated.get("attempt_id"))
+        metrics_payload.clear()
+        metrics_payload.update(updated)
+        _write_planning_metrics_sidecar(session_dir, updated, attempt_id=updated["attempt_id"])
+    except Exception as exc:
+        logger.debug("Could not update pipeline stage metrics: %s", type(exc).__name__)
 
 # Well-known TLS service ports used only for Naabu-confirmed TLS port candidacy
 _TLS_SERVICE_PORTS: frozenset[int] = frozenset({443, 465, 636, 853, 989, 990, 992, 993, 994, 995, 5061, 8443})
@@ -1341,6 +1656,8 @@ class SequentialExecutionPlan:
     execution_permitted: bool
     staging_blocked: bool
     staging_block_reason: Optional[str] = None
+    # Diagnostic timings/counters only — intentionally excluded from `_payload_for_hash()`.
+    planning_metrics: Optional[Dict[str, Any]] = None
     manifest_schema_version: str = MANIFEST_SCHEMA_VERSION
     scan_mode: str = ScanMode.SEQUENTIAL.value
     selection_strategy: str = "comprehensive_eligibility_based"
@@ -2033,6 +2350,10 @@ class SequentialExecutionPlanner:
         asset_inventory: Optional[SequentialAssetInventory] = None,
         protected_input_store: Optional[EphemeralProtectedInputStore] = None,
         owner_id: Optional[str] = None,
+        metrics_clock: Optional[Callable[[], float]] = None,
+        attempt_id: Optional[str] = None,
+        pre_plan_phases_ms: Optional[Dict[str, Any]] = None,
+        pipeline_started_at: Optional[float] = None,
     ) -> SequentialExecutionPlan:
         """
         Build a complete, non-executing `SequentialExecutionPlan` using comprehensive
@@ -2042,7 +2363,25 @@ class SequentialExecutionPlanner:
         `StagingExecutionBlockedError` / `PlanIntegrityError` cleanly (never falls
         back silently to legacy selection).
         """
-        db, owns = self._get_session()
+        metrics = _PlanningMetrics(metrics_clock)
+        attempt_id = _resolve_metrics_attempt_id(session_dir, attempt_id)
+        metrics._pipeline_t0 = _PlanningMetrics._valid_reading(pipeline_started_at)
+        if pre_plan_phases_ms:
+            metrics.merge_phases(pre_plan_phases_ms)
+        _pt = metrics.now()
+        try:
+            db, owns = self._get_session()
+        except Exception as exc:
+            # Session open failed before any DB handle exists: record the failure
+            # status (exception class name only — never message contents) and
+            # re-raise unchanged. No session was created, so none is closed.
+            _write_planning_metrics_sidecar(
+                session_dir,
+                metrics.to_dict(status="failed", error_type=type(exc).__name__, attempt_id=attempt_id),
+                attempt_id=attempt_id,
+            )
+            raise
+        metrics.add_phase("db_session_open_ms", _pt)
         try:
             selection_svc = TemplateSelectionService(
                 session=db,
@@ -2051,6 +2390,7 @@ class SequentialExecutionPlanner:
             )
 
             # 1. Resolve repository version dynamically (never hardcode catalog numbers)
+            _pt = metrics.now()
             target_version_id = repository_version_id
             if not target_version_id:
                 active_rec = db.execute(
@@ -2089,8 +2429,10 @@ class SequentialExecutionPlanner:
                 )
                 if require_active_version:
                     raise StagingExecutionBlockedError(staging_reason)
+            metrics.add_phase("version_resolve_ms", _pt)
 
             # 2. Verify snapshot directory & cryptographic integrity
+            _pt = metrics.now()
             repo_rel = version_info.repository_path
             snap_dir = os.path.join(BASE_DIR, repo_rel) if not os.path.isabs(repo_rel) else repo_rel
             if not os.path.isdir(snap_dir):
@@ -2102,11 +2444,13 @@ class SequentialExecutionPlanner:
             snapshot_verified = False
             if verify_snapshot:
                 ok_snap, snap_details = verify_snapshot_integrity(version_info.version_id, db=db)
+                metrics.set_counter("snapshot_files_verified", (snap_details or {}).get("file_count"))
                 if not ok_snap:
                     raise PlanIntegrityError(
                         f"Snapshot cryptographic verification failed: {snap_details}"
                     )
                 snapshot_verified = True
+            metrics.add_phase("snapshot_verify_ms", _pt)
             check_active_lifecycle(scan_job_id)
             report_lifecycle_progress(
                 scan_job_id,
@@ -2117,17 +2461,22 @@ class SequentialExecutionPlanner:
             )
 
             # 3. Query catalog stats & ALL sequential-eligible templates (no tech/severity/budget narrowing!)
+            _pt = metrics.now()
             catalog_stats = self._query_catalog_version_stats(db, version_info.version_id)
             eligible_templates: List[TemplateRecord] = selection_svc.get_sequential_set(
                 repository_version_id=version_info.version_id,
                 filters=TemplateFilter(),
             )
+            metrics.set_counter("catalog_indexed_total", catalog_stats.get("total_catalog_indexed_count"))
+            metrics.set_counter("eligible_loaded_count", len(eligible_templates))
+            metrics.add_phase("catalog_query_ms", _pt)
             if not eligible_templates and catalog_stats["total_sequential_eligible_count"] > 0:
                 raise SequentialPlanningError(
                     "Inconsistent state: sequential_eligible count > 0 but query returned 0 rows."
                 )
 
             # 4. Collect & normalize Stage 1 & Stage 2 assets cleanly
+            _pt = metrics.now()
             if asset_inventory is not None:
                 inventory = asset_inventory
                 if inventory.dast_context is not None:
@@ -2146,8 +2495,10 @@ class SequentialExecutionPlanner:
                     allow_loopback_for_tests=allow_loopback_for_tests,
                     protected_input_store=protected_input_store,
                 )
+            metrics.add_phase("asset_inventory_ms", _pt)
 
             # 5. Query server-verified Headless readiness & initialize shared readiness analyzers
+            _pt = metrics.now()
             check_active_lifecycle(scan_job_id)
             headless_report = self._headless_service.check_readiness(force_refresh=verify_server_headless)
             check_active_lifecycle(scan_job_id)
@@ -2172,8 +2523,12 @@ class SequentialExecutionPlanner:
                 allow_loopback_for_tests=allow_loopback_for_tests,
                 session_dir=session_dir,
             )
+            metrics.add_phase("headless_readiness_ms", _pt)
 
             # 6. Evaluate each eligible template independently without dropping multi-protocol/DAST needs
+            _pt_eval = metrics.now()
+            _auth_cache_size_before = len(getattr(auth_svc, "_cache", {}) or {})
+            _proto_cache_size_before = len(self._proto_compat_cache)
             planned_templates: List[TemplateExecutionEntry] = []
             blocked_templates: List[BlockedTemplateEntry] = []
             blocking_cat_counts: Dict[str, int] = {}
@@ -2219,6 +2574,7 @@ class SequentialExecutionPlanner:
 
                 # Condition D: Auth / Variables / Operational safety policy / Hardcoded host scope
                 syn_pd = self._build_synthetic_policy_details(t)
+                _pt = metrics.now()
                 auth_req = auth_svc.inspect_template(
                     template_id=t.template_id,
                     relative_path=t.relative_path,
@@ -2226,6 +2582,9 @@ class SequentialExecutionPlanner:
                     tags=t.tags,
                     policy_details=syn_pd,
                 )
+                metrics.add_nested("auth_vars_inspect_ms", _pt)
+                metrics.set_counter("auth_inspect_calls", int(metrics.counters.get("auth_inspect_calls", 0)) + 1)
+                _pt = metrics.now()
                 ok_av, av_reasons, _ = evaluate_template_auth_and_vars(
                     req=auth_req,
                     auth_vars_context=seq_auth_ctx,
@@ -2233,6 +2592,7 @@ class SequentialExecutionPlanner:
                     authorized_scopes=inventory.authorized_scopes,
                     allow_intrusive=False,
                 )
+                metrics.add_nested("auth_vars_evaluate_ms", _pt)
                 if not ok_av:
                     reasons.extend(av_reasons)
 
@@ -2248,6 +2608,7 @@ class SequentialExecutionPlanner:
                         else:
                             reasons.append("dast_no_in_scope_inputs")
                     else:
+                        _pt = metrics.now()
                         dast_req = dast_svc.inspect_template(
                             template_id=t.template_id,
                             relative_path=t.relative_path,
@@ -2255,17 +2616,24 @@ class SequentialExecutionPlanner:
                             tags=t.tags,
                             policy_details=syn_pd,
                         )
+                        metrics.add_nested("dast_inspect_ms", _pt)
+                        metrics.set_counter("dast_inspect_calls", int(metrics.counters.get("dast_inspect_calls", 0)) + 1)
+                        _pt = metrics.now()
                         ok_dast, dast_reasons = evaluate_dast_template_inputs(dast_req, inventory.dast_context)
-                        if not ok_dast:
-                            if inventory.sensitive_inputs_unready and any(r.startswith("dast_") for r in dast_reasons):
-                                reasons.append("dast_sensitive_input_unready_no_secure_storage")
-                            reasons.extend(dast_reasons)
-                        else:
+                        if ok_dast:
                             d_recs = self._matching_dast_records(
                                 dast_req,
                                 inventory.dast_context,
                                 sensitive_record_refs=inventory.sensitive_record_refs,
                             )
+                        else:
+                            d_recs = None
+                        metrics.add_nested("dast_match_ms", _pt)
+                        if not ok_dast:
+                            if inventory.sensitive_inputs_unready and any(r.startswith("dast_") for r in dast_reasons):
+                                reasons.append("dast_sensitive_input_unready_no_secure_storage")
+                            reasons.extend(dast_reasons)
+                        else:
                             if not d_recs:
                                 if inventory.sensitive_inputs_unready:
                                     reasons.append("dast_sensitive_input_unready_no_secure_storage")
@@ -2296,17 +2664,21 @@ class SequentialExecutionPlanner:
                                         entry_obj["jsonl_record"] = r.to_nuclei_jsonl_obj()
                                     matched_targets.append(entry_obj)
                 else:
+                    _pt = metrics.now()
                     proto_compat = self._inspect_protocol_compatibility(snap_dir, t)
                     matched_input_type, matched_targets, proto_err = self._resolve_non_dast_targets(
                         protos=protos_set,
                         inventory=inventory,
                         proto_compat=proto_compat,
                     )
+                    metrics.add_nested("protocol_compat_resolve_ms", _pt)
                     if proto_err:
                         reasons.append(proto_err)
                     matched_input_mode = "list"
 
                 # Deduplicate blocking reasons cleanly
+                _pt = metrics.now()
+                _redact_timing_recorded = False
                 unique_reasons: List[str] = []
                 for r in reasons:
                     clean_r = seq_auth_ctx.redact_text(r)
@@ -2316,6 +2688,9 @@ class SequentialExecutionPlanner:
                 if unique_reasons or not matched_targets or not matched_input_type:
                     if not unique_reasons:
                         unique_reasons.append("no_compatible_in_scope_targets")
+                    # Early-exit path: record the redact interval exactly once.
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
+                    _redact_timing_recorded = True
                     cat = self._categorize_blocking_reason(unique_reasons)
                     blocking_cat_counts[cat] = blocking_cat_counts.get(cat, 0) + 1
                     for ur in unique_reasons:
@@ -2343,6 +2718,8 @@ class SequentialExecutionPlanner:
                         deduped_targets.append(mt)
 
                 if not deduped_targets:
+                    # Early-exit path: record the redact interval exactly once.
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
                     continue
 
                 planned_templates.append(
@@ -2391,8 +2768,27 @@ class SequentialExecutionPlanner:
                 bucket["template_ids"].append(t.template_id)
                 bucket["template_hashes"][t.template_id] = t.content_hash
                 bucket["template_paths"][t.template_id] = t.relative_path
+                if not _redact_timing_recorded:
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
+
+            metrics.add_phase("template_evaluation_ms", _pt_eval)
+            metrics.set_counter("planned_templates_count", len(planned_templates))
+            metrics.set_counter("blocked_templates_count", len(blocked_templates))
+            metrics.set_counter("planned_pairs_count", len(seen_global_pairs))
+            # Cache-growth counters: these measure the NET GROWTH of in-memory cache
+            # entry counts during template evaluation (entries added, not hits), NOT
+            # the number of YAML file-read operations, which is not directly observed.
+            metrics.set_counter(
+                "auth_yaml_cache_entries_added",
+                len(getattr(auth_svc, "_cache", {}) or {}) - _auth_cache_size_before,
+            )
+            metrics.set_counter(
+                "protocol_yaml_cache_entries_added",
+                len(self._proto_compat_cache) - _proto_cache_size_before,
+            )
 
             # 7. Assemble deterministic PlannedExecutionGroup objects
+            _pt = metrics.now()
             execution_groups: List[PlannedExecutionGroup] = []
             for idx, (gkey, b) in enumerate(sorted(grouped_buckets.items(), key=lambda kv: (kv[0][0], kv[0][2], kv[0][5])), start=1):
                 proto_slug = "_".join(b["protocols"]) or "unknown"
@@ -2426,8 +2822,11 @@ class SequentialExecutionPlanner:
                         revalidation_required=True,
                     )
                 )
+            metrics.add_phase("group_assembly_ms", _pt)
+            metrics.set_counter("execution_groups_count", len(execution_groups))
 
             # 8. Coverage Statistics (strictly separates unique templates vs pairs)
+            _pt = metrics.now()
             by_protocol: Dict[str, int] = {}
             by_severity: Dict[str, int] = {}
             multi_proto_planned = 0
@@ -2523,7 +2922,17 @@ class SequentialExecutionPlanner:
                 staging_block_reason=staging_reason,
             )
             check_active_lifecycle(scan_job_id)
-            return plan.finalize()
+            plan = plan.finalize()
+            metrics.add_phase("stats_finalize_ms", _pt)
+            plan.planning_metrics = metrics.to_dict(status="completed", attempt_id=attempt_id)
+            return plan
+        except Exception as exc:
+            _write_planning_metrics_sidecar(
+                session_dir,
+                metrics.to_dict(status="failed", error_type=type(exc).__name__, attempt_id=attempt_id),
+                attempt_id=attempt_id,
+            )
+            raise
         finally:
             if owns:
                 db.close()
@@ -3005,6 +3414,13 @@ def persist_execution_manifest(
         "templates_executed_count": 0,
         "created_at": plan.created_at,
     }
+    if plan.planning_metrics:
+        summary_record["planning_metrics"] = plan.planning_metrics
+    _write_planning_metrics_sidecar(
+        session_dir,
+        plan.planning_metrics,
+        attempt_id=(plan.planning_metrics or {}).get("attempt_id"),
+    )
 
     db_recorded = False
     if scan_id:
