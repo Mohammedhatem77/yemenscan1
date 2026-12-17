@@ -154,7 +154,12 @@ def save_standalone_to_db_endpoint(
 ):
     """حفظ نتائج الفحص المستقل كجلسة موثقة في قاعدة البيانات."""
     try:
-        clean_target = req.target.strip()
+        raw_target_str = req.target.strip()
+        first_token = next(
+            (tok.strip() for tok in re.split(r"[\r\n,،;\s]+", raw_target_str) if tok.strip()),
+            raw_target_str,
+        )
+        clean_target = first_token
         if "://" in clean_target:
             parsed_t = urlparse(clean_target)
             domain_part = (parsed_t.hostname or parsed_t.netloc or clean_target).strip()
@@ -164,7 +169,7 @@ def save_standalone_to_db_endpoint(
                 domain_part = domain_part[1:domain_part.index("]")]
             elif domain_part.count(":") == 1:
                 domain_part = domain_part.split(":", 1)[0]
-        domain_part = domain_part.rstrip(".").lower()
+        domain_part = domain_part.rstrip(".").lower()[:253]
         if not domain_part:
             domain_part = "standalone-target"
 
@@ -376,11 +381,103 @@ def save_standalone_to_db_endpoint(
                 "resolved_ips": [str(ip) for ip in resolved_ips[:5]],
             }
         elif tool_lower == "httpx":
-            web_targets = req.results.get("web_targets", [])
-            active_urls = req.results.get("active_urls", [])
-            items = web_targets or active_urls
-            save_discovered_assets(db, scan_id, items, [])
-            saved_assets_count = len(items)
+            web_targets = req.results.get("web_targets") or []
+            active_urls = req.results.get("active_urls") or []
+            diagnosis = str(
+                req.results.get("diagnosis_status")
+                or ("live_services_found" if (web_targets or active_urls) else "no_live_services")
+            )
+            summary_txt = str(req.results.get("summary") or "")
+
+            httpx_assets = []
+            if isinstance(web_targets, list) and web_targets:
+                for entry in web_targets:
+                    if not isinstance(entry, dict):
+                        continue
+                    url_val = str(entry.get("url") or "").strip()
+                    if not url_val:
+                        continue
+                    host_ip = str(entry.get("host_ip") or "").strip()
+                    cdn_flag = bool(entry.get("cdn", False))
+                    cdn_name = str(entry.get("cdn_name") or "").strip()
+                    sec_hdr = entry.get("security_headers") if isinstance(entry.get("security_headers"), dict) else {}
+                    tls_sum = entry.get("tls_summary") if isinstance(entry.get("tls_summary"), dict) else {}
+                    base_tech = entry.get("tech") or entry.get("technologies") or []
+                    tech_items = [str(t).strip() for t in base_tech if str(t).strip()] if isinstance(base_tech, list) else []
+                    if "HTTPX" not in tech_items:
+                        tech_items.insert(0, "HTTPX")
+                    if host_ip and f"ip:{host_ip}" not in tech_items:
+                        tech_items.append(f"ip:{host_ip}")
+                    badge_parts = []
+                    if sec_hdr.get("evaluated") and sec_hdr.get("grade"):
+                        grade_str = f"SecHeaders:{sec_hdr['grade']}({sec_hdr.get('score', 0)}%)"
+                        tech_items.append(grade_str)
+                        badge_parts.append(grade_str)
+                    if tls_sum.get("tls_version"):
+                        tls_str = f"TLS:{tls_sum['tls_version']}"
+                        tech_items.append(tls_str)
+                        badge_parts.append(tls_str)
+                    if host_ip:
+                        badge_parts.append(f"IP:{host_ip}")
+
+                    port_val = entry.get("port")
+                    asset_rec = {
+                        "url": url_val,
+                        "status_code": entry.get("status_code"),
+                        "title": str(entry.get("title") or "").strip() or None,
+                        "webserver": str(entry.get("webserver") or "").strip() or None,
+                        "tech": tech_items,
+                        "content_length": entry.get("content_length"),
+                        "cname": entry.get("cname") if isinstance(entry.get("cname"), list) else [],
+                        "asn": entry.get("asn") if isinstance(entry.get("asn"), dict) else {},
+                        "cdn": cdn_flag or bool(cdn_name),
+                        "cdn_name": cdn_name or None,
+                        "has_redirect": bool(entry.get("has_redirect", False)),
+                        "redirect_url": entry.get("redirect_url") or entry.get("location"),
+                        "provider": cdn_name or "Live Web Service",
+                        "hosting_type": "cdn_web_service" if (cdn_flag or cdn_name) else "live_web_service",
+                        "scope_badge": " | ".join(badge_parts) if badge_parts else None,
+                    }
+                    if port_val is not None:
+                        asset_rec["port"] = str(port_val)
+                    httpx_assets.append(asset_rec)
+            elif isinstance(active_urls, list) and active_urls:
+                for raw_u in active_urls:
+                    u_val = str(raw_u or "").strip()
+                    if u_val:
+                        httpx_assets.append({
+                            "url": u_val,
+                            "tech": ["HTTPX"],
+                            "provider": "Live Web Service",
+                            "hosting_type": "live_web_service",
+                        })
+
+            if not httpx_assets:
+                audit_host = f"[{domain_part}]" if ":" in domain_part and not domain_part.startswith("[") else domain_part
+                httpx_assets.append({
+                    "url": f"https://{audit_host}",
+                    "title": f"HTTPX Web Probe Audit: {domain_part} ({diagnosis})",
+                    "webserver": "HTTPX",
+                    "tech": ["HTTPX-Audit", diagnosis],
+                    "provider": "Web Probing Audit",
+                    "hosting_type": "httpx_audit",
+                    "scope_badge": summary_txt or "0 live web services discovered",
+                })
+
+            save_discovered_assets(db, scan_id, httpx_assets, [])
+            saved_assets_count = len(httpx_assets)
+            extra_stats = {
+                "diagnosis_status": diagnosis,
+                "input_targets_count": int(req.results.get("input_targets_count") or 0),
+                "total_active_urls": int(req.results.get("total_active_urls") or len(web_targets) or len(active_urls)),
+                "unique_host_count": int(req.results.get("unique_host_count") or 0),
+                "scheme_counts": req.results.get("scheme_counts") if isinstance(req.results.get("scheme_counts"), dict) else {},
+                "status_code_counts": req.results.get("status_code_counts") if isinstance(req.results.get("status_code_counts"), dict) else {},
+                "cdn_detected_count": int(req.results.get("cdn_detected_count") or 0),
+                "missing_security_headers_count": int(req.results.get("missing_security_headers_count") or 0),
+                "protocol_mismatch_count": int(req.results.get("protocol_mismatch_count") or 0),
+                "filtered_unsafe_ips": int(req.results.get("filtered_unsafe_ips") or 0),
+            }
         elif tool_lower == "kiterunner":
             api_endpoints = req.results.get("api_endpoints", [])
             save_discovered_assets(db, scan_id, [], api_endpoints)

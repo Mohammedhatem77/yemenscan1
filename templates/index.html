@@ -1823,7 +1823,7 @@
                     <!-- Dynamic Fields -->
                     <div class="scan-form" id="standaloneDynamicForm" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
                         <!-- Primary Target Input -->
-                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" placeholder="أدخل الهدف (URL أو Domain أو IP عام، مثال: https://example.com)">
+                        <input type="text" id="standaloneTargetInput" class="scan-input" style="flex: 1; min-width: 260px;" onpaste="handleStandaloneTargetPaste(event)" placeholder="أدخل الهدف (URL أو Domain أو IP عام، مثال: https://example.com)">
 
                         <!-- Nuclei Rate Limit & Concurrency Controls -->
                         <div id="wrapperNucleiQuickControls" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -2223,6 +2223,9 @@
 
                 <!-- Naabu Interactive Filter, Copy & HTTPX Chaining Toolbar -->
                 <div id="naabuToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
+
+                <!-- HTTPX Interactive Filter, Copy & Tool Chaining Toolbar -->
+                <div id="httpxToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
 
                 <!-- Dynamic Results Viewport -->
                 <div id="standaloneResultsContainer" style="overflow-x: auto;">
@@ -3944,8 +3947,8 @@
             httpx: {
                 name: 'HTTPX',
                 icon: '🌐',
-                desc: 'فحص خدمات الويب النشطة ورموز الاستجابة وعناوين الأمان وبصمات التقنيات (Tech Stack).',
-                placeholder: 'أدخل هدفاً أو عدة روابط (مثال: http://example.com, http://admin.example.com)',
+                desc: 'فحص خدمات الويب النشطة، رموز الاستجابة وسلاسل التحويل، ترويسات الأمان (OWASP Security Headers)، شهادات TLS، وبصمات التقنيات (Tech Stack).',
+                placeholder: 'أدخل هدفاً أو عدة روابط/نطاقات مفصولة بفاصلة أو مسافة (حتى 100 هدف، مثال: https://example.com, alixye.com)',
                 btnText: '⚡ تشغيل فحص HTTPX فوري',
                 endpoint: '/api/tools/httpx'
             },
@@ -3966,6 +3969,74 @@
                 endpoint: '/api/tools/wapiti'
             }
         };
+
+        function getStandaloneTableHeaderHtml(toolKey) {
+            if (toolKey === 'naabu') {
+                return `
+                    <th style="width: 55px; text-align: center;">#</th>
+                    <th>الهدف وعنوان IP</th>
+                    <th style="width: 130px;">المنفذ والبروتوكول</th>
+                    <th style="width: 190px;">الخدمة والتصنيف</th>
+                    <th>الخطورة والتقييم الأمني</th>
+                    <th style="width: 185px; text-align: center;">الوصول / إجراء</th>
+                `;
+            }
+            if (toolKey === 'httpx') {
+                return `
+                    <th style="width: 50px; text-align: center;">#</th>
+                    <th style="width: 120px;">الحالة والتحويل</th>
+                    <th>الرابط و IP و CDN</th>
+                    <th>العنوان والخادم والتقنيات</th>
+                    <th style="width: 215px;">ترويسات الأمان و TLS</th>
+                    <th style="width: 190px; text-align: center;">إجراء وربط</th>
+                `;
+            }
+            if (toolKey === 'subfinder') {
+                return `
+                    <th style="width: 55px; text-align: center;">#</th>
+                    <th>النطاق الفرعي والتصنيف</th>
+                    <th style="width: 210px;">حالة DNS وعنوان IP</th>
+                    <th style="width: 200px;">مصادر الاكتشاف</th>
+                    <th style="width: 195px;">الرابط المباشر</th>
+                    <th style="width: 95px; text-align: center;">إجراء</th>
+                `;
+            }
+            if (toolKey === 'origin') {
+                return `
+                    <th>حالة الجدار (WAF)</th>
+                    <th>السيرفر الحقيقي (Origin IP)</th>
+                    <th>مستوى الثقة</th>
+                    <th>الإثبات والتحقق ومصدر التسريب</th>
+                    <th>العناوين المرشحة والمستبعدة</th>
+                `;
+            }
+            if (toolKey === 'kiterunner') {
+                return `
+                    <th style="width: 100px;">كود الحالة</th>
+                    <th>مسار واجهة البرمجة (API Path)</th>
+                    <th>النوع / الحجم</th>
+                    <th>الرابط الكامل</th>
+                `;
+            }
+            if (toolKey === 'wapiti') {
+                return `
+                    <th style="width: 100px;">الخطورة</th>
+                    <th>الثغرة المكتشفة</th>
+                    <th>الفئة والموديول</th>
+                    <th>الرابط المتأثر</th>
+                    <th>المعامل (Parameter)</th>
+                    <th>التوصية الأمنية</th>
+                `;
+            }
+            return `
+                <th style="width: 100px;">الخطورة</th>
+                <th style="width: 110px; text-align: center;">درجة CVSS</th>
+                <th>القالب / الثغرة</th>
+                <th>التصنيف و CVE / CWE</th>
+                <th>الأصل المتأثر والدليل</th>
+                <th>التوصية وحالة الاكتشاف</th>
+            `;
+        }
 
         function selectStandaloneTool(toolKey) {
             if (!STANDALONE_CONFIG[toolKey]) return;
@@ -4011,6 +4082,14 @@
             const nbBar = document.getElementById('naabuToolbar');
             if (nbBar && toolKey !== 'naabu') {
                 nbBar.style.display = 'none';
+            }
+            const hxBar = document.getElementById('httpxToolbar');
+            if (hxBar && toolKey !== 'httpx') {
+                hxBar.style.display = 'none';
+            }
+            if (standaloneLastTool !== toolKey) {
+                const tblHeader = document.getElementById('standaloneTableHeader');
+                if (tblHeader) tblHeader.innerHTML = getStandaloneTableHeaderHtml(toolKey);
             }
 
             if (toolKey === 'nuclei') {
@@ -4208,6 +4287,10 @@
                 clearInterval(standaloneActivePollTimer);
                 standaloneActivePollTimer = null;
             }
+            // Prevent exporting/saving stale results from a previous tool or scan if this run fails
+            standaloneLastData = null;
+            standaloneLastTarget = '';
+            standaloneLastTool = '';
             const btn = document.getElementById('runStandaloneBtn');
             const loading = document.getElementById('standaloneLoading');
             const loadingText = document.getElementById('standaloneLoadingText');
@@ -4217,9 +4300,13 @@
             const metaBadge = document.getElementById('standaloneResultsMetaBadge');
             const sfBar = document.getElementById('subfinderToolbar');
             const nbBar = document.getElementById('naabuToolbar');
+            const hxBar = document.getElementById('httpxToolbar');
+            const tblHeader = document.getElementById('standaloneTableHeader');
             if (lifeBar) lifeBar.style.display = 'none';
             if (sfBar) { sfBar.style.display = 'none'; sfBar.innerHTML = ''; }
             if (nbBar) { nbBar.style.display = 'none'; nbBar.innerHTML = ''; }
+            if (hxBar) { hxBar.style.display = 'none'; hxBar.innerHTML = ''; }
+            if (tblHeader) tblHeader.innerHTML = getStandaloneTableHeaderHtml(launchedTool);
             if (metaBadge) metaBadge.textContent = '';
             if (countBadge) countBadge.textContent = 'جاري الفحص...';
 
@@ -4239,8 +4326,16 @@
                 const ports = rawPorts.replace(/،/g, ',');
                 payload = { target: target.trim(), ports: ports || null };
             } else if (currentStandaloneTool === 'httpx') {
-                const targetsList = target.split(/[\n,]+/).map(t => t.trim()).filter(Boolean);
-                payload = { targets: targetsList.length ? targetsList : [target] };
+                const rawTokens = target.split(/[\r\n,،;\s]+/).map(t => t.trim()).filter(Boolean);
+                const targetsList = Array.from(new Set(rawTokens));
+                if (targetsList.length > 100) {
+                    if (loading) loading.style.display = 'none';
+                    if (btn) btn.disabled = false;
+                    if (countBadge) countBadge.textContent = 'خطأ في المدخلات';
+                    if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ الحد الأقصى لفحص HTTPX المستقل هو 100 هدف في المرة الواحدة (أدخلت ${targetsList.length} هدفاً).</td></tr>`;
+                    return;
+                }
+                payload = { targets: targetsList.length ? targetsList : [target.trim()] };
             } else if (currentStandaloneTool === 'kiterunner') {
                 let url = target.trim();
                 if (!url.startsWith('http://') && !url.startsWith('https://')) {
@@ -4413,6 +4508,11 @@
             if (nbToolbarEl && tool !== 'naabu') {
                 nbToolbarEl.style.display = 'none';
                 nbToolbarEl.innerHTML = '';
+            }
+            const hxToolbarEl = document.getElementById('httpxToolbar');
+            if (hxToolbarEl && tool !== 'httpx') {
+                hxToolbarEl.style.display = 'none';
+                hxToolbarEl.innerHTML = '';
             }
 
             if (tool === 'nuclei') {
@@ -4759,44 +4859,117 @@
                 renderNaabuFilteredRows();
 
             } else if (tool === 'httpx') {
-                const webTargets = data.web_targets || [];
-                const activeUrls = data.active_urls || [];
-                const count = webTargets.length || activeUrls.length;
-                if (countBadge) countBadge.textContent = `${count} خدمة نشطة`;
-                header.innerHTML = `
-                    <th style="width: 100px;">كود الحالة</th>
-                    <th>رابط الخدمة المكتشف</th>
-                    <th>عنوان الصفحة (Title)</th>
-                    <th>التقنيات المكتشفة (Tech Stack)</th>
-                `;
-                if (!count) {
-                    body.innerHTML = `<tr><td colspan="4" class="empty-state">لم يتم اكتشاف خدمات ويب نشطة.</td></tr>`;
+                const rawWebTargets = Array.isArray(data.web_targets) ? data.web_targets : [];
+                const rawActiveUrls = Array.isArray(data.active_urls) ? data.active_urls : [];
+                const rawItems = rawWebTargets.length > 0
+                    ? rawWebTargets
+                    : rawActiveUrls.map(u => ({
+                        url: String(u || ''),
+                        scheme: String(u || '').toLowerCase().startsWith('https://') ? 'https' : 'http',
+                        host_ip: '',
+                        status_code: 200,
+                        title: '',
+                        webserver: '',
+                        tech: [],
+                        content_length: null,
+                        cdn: false,
+                        cdn_name: '',
+                        has_redirect: false,
+                        redirect_url: null,
+                        chain_status_codes: null,
+                        security_headers: { evaluated: false, present: [], missing: [], score: null, grade: null, missing_count: 0 },
+                        tls_summary: null,
+                    }));
+
+                const inputCount = Number(data.input_targets_count || 0);
+                const schemeCounts = (data.scheme_counts && typeof data.scheme_counts === 'object') ? data.scheme_counts : {};
+                const httpsCount = Number(schemeCounts.https !== undefined ? schemeCounts.https : rawItems.filter(w => String(w.scheme || w.url || '').toLowerCase().startsWith('https')).length);
+                const httpCount = Number(schemeCounts.http !== undefined ? schemeCounts.http : rawItems.filter(w => !String(w.scheme || w.url || '').toLowerCase().startsWith('https')).length);
+                const cdnCount = Number(data.cdn_detected_count !== undefined ? data.cdn_detected_count : rawItems.filter(w => w.cdn || w.cdn_name).length);
+                const missingSecCount = Number(
+                    data.missing_security_headers_count !== undefined
+                        ? data.missing_security_headers_count
+                        : rawItems.filter(w => w.security_headers && w.security_headers.evaluated && Number(w.security_headers.missing_count || 0) > 0).length
+                );
+                const count2xx = rawItems.filter(w => Number(w.status_code) >= 200 && Number(w.status_code) < 300).length;
+                const count3xx = rawItems.filter(w => Number(w.status_code) >= 300 && Number(w.status_code) < 400).length;
+                const count4xx5xx = rawItems.filter(w => Number(w.status_code) >= 400).length;
+                const mismatchCount = Number(data.protocol_mismatch_count || 0);
+                const filteredUnsafe = Number(data.filtered_unsafe_ips || 0);
+                const rawCount = Number(data.raw_count || rawItems.length || 0);
+                const dupCount = Number(data.duplicate_count || 0);
+
+                if (countBadge) {
+                    countBadge.textContent = rawItems.length > 0
+                        ? `${rawItems.length} خدمة نشطة`
+                        : '0 خدمة نشطة (اكتمل الفحص)';
+                }
+                if (metaBadge) {
+                    const metaParts = [];
+                    if (inputCount > 0) metaParts.push(`مفحوصة: ${inputCount}`);
+                    if (rawItems.length > 0) {
+                        metaParts.push(`🔒 HTTPS: ${httpsCount} | HTTP: ${httpCount}`);
+                        if (cdnCount > 0) metaParts.push(`🛡️ CDN/WAF: ${cdnCount}`);
+                        if (missingSecCount > 0) metaParts.push(`⚠️ ترويسات ناقصة: ${missingSecCount}`);
+                    }
+                    metaBadge.textContent = metaParts.join(' | ');
+                }
+
+                header.innerHTML = getStandaloneTableHeaderHtml('httpx');
+
+                window._httpxViewState = {
+                    items: rawItems,
+                    filterMode: 'all',
+                    searchQuery: '',
+                    visibleLimit: 200,
+                };
+
+                if (!rawItems.length) {
+                    if (hxToolbarEl) {
+                        hxToolbarEl.style.display = 'none';
+                        hxToolbarEl.innerHTML = '';
+                    }
+                    const auditIcon = (data.diagnosis_status === 'blocked_private_ip' || data.diagnosis_status === 'no_valid_targets') ? '⚠️' : '✅';
+                    const auditSummary = data.summary
+                        ? escapeHtml(data.summary)
+                        : `اكتمل فحص HTTPX بنجاح لـ ${inputCount} هدفاً ولم يتم اكتشاف خدمات ويب نشطة (0 خدمات).`;
+                    const mismatchPart = mismatchCount > 0 ? ` • أخطاء بروتوكول HTTP→HTTPS مستبعدة: ${mismatchCount}` : '';
+                    const unsafePart = filteredUnsafe > 0 ? ` • محجوب أمنياً (SSRF/Rebinding): ${filteredUnsafe}` : '';
+                    const auditStats = `🌐 تم تنفيذ HTTPX (Docker + Security Headers + TLS Grab) • أهداف مفحوصة: ${inputCount} • خام: ${rawCount} • مكرر: ${dupCount}${mismatchPart}${unsafePart}`;
+                    body.innerHTML = `
+                        <tr>
+                            <td style="text-align: center; font-size: 1.15rem;">${auditIcon}</td>
+                            <td colspan="5" style="padding: 1rem;">
+                                <div style="color: #e2e8f0; font-size: 0.88rem; margin-bottom: 6px;">${auditSummary}</div>
+                                <div style="color: #94a3b8; font-size: 0.78rem;">${auditStats}</div>
+                            </td>
+                        </tr>
+                    `;
                     return;
                 }
-                if (webTargets.length > 0) {
-                    body.innerHTML = webTargets.map(w => {
-                        const code = w.status_code || 200;
-                        const codeClass = code < 300 ? 'badge-low' : (code < 400 ? 'badge-medium' : 'badge-high');
-                        const techBadges = Array.isArray(w.tech) ? w.tech.map(t => `<span class="badge badge-info" style="margin-left:4px;">${t}</span>`).join('') : (w.webserver || '-');
-                        return `
-                            <tr>
-                                <td><span class="badge ${codeClass}">${code}</span></td>
-                                <td><a href="${w.url}" target="_blank" style="color:#38bdf8; font-weight:bold;">${w.url} ↗</a></td>
-                                <td><span style="color:#e2e8f0;">${w.title || '-'}</span></td>
-                                <td>${techBadges}</td>
-                            </tr>
-                        `;
-                    }).join('');
-                } else {
-                    body.innerHTML = activeUrls.map(u => `
-                        <tr>
-                            <td><span class="badge badge-low">200</span></td>
-                            <td><a href="${u}" target="_blank" style="color:#38bdf8; font-weight:bold;">${u} ↗</a></td>
-                            <td>-</td>
-                            <td><span class="badge badge-info">Web Active</span></td>
-                        </tr>
-                    `).join('');
+
+                if (hxToolbarEl) {
+                    hxToolbarEl.style.display = 'block';
+                    hxToolbarEl.innerHTML = `
+                        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; flex:1; min-width:240px;">
+                                <input id="httpxSearchInput" type="text" placeholder="🔍 ابحث بالرابط أو العنوان أو التقنية أو IP..." oninput="updateHttpxFilter(this.value, null)"
+                                    style="flex:1; min-width:190px; max-width:310px; padding:7px 12px; border-radius:8px; border:1px solid var(--border-color); background:#0f172a; color:#e2e8f0; font-size:0.82rem;" />
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="all" onclick="updateHttpxFilter(null, 'all')" style="padding:5px 9px; font-size:0.75rem; border:1px solid #38bdf8; color:#38bdf8;">الكل (${rawItems.length})</button>
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="2xx" onclick="updateHttpxFilter(null, '2xx')" style="padding:5px 9px; font-size:0.75rem;">🟢 2xx (${count2xx})</button>
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="3xx" onclick="updateHttpxFilter(null, '3xx')" style="padding:5px 9px; font-size:0.75rem;">🟡 3xx (${count3xx})</button>
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="4xx5xx" onclick="updateHttpxFilter(null, '4xx5xx')" style="padding:5px 9px; font-size:0.75rem;">🟠 4xx/5xx (${count4xx5xx})</button>
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="https" onclick="updateHttpxFilter(null, 'https')" style="padding:5px 9px; font-size:0.75rem;">🔒 HTTPS (${httpsCount})</button>
+                                <button type="button" class="export-btn hx-filter-btn" data-mode="missing_sec" onclick="updateHttpxFilter(null, 'missing_sec')" style="padding:5px 9px; font-size:0.75rem;">⚠️ ترويسات ناقصة (${missingSecCount})</button>
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button type="button" id="btnCopyHttpxPlain" class="export-btn" onclick="copyHttpxPlainList(this)" style="padding:6px 11px; font-size:0.78rem; background:#1e293b; border:1px solid var(--border-color);">📋 نسخ الروابط (نص)</button>
+                            </div>
+                        </div>
+                    `;
                 }
+
+                renderHttpxFilteredRows();
 
             } else if (tool === 'kiterunner') {
                 const apis = data.api_endpoints || [];
@@ -5168,15 +5341,10 @@
             if (countBadge) countBadge.textContent = `${selected.length} هدف جاهز`;
             if (metaBadge) metaBadge.textContent = 'منقول من Subfinder';
             if (header) {
-                header.innerHTML = `
-                    <th style="width: 100px;">كود الحالة</th>
-                    <th>رابط الخدمة المكتشف</th>
-                    <th>عنوان الصفحة (Title)</th>
-                    <th>التقنيات المكتشفة (Tech Stack)</th>
-                `;
+                header.innerHTML = getStandaloneTableHeaderHtml('httpx');
             }
             if (body) {
-                body.innerHTML = `<tr><td colspan="4" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> نطاقاً فرعياً نشطاً من Subfinder في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء الفحص.</td></tr>`;
+                body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> نطاقاً فرعياً نشطاً من Subfinder في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء الفحص.</td></tr>`;
             }
 
             const input = document.getElementById('standaloneTargetInput');
@@ -5386,20 +5554,285 @@
             if (countBadge) countBadge.textContent = `${selected.length} خدمة ويب جاهزة`;
             if (metaBadge) metaBadge.textContent = 'منقول من Naabu';
             if (header) {
-                header.innerHTML = `
-                    <th style="width: 100px;">كود الحالة</th>
-                    <th>رابط الخدمة المكتشف</th>
-                    <th>عنوان الصفحة (Title)</th>
-                    <th>التقنيات المكتشفة (Tech Stack)</th>
-                `;
+                header.innerHTML = getStandaloneTableHeaderHtml('httpx');
             }
             if (body) {
-                body.innerHTML = `<tr><td colspan="4" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> رابط خدمة ويب من Naabu في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء فحص البصمات التقنية.</td></tr>`;
+                body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> رابط خدمة ويب من Naabu في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء فحص البصمات التقنية.</td></tr>`;
             }
 
             const input = document.getElementById('standaloneTargetInput');
             if (input) {
                 input.value = urlsText;
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+
+        function handleStandaloneTargetPaste(event) {
+            if (currentStandaloneTool !== 'httpx' || !event || !event.clipboardData) return;
+            const pasted = event.clipboardData.getData('text');
+            if (!pasted || !/[\r\n]/.test(pasted)) return;
+            event.preventDefault();
+            const tokens = pasted.split(/[\r\n,،;\s]+/).map(t => t.trim()).filter(Boolean);
+            const joined = Array.from(new Set(tokens)).join(', ');
+            const input = event.target;
+            if (!input) return;
+            const start = input.selectionStart || 0;
+            const end = input.selectionEnd || 0;
+            const existing = input.value || '';
+            const before = existing.slice(0, start);
+            const after = existing.slice(end);
+            const sepBefore = before && !/[\s,،;]$/.test(before) ? ', ' : '';
+            const sepAfter = after && !/^[\s,،;]/.test(after) ? ', ' : '';
+            input.value = `${before}${sepBefore}${joined}${sepAfter}${after}`;
+        }
+
+        function getFilteredHttpxItems() {
+            const st = window._httpxViewState || { items: [], filterMode: 'all', searchQuery: '' };
+            const q = (st.searchQuery || '').trim().toLowerCase();
+            return (st.items || []).filter(item => {
+                const sc = Number(item.status_code || 0);
+                if (st.filterMode === '2xx' && !(sc >= 200 && sc < 300)) return false;
+                if (st.filterMode === '3xx' && !(sc >= 300 && sc < 400)) return false;
+                if (st.filterMode === '4xx5xx' && !(sc >= 400)) return false;
+                if (st.filterMode === 'https' && String(item.scheme || item.url || '').toLowerCase().indexOf('https') !== 0) return false;
+                if (st.filterMode === 'missing_sec') {
+                    const sec = item.security_headers;
+                    if (!sec || !sec.evaluated || Number(sec.missing_count || 0) <= 0) return false;
+                }
+                if (q) {
+                    const techStr = Array.isArray(item.tech) ? item.tech.join(' ') : '';
+                    const secMiss = (item.security_headers && Array.isArray(item.security_headers.missing)) ? item.security_headers.missing.join(' ') : '';
+                    const hay = `${item.url || ''} ${item.host_ip || ''} ${item.status_code || ''} ${item.title || ''} ${item.webserver || ''} ${item.cdn_name || ''} ${techStr} ${secMiss}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function updateHttpxFilter(searchVal, filterMode) {
+            if (!window._httpxViewState) return;
+            if (searchVal !== null && searchVal !== undefined) {
+                window._httpxViewState.searchQuery = String(searchVal);
+            }
+            if (filterMode) {
+                window._httpxViewState.filterMode = filterMode;
+                document.querySelectorAll('.hx-filter-btn').forEach(btn => {
+                    const active = btn.dataset.mode === filterMode;
+                    btn.style.borderColor = active ? '#38bdf8' : '';
+                    btn.style.color = active ? '#38bdf8' : '';
+                });
+            }
+            window._httpxViewState.visibleLimit = 200;
+            renderHttpxFilteredRows();
+        }
+
+        function loadMoreHttpxRows() {
+            if (!window._httpxViewState) return;
+            window._httpxViewState.visibleLimit = (window._httpxViewState.visibleLimit || 200) + 200;
+            renderHttpxFilteredRows();
+        }
+
+        function renderHttpxFilteredRows() {
+            const body = document.getElementById('standaloneTableBody');
+            if (!body) return;
+            const st = window._httpxViewState || { items: [], visibleLimit: 200 };
+            const filtered = getFilteredHttpxItems();
+            if (!filtered.length) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state">لا توجد خدمات ويب مطابقة للبحث أو الفلتر المحدد.</td></tr>`;
+                return;
+            }
+
+            const visibleLimit = Math.max(200, Number(st.visibleLimit || 200));
+            const visibleItems = filtered.slice(0, visibleLimit);
+            const remainingCount = filtered.length - visibleItems.length;
+
+            const rowsHtml = visibleItems.map((w, idx) => {
+                const rawUrl = String(w.url || '').trim();
+                const isSafeHref = /^https?:\/\//i.test(rawUrl);
+                const safeUrl = escapeHtml(rawUrl);
+                const code = Number(w.status_code || 0);
+                const codeClass = code >= 200 && code < 300 ? 'badge-low' : (code >= 300 && code < 400 ? 'badge-medium' : (code >= 500 ? 'badge-critical' : 'badge-high'));
+                const codeText = code > 0 ? String(code) : '-';
+
+                const chainCodes = Array.isArray(w.chain_status_codes) && w.chain_status_codes.length > 1
+                    ? `<div style="margin-top:4px; font-size:0.71rem; color:#fbbf24; direction:ltr; unicode-bidi:isolate;">${w.chain_status_codes.map(c => escapeHtml(String(c))).join(' → ')}</div>`
+                    : '';
+
+                const redirTarget = w.has_redirect && (w.redirect_url || w.final_url || w.location)
+                    ? escapeHtml(String(w.redirect_url || w.final_url || w.location))
+                    : '';
+                const redirLine = redirTarget && redirTarget !== safeUrl
+                    ? `<div style="margin-top:4px; font-size:0.73rem; color:#fbbf24; direction:ltr; unicode-bidi:isolate; word-break:break-all;">↪ ${redirTarget}</div>`
+                    : '';
+
+                const safeIp = escapeHtml(String(w.host_ip || ''));
+                const safeCdn = escapeHtml(String(w.cdn_name || (w.cdn ? 'CDN' : '')));
+                const contentLen = (w.content_length !== null && w.content_length !== undefined && w.content_length !== '')
+                    ? `${Number(w.content_length).toLocaleString()} B`
+                    : '';
+
+                const urlMetaParts = [];
+                if (safeIp) urlMetaParts.push(`<code style="color:#94a3b8; font-size:0.74rem; direction:ltr; unicode-bidi:isolate;">${safeIp}</code>`);
+                if (safeCdn) urlMetaParts.push(`<span class="badge badge-medium" style="font-size:0.68rem;">🛡️ ${safeCdn}</span>`);
+                if (contentLen) urlMetaParts.push(`<span style="color:#64748b; font-size:0.72rem; direction:ltr; unicode-bidi:isolate; display:inline-block;">${escapeHtml(contentLen)}</span>`);
+                const urlMetaLine = urlMetaParts.length
+                    ? `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">${urlMetaParts.join('')}</div>`
+                    : '';
+
+                const safeTitle = escapeHtml(String(w.title || '').trim() || '-');
+                const rawServer = String(w.webserver || '').trim();
+                const rawServerLower = rawServer.toLowerCase();
+                const safeServer = escapeHtml(rawServer);
+                const seenTech = new Set();
+                const techArr = (Array.isArray(w.tech) ? w.tech : []).filter(t => {
+                    const cleanT = String(t || '').trim();
+                    const lowT = cleanT.toLowerCase();
+                    if (!cleanT || (rawServerLower && lowT === rawServerLower) || seenTech.has(lowT)) return false;
+                    seenTech.add(lowT);
+                    return true;
+                });
+                const serverPill = safeServer
+                    ? `<span class="badge badge-low" style="font-size:0.7rem; margin:1px;">🖥️ ${safeServer}</span>`
+                    : '';
+                const techPills = techArr.slice(0, 8).map(t => `<span class="badge badge-info" style="font-size:0.7rem; margin:1px;">${escapeHtml(String(t))}</span>`).join(' ');
+                const stackHtml = (serverPill || techPills)
+                    ? `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">${serverPill}${techPills}</div>`
+                    : `<div style="margin-top:4px; color:#64748b; font-size:0.75rem;">—</div>`;
+
+                // Security Headers & TLS column
+                const sec = (w.security_headers && typeof w.security_headers === 'object') ? w.security_headers : {};
+                const isRedirectStub = Boolean(sec.is_redirect_response || w.is_redirect_response || (code >= 300 && code < 400));
+                let secHtml = `<span style="color:#64748b; font-size:0.74rem;">ترويسات غير مقاسة</span>`;
+                if (sec.evaluated && sec.grade) {
+                    const grade = String(sec.grade);
+                    const gradeCls = isRedirectStub
+                        ? 'badge-medium'
+                        : ((grade === 'A' || grade === 'B') ? 'badge-low' : (grade === 'C' ? 'badge-medium' : 'badge-high'));
+                    const missingArr = Array.isArray(sec.missing) ? sec.missing : [];
+                    const missingNote = missingArr.length
+                        ? `<div style="color:${isRedirectStub ? '#fde68a' : '#fca5a5'}; font-size:0.71rem; margin-top:3px;">ناقص (${missingArr.length}): <span style="direction:ltr; unicode-bidi:isolate; display:inline-block;">${escapeHtml(missingArr.slice(0, 3).join(', '))}${missingArr.length > 3 ? '…' : ''}</span></div>`
+                        : `<div style="color:#34d399; font-size:0.71rem; margin-top:3px;">✅ جميع الترويسات الأساسية مفعّلة</div>`;
+                    const redirectHint = isRedirectStub
+                        ? `<div style="color:#94a3b8; font-size:0.69rem; margin-top:2px;">↩ رد تحويل 3xx — افحص الوجهة النهائية للتقييم الكامل</div>`
+                        : '';
+                    secHtml = `
+                        <div><span class="badge ${gradeCls}" style="font-size:0.72rem;">ترويسات الأمان: ${escapeHtml(grade)} (${Number(sec.score || 0)}%)</span></div>
+                        ${missingNote}
+                        ${redirectHint}
+                    `;
+                }
+
+                const tlsSum = (w.tls_summary && typeof w.tls_summary === 'object') ? w.tls_summary : null;
+                let tlsHtml = '';
+                if (tlsSum) {
+                    const tlsVer = escapeHtml(String(tlsSum.tls_version || 'TLS'));
+                    const tlsCls = tlsSum.has_warning ? 'badge-high' : 'badge-info';
+                    const warnTxt = tlsSum.has_warning && Array.isArray(tlsSum.warnings) && tlsSum.warnings.length
+                        ? ` — ${escapeHtml(tlsSum.warnings[0])}`
+                        : (tlsSum.issuer_org ? ` (${escapeHtml(String(tlsSum.issuer_org).slice(0, 22))})` : '');
+                    tlsHtml = `<div style="margin-top:4px;"><span class="badge ${tlsCls}" style="font-size:0.69rem;">🔒 ${tlsVer}${warnTxt}</span></div>`;
+                } else if (String(w.scheme || '').toLowerCase() === 'http') {
+                    tlsHtml = `<div style="margin-top:4px;"><span class="badge badge-medium" style="font-size:0.69rem;">🔓 HTTP غير مشفّر</span></div>`;
+                }
+
+                const urlLinkHtml = isSafeHref
+                    ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8; font-weight:700; font-family:monospace; font-size:0.84rem; direction:ltr; unicode-bidi:isolate; display:inline-block; word-break:break-all;">${safeUrl} ↗</a>`
+                    : `<code style="color:#38bdf8; font-size:0.84rem;">${safeUrl}</code>`;
+
+                return `
+                    <tr>
+                        <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
+                        <td>
+                            <span class="badge ${codeClass}" style="font-weight:700;">${escapeHtml(codeText)}</span>
+                            ${chainCodes}
+                        </td>
+                        <td>
+                            <div>${urlLinkHtml}</div>
+                            ${redirLine}
+                            ${urlMetaLine}
+                        </td>
+                        <td>
+                            <div style="color:#e2e8f0; font-size:0.84rem; font-weight:600; word-break:break-word;">${safeTitle}</div>
+                            ${stackHtml}
+                        </td>
+                        <td>
+                            ${secHtml}
+                            ${tlsHtml}
+                        </td>
+                        <td style="text-align: center; white-space: nowrap;">
+                            <div style="display:flex; flex-wrap:wrap; gap:4px; justify-content:center;">
+                                <button type="button" class="export-btn" data-copy-url="${safeUrl}" onclick="copyHttpxSingleUrl(this)" style="padding:3px 7px; font-size:0.72rem;" title="نسخ الرابط">📋</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainHttpxUrlToTool(this, 'kiterunner')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(245,158,11,0.5); color:#fbbf24;" title="استكشاف مسارات API عبر Kiterunner">⚡ API</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainHttpxUrlToTool(this, 'wapiti')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(192,132,252,0.5); color:#c084fc;" title="فحص ديناميكي DAST عبر Wapiti">🕷️ DAST</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainHttpxUrlToTool(this, 'nuclei')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(56,189,248,0.5); color:#38bdf8;" title="فحص الثغرات عبر Nuclei">🔬 Nuclei</button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            const loadMoreHtml = remainingCount > 0
+                ? `<tr>
+                       <td colspan="6" style="text-align:center; padding: 14px;">
+                           <button type="button" class="export-btn" onclick="loadMoreHttpxRows()" style="padding: 7px 18px; font-size: 0.82rem; border: 1px solid #38bdf8; color: #38bdf8;">
+                               ⬇️ عرض المزيد (عرض ${visibleItems.length} من ${filtered.length} — تبقّى ${remainingCount} خدمة)
+                           </button>
+                       </td>
+                   </tr>`
+                : '';
+
+            body.innerHTML = rowsHtml + loadMoreHtml;
+        }
+
+        function copyHttpxSingleUrl(btnEl) {
+            const url = btnEl && btnEl.dataset ? btnEl.dataset.copyUrl : '';
+            if (!url) return;
+            navigator.clipboard.writeText(url).then(() => {
+                const orig = btnEl.textContent;
+                btnEl.textContent = '✅';
+                setTimeout(() => { btnEl.textContent = orig; }, 1400);
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function copyHttpxPlainList(btnEl) {
+            const filtered = getFilteredHttpxItems();
+            if (!filtered.length) {
+                alert('لا توجد روابط نشطة لنسخها حالياً.');
+                return;
+            }
+            const plainText = filtered.map(item => item.url).filter(Boolean).join('\n');
+            navigator.clipboard.writeText(plainText).then(() => {
+                if (btnEl) {
+                    const orig = btnEl.textContent;
+                    btnEl.textContent = `✅ تم نسخ ${filtered.length} رابط`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 1800);
+                }
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function chainHttpxUrlToTool(btnEl, targetTool) {
+            const url = btnEl && btnEl.dataset ? btnEl.dataset.chainUrl : '';
+            if (!url || !STANDALONE_CONFIG[targetTool]) return;
+            selectStandaloneTool(targetTool);
+            const cfg = STANDALONE_CONFIG[targetTool];
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const header = document.getElementById('standaloneTableHeader');
+            const body = document.getElementById('standaloneTableBody');
+            if (countBadge) countBadge.textContent = '1 هدف جاهز';
+            if (metaBadge) metaBadge.textContent = 'منقول من HTTPX';
+            if (header) header.innerHTML = getStandaloneTableHeaderHtml(targetTool);
+            if (body) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">${cfg.icon} تم تجهيز الرابط <code style="direction:ltr; unicode-bidi:isolate;">${escapeHtml(url)}</code> من HTTPX لفحص <strong>${escapeHtml(cfg.name)}</strong> — اضغط زر التشغيل أعلاه للبدء.</td></tr>`;
+            }
+            const input = document.getElementById('standaloneTargetInput');
+            if (input) {
+                input.value = url;
                 input.focus();
                 input.scrollIntoView({ behavior: 'smooth', block: 'center' });
             }

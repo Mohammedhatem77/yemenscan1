@@ -595,20 +595,97 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
         return clean_host
 
     elif t_clean == "httpx":
+        max_httpx_targets = 100
+        if not isinstance(target, (list, str)):
+            raise TargetValidationError("أهداف HTTPX يجب أن تكون نصاً أو قائمة من النطاقات أو الروابط.", status_code=400)
         targets_list = target if isinstance(target, list) else [target]
-        clean_list = []
+        clean_list: List[str] = []
+        seen_items: Set[str] = set()
         for item in targets_list:
             if not item or not str(item).strip():
                 continue
             item_str = str(item).strip()
-            h = item_str
-            if "://" in h:
-                h = h.split("://", 1)[1]
-            h = h.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+            if len(item_str) > 2048:
+                raise TargetValidationError("أحد أهداف HTTPX طويل جداً (الحد الأقصى 2048 حرفاً).", status_code=400)
+            if item_str.startswith("-"):
+                raise TargetValidationError(
+                    f"الهدف '{item_str}' مرفوض أمنياً: لا يُسمح ببدء الهدف بـ '-'.",
+                    status_code=400,
+                )
+            if any(ch.isspace() for ch in item_str):
+                raise TargetValidationError(
+                    f"الهدف '{item_str}' غير صالح: لا يُسمح بالمسافات أو فواصل الأسطر داخل الهدف الواحد.",
+                    status_code=400,
+                )
+
+            if "://" in item_str:
+                scheme_part, remainder = item_str.split("://", 1)
+                if scheme_part.lower() not in ("http", "https"):
+                    raise TargetValidationError(
+                        f"البروتوكول '{scheme_part}' غير مسموح به في HTTPX؛ استخدم http:// أو https:// فقط.",
+                        status_code=400,
+                    )
+                authority = re.split(r"[/?#]", remainder, maxsplit=1)[0]
+            else:
+                authority = re.split(r"[/?#]", item_str, maxsplit=1)[0]
+
+            if "@" in authority:
+                raise TargetValidationError(
+                    f"الهدف '{item_str}' مرفوض أمنياً: لا يُسمح ببيانات المصادقة (@) لمنع تجاوز حارس SSRF.",
+                    status_code=400,
+                )
+
+            port_str = ""
+            if authority.startswith("["):
+                if "]" not in authority:
+                    raise TargetValidationError(f"صيغة IPv6 غير صالحة في الهدف '{item_str}'.", status_code=400)
+                close_idx = authority.index("]")
+                h = authority[1:close_idx]
+                after_bracket = authority[close_idx + 1 :]
+                if after_bracket:
+                    if not after_bracket.startswith(":"):
+                        raise TargetValidationError(f"صيغة المنفذ غير صالحة في الهدف '{item_str}'.", status_code=400)
+                    port_str = after_bracket[1:]
+            elif authority.count(":") == 1:
+                h, port_str = authority.split(":", 1)
+            else:
+                h = authority
+
+            if port_str:
+                if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                    raise TargetValidationError(
+                        f"رقم المنفذ '{port_str}' غير صالح في الهدف '{item_str}' (يجب أن يكون بين 1 و 65535).",
+                        status_code=400,
+                    )
+
+            h = h.strip().lower().rstrip(".")
+            if not h:
+                raise TargetValidationError(f"تعذر استخراج اسم المضيف من الهدف '{item_str}'.", status_code=400)
+
+            is_direct_ip = False
+            try:
+                ipaddress.ip_address(h)
+                is_direct_ip = True
+            except ValueError:
+                pass
+
+            if not is_direct_ip and not is_authorized_local_target(h):
+                validate_domain_syntax(h)
+
             is_safe, reason = is_safe_host_or_ip(h)
             if not is_safe:
                 raise TargetValidationError(f"الهدف '{item_str}' في HTTPX غير صالح أمنياً: {reason}", status_code=400)
-            clean_list.append(item_str)
+
+            dedup_key = item_str.lower().rstrip("/")
+            if dedup_key not in seen_items:
+                seen_items.add(dedup_key)
+                clean_list.append(item_str)
+                if len(clean_list) > max_httpx_targets:
+                    raise TargetValidationError(
+                        f"تجاوزت قائمة أهداف HTTPX الحد الأقصى المسموح ({max_httpx_targets} هدفاً في الفحص الواحد).",
+                        status_code=400,
+                    )
+
         if not clean_list:
             raise TargetValidationError("قائمة أهداف HTTPX فارغة أو غير صالحة.", status_code=400)
         return clean_list if isinstance(target, list) else clean_list[0]
