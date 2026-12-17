@@ -9,6 +9,7 @@ Shared Standalone Security Tools Hub API Router:
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -155,10 +156,15 @@ def save_standalone_to_db_endpoint(
     try:
         clean_target = req.target.strip()
         if "://" in clean_target:
-            domain_part = urlparse(clean_target).netloc or clean_target
+            parsed_t = urlparse(clean_target)
+            domain_part = (parsed_t.hostname or parsed_t.netloc or clean_target).strip()
         else:
-            domain_part = clean_target.split("/")[0]
-        domain_part = domain_part.split(":")[0].rstrip(".")
+            domain_part = re.split(r"[/?#]", clean_target, maxsplit=1)[0].strip()
+            if domain_part.startswith("[") and "]" in domain_part:
+                domain_part = domain_part[1:domain_part.index("]")]
+            elif domain_part.count(":") == 1:
+                domain_part = domain_part.split(":", 1)[0]
+        domain_part = domain_part.rstrip(".").lower()
         if not domain_part:
             domain_part = "standalone-target"
 
@@ -245,9 +251,130 @@ def save_standalone_to_db_endpoint(
                 "sources_count": len(sources_summary) if isinstance(sources_summary, dict) else 0,
             }
         elif tool_lower == "naabu":
-            open_ports = req.results.get("open_ports", [])
-            save_discovered_assets(db, scan_id, open_ports, [])
-            saved_assets_count = len(open_ports)
+            from core.standalone_tools.naabu_standalone import classify_port
+
+            port_details = req.results.get("port_details") or []
+            open_ports = req.results.get("open_ports") or []
+            ports_mode = str(req.results.get("ports_mode") or "curated-34")
+            ports_scanned = str(req.results.get("ports_scanned") or "")
+            resolved_ips = req.results.get("resolved_ips") or []
+            if not isinstance(resolved_ips, list):
+                resolved_ips = []
+            diagnosis = str(
+                req.results.get("diagnosis_status")
+                or ("ports_found" if (port_details or open_ports) else "no_open_ports")
+            )
+            summary_txt = str(req.results.get("summary") or "")
+
+            naabu_assets = []
+            if isinstance(port_details, list) and port_details:
+                for entry in port_details:
+                    if not isinstance(entry, dict):
+                        continue
+                    host_val = str(entry.get("host") or domain_part).strip()
+                    port_raw = entry.get("port")
+                    try:
+                        port_int = int(port_raw)
+                        if not (1 <= port_int <= 65535):
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                    port_str = str(port_int)
+                    proto = str(entry.get("protocol") or "tcp").strip().lower() or "tcp"
+                    service = str(entry.get("service") or f"TCP/{port_str}")
+                    category = str(entry.get("category") or "network")
+                    risk = str(entry.get("risk_level") or "low")
+                    ip_val = str(entry.get("ip") or "").strip()
+                    web_url = str(entry.get("web_url") or "").strip()
+                    note = str(entry.get("exposure_note") or "").strip()
+                    safe_host = f"[{host_val}]" if ":" in host_val and not host_val.startswith("[") else host_val
+                    asset_url = web_url or f"{proto}://{safe_host}:{port_str}"
+                    tech_items = ["Naabu", f"port:{port_str}", f"proto:{proto}", service, category, f"risk:{risk}", f"mode:{ports_mode}"]
+                    if ip_val:
+                        tech_items.append(ip_val)
+                    provider_lbl = (
+                        "High-Risk Exposed Service"
+                        if risk in ("critical", "high")
+                        else ("Exposed Web Service" if entry.get("is_web") else "Network Service")
+                    )
+                    naabu_assets.append({
+                        "url": asset_url,
+                        "port": port_str,
+                        "title": f"Port {port_str}/{proto} ({service}) — {host_val}",
+                        "webserver": service,
+                        "tech": tech_items,
+                        "provider": provider_lbl,
+                        "hosting_type": f"naabu_{category}",
+                        "scope_badge": note or f"{service} ({risk})",
+                    })
+            elif isinstance(open_ports, list) and open_ports:
+                for raw_ep in open_ports:
+                    ep_str = str(raw_ep or "").strip()
+                    if not ep_str or ":" not in ep_str:
+                        continue
+                    host_part, port_part = ep_str.rsplit(":", 1)
+                    host_val = host_part.strip().strip("[]") or domain_part
+                    try:
+                        port_int = int(port_part.strip())
+                        if not (1 <= port_int <= 65535):
+                            continue
+                    except ValueError:
+                        continue
+                    intel = classify_port(host_val, port_int)
+                    port_str = str(port_int)
+                    safe_host = f"[{host_val}]" if ":" in host_val and not host_val.startswith("[") else host_val
+                    asset_url = intel["web_url"] or f"tcp://{safe_host}:{port_str}"
+                    risk = intel["risk_level"]
+                    naabu_assets.append({
+                        "url": asset_url,
+                        "port": port_str,
+                        "title": f"Port {port_str}/tcp ({intel['service']}) — {host_val}",
+                        "webserver": intel["service"],
+                        "tech": ["Naabu", f"port:{port_str}", "proto:tcp", intel["service"], intel["category"], f"risk:{risk}", f"mode:{ports_mode}"],
+                        "provider": (
+                            "High-Risk Exposed Service"
+                            if risk in ("critical", "high")
+                            else ("Exposed Web Service" if intel["is_web"] else "Network Service")
+                        ),
+                        "hosting_type": f"naabu_{intel['category']}",
+                        "scope_badge": intel["exposure_note"],
+                    })
+
+            port_spoofing = bool(req.results.get("port_spoofing_suspected", False))
+            assets_capped = False
+            if port_spoofing and len(naabu_assets) > 100:
+                naabu_assets = naabu_assets[:100]
+                assets_capped = True
+
+            if not naabu_assets:
+                audit_host = f"[{domain_part}]" if ":" in domain_part and not domain_part.startswith("[") else domain_part
+                naabu_assets.append({
+                    "url": f"tcp://{audit_host}",
+                    "title": f"Naabu Port Audit: {domain_part} ({diagnosis})",
+                    "webserver": "Naabu",
+                    "tech": ["Naabu-Audit", diagnosis, f"mode:{ports_mode}", *[str(ip) for ip in resolved_ips[:3]]],
+                    "provider": "Port Discovery Audit",
+                    "hosting_type": "naabu_audit",
+                    "scope_badge": summary_txt or f"0 open ports scanned ({ports_mode})",
+                })
+
+            save_discovered_assets(db, scan_id, naabu_assets, [])
+            saved_assets_count = len(naabu_assets)
+            extra_stats = {
+                "diagnosis_status": diagnosis,
+                "ip_version": str(req.results.get("ip_version") or "4"),
+                "ports_mode": ports_mode,
+                "ports_scanned": ports_scanned,
+                "ports_scanned_count": int(req.results.get("ports_scanned_count") or 0),
+                "open_ports_count": int(req.results.get("open_ports_count") or len(port_details) or len(open_ports)),
+                "unique_port_count": int(req.results.get("unique_port_count") or 0),
+                "web_ports_count": int(req.results.get("web_ports_count") or 0),
+                "high_risk_ports_count": int(req.results.get("high_risk_ports_count") or 0),
+                "filtered_unsafe_ips": int(req.results.get("filtered_unsafe_ips") or 0),
+                "port_spoofing_suspected": port_spoofing,
+                "assets_capped": assets_capped,
+                "resolved_ips": [str(ip) for ip in resolved_ips[:5]],
+            }
         elif tool_lower == "httpx":
             web_targets = req.results.get("web_targets", [])
             active_urls = req.results.get("active_urls", [])

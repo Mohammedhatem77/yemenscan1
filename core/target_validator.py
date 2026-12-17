@@ -425,7 +425,12 @@ def is_safe_host_or_ip(
     clean_h = host_or_ip.strip().lower()
     if "://" in clean_h:
         clean_h = clean_h.split("://", 1)[1]
-    clean_h = clean_h.split("/", 1)[0].split(":", 1)[0].rstrip(".")
+    clean_h = re.split(r"[/?#]", clean_h, maxsplit=1)[0]
+    if clean_h.startswith("[") and "]" in clean_h:
+        clean_h = clean_h[1:clean_h.index("]")]
+    elif clean_h.count(":") == 1:
+        clean_h = clean_h.split(":", 1)[0]
+    clean_h = clean_h.rstrip(".")
 
     if not clean_h:
         return False, "Host extracted is empty"
@@ -544,11 +549,50 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
         if not isinstance(target, str):
             raise TargetValidationError("هدف Naabu يجب أن يكون اسم نطاق أو عنوان IP عام.", status_code=400)
         raw = target.strip()
-        host = raw.split(":", 1)[0].strip()
-        is_safe, reason = is_safe_host_or_ip(host)
+        if not raw:
+            raise TargetValidationError("يرجى إدخال هدف صالح لفحص المنافذ.", status_code=400)
+        if raw.startswith("-"):
+            raise TargetValidationError("هدف Naabu غير صالح أمنياً: لا يُسمح ببدء الهدف بـ '-'.", status_code=400)
+        if any(ch.isspace() for ch in raw):
+            raise TargetValidationError("هدف Naabu غير صالح: لا يُسمح بالمسافات داخل اسم الهدف.", status_code=400)
+
+        clean_host = raw.lower()
+        if "://" in clean_host:
+            scheme_part, remainder = clean_host.split("://", 1)
+            if scheme_part not in ("http", "https"):
+                raise TargetValidationError(
+                    f"البروتوكول '{scheme_part}' غير مدعوم؛ استخدم http أو https أو النطاق مباشرة.",
+                    status_code=400,
+                )
+            clean_host = remainder
+        clean_host = re.split(r"[/?#]", clean_host, maxsplit=1)[0]
+        if "@" in clean_host:
+            raise TargetValidationError("هدف Naabu غير صالح أمنياً: لا يُسمح ببيانات مصادقة (@) داخل الهدف.", status_code=400)
+        if clean_host.startswith("["):
+            if "]" not in clean_host:
+                raise TargetValidationError("صيغة عنوان IPv6 غير صالحة.", status_code=400)
+            clean_host = clean_host[1:clean_host.index("]")]
+        elif clean_host.count(":") == 1:
+            clean_host = clean_host.split(":", 1)[0]
+        clean_host = clean_host.rstrip(".")
+
+        if not clean_host:
+            raise TargetValidationError("يرجى إدخال هدف صالح (نطاق أو عنوان IP عام) لفحص المنافذ.", status_code=400)
+
+        is_direct_ip = False
+        try:
+            ipaddress.ip_address(clean_host)
+            is_direct_ip = True
+        except ValueError:
+            pass
+
+        if not is_direct_ip and not is_authorized_local_target(clean_host):
+            validate_domain_syntax(clean_host)
+
+        is_safe, reason = is_safe_host_or_ip(clean_host)
         if not is_safe:
             raise TargetValidationError(f"هدف Naabu غير صالح أمنياً: {reason}", status_code=400)
-        return raw
+        return clean_host
 
     elif t_clean == "httpx":
         targets_list = target if isinstance(target, list) else [target]

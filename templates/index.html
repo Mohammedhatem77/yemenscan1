@@ -1842,7 +1842,7 @@
 
                         <!-- Field for Naabu Ports -->
                         <div id="wrapperPortsInput" style="display: none;">
-                            <input type="text" id="standalonePortsInput" class="scan-input" style="min-width: 190px;" placeholder="المنافذ (مثال: 80,443,8080)">
+                            <input type="text" id="standalonePortsInput" class="scan-input" style="min-width: 240px;" oninput="syncNaabuPresetHighlight()" placeholder="المنافذ (فارغ = 34 افتراضي، أو 80,443 أو top-100)">
                         </div>
 
                         <!-- Field for Wapiti Modules -->
@@ -1863,6 +1863,16 @@
                         <button type="button" id="stopNucleiBtn" class="btn btn-danger" onclick="stopStandaloneNucleiScan()" style="display: none; padding: 10px 14px; font-size: 0.88rem; background: rgba(239,68,68,0.2); border:1px solid #ef4444; color:#fca5a5;">
                             🛑 إيقاف الفحص
                         </button>
+                    </div>
+
+                    <!-- Naabu Quick Port Presets -->
+                    <div id="wrapperNaabuPresets" style="display: none; margin-top: 10px; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.76rem;">
+                        <span style="color: #94a3b8;">نطاقات سريعة:</span>
+                        <button type="button" class="export-btn naabu-preset-btn" data-preset="" onclick="setNaabuPortsPreset('', this)" style="padding: 4px 9px; font-size: 0.74rem; border: 1px solid #38bdf8; color: #38bdf8;">افتراضي (34 منفذ)</button>
+                        <button type="button" class="export-btn naabu-preset-btn" data-preset="80,443,8080,8443" onclick="setNaabuPortsPreset('80,443,8080,8443', this)" style="padding: 4px 9px; font-size: 0.74rem;">🌐 ويب (80,443,8080,8443)</button>
+                        <button type="button" class="export-btn naabu-preset-btn" data-preset="top-100" onclick="setNaabuPortsPreset('top-100', this)" style="padding: 4px 9px; font-size: 0.74rem;">⚡ أشهر 100 (top-100)</button>
+                        <button type="button" class="export-btn naabu-preset-btn" data-preset="top-1000" onclick="setNaabuPortsPreset('top-1000', this)" style="padding: 4px 9px; font-size: 0.74rem;">🔎 أشهر 1000 (top-1000)</button>
+                        <button type="button" class="export-btn naabu-preset-btn" data-preset="21,22,23,25,53,445,1433,2083,2375,3306,3389,5432,6379,9200,27017" onclick="setNaabuPortsPreset('21,22,23,25,53,445,1433,2083,2375,3306,3389,5432,6379,9200,27017', this)" style="padding: 4px 9px; font-size: 0.74rem;">🔥 إدارة وقواعد بيانات</button>
                     </div>
 
                     <!-- Loading State & 7-State Nuclei Lifecycle -->
@@ -2210,6 +2220,9 @@
 
                 <!-- Subfinder Interactive Filter, Sources & Chaining Toolbar -->
                 <div id="subfinderToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
+
+                <!-- Naabu Interactive Filter, Copy & HTTPX Chaining Toolbar -->
+                <div id="naabuToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
 
                 <!-- Dynamic Results Viewport -->
                 <div id="standaloneResultsContainer" style="overflow-x: auto;">
@@ -3923,8 +3936,8 @@
             naabu: {
                 name: 'Naabu',
                 icon: '🚪',
-                desc: 'فاحص المنافذ المفتوحة عالي السرعة مع التحقق من الاتصال وسلامة الشبكة.',
-                placeholder: 'أدخل الهدف أو العنوان (مثال: example.com أو 192.168.1.1)',
+                desc: 'فاحص المنافذ المفتوحة عالي السرعة (TCP Connect + التحقق المزدوج) مع تصنيف الخدمات ومستوى الخطورة الأمنية.',
+                placeholder: 'أدخل النطاق أو عنوان IP عام أو رابط (مثال: scanme.nmap.org أو 45.33.32.156)',
                 btnText: '⚡ تشغيل فحص Naabu فوري',
                 endpoint: '/api/tools/naabu'
             },
@@ -3977,12 +3990,14 @@
             const wrapNucControls = document.getElementById('wrapperNucleiQuickControls');
             const nucWorkspace = document.getElementById('nucleiCatalogWorkspace');
             const wrapPorts = document.getElementById('wrapperPortsInput');
+            const wrapNaabuPresets = document.getElementById('wrapperNaabuPresets');
             const wrapMods = document.getElementById('wrapperModulesSelect');
             const stopBtn = document.getElementById('stopNucleiBtn');
 
             if (wrapNucControls) wrapNucControls.style.display = (toolKey === 'nuclei') ? 'flex' : 'none';
             if (nucWorkspace) nucWorkspace.style.display = (toolKey === 'nuclei') ? 'block' : 'none';
             if (wrapPorts) wrapPorts.style.display = (toolKey === 'naabu') ? 'block' : 'none';
+            if (wrapNaabuPresets) wrapNaabuPresets.style.display = (toolKey === 'naabu') ? 'flex' : 'none';
             if (wrapMods) wrapMods.style.display = (toolKey === 'wapiti') ? 'block' : 'none';
             if (stopBtn) stopBtn.style.display = (toolKey === 'nuclei' && nucleiState.activeScanId && nucleiState.activePollTimer) ? 'inline-block' : 'none';
 
@@ -3992,6 +4007,10 @@
             const sfBar = document.getElementById('subfinderToolbar');
             if (sfBar && toolKey !== 'subfinder') {
                 sfBar.style.display = 'none';
+            }
+            const nbBar = document.getElementById('naabuToolbar');
+            if (nbBar && toolKey !== 'naabu') {
+                nbBar.style.display = 'none';
             }
 
             if (toolKey === 'nuclei') {
@@ -4194,7 +4213,15 @@
             const loadingText = document.getElementById('standaloneLoadingText');
             const body = document.getElementById('standaloneTableBody');
             const lifeBar = document.getElementById('nucLiveLifecycleBar');
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const sfBar = document.getElementById('subfinderToolbar');
+            const nbBar = document.getElementById('naabuToolbar');
             if (lifeBar) lifeBar.style.display = 'none';
+            if (sfBar) { sfBar.style.display = 'none'; sfBar.innerHTML = ''; }
+            if (nbBar) { nbBar.style.display = 'none'; nbBar.innerHTML = ''; }
+            if (metaBadge) metaBadge.textContent = '';
+            if (countBadge) countBadge.textContent = 'جاري الفحص...';
 
             if (btn) btn.disabled = true;
             if (loading) loading.style.display = 'block';
@@ -4208,8 +4235,9 @@
                 cleanDom = cleanDom.split(/[/?#]/)[0].split(':')[0];
                 payload = { domain: cleanDom };
             } else if (currentStandaloneTool === 'naabu') {
-                const ports = document.getElementById('standalonePortsInput') ? document.getElementById('standalonePortsInput').value.trim() : '';
-                payload = { target: target, ports: ports || null };
+                const rawPorts = document.getElementById('standalonePortsInput') ? document.getElementById('standalonePortsInput').value.trim() : '';
+                const ports = rawPorts.replace(/،/g, ',');
+                payload = { target: target.trim(), ports: ports || null };
             } else if (currentStandaloneTool === 'httpx') {
                 const targetsList = target.split(/[\n,]+/).map(t => t.trim()).filter(Boolean);
                 payload = { targets: targetsList.length ? targetsList : [target] };
@@ -4246,6 +4274,8 @@
                 if (!res.ok) {
                     if (loading) loading.style.display = 'none';
                     if (btn) btn.disabled = false;
+                    if (countBadge) countBadge.textContent = 'خطأ في المدخلات';
+                    if (metaBadge) metaBadge.textContent = '';
                     const errMsg = extractApiError(data, 'حدث خطأ في الخادم.');
                     if (body) body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ فشل إرسال طلب الفحص: ${escapeHtml(errMsg)}</td></tr>`;
                     return;
@@ -4299,8 +4329,19 @@
 
                                 if (statData.has_error || statData.status === 'failed' || statData.status === 'scheduling_failed') {
                                     const failMsg = statData.error_message || 'فشل تشغيل الأداة في الخلفية.';
+                                    if (countBadge && currentStandaloneTool === launchedTool) countBadge.textContent = 'فشل الفحص';
+                                    if (metaBadge && currentStandaloneTool === launchedTool) metaBadge.textContent = '';
                                     if (body && currentStandaloneTool === launchedTool) {
                                         body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ حدث خطأ أثناء تشغيل أداة ${cfg.name}: ${escapeHtml(failMsg)}</td></tr>`;
+                                    }
+                                    return;
+                                }
+
+                                if (statData.status === 'stopped') {
+                                    if (countBadge && currentStandaloneTool === launchedTool) countBadge.textContent = 'تم الإيقاف';
+                                    if (metaBadge && currentStandaloneTool === launchedTool) metaBadge.textContent = '';
+                                    if (body && currentStandaloneTool === launchedTool) {
+                                        body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#f59e0b;">🛑 تم إيقاف فحص ${escapeHtml(cfg.name)} بناءً على طلب المستخدم.</td></tr>`;
                                     }
                                     return;
                                 }
@@ -4367,6 +4408,11 @@
             if (sfToolbarEl && tool !== 'subfinder') {
                 sfToolbarEl.style.display = 'none';
                 sfToolbarEl.innerHTML = '';
+            }
+            const nbToolbarEl = document.getElementById('naabuToolbar');
+            if (nbToolbarEl && tool !== 'naabu') {
+                nbToolbarEl.style.display = 'none';
+                nbToolbarEl.innerHTML = '';
             }
 
             if (tool === 'nuclei') {
@@ -4576,36 +4622,141 @@
                 renderSubfinderFilteredRows();
 
             } else if (tool === 'naabu') {
-                const ports = data.open_ports || [];
-                if (countBadge) countBadge.textContent = `${ports.length} منفذ مفتوح`;
-                header.innerHTML = `
-                    <th style="width: 70px; text-align: center;">#</th>
-                    <th>الهدف</th>
-                    <th>المنفذ المفتوح</th>
-                    <th>الحالة</th>
-                    <th>الخدمة المقدرة</th>
-                `;
-                if (!ports.length) {
-                    body.innerHTML = `<tr><td colspan="5" class="empty-state">لم يتم العثور على منافذ مفتوحة للهدف المحدد.</td></tr>`;
-                    return;
+                const rawPorts = Array.isArray(data.open_ports) ? data.open_ports : [];
+                const HTTPS_WEB_PORTS = new Set([443, 444, 2083, 2087, 2376, 4433, 6443, 7002, 8443, 8834, 9443, 10000]);
+                const HTTP_WEB_PORTS = new Set([80, 81, 82, 2082, 2086, 2375, 3000, 3001, 4000, 4200, 5000, 5001, 5984, 7001, 8000, 8008, 8080, 8081, 8082, 8083, 8090, 8181, 8500, 8888, 9000, 9090, 9200]);
+
+                const rawDetails = Array.isArray(data.port_details) && data.port_details.length
+                    ? data.port_details
+                    : rawPorts.map(ep => {
+                        const epStr = String(ep || '');
+                        const lastColon = epStr.lastIndexOf(':');
+                        const host = lastColon > 0 ? epStr.slice(0, lastColon).replace(/^\[|\]$/g, '') : epStr;
+                        const portInt = lastColon > 0 ? parseInt(epStr.slice(lastColon + 1), 10) : 0;
+                        const isHttps = HTTPS_WEB_PORTS.has(portInt);
+                        const isHttp = HTTP_WEB_PORTS.has(portInt);
+                        const isWeb = isHttps || isHttp;
+                        const scheme = isHttps ? 'https' : (isHttp ? 'http' : null);
+                        const safeHostUrl = host.includes(':') ? `[${host}]` : host;
+                        let webUrl = null;
+                        if (isWeb && scheme) {
+                            webUrl = ((scheme === 'https' && portInt === 443) || (scheme === 'http' && portInt === 80))
+                                ? `${scheme}://${safeHostUrl}`
+                                : `${scheme}://${safeHostUrl}:${portInt}`;
+                        }
+                        return {
+                            endpoint: epStr,
+                            host: host,
+                            ip: '',
+                            port: portInt,
+                            protocol: 'tcp',
+                            service: isHttps ? 'HTTPS' : (isHttp ? 'HTTP' : `TCP/${portInt}`),
+                            category: isWeb ? 'web' : 'network',
+                            category_label: isWeb ? 'خدمة ويب' : 'خدمة شبكية',
+                            risk_level: 'low',
+                            is_web: isWeb,
+                            web_scheme: scheme,
+                            web_url: webUrl,
+                            exposure_note: isWeb ? `خدمة ويب (${scheme.toUpperCase()})` : 'خدمة شبكية مفتوحة',
+                        };
+                    });
+
+                const modeLabel = data.ports_mode || 'curated-34';
+                const scannedCount = Number(data.ports_scanned_count || 0);
+                const webCount = Number(data.web_ports_count !== undefined ? data.web_ports_count : rawDetails.filter(d => d.is_web).length);
+                const highRiskCount = Number(data.high_risk_ports_count !== undefined ? data.high_risk_ports_count : rawDetails.filter(d => d.risk_level === 'critical' || d.risk_level === 'high').length);
+                const resolvedIps = Array.isArray(data.resolved_ips) ? data.resolved_ips : [];
+                const dnsResolved = data.dns_resolved !== false;
+                const rawCount = Number(data.raw_count || rawPorts.length || 0);
+                const dupCount = Number(data.duplicate_count || 0);
+                const invalidCount = Number(data.invalid_count || 0);
+                const filteredUnsafe = Number(data.filtered_unsafe_ips || 0);
+                const portSpoofing = Boolean(data.port_spoofing_suspected);
+
+                if (countBadge) {
+                    countBadge.textContent = rawDetails.length > 0
+                        ? `${rawDetails.length} منفذ مفتوح`
+                        : '0 منفذ مفتوح (اكتمل الفحص)';
                 }
-                body.innerHTML = ports.map((p, idx) => {
-                    const parts = p.split(':');
-                    const host = parts[0];
-                    const portNum = parts[1] || p;
-                    const isCommonWeb = ['80', '443', '8080', '8443'].includes(portNum);
-                    return `
+                if (metaBadge) {
+                    const metaParts = [scannedCount > 0 ? `النطاق: ${modeLabel} (${scannedCount} منفذ)` : `النطاق: ${modeLabel}`];
+                    if (rawDetails.length > 0) {
+                        metaParts.push(`🌐 ويب: ${webCount}`);
+                        if (highRiskCount > 0) metaParts.push(`🔥 عالي/حرج: ${highRiskCount}`);
+                        if (portSpoofing) metaParts.push('⚠️ اشتباه Port Spoofing');
+                    }
+                    if (resolvedIps.length > 0) metaParts.push(`IP: ${resolvedIps.slice(0, 2).join(', ')}`);
+                    metaBadge.textContent = metaParts.join(' | ');
+                }
+
+                header.innerHTML = `
+                    <th style="width: 55px; text-align: center;">#</th>
+                    <th>الهدف وعنوان IP</th>
+                    <th style="width: 130px;">المنفذ والبروتوكول</th>
+                    <th style="width: 190px;">الخدمة والتصنيف</th>
+                    <th>الخطورة والتقييم الأمني</th>
+                    <th style="width: 185px; text-align: center;">الوصول / إجراء</th>
+                `;
+
+                window._naabuViewState = {
+                    items: rawDetails,
+                    filterMode: 'all',
+                    searchQuery: '',
+                    visibleLimit: 200,
+                };
+
+                if (!rawDetails.length) {
+                    if (nbToolbarEl) {
+                        nbToolbarEl.style.display = 'none';
+                        nbToolbarEl.innerHTML = '';
+                    }
+                    const auditIcon = (data.diagnosis_status === 'dns_unresolved' || data.diagnosis_status === 'blocked_private_ip' || !dnsResolved) ? '⚠️' : '✅';
+                    const auditSummary = data.summary
+                        ? escapeHtml(data.summary)
+                        : `اكتمل فحص المنافذ (Naabu) للهدف ${escapeHtml(data.target || standaloneLastTarget || '')} دون رصد أي منافذ مفتوحة ضمن النطاق المحدد.`;
+                    const ipInfo = resolvedIps.length
+                        ? `IP المرصود: ${resolvedIps.map(ip => escapeHtml(ip)).join(', ')}`
+                        : 'لم يُرصد عنوان IP عام عبر DNS';
+                    const unsafePart = filteredUnsafe > 0 ? ` • محجوب أمنياً (SSRF/Rebinding): ${filteredUnsafe}` : '';
+                    const auditStats = `🚪 تم تنفيذ Naabu (Docker TCP Connect + Verify) • ${ipInfo} • النطاق: ${escapeHtml(modeLabel)}${scannedCount ? ` (${scannedCount} منفذ)` : ''} • خام: ${rawCount} • مكرر: ${dupCount} • مستبعد: ${invalidCount}${unsafePart}`;
+                    body.innerHTML = `
                         <tr>
-                            <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
-                            <td><code>${host}</code></td>
-                            <td><span class="badge badge-low" style="font-size:0.9rem; font-weight:700;">:${portNum}</span></td>
-                            <td><span style="color:#34d399; font-weight:bold;">🟢 مفتوح (Open)</span></td>
-                            <td>
-                                ${isCommonWeb ? `<a href="http://${p}" target="_blank" style="color:#38bdf8;">ويب (HTTP/S) ↗</a>` : '<span style="color:var(--text-muted);">خدمة شبكية</span>'}
+                            <td style="text-align: center; font-size: 1.15rem;">${auditIcon}</td>
+                            <td colspan="5" style="padding: 1rem;">
+                                <div style="color: #e2e8f0; font-size: 0.88rem; margin-bottom: 6px;">${auditSummary}</div>
+                                <div style="color: #94a3b8; font-size: 0.78rem;">${auditStats}</div>
                             </td>
                         </tr>
                     `;
-                }).join('');
+                    return;
+                }
+
+                if (nbToolbarEl) {
+                    const spoofBanner = portSpoofing
+                        ? `<div style="margin-top:10px; padding:8px 12px; border-radius:8px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); color:#fde68a; font-size:0.78rem;">
+                               ⚠️ <strong>تنبيه اشتباه Port Spoofing / Firewall Tarpit:</strong> استجاب الهدف لعدد مرتفع جداً من المنافذ (${rawDetails.length} منفذ)؛ يُرجّح وجود جدار ناري أو Honeypot يردّ على معظم المنافذ، لذا تحقق من الخدمات الحقيقية عبر HTTPX قبل الاعتماد عليها.
+                           </div>`
+                        : '';
+                    nbToolbarEl.style.display = 'block';
+                    nbToolbarEl.innerHTML = `
+                        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; flex:1; min-width:240px;">
+                                <input id="naabuSearchInput" type="text" placeholder="🔍 ابحث برقم المنفذ أو الخدمة أو IP..." oninput="updateNaabuFilter(this.value, null)"
+                                    style="flex:1; min-width:200px; max-width:340px; padding:7px 12px; border-radius:8px; border:1px solid var(--border-color); background:#0f172a; color:#e2e8f0; font-size:0.82rem;" />
+                                <button type="button" class="export-btn nb-filter-btn" data-mode="all" onclick="updateNaabuFilter(null, 'all')" style="padding:5px 10px; font-size:0.76rem; border:1px solid #38bdf8; color:#38bdf8;">الكل (${rawDetails.length})</button>
+                                <button type="button" class="export-btn nb-filter-btn" data-mode="web" onclick="updateNaabuFilter(null, 'web')" style="padding:5px 10px; font-size:0.76rem;">🌐 منافذ الويب (${webCount})</button>
+                                <button type="button" class="export-btn nb-filter-btn" data-mode="high_risk" onclick="updateNaabuFilter(null, 'high_risk')" style="padding:5px 10px; font-size:0.76rem;">🔥 عالية الخطورة (${highRiskCount})</button>
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button type="button" id="btnCopyNaabuPlain" class="export-btn" onclick="copyNaabuPlainList(this)" style="padding:6px 11px; font-size:0.78rem; background:#1e293b; border:1px solid var(--border-color);">📋 نسخ القائمة (نص)</button>
+                                <button type="button" class="export-btn" onclick="sendNaabuToHttpx()" style="padding:6px 12px; font-size:0.78rem; background:linear-gradient(135deg,#0284c7,#2563eb); color:#fff; border:none;">🌐 فحص منافذ الويب بـ HTTPX</button>
+                            </div>
+                        </div>
+                        ${spoofBanner}
+                    `;
+                }
+
+                renderNaabuFilteredRows();
 
             } else if (tool === 'httpx') {
                 const webTargets = data.web_targets || [];
@@ -5026,6 +5177,224 @@
             }
             if (body) {
                 body.innerHTML = `<tr><td colspan="4" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> نطاقاً فرعياً نشطاً من Subfinder في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء الفحص.</td></tr>`;
+            }
+
+            const input = document.getElementById('standaloneTargetInput');
+            if (input) {
+                input.value = urlsText;
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+
+        function syncNaabuPresetHighlight() {
+            const portsInput = document.getElementById('standalonePortsInput');
+            const currentVal = portsInput ? portsInput.value.trim().replace(/،/g, ',').toLowerCase() : '';
+            document.querySelectorAll('.naabu-preset-btn').forEach(b => {
+                const presetVal = String(b.dataset.preset || '').trim().toLowerCase();
+                const isMatch = (currentVal === presetVal);
+                b.style.borderColor = isMatch ? '#38bdf8' : '';
+                b.style.color = isMatch ? '#38bdf8' : '';
+            });
+        }
+
+        function setNaabuPortsPreset(presetVal, btnEl) {
+            const portsInput = document.getElementById('standalonePortsInput');
+            if (portsInput) {
+                portsInput.value = presetVal;
+                portsInput.focus();
+            }
+            syncNaabuPresetHighlight();
+        }
+
+        function loadMoreNaabuRows() {
+            if (!window._naabuViewState) return;
+            window._naabuViewState.visibleLimit = (window._naabuViewState.visibleLimit || 200) + 200;
+            renderNaabuFilteredRows();
+        }
+
+        function getFilteredNaabuItems() {
+            const st = window._naabuViewState || { items: [], filterMode: 'all', searchQuery: '' };
+            const q = (st.searchQuery || '').trim().toLowerCase();
+            return (st.items || []).filter(item => {
+                if (st.filterMode === 'web' && !item.is_web) return false;
+                if (st.filterMode === 'high_risk' && item.risk_level !== 'critical' && item.risk_level !== 'high') return false;
+                if (q) {
+                    const hay = `${item.host || ''} ${item.ip || ''} ${item.port || ''} ${item.service || ''} ${item.category_label || ''} ${item.exposure_note || ''}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function updateNaabuFilter(searchVal, filterMode) {
+            if (!window._naabuViewState) return;
+            if (searchVal !== null && searchVal !== undefined) {
+                window._naabuViewState.searchQuery = String(searchVal);
+            }
+            if (filterMode) {
+                window._naabuViewState.filterMode = filterMode;
+                document.querySelectorAll('.nb-filter-btn').forEach(btn => {
+                    const active = btn.dataset.mode === filterMode;
+                    btn.style.borderColor = active ? '#38bdf8' : '';
+                    btn.style.color = active ? '#38bdf8' : '';
+                });
+            }
+            window._naabuViewState.visibleLimit = 200;
+            renderNaabuFilteredRows();
+        }
+
+        function renderNaabuFilteredRows() {
+            const body = document.getElementById('standaloneTableBody');
+            if (!body) return;
+            const st = window._naabuViewState || { items: [], visibleLimit: 200 };
+            const filtered = getFilteredNaabuItems();
+            if (!filtered.length) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state">لا توجد منافذ مطابقة للبحث أو الفلتر المحدد.</td></tr>`;
+                return;
+            }
+
+            const visibleLimit = Math.max(200, Number(st.visibleLimit || 200));
+            const visibleItems = filtered.slice(0, visibleLimit);
+            const remainingCount = filtered.length - visibleItems.length;
+
+            const riskLabels = {
+                critical: { text: '🔴 حرج (Critical)', cls: 'badge-critical' },
+                high: { text: '🟠 عالي (High)', cls: 'badge-high' },
+                medium: { text: '🟡 متوسط (Medium)', cls: 'badge-medium' },
+                low: { text: '🟢 قياسي (Low)', cls: 'badge-low' },
+            };
+
+            const rowsHtml = visibleItems.map((item, idx) => {
+                const safeHost = escapeHtml(item.host || '');
+                const safeIp = escapeHtml(item.ip || '');
+                const safePort = escapeHtml(String(item.port || ''));
+                const safeProto = escapeHtml(String(item.protocol || 'tcp').toUpperCase());
+                const safeService = escapeHtml(item.service || `TCP/${item.port}`);
+                const safeCatLabel = escapeHtml(item.category_label || 'خدمة شبكية');
+                const safeNote = escapeHtml(item.exposure_note || '');
+                const safeEndpoint = escapeHtml(item.endpoint || `${item.host}:${item.port}`);
+                const riskKey = String(item.risk_level || 'low').toLowerCase();
+                const riskMeta = riskLabels[riskKey] || riskLabels.low;
+
+                let portBadgeCls = 'badge-low';
+                if (riskKey === 'critical') portBadgeCls = 'badge-critical';
+                else if (riskKey === 'high') portBadgeCls = 'badge-high';
+                else if (riskKey === 'medium') portBadgeCls = 'badge-medium';
+
+                const safeWebUrl = item.web_url && /^https?:\/\//i.test(String(item.web_url))
+                    ? escapeHtml(String(item.web_url))
+                    : '';
+
+                const ipLine = safeIp && safeIp !== safeHost
+                    ? `<div style="margin-top:3px;"><code style="color:#94a3b8; font-size:0.75rem;">${safeIp}</code></div>`
+                    : '';
+
+                const actionLinkHtml = safeWebUrl
+                    ? `<a href="${safeWebUrl}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8; text-decoration:underline; font-size:0.8rem; display:inline-block; direction:ltr; unicode-bidi:isolate; margin-left:6px;">${escapeHtml(String(item.web_scheme || 'web').toUpperCase())} ↗</a>`
+                    : `<span style="color:#64748b; font-size:0.76rem; margin-left:6px;">غير ويب</span>`;
+
+                return `
+                    <tr>
+                        <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
+                        <td>
+                            <div><strong style="color:#38bdf8; font-family:monospace; font-size:0.9rem;">${safeHost}</strong></div>
+                            ${ipLine}
+                        </td>
+                        <td>
+                            <span class="badge ${portBadgeCls}" style="font-size:0.86rem; font-weight:700; direction:ltr; unicode-bidi:isolate; display:inline-block;">:${safePort}</span>
+                            <span style="color:#94a3b8; font-size:0.72rem; margin-right:4px;">${safeProto}</span>
+                        </td>
+                        <td>
+                            <div><strong style="color:#e2e8f0; font-size:0.86rem;">${safeService}</strong></div>
+                            <div style="margin-top:3px;"><span class="badge badge-info" style="font-size:0.7rem;">${safeCatLabel}</span></div>
+                        </td>
+                        <td>
+                            <div><span class="badge ${riskMeta.cls}" style="font-size:0.73rem;">${riskMeta.text}</span></div>
+                            ${safeNote ? `<div style="color:#cbd5e1; font-size:0.77rem; margin-top:4px;">${safeNote}</div>` : ''}
+                        </td>
+                        <td style="text-align: center; white-space: nowrap;">
+                            ${actionLinkHtml}
+                            <button type="button" class="export-btn" data-copy-endpoint="${safeEndpoint}" onclick="copyNaabuSingleEndpoint(this)" style="padding:4px 8px; font-size:0.74rem;">📋 نسخ</button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            const loadMoreHtml = remainingCount > 0
+                ? `<tr>
+                       <td colspan="6" style="text-align:center; padding: 14px;">
+                           <button type="button" class="export-btn" onclick="loadMoreNaabuRows()" style="padding: 7px 18px; font-size: 0.82rem; border: 1px solid #38bdf8; color: #38bdf8;">
+                               ⬇️ عرض المزيد (عرض ${visibleItems.length} من ${filtered.length} — تبقّى ${remainingCount} منفذ)
+                           </button>
+                       </td>
+                   </tr>`
+                : '';
+
+            body.innerHTML = rowsHtml + loadMoreHtml;
+        }
+
+        function copyNaabuSingleEndpoint(btnEl) {
+            const ep = btnEl && btnEl.dataset ? btnEl.dataset.copyEndpoint : '';
+            if (!ep) return;
+            navigator.clipboard.writeText(ep).then(() => {
+                const orig = btnEl.textContent;
+                btnEl.textContent = '✅ تم';
+                setTimeout(() => { btnEl.textContent = orig; }, 1400);
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function copyNaabuPlainList(btnEl) {
+            const filtered = getFilteredNaabuItems();
+            if (!filtered.length) {
+                alert('لا توجد منافذ مفتوحة لنسخها حالياً.');
+                return;
+            }
+            const plainText = filtered.map(item => item.endpoint || `${item.host}:${item.port}`).filter(Boolean).join('\n');
+            navigator.clipboard.writeText(plainText).then(() => {
+                if (btnEl) {
+                    const orig = btnEl.textContent;
+                    btnEl.textContent = `✅ تم نسخ ${filtered.length} منفذ`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 1800);
+                }
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function sendNaabuToHttpx() {
+            const filtered = getFilteredNaabuItems();
+            if (!filtered.length) {
+                alert('لا توجد منافذ مفتوحة لإرسالها إلى HTTPX.');
+                return;
+            }
+            const webItems = filtered.filter(item => item.is_web && item.web_url);
+            if (!webItems.length) {
+                alert('لم تُكتشف منافذ ويب (HTTP/HTTPS) ضمن النتائج الحالية لإرسالها إلى HTTPX.');
+                return;
+            }
+            const selected = webItems.slice(0, 50);
+            const urlsText = selected.map(item => item.web_url).join(', ');
+            selectStandaloneTool('httpx');
+
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const header = document.getElementById('standaloneTableHeader');
+            const body = document.getElementById('standaloneTableBody');
+            if (countBadge) countBadge.textContent = `${selected.length} خدمة ويب جاهزة`;
+            if (metaBadge) metaBadge.textContent = 'منقول من Naabu';
+            if (header) {
+                header.innerHTML = `
+                    <th style="width: 100px;">كود الحالة</th>
+                    <th>رابط الخدمة المكتشف</th>
+                    <th>عنوان الصفحة (Title)</th>
+                    <th>التقنيات المكتشفة (Tech Stack)</th>
+                `;
+            }
+            if (body) {
+                body.innerHTML = `<tr><td colspan="4" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">🌐 تم تجهيز <strong>${selected.length}</strong> رابط خدمة ويب من Naabu في خانة الأهداف أعلاه — اضغط زر <strong>«⚡ تشغيل فحص HTTPX فوري»</strong> لبدء فحص البصمات التقنية.</td></tr>`;
             }
 
             const input = document.getElementById('standaloneTargetInput');
