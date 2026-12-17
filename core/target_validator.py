@@ -693,14 +693,46 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
     elif t_clean in ("kiterunner", "wapiti"):
         if not isinstance(target, str):
             raise TargetValidationError(f"هدف {tool_name} يجب أن يكون رابط ويب صالح.", status_code=400)
-        u = target.strip()
-        if not u.startswith("http://") and not u.startswith("https://"):
+        u = target.strip(" ")
+        if not u:
+            raise TargetValidationError(f"يرجى إدخال رابط ويب صالح لـ {tool_name}.", status_code=400)
+        if len(u) > 2048:
+            raise TargetValidationError(f"رابط {tool_name} طويل جداً (الحد الأقصى 2048 حرفاً).", status_code=400)
+        if u.startswith("-") or any(ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in u):
+            raise TargetValidationError(
+                f"هدف {tool_name} غير صالح أمنياً: لا يُسمح بالمسافات أو فواصل الأسطر أو المحارف الخاصة (\\) أو البدء بـ '-'.",
+                status_code=400,
+            )
+        u_low = u.lower()
+        if not u_low.startswith("http://") and not u_low.startswith("https://"):
             raise TargetValidationError(f"هدف {tool_name} يجب أن يبدأ بـ http:// أو https://", status_code=400)
-        from urllib.parse import urlparse
         p = urlparse(u)
-        host = p.hostname or ""
+        if p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+            raise TargetValidationError(
+                f"هدف {tool_name} مرفوض أمنياً: لا يُسمح ببيانات المصادقة (@) داخل الرابط لمنع تجاوز حارس SSRF.",
+                status_code=400,
+            )
+        try:
+            port_val = p.port
+        except ValueError:
+            raise TargetValidationError(f"رقم المنفذ غير صالح في رابط {tool_name}: {u}", status_code=400)
+        if port_val is not None and not (1 <= port_val <= 65535):
+            raise TargetValidationError(f"رقم المنفذ '{port_val}' خارج المجال المسموح (1 إلى 65535).", status_code=400)
+
+        host = (p.hostname or "").strip().lower().rstrip(".")
         if not host:
             raise TargetValidationError(f"تعذر استخراج اسم المضيف من الرابط: {u}", status_code=400)
+
+        is_direct_ip = False
+        try:
+            ipaddress.ip_address(host)
+            is_direct_ip = True
+        except ValueError:
+            pass
+
+        if not is_direct_ip and not is_authorized_local_target(host):
+            validate_domain_syntax(host)
+
         is_safe, reason = is_safe_host_or_ip(host)
         if not is_safe:
             raise TargetValidationError(f"الرابط المستهدف غير مسموح به أمنياً: {reason}", status_code=400)

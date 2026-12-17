@@ -2227,6 +2227,9 @@
                 <!-- HTTPX Interactive Filter, Copy & Tool Chaining Toolbar -->
                 <div id="httpxToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
 
+                <!-- Kiterunner Interactive Filter, Copy & Tool Chaining Toolbar -->
+                <div id="kiterunnerToolbar" style="display: none; padding: 12px 16px; background: rgba(15, 23, 42, 0.72); border-bottom: 1px solid var(--border-color);"></div>
+
                 <!-- Dynamic Results Viewport -->
                 <div id="standaloneResultsContainer" style="overflow-x: auto;">
                     <table>
@@ -3955,7 +3958,7 @@
             kiterunner: {
                 name: 'Kiterunner',
                 icon: '⚡',
-                desc: 'استكشاف مسارات الـ APIs ونقاط النهاية الحساسة المخفية باستخدام قاموس routes-small.kite.',
+                desc: 'استكشاف مسارات الـ APIs ونقاط النهاية الحساسة (Swagger/Actuator/Auth/GraphQL) بقاموس routes-small.kite مع تصفية SPA وAnti-Bot والكناري.',
                 placeholder: 'أدخل رابط الويب المستهدف (مثال: https://api.example.com)',
                 btnText: '⚡ تشغيل فحص Kiterunner فوري',
                 endpoint: '/api/tools/kiterunner'
@@ -4012,10 +4015,12 @@
             }
             if (toolKey === 'kiterunner') {
                 return `
-                    <th style="width: 100px;">كود الحالة</th>
-                    <th>مسار واجهة البرمجة (API Path)</th>
-                    <th>النوع / الحجم</th>
-                    <th>الرابط الكامل</th>
+                    <th style="width: 50px; text-align: center;">#</th>
+                    <th style="width: 125px;">الطريقة والكود</th>
+                    <th>مسار الـ API والرابط</th>
+                    <th>الفئة والحساسية الأمنية</th>
+                    <th style="width: 105px;">الحجم</th>
+                    <th style="width: 185px; text-align: center;">إجراء وربط</th>
                 `;
             }
             if (toolKey === 'wapiti') {
@@ -4086,6 +4091,14 @@
             const hxBar = document.getElementById('httpxToolbar');
             if (hxBar && toolKey !== 'httpx') {
                 hxBar.style.display = 'none';
+            }
+            const krBar = document.getElementById('kiterunnerToolbar');
+            if (krBar) {
+                if (toolKey !== 'kiterunner') {
+                    krBar.style.display = 'none';
+                } else if (standaloneLastTool === 'kiterunner' && krBar.innerHTML.trim() !== '') {
+                    krBar.style.display = 'block';
+                }
             }
             if (standaloneLastTool !== toolKey) {
                 const tblHeader = document.getElementById('standaloneTableHeader');
@@ -4301,18 +4314,21 @@
             const sfBar = document.getElementById('subfinderToolbar');
             const nbBar = document.getElementById('naabuToolbar');
             const hxBar = document.getElementById('httpxToolbar');
+            const krBar = document.getElementById('kiterunnerToolbar');
             const tblHeader = document.getElementById('standaloneTableHeader');
             if (lifeBar) lifeBar.style.display = 'none';
             if (sfBar) { sfBar.style.display = 'none'; sfBar.innerHTML = ''; }
             if (nbBar) { nbBar.style.display = 'none'; nbBar.innerHTML = ''; }
             if (hxBar) { hxBar.style.display = 'none'; hxBar.innerHTML = ''; }
+            if (krBar) { krBar.style.display = 'none'; krBar.innerHTML = ''; }
             if (tblHeader) tblHeader.innerHTML = getStandaloneTableHeaderHtml(launchedTool);
             if (metaBadge) metaBadge.textContent = '';
             if (countBadge) countBadge.textContent = 'جاري الفحص...';
 
             if (btn) btn.disabled = true;
             if (loading) loading.style.display = 'block';
-            if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص ${cfg.name} على الهدف (${target})... يرجى الانتظار`;
+            const extraLoadingHint = (launchedTool === 'kiterunner') ? ' (فحص قاموس routes-small.kite يستغرق عادةً 15-90 ثانية)' : '';
+            if (loadingText) loadingText.textContent = `⏳ جاري تنفيذ فحص ${cfg.name} على الهدف (${target})${extraLoadingHint}... يرجى الانتظار`;
             if (body) body.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:2rem; color:#38bdf8;">⏳ جاري تنفيذ فحص ${cfg.name} وتحليل النتائج...</td></tr>`;
 
             let payload = {};
@@ -4338,7 +4354,9 @@
                 payload = { targets: targetsList.length ? targetsList : [target.trim()] };
             } else if (currentStandaloneTool === 'kiterunner') {
                 let url = target.trim();
-                if (!url.startsWith('http://') && !url.startsWith('https://')) {
+                const hasHttpScheme = /^https?:\/\//i.test(url);
+                const hasOtherScheme = url.includes('://') || /^(javascript|data|vbscript|file|mailto|ftp|telnet):/i.test(url);
+                if (!hasHttpScheme && !hasOtherScheme && !url.startsWith('-')) {
                     url = 'https://' + url;
                 }
                 payload = { target_url: url };
@@ -4443,7 +4461,16 @@
 
                                 // Retrieve finalized findings
                                 const resRes = await fetch(`${API_BASE}/api/tools/${encodeURIComponent(scanId)}/results`);
-                                const resData = await resRes.json();
+                                const resData = await resRes.json().catch(() => ({}));
+                                if (!resRes.ok) {
+                                    const errMsg = extractApiError(resData, `تعذر استرجاع نتائج الفحص (HTTP ${resRes.status}).`);
+                                    if (countBadge && currentStandaloneTool === launchedTool) countBadge.textContent = 'فشل استرجاع النتائج';
+                                    if (metaBadge && currentStandaloneTool === launchedTool) metaBadge.textContent = '';
+                                    if (body && currentStandaloneTool === launchedTool) {
+                                        body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#ef4444;">❌ ${escapeHtml(errMsg)}</td></tr>`;
+                                    }
+                                    return;
+                                }
                                 standaloneLastData = resData;
                                 standaloneLastTarget = target;
                                 standaloneLastTool = launchedTool;
@@ -4513,6 +4540,11 @@
             if (hxToolbarEl && tool !== 'httpx') {
                 hxToolbarEl.style.display = 'none';
                 hxToolbarEl.innerHTML = '';
+            }
+            const krToolbarEl = document.getElementById('kiterunnerToolbar');
+            if (krToolbarEl && tool !== 'kiterunner') {
+                krToolbarEl.style.display = 'none';
+                krToolbarEl.innerHTML = '';
             }
 
             if (tool === 'nuclei') {
@@ -4972,35 +5004,187 @@
                 renderHttpxFilteredRows();
 
             } else if (tool === 'kiterunner') {
-                const apis = data.api_endpoints || [];
-                if (countBadge) countBadge.textContent = `${apis.length} مسار API`;
-                header.innerHTML = `
-                    <th style="width: 100px;">كود الحالة</th>
-                    <th>مسار واجهة البرمجة (API Path)</th>
-                    <th>النوع / الحجم</th>
-                    <th>الرابط الكامل</th>
-                `;
-                if (!apis.length) {
-                    const reason = data.diagnostic_reason ? `<div style="margin-top:10px; font-size:0.85rem; color:#f59e0b; background:rgba(245,158,11,0.1); padding:8px 14px; border-radius:6px; border:1px solid rgba(245,158,11,0.3); text-align:right;">ℹ️ <strong>ملاحظة فحص ذكية:</strong> ${data.diagnostic_reason}</div>` : '';
-                    const rawStats = data.raw_event_count ? `<div style="margin-top:6px; font-size:0.8rem; color:var(--text-muted);">تم فحص ${data.raw_event_count} مسار بواسطة Kiterunner بنجاح، وتصفية الاستجابات الوهمية التلقائية.</div>` : '';
-                    body.innerHTML = `<tr><td colspan="4" class="empty-state" style="padding:2rem 1rem;">لم يتم العثور على مسارات APIs مكشوفة أو حساسة لهذا الرابط.${reason}${rawStats}</td></tr>`;
-                    return;
+                const rawApis = Array.isArray(data.api_endpoints) ? data.api_endpoints : [];
+                const targetBase = String(data.target_url || standaloneLastTarget || '').trim();
+                const normApis = rawApis.map(a => {
+                    if (typeof a === 'string') {
+                        const cleanU = a.trim();
+                        return {
+                            url: cleanU,
+                            path: cleanU,
+                            method: 'GET',
+                            status_code: 200,
+                            content_length: null,
+                            category: 'api_route',
+                            category_label: 'مسار API',
+                            risk_level: 'low',
+                            security_note: '',
+                            is_swagger_or_doc: false,
+                            is_auth_endpoint: false,
+                            is_actuator: false,
+                        };
+                    }
+                    const path = String(a.path || a.endpoint || '').trim();
+                    const url = String(a.url || '').trim() || (targetBase && path ? `${targetBase.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}` : '');
+                    const lenVal = (a.content_length !== null && a.content_length !== undefined) ? a.content_length : a.length;
+                    return {
+                        url: url,
+                        path: path || url,
+                        method: String(a.method || 'GET').toUpperCase(),
+                        status_code: Number(a.status_code || 0),
+                        content_length: (lenVal !== null && lenVal !== undefined && lenVal !== '') ? Number(lenVal) : null,
+                        category: String(a.category || 'api_route'),
+                        category_label: String(a.category_label || 'مسار API'),
+                        risk_level: String(a.risk_level || 'low').toLowerCase(),
+                        security_note: String(a.security_note || ''),
+                        is_swagger_or_doc: Boolean(a.is_swagger_or_doc),
+                        is_auth_endpoint: Boolean(a.is_auth_endpoint),
+                        is_actuator: Boolean(a.is_actuator),
+                    };
+                });
+
+                const filterStats = (data.filter_stats && typeof data.filter_stats === 'object') ? data.filter_stats : {};
+                const rawEvents = Number(data.raw_event_count || 0);
+                const dupCount = Number(data.duplicate_count || 0);
+                const wordlistName = String(data.wordlist || 'routes-small.kite');
+                const diagCat = String(
+                    data.filter_diagnosis_category
+                    || filterStats.diagnosis_category
+                    || (normApis.length > 0 ? 'endpoints_found' : 'no_hits')
+                );
+                const sensitiveCount = Number(
+                    data.sensitive_endpoints_count !== undefined
+                        ? data.sensitive_endpoints_count
+                        : normApis.filter(e => e.risk_level === 'critical' || e.risk_level === 'high').length
+                );
+                const count2xx = normApis.filter(e => e.status_code >= 200 && e.status_code < 300).length;
+                const countProtected = Number(
+                    data.protected_401_403_count !== undefined
+                        ? data.protected_401_403_count
+                        : normApis.filter(e => e.status_code === 401 || e.status_code === 403).length
+                );
+                const countMutating = normApis.filter(e => ['POST', 'PUT', 'DELETE', 'PATCH'].includes(e.method)).length;
+
+                if (countBadge) {
+                    if (normApis.length > 0) {
+                        countBadge.textContent = `${normApis.length} مسار API`;
+                    } else if (diagCat === 'rate_limited') {
+                        countBadge.textContent = '0 مسار (تقييد 429)';
+                    } else if (diagCat === 'waf_blocked' || diagCat === 'anti_bot') {
+                        countBadge.textContent = '0 مسار (حظر WAF)';
+                    } else if (diagCat === 'dns_unresolved') {
+                        countBadge.textContent = '0 مسار (فشل DNS)';
+                    } else {
+                        countBadge.textContent = '0 مسار API (اكتمل الفحص)';
+                    }
                 }
-                body.innerHTML = apis.map(a => {
-                    const path = typeof a === 'string' ? a : (a.path || a.endpoint || '');
-                    const code = a.status_code || 200;
-                    const codeClass = code === 200 ? 'badge-low' : 'badge-medium';
-                    const targetBase = data.target_url || '';
-                    const fullUrl = targetBase.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '');
-                    return `
+                if (metaBadge) {
+                    const metaParts = [`القاموس: ${wordlistName}`];
+                    const rawInputNorm = String(standaloneLastTarget || '').trim().replace(/\/+$/, '').toLowerCase();
+                    if (targetBase && rawInputNorm && targetBase.replace(/\/+$/, '').toLowerCase() !== rawInputNorm) {
+                        metaParts.push(`الأصل: ${targetBase}`);
+                    }
+                    if (rawEvents > 0) metaParts.push(`أحداث خام: ${rawEvents}`);
+                    if (normApis.length > 0) {
+                        if (sensitiveCount > 0) metaParts.push(`🔥 حساسة/عالية: ${sensitiveCount}`);
+                        if (countProtected > 0) metaParts.push(`🔐 401/403: ${countProtected}`);
+                    }
+                    metaBadge.textContent = metaParts.join(' | ');
+                }
+
+                header.innerHTML = getStandaloneTableHeaderHtml('kiterunner');
+
+                window._kiterunnerViewState = {
+                    items: normApis,
+                    filterMode: 'all',
+                    searchQuery: '',
+                    visibleLimit: 200,
+                };
+
+                if (!normApis.length) {
+                    if (krToolbarEl) {
+                        krToolbarEl.style.display = 'none';
+                        krToolbarEl.innerHTML = '';
+                    }
+                    const auditReason = escapeHtml(
+                        data.diagnostic_reason || data.summary || 'لم يتم العثور على مسارات APIs مكشوفة أو حساسة لهذا الرابط.'
+                    );
+                    const rootF = Number(filterStats.root_path_filtered || 0);
+                    const wildF = Number(filterStats.wildcard_filtered || 0);
+                    const wafF = Number(filterStats.waf_block_filtered || 0);
+                    const rateF = Number(filterStats.rate_limit_filtered || 0);
+                    const fuzzyF = Number(filterStats.fuzzy_wildcard_filtered || 0);
+                    const canaryF = Number(filterStats.canary_filtered || 0);
+                    const redirF = Number(filterStats.redirect_filtered || 0);
+                    const spaOnlyF = Math.max(0, wildF - wafF - rateF);
+
+                    const breakdownParts = [
+                        `⚡ تم تنفيذ Kiterunner (${escapeHtml(wordlistName)})`,
+                        `أحداث خام: ${rawEvents}`,
+                    ];
+                    if (dupCount > 0) breakdownParts.push(`مكرر: ${dupCount}`);
+                    const filterDetails = [`جذر(/) ${rootF}`];
+                    if (rateF > 0) filterDetails.push(`تقييد(429) ${rateF}`);
+                    if (wafF > 0) filterDetails.push(`حظر WAF ${wafF}`);
+                    filterDetails.push(`SPA/Wildcard ${spaOnlyF}`);
+                    filterDetails.push(`Anti-Bot ${fuzzyF}`);
+                    filterDetails.push(`كناري ${canaryF}`);
+                    filterDetails.push(`تحويلات ${redirF}`);
+                    breakdownParts.push(`تصفية: ${filterDetails.join(' • ')}`);
+                    const filterBreakdown = breakdownParts.join(' • ');
+
+                    let statusIcon = '✅';
+                    let bannerStyle = 'color: #fde68a; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.3);';
+                    let bannerTitle = 'ملخص الفحص والتصفية الذكية:';
+                    if (diagCat === 'rate_limited') {
+                        statusIcon = '⏱️';
+                        bannerStyle = 'color: #fdba74; background: rgba(249,115,22,0.12); border: 1px solid rgba(249,115,22,0.38);';
+                        bannerTitle = 'تنبيه تقييد السرعة (HTTP 429):';
+                    } else if (diagCat === 'waf_blocked' || diagCat === 'anti_bot') {
+                        statusIcon = '🛡️';
+                        bannerStyle = 'color: #fdba74; background: rgba(249,115,22,0.12); border: 1px solid rgba(249,115,22,0.38);';
+                        bannerTitle = 'تنبيه جدار الحماية (WAF / Anti-Bot):';
+                    } else if (diagCat === 'dns_unresolved') {
+                        statusIcon = '🌐';
+                        bannerStyle = 'color: #fca5a5; background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.35);';
+                        bannerTitle = 'تعذر الوصول عبر DNS:';
+                    }
+
+                    body.innerHTML = `
                         <tr>
-                            <td><span class="badge ${codeClass}">${code}</span></td>
-                            <td><code style="color:#f59e0b; font-weight:bold;">${path}</code></td>
-                            <td><small style="color:var(--text-muted);">${a.length ? a.length + ' bytes' : 'API Route'}</small></td>
-                            <td><a href="${fullUrl}" target="_blank" style="color:#38bdf8;">فتح الرابط ↗</a></td>
+                            <td style="text-align: center; font-size: 1.15rem;">${statusIcon}</td>
+                            <td colspan="5" style="padding: 1rem;">
+                                <div style="${bannerStyle} font-size: 0.88rem; margin-bottom: 6px; padding: 8px 12px; border-radius: 6px;">
+                                    ℹ️ <strong>${bannerTitle}</strong> ${auditReason}
+                                </div>
+                                <div style="color: #94a3b8; font-size: 0.78rem;">${filterBreakdown}</div>
+                            </td>
                         </tr>
                     `;
-                }).join('');
+                    return;
+                }
+
+                if (krToolbarEl) {
+                    krToolbarEl.style.display = 'block';
+                    krToolbarEl.innerHTML = `
+                        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+                            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; flex:1; min-width:240px;">
+                                <input id="kiterunnerSearchInput" type="text" placeholder="🔍 ابحث بالمسار أو الطريقة أو الفئة أو الكود..." oninput="updateKiterunnerFilter(this.value, null)"
+                                    style="flex:1; min-width:190px; max-width:310px; padding:7px 12px; border-radius:8px; border:1px solid var(--border-color); background:#0f172a; color:#e2e8f0; font-size:0.82rem;" />
+                                <button type="button" class="export-btn kr-filter-btn" data-mode="all" onclick="updateKiterunnerFilter(null, 'all')" style="padding:5px 9px; font-size:0.75rem; border:1px solid #38bdf8; color:#38bdf8;">الكل (${normApis.length})</button>
+                                <button type="button" class="export-btn kr-filter-btn" data-mode="sensitive" onclick="updateKiterunnerFilter(null, 'sensitive')" style="padding:5px 9px; font-size:0.75rem;">🔥 حساسة/عالية (${sensitiveCount})</button>
+                                <button type="button" class="export-btn kr-filter-btn" data-mode="2xx" onclick="updateKiterunnerFilter(null, '2xx')" style="padding:5px 9px; font-size:0.75rem;">🟢 2xx (${count2xx})</button>
+                                <button type="button" class="export-btn kr-filter-btn" data-mode="protected" onclick="updateKiterunnerFilter(null, 'protected')" style="padding:5px 9px; font-size:0.75rem;">🔐 401/403 (${countProtected})</button>
+                                <button type="button" class="export-btn kr-filter-btn" data-mode="mutating" onclick="updateKiterunnerFilter(null, 'mutating')" style="padding:5px 9px; font-size:0.75rem;">📝 POST/PUT/DEL (${countMutating})</button>
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button type="button" id="btnCopyKiterunnerPlain" class="export-btn" onclick="copyKiterunnerPlainList(this)" style="padding:6px 11px; font-size:0.78rem; background:#1e293b; border:1px solid var(--border-color);">📋 نسخ الروابط (نص)</button>
+                            </div>
+                        </div>
+                    `;
+                }
+
+                renderKiterunnerFilteredRows();
 
             } else if (tool === 'origin') {
                 const origins = data.verified_origins || [];
@@ -5829,6 +6013,191 @@
             if (header) header.innerHTML = getStandaloneTableHeaderHtml(targetTool);
             if (body) {
                 body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">${cfg.icon} تم تجهيز الرابط <code style="direction:ltr; unicode-bidi:isolate;">${escapeHtml(url)}</code> من HTTPX لفحص <strong>${escapeHtml(cfg.name)}</strong> — اضغط زر التشغيل أعلاه للبدء.</td></tr>`;
+            }
+            const input = document.getElementById('standaloneTargetInput');
+            if (input) {
+                input.value = url;
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }
+
+        function getFilteredKiterunnerItems() {
+            const st = window._kiterunnerViewState || { items: [], filterMode: 'all', searchQuery: '' };
+            const q = (st.searchQuery || '').trim().toLowerCase();
+            return (st.items || []).filter(item => {
+                const sc = Number(item.status_code || 0);
+                if (st.filterMode === 'sensitive' && item.risk_level !== 'critical' && item.risk_level !== 'high') return false;
+                if (st.filterMode === '2xx' && !(sc >= 200 && sc < 300)) return false;
+                if (st.filterMode === 'protected' && sc !== 401 && sc !== 403) return false;
+                if (st.filterMode === 'mutating' && !['POST', 'PUT', 'DELETE', 'PATCH'].includes(item.method)) return false;
+                if (q) {
+                    const hay = `${item.method || ''} ${item.status_code || ''} ${item.path || ''} ${item.url || ''} ${item.category_label || ''} ${item.security_note || ''}`.toLowerCase();
+                    if (!hay.includes(q)) return false;
+                }
+                return true;
+            });
+        }
+
+        function updateKiterunnerFilter(searchVal, filterMode) {
+            if (!window._kiterunnerViewState) return;
+            if (searchVal !== null && searchVal !== undefined) {
+                window._kiterunnerViewState.searchQuery = String(searchVal);
+            }
+            if (filterMode) {
+                window._kiterunnerViewState.filterMode = filterMode;
+                document.querySelectorAll('.kr-filter-btn').forEach(btn => {
+                    const active = btn.dataset.mode === filterMode;
+                    btn.style.borderColor = active ? '#38bdf8' : '';
+                    btn.style.color = active ? '#38bdf8' : '';
+                });
+            }
+            window._kiterunnerViewState.visibleLimit = 200;
+            renderKiterunnerFilteredRows();
+        }
+
+        function loadMoreKiterunnerRows() {
+            if (!window._kiterunnerViewState) return;
+            window._kiterunnerViewState.visibleLimit = (window._kiterunnerViewState.visibleLimit || 200) + 200;
+            renderKiterunnerFilteredRows();
+        }
+
+        function renderKiterunnerFilteredRows() {
+            const body = document.getElementById('standaloneTableBody');
+            if (!body) return;
+            const st = window._kiterunnerViewState || { items: [], visibleLimit: 200 };
+            const filtered = getFilteredKiterunnerItems();
+            if (!filtered.length) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state">لا توجد مسارات API مطابقة للبحث أو الفلتر المحدد.</td></tr>`;
+                return;
+            }
+
+            const visibleLimit = Math.max(200, Number(st.visibleLimit || 200));
+            const visibleItems = filtered.slice(0, visibleLimit);
+            const remainingCount = filtered.length - visibleItems.length;
+
+            const riskLabels = {
+                critical: { text: '🔴 حرج (Critical)', cls: 'badge-critical' },
+                high: { text: '🟠 عالي (High)', cls: 'badge-high' },
+                medium: { text: '🟡 متوسط (Medium)', cls: 'badge-medium' },
+                low: { text: '🟢 قياسي (Low)', cls: 'badge-low' },
+            };
+
+            const rowsHtml = visibleItems.map((a, idx) => {
+                const rawUrl = String(a.url || '').trim();
+                const isSafeHref = /^https?:\/\//i.test(rawUrl);
+                const safeUrl = escapeHtml(rawUrl);
+                const safePath = escapeHtml(String(a.path || rawUrl));
+                const safeMethod = escapeHtml(String(a.method || 'GET').toUpperCase());
+                const code = Number(a.status_code || 0);
+                const codeText = code > 0 ? String(code) : '-';
+                let codeClass = 'badge-high';
+                if (code >= 200 && code < 300) codeClass = 'badge-low';
+                else if (code >= 300 && code < 400) codeClass = 'badge-medium';
+                else if (code === 401 || code === 403) codeClass = 'badge-info';
+                else if (code >= 500) codeClass = 'badge-critical';
+
+                const methodCls = ['DELETE', 'PUT', 'PATCH'].includes(a.method)
+                    ? 'badge-high'
+                    : (a.method === 'POST' ? 'badge-medium' : 'badge-info');
+
+                const riskMeta = riskLabels[a.risk_level] || riskLabels.low;
+                const safeCat = escapeHtml(String(a.category_label || 'مسار API'));
+                const safeNote = escapeHtml(String(a.security_note || ''));
+                const lenText = (a.content_length !== null && a.content_length !== undefined && !Number.isNaN(a.content_length))
+                    ? `${Number(a.content_length).toLocaleString()} B`
+                    : '—';
+
+                const flagPills = [];
+                if (a.is_swagger_or_doc) flagPills.push('<span class="badge badge-high" style="font-size:0.68rem;">📘 Docs/Swagger</span>');
+                if (a.is_actuator) flagPills.push('<span class="badge badge-critical" style="font-size:0.68rem;">⚙️ Actuator/Ops</span>');
+                if (a.is_auth_endpoint) flagPills.push('<span class="badge badge-medium" style="font-size:0.68rem;">🔐 Auth</span>');
+
+                const linkHtml = isSafeHref
+                    ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8; font-size:0.76rem; font-family:monospace; direction:ltr; unicode-bidi:isolate; display:inline-block; word-break:break-all;">${safeUrl} ↗</a>`
+                    : `<code style="color:#94a3b8; font-size:0.76rem;">${safeUrl}</code>`;
+
+                return `
+                    <tr>
+                        <td style="text-align: center; color: var(--text-muted);">${idx + 1}</td>
+                        <td>
+                            <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap; direction:ltr; unicode-bidi:isolate;">
+                                <span class="badge ${methodCls}" style="font-size:0.72rem; font-weight:700;">${safeMethod}</span>
+                                <span class="badge ${codeClass}" style="font-size:0.76rem; font-weight:700;">${escapeHtml(codeText)}</span>
+                            </div>
+                        </td>
+                        <td>
+                            <div><code style="color:#fbbf24; font-weight:700; font-size:0.86rem; direction:ltr; unicode-bidi:isolate; display:inline-block; word-break:break-all;">${safePath}</code></div>
+                            <div style="margin-top:3px;">${linkHtml}</div>
+                        </td>
+                        <td>
+                            <div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center;">
+                                <span class="badge ${riskMeta.cls}" style="font-size:0.71rem;">${riskMeta.text}</span>
+                                <span class="badge badge-info" style="font-size:0.7rem;">${safeCat}</span>
+                                ${flagPills.join('')}
+                            </div>
+                            ${safeNote ? `<div style="color:#cbd5e1; font-size:0.74rem; margin-top:4px;">${safeNote}</div>` : ''}
+                        </td>
+                        <td>
+                            <span style="color:#94a3b8; font-size:0.8rem; font-family:monospace; direction:ltr; unicode-bidi:isolate; display:inline-block;">${escapeHtml(lenText)}</span>
+                        </td>
+                        <td style="text-align: center; white-space: nowrap;">
+                            <div style="display:flex; flex-wrap:wrap; gap:4px; justify-content:center;">
+                                <button type="button" class="export-btn" data-copy-url="${safeUrl}" onclick="copyHttpxSingleUrl(this)" style="padding:3px 7px; font-size:0.72rem;" title="نسخ الرابط">📋</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainKiterunnerUrlToTool(this, 'wapiti')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(192,132,252,0.5); color:#c084fc;" title="فحص ديناميكي DAST عبر Wapiti">🕷️ DAST</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainKiterunnerUrlToTool(this, 'nuclei')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(56,189,248,0.5); color:#38bdf8;" title="فحص الثغرات عبر Nuclei">🔬 Nuclei</button>
+                                <button type="button" class="export-btn" data-chain-url="${safeUrl}" onclick="chainKiterunnerUrlToTool(this, 'httpx')" style="padding:3px 7px; font-size:0.72rem; border:1px solid rgba(52,211,153,0.5); color:#34d399;" title="فحص الترويسات والتقنيات عبر HTTPX">🌐 HTTPX</button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+
+            const loadMoreHtml = remainingCount > 0
+                ? `<tr>
+                       <td colspan="6" style="text-align:center; padding: 14px;">
+                           <button type="button" class="export-btn" onclick="loadMoreKiterunnerRows()" style="padding: 7px 18px; font-size: 0.82rem; border: 1px solid #38bdf8; color: #38bdf8;">
+                               ⬇️ عرض المزيد (عرض ${visibleItems.length} من ${filtered.length} — تبقّى ${remainingCount} مسار)
+                           </button>
+                       </td>
+                   </tr>`
+                : '';
+
+            body.innerHTML = rowsHtml + loadMoreHtml;
+        }
+
+        function copyKiterunnerPlainList(btnEl) {
+            const filtered = getFilteredKiterunnerItems();
+            if (!filtered.length) {
+                alert('لا توجد مسارات API لنسخها حالياً.');
+                return;
+            }
+            const plainText = filtered.map(item => `${item.method} ${item.url}`).filter(Boolean).join('\n');
+            navigator.clipboard.writeText(plainText).then(() => {
+                if (btnEl) {
+                    const orig = btnEl.textContent;
+                    btnEl.textContent = `✅ تم نسخ ${filtered.length} مسار`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 1800);
+                }
+            }).catch(e => {
+                alert('تعذر النسخ: ' + e.message);
+            });
+        }
+
+        function chainKiterunnerUrlToTool(btnEl, targetTool) {
+            const url = btnEl && btnEl.dataset ? btnEl.dataset.chainUrl : '';
+            if (!url || !STANDALONE_CONFIG[targetTool]) return;
+            selectStandaloneTool(targetTool);
+            const cfg = STANDALONE_CONFIG[targetTool];
+            const countBadge = document.getElementById('standaloneResultsCount');
+            const metaBadge = document.getElementById('standaloneResultsMetaBadge');
+            const header = document.getElementById('standaloneTableHeader');
+            const body = document.getElementById('standaloneTableBody');
+            if (countBadge) countBadge.textContent = '1 هدف جاهز';
+            if (metaBadge) metaBadge.textContent = 'منقول من Kiterunner';
+            if (header) header.innerHTML = getStandaloneTableHeaderHtml(targetTool);
+            if (body) {
+                body.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:#38bdf8; padding: 1.5rem;">${cfg.icon} تم تجهيز مسار الـ API <code style="direction:ltr; unicode-bidi:isolate;">${escapeHtml(url)}</code> من Kiterunner لفحص <strong>${escapeHtml(cfg.name)}</strong> — اضغط زر التشغيل أعلاه للبدء.</td></tr>`;
             }
             const input = document.getElementById('standaloneTargetInput');
             if (input) {

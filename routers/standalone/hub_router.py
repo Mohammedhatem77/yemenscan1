@@ -479,9 +479,177 @@ def save_standalone_to_db_endpoint(
                 "filtered_unsafe_ips": int(req.results.get("filtered_unsafe_ips") or 0),
             }
         elif tool_lower == "kiterunner":
-            api_endpoints = req.results.get("api_endpoints", [])
-            save_discovered_assets(db, scan_id, [], api_endpoints)
-            saved_assets_count = len(api_endpoints)
+            from core.standalone_tools.kiterunner_standalone import classify_api_endpoint
+
+            api_endpoints = req.results.get("api_endpoints") or []
+            target_url_val = str(req.results.get("target_url") or req.target or f"https://{domain_part}").strip()
+            diagnosis = str(
+                req.results.get("diagnosis_status")
+                or ("endpoints_found" if api_endpoints else "no_endpoints_found")
+            )
+            diag_reason = str(req.results.get("diagnostic_reason") or "").strip()
+            summary_txt = str(req.results.get("summary") or diag_reason or "").strip()
+            filter_stats = req.results.get("filter_stats") if isinstance(req.results.get("filter_stats"), dict) else {}
+            filter_diag_cat = str(
+                req.results.get("filter_diagnosis_category")
+                or filter_stats.get("diagnosis_category")
+                or diagnosis
+            )
+            wordlist_name = str(req.results.get("wordlist") or "routes-small.kite")
+
+            def _safe_int(val, default=None):
+                if val is None or isinstance(val, bool):
+                    return default
+                try:
+                    return int(val)
+                except (ValueError, TypeError):
+                    return default
+
+            # Aggregate endpoints by canonical URL so multiple HTTP methods on the same URL
+            # (e.g. GET + DELETE /api/users) preserve all methods and OR-merged sensitivity flags
+            # in PostgreSQL without overwriting one another in save_discovered_assets().
+            kr_by_url = {}
+            kr_url_order = []
+            raw_ep_total = 0
+
+            if isinstance(api_endpoints, list) and api_endpoints:
+                for ep in api_endpoints:
+                    if isinstance(ep, str):
+                        ep_u = ep.strip()
+                        if not ep_u:
+                            continue
+                        raw_ep_total += 1
+                        p_val = urlparse(ep_u).path or "/"
+                        intel = classify_api_endpoint(p_val)
+                        method_val = "GET"
+                        sc_int = 200
+                        clen_int = 0
+                        custom_ct = None
+                        is_swag = intel["is_swagger_or_doc"]
+                        is_auth = intel["is_auth_endpoint"]
+                        is_act = intel["is_actuator"]
+                        cat_key = intel["category"]
+                        url_val = ep_u
+                        path_final = p_val
+                    elif isinstance(ep, dict):
+                        path_val = str(ep.get("path") or ep.get("endpoint") or "").strip()
+                        url_val = str(ep.get("url") or "").strip()
+                        if not url_val and path_val:
+                            url_val = f"{target_url_val.rstrip('/')}/{path_val.lstrip('/')}"
+                        if not url_val:
+                            continue
+                        raw_ep_total += 1
+                        method_val = str(ep.get("method") or "GET").strip().upper() or "GET"
+                        sc_int = _safe_int(ep.get("status_code"), default=None)
+                        if sc_int is not None and not (100 <= sc_int <= 599):
+                            sc_int = None
+                        clen_raw = ep.get("content_length")
+                        if clen_raw is None:
+                            clen_raw = ep.get("length")
+                        clen_parsed = _safe_int(clen_raw, default=0)
+                        clen_int = clen_parsed if (clen_parsed is not None and clen_parsed >= 0) else 0
+                        path_final = path_val or (urlparse(url_val).path or "/")
+                        intel = classify_api_endpoint(
+                            path_final,
+                            method=method_val,
+                            status_code=sc_int,
+                        )
+                        custom_ct = ep.get("content_type")
+                        is_swag = bool(ep.get("is_swagger_or_doc", intel["is_swagger_or_doc"]))
+                        is_auth = bool(ep.get("is_auth_endpoint", intel["is_auth_endpoint"]))
+                        is_act = bool(ep.get("is_actuator", intel["is_actuator"]))
+                        cat_key = str(ep.get("category") or intel["category"])
+                    else:
+                        continue
+
+                    if url_val in kr_by_url:
+                        rec = kr_by_url[url_val]
+                        if method_val not in rec["_methods"]:
+                            rec["_methods"].append(method_val)
+                        if rec["status_code"] is None and sc_int is not None:
+                            rec["status_code"] = sc_int
+                        if clen_int > rec["content_length"]:
+                            rec["content_length"] = clen_int
+                        rec["is_swagger_or_doc"] = rec["is_swagger_or_doc"] or is_swag
+                        rec["is_auth_endpoint"] = rec["is_auth_endpoint"] or is_auth
+                        rec["is_actuator"] = rec["is_actuator"] or is_act
+                        if custom_ct and not rec.get("_custom_ct"):
+                            rec["_custom_ct"] = custom_ct
+                    else:
+                        kr_url_order.append(url_val)
+                        kr_by_url[url_val] = {
+                            "url": url_val,
+                            "path": path_final,
+                            "status_code": sc_int,
+                            "content_length": clen_int,
+                            "_methods": [method_val],
+                            "_category": cat_key,
+                            "_custom_ct": custom_ct,
+                            "is_swagger_or_doc": is_swag,
+                            "is_auth_endpoint": is_auth,
+                            "is_actuator": is_act,
+                        }
+
+            kr_api_records = []
+            for u_key in kr_url_order:
+                rec = kr_by_url[u_key]
+                methods_str = ", ".join(rec["_methods"])
+                ct_val = rec["_custom_ct"] or f"{methods_str} ({rec['_category']})"
+                kr_api_records.append({
+                    "url": rec["url"],
+                    "path": rec["path"],
+                    "status_code": rec["status_code"],
+                    "content_length": rec["content_length"],
+                    "content_type": ct_val,
+                    "is_swagger_or_doc": rec["is_swagger_or_doc"],
+                    "is_auth_endpoint": rec["is_auth_endpoint"],
+                    "is_actuator": rec["is_actuator"],
+                })
+
+            max_kr_db_assets = 500
+            assets_capped = False
+            if len(kr_api_records) > max_kr_db_assets:
+                kr_api_records = kr_api_records[:max_kr_db_assets]
+                assets_capped = True
+
+            if kr_api_records:
+                save_discovered_assets(db, scan_id, [], kr_api_records)
+                saved_assets_count = len(kr_api_records)
+            else:
+                audit_host = f"[{domain_part}]" if ":" in domain_part and not domain_part.startswith("[") else domain_part
+                audit_url = target_url_val if target_url_val.startswith(("http://", "https://")) else f"https://{audit_host}"
+                kr_audit_asset = [{
+                    "url": audit_url,
+                    "title": f"Kiterunner API Audit: {domain_part} ({filter_diag_cat})",
+                    "webserver": "Kiterunner",
+                    "tech": ["Kiterunner-Audit", diagnosis, filter_diag_cat, wordlist_name],
+                    "provider": "API Route Discovery Audit",
+                    "hosting_type": "kiterunner_audit",
+                    "scope_badge": summary_txt or "0 exposed API routes discovered",
+                }]
+                save_discovered_assets(db, scan_id, kr_audit_asset, [])
+                saved_assets_count = 1
+
+            extra_stats = {
+                "diagnosis_status": diagnosis,
+                "filter_diagnosis_category": filter_diag_cat,
+                "raw_event_count": _safe_int(req.results.get("raw_event_count"), 0) or 0,
+                "duplicate_count": _safe_int(req.results.get("duplicate_count"), 0) or 0,
+                "total_api_endpoints": _safe_int(req.results.get("total_api_endpoints"), raw_ep_total) or raw_ep_total,
+                "unique_saved_urls": len(kr_api_records),
+                "assets_capped": assets_capped,
+                "sensitive_endpoints_count": _safe_int(req.results.get("sensitive_endpoints_count"), 0) or 0,
+                "swagger_count": _safe_int(req.results.get("swagger_count"), sum(1 for r in kr_api_records if r.get("is_swagger_or_doc"))) or 0,
+                "auth_count": _safe_int(req.results.get("auth_count"), sum(1 for r in kr_api_records if r.get("is_auth_endpoint"))) or 0,
+                "actuator_count": _safe_int(req.results.get("actuator_count"), sum(1 for r in kr_api_records if r.get("is_actuator"))) or 0,
+                "waf_block_filtered": _safe_int(filter_stats.get("waf_block_filtered"), 0) or 0,
+                "rate_limit_filtered": _safe_int(filter_stats.get("rate_limit_filtered"), 0) or 0,
+                "methods": req.results.get("methods") if isinstance(req.results.get("methods"), dict) else {},
+                "status_code_counts": req.results.get("status_code_counts") if isinstance(req.results.get("status_code_counts"), dict) else {},
+                "filter_stats": filter_stats,
+                "diagnostic_reason": diag_reason,
+                "wordlist": wordlist_name,
+            }
         elif tool_lower in ("nuclei", "wapiti"):
             findings = req.results.get("findings", [])
             ingest_vulnerabilities(db, scan_id, findings)
