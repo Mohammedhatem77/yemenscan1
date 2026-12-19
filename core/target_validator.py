@@ -741,14 +741,91 @@ def validate_standalone_target(tool_name: str, target: Any) -> Any:
     elif t_clean == "nuclei":
         if not isinstance(target, str):
             raise TargetValidationError("هدف Nuclei يجب أن يكون رابطاً أو نطاقاً أو عنوان IP صالحاً.", status_code=400)
-        u = target.strip()
-        h = u
-        if "://" in h:
-            h = h.split("://", 1)[1]
-        h = h.split("/", 1)[0].split(":", 1)[0].rstrip(".")
-        if not h:
+        u = target.strip(" ")
+        if not u:
             raise TargetValidationError("هدف Nuclei غير صالح أو فارغ.", status_code=400)
-        is_safe, reason = is_safe_host_or_ip(h)
+        if len(u) > 2048:
+            raise TargetValidationError("هدف Nuclei طويل جداً (الحد الأقصى 2048 حرفاً).", status_code=400)
+        if u.startswith("-") or any(ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in u):
+            raise TargetValidationError(
+                "هدف Nuclei غير صالح أمنياً: لا يُسمح بالمسافات أو فواصل الأسطر أو المحارف الخاصة (\\) أو البدء بـ '-'.",
+                status_code=400,
+            )
+
+        # Normalize scheme if present and enforce strict http/https allowlist
+        if "://" in u:
+            scheme_part, rest_part = u.split("://", 1)
+            scheme_low = scheme_part.lower()
+            if scheme_low not in ("http", "https"):
+                raise TargetValidationError(
+                    f"بروتوكول '{scheme_part}://' غير مسموح في Nuclei؛ يُسمح فقط بـ http:// أو https://.",
+                    status_code=400,
+                )
+            u = f"{scheme_low}://{rest_part}"
+            p = urlparse(u)
+            if p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+                raise TargetValidationError(
+                    "هدف Nuclei مرفوض أمنياً: لا يُسمح ببيانات المصادقة (@) داخل الرابط لمنع تجاوز حارس SSRF.",
+                    status_code=400,
+                )
+            try:
+                port_val = p.port
+            except ValueError:
+                raise TargetValidationError(f"رقم المنفذ غير صالح في هدف Nuclei: {u}", status_code=400)
+            if port_val is not None and not (1 <= port_val <= 65535):
+                raise TargetValidationError(f"رقم المنفذ '{port_val}' خارج المجال المسموح (1 إلى 65535).", status_code=400)
+            host = (p.hostname or "").strip().lower().rstrip(".")
+            if not host:
+                raise TargetValidationError(f"تعذر استخراج اسم المضيف من هدف Nuclei: {u}", status_code=400)
+        else:
+            # First check bare IPv4 / IPv6 literal (e.g., 93.184.216.34 or 2606:2800:...)
+            bare_ip_matched = False
+            try:
+                ipaddress.ip_address(u)
+                host = u.lower()
+                bare_ip_matched = True
+            except ValueError:
+                pass
+
+            if not bare_ip_matched:
+                # Reject dangerous pseudo-schemes without '://' (javascript:, file:, data:, ftp:, etc.)
+                if re.match(r"^(javascript|data|vbscript|file|mailto|ftp|gopher|ldap|ldaps|telnet|dict|ssh):", u, re.IGNORECASE):
+                    raise TargetValidationError(
+                        "بروتوكول الهدف غير مسموح به أمنياً في Nuclei.",
+                        status_code=400,
+                    )
+                if "@" in u.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]:
+                    raise TargetValidationError(
+                        "هدف Nuclei مرفوض أمنياً: لا يُسمح برمز (@) في اسم المضيف لمنع تجاوز حارس SSRF.",
+                        status_code=400,
+                    )
+                p = urlparse(f"http://{u}")
+                if p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+                    raise TargetValidationError(
+                        "هدف Nuclei مرفوض أمنياً: لا يُسمح ببيانات المصادقة (@) لمنع تجاوز حارس SSRF.",
+                        status_code=400,
+                    )
+                try:
+                    port_val = p.port
+                except ValueError:
+                    raise TargetValidationError(f"رقم المنفذ غير صالح في هدف Nuclei: {u}", status_code=400)
+                if port_val is not None and not (1 <= port_val <= 65535):
+                    raise TargetValidationError(f"رقم المنفذ '{port_val}' خارج المجال المسموح (1 إلى 65535).", status_code=400)
+                host = (p.hostname or "").strip().lower().rstrip(".")
+                if not host:
+                    raise TargetValidationError("هدف Nuclei غير صالح أو فارغ.", status_code=400)
+
+        is_direct_ip = False
+        try:
+            ipaddress.ip_address(host)
+            is_direct_ip = True
+        except ValueError:
+            pass
+
+        if not is_direct_ip and not is_authorized_local_target(host):
+            validate_domain_syntax(host)
+
+        is_safe, reason = is_safe_host_or_ip(host)
         if not is_safe:
             raise TargetValidationError(f"هدف Nuclei غير مسموح به أمنياً: {reason}", status_code=400)
         return u

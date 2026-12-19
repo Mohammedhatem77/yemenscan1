@@ -23,7 +23,7 @@ from core.db_service import (
     ingest_vulnerabilities,
     save_discovered_assets,
 )
-from core.dependencies import get_current_user
+from core.dependencies import RoleChecker, get_current_user
 from core.scan_access import authorize_scan_access
 from core.session import get_session_dir, get_status
 from core.standalone_tools.common import get_tools_readiness_status
@@ -38,12 +38,13 @@ from routers.standalone.schemas import (
 )
 
 router = APIRouter()
+_analyst_or_admin = RoleChecker(["admin", "analyst"])
 
 
 @router.post("/api/tools/nuclei", tags=[TAG_STANDALONE])
 def run_standalone_nuclei_endpoint(
     req: StandaloneNucleiReq,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_analyst_or_admin),
 ):
     """تشغيل Nuclei المستقل لفحص الثغرات وفق قوالب محددة ودرجات الخطورة عبر Celery."""
     if not req.target_url:
@@ -52,13 +53,24 @@ def run_standalone_nuclei_endpoint(
         clean_target = validate_standalone_target("nuclei", req.target_url)
     except TargetValidationError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+
+    from core.nuclei_standalone import sanitize_legacy_nuclei_options
+    try:
+        clean_sev, clean_cat, clean_tags = sanitize_legacy_nuclei_options(
+            severity=req.severity,
+            category=req.category,
+            tags=req.tags,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
     opts = {}
-    if req.severity:
-        opts["severity"] = req.severity
-    if req.category:
-        opts["category"] = req.category
-    if req.tags:
-        opts["tags"] = req.tags
+    if clean_sev:
+        opts["severity"] = clean_sev
+    if clean_cat:
+        opts["category"] = clean_cat
+    if clean_tags:
+        opts["tags"] = clean_tags
     try:
         return dispatch_standalone_tool(
             "nuclei",
@@ -173,13 +185,32 @@ def save_standalone_to_db_endpoint(
         if not domain_part:
             domain_part = "standalone-target"
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        rand_id = uuid.uuid4().hex[:6]
-        scan_id = f"standalone_{req.tool}_{timestamp}_{rand_id}"
-
-        create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
-
         tool_lower = req.tool.lower().strip()
+        reused_existing_nuclei = False
+        reused_existing_status = "completed"
+        if tool_lower == "nuclei":
+            source_scan_id = str(req.results.get("scan_id") or "").strip()
+            if source_scan_id.startswith("standalone_nuclei_"):
+                from models.scan import ScanSessions
+                existing_sess = (
+                    db.query(ScanSessions)
+                    .filter(
+                        ScanSessions.scan_id == source_scan_id,
+                        ScanSessions.owner_id == current_user.id,
+                    )
+                    .first()
+                )
+                if existing_sess is not None and getattr(existing_sess, "scan_id", None) == source_scan_id:
+                    scan_id = source_scan_id
+                    reused_existing_nuclei = True
+                    reused_existing_status = str(getattr(existing_sess, "status", None) or "completed")
+
+        if not reused_existing_nuclei:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            rand_id = uuid.uuid4().hex[:6]
+            scan_id = f"standalone_{req.tool}_{timestamp}_{rand_id}"
+            create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
+
         saved_assets_count = 0
         saved_vulns_count = 0
         extra_stats = {}
@@ -651,9 +682,96 @@ def save_standalone_to_db_endpoint(
                 "wordlist": wordlist_name,
             }
         elif tool_lower == "nuclei":
-            findings = req.results.get("findings", [])
-            ingest_vulnerabilities(db, scan_id, findings)
-            saved_vulns_count = len(findings)
+            raw_findings = req.results.get("findings") or []
+            valid_findings = [f for f in raw_findings if isinstance(f, dict)] if isinstance(raw_findings, list) else []
+            max_nuclei_db_findings = 500
+            findings_capped = len(valid_findings) > max_nuclei_db_findings
+            capped_findings = valid_findings[:max_nuclei_db_findings]
+
+            repo_ver_id = req.results.get("repository_version_id")
+            upstream_ver = str(req.results.get("upstream_version") or req.results.get("templates_version") or "").strip()
+            policy_ver = str(req.results.get("policy_version") or "").strip()
+            lifecycle = req.results.get("template_lifecycle") if isinstance(req.results.get("template_lifecycle"), dict) else {}
+            sev_counts = req.results.get("severity_counts") if isinstance(req.results.get("severity_counts"), dict) else {}
+            raw_counts = req.results.get("raw_counts") if isinstance(req.results.get("raw_counts"), dict) else {}
+            dns_unresolved = bool(req.results.get("dns_unresolved", False))
+            diagnosis = str(
+                req.results.get("diagnosis_status")
+                or ("dns_unresolved" if dns_unresolved else ("findings_found" if capped_findings else "clean_no_findings"))
+            )
+            summary_txt = str(req.results.get("summary") or "").strip()
+            dur_raw = req.results.get("execution_duration_seconds")
+            try:
+                dur_val = float(dur_raw) if dur_raw is not None and not isinstance(dur_raw, bool) else 0.0
+            except (ValueError, TypeError):
+                dur_val = 0.0
+
+            target_url_val = str(req.results.get("target") or req.results.get("target_url") or req.target or f"https://{domain_part}").strip()
+            audit_host = f"[{domain_part}]" if ":" in domain_part and not domain_part.startswith("[") else domain_part
+            audit_url = target_url_val if target_url_val.lower().startswith(("http://", "https://")) else f"https://{audit_host}"
+            exec_tpls = lifecycle.get("executed", 0) if isinstance(lifecycle, dict) else 0
+            sel_tpls = lifecycle.get("selected", 0) if isinstance(lifecycle, dict) else 0
+            nuclei_audit_asset = [{
+                "url": audit_url,
+                "title": f"Nuclei Audit: {domain_part} ({upstream_ver or 'catalog'} / {diagnosis})",
+                "webserver": "ProjectDiscovery Nuclei",
+                "tech": [t for t in ["Nuclei", upstream_ver or None, diagnosis, f"exec:{exec_tpls}/{sel_tpls}" if sel_tpls else None] if t],
+                "provider": "Vulnerability Template Scanner (Nuclei)",
+                "hosting_type": "nuclei_audit",
+                "scope_badge": summary_txt or f"{len(capped_findings)} findings ({exec_tpls}/{sel_tpls} templates)",
+            }]
+            vuln_ingest_warning = None
+            if reused_existing_nuclei:
+                from models.scan import Assets, VulnerabilityFindings
+                existing_assets_cnt = int(db.query(Assets).filter(Assets.scan_id == scan_id).count() or 0)
+                if existing_assets_cnt > 0:
+                    saved_assets_count = existing_assets_cnt
+                else:
+                    save_discovered_assets(db, scan_id, nuclei_audit_asset, [])
+                    saved_assets_count = 1
+
+                existing_vulns_cnt = int(
+                    db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).count() or 0
+                )
+                if existing_vulns_cnt > 0:
+                    saved_vulns_count = existing_vulns_cnt
+                elif capped_findings:
+                    try:
+                        with db.begin_nested():
+                            ingest_vulnerabilities(db, scan_id, capped_findings)
+                        saved_vulns_count = len(capped_findings)
+                    except Exception as ingest_err:
+                        vuln_ingest_warning = str(ingest_err)[:240]
+                        saved_vulns_count = 0
+            else:
+                save_discovered_assets(db, scan_id, nuclei_audit_asset, [])
+                saved_assets_count = 1
+
+                if capped_findings:
+                    try:
+                        with db.begin_nested():
+                            ingest_vulnerabilities(db, scan_id, capped_findings)
+                        saved_vulns_count = len(capped_findings)
+                    except Exception as ingest_err:
+                        vuln_ingest_warning = str(ingest_err)[:240]
+                        saved_vulns_count = 0
+
+            extra_stats = {
+                "repository_version_id": repo_ver_id,
+                "upstream_version": upstream_ver or None,
+                "policy_version": policy_ver or None,
+                "template_lifecycle": lifecycle,
+                "diagnosis_status": diagnosis,
+                "dns_unresolved": dns_unresolved,
+                "severity_counts": sev_counts,
+                "raw_counts": raw_counts,
+                "reported_findings_count": len(valid_findings),
+                "findings_capped": findings_capped,
+                "execution_duration_seconds": dur_val,
+                "source_scan_id": req.results.get("scan_id"),
+            }
+            if vuln_ingest_warning:
+                extra_stats["vuln_ingest_warning"] = vuln_ingest_warning
         elif tool_lower == "wapiti":
             raw_findings = req.results.get("findings") or []
             valid_findings = [f for f in raw_findings if isinstance(f, dict)] if isinstance(raw_findings, list) else []
@@ -832,11 +950,21 @@ def save_standalone_to_db_endpoint(
             "completed_at": datetime.now(timezone.utc).isoformat(),
             **extra_stats,
         }
-        complete_scan_session(db, scan_id, status="completed", stats_summary=standalone_stats)
+        complete_scan_session(
+            db,
+            scan_id,
+            status=reused_existing_status if reused_existing_nuclei else "completed",
+            stats_summary=standalone_stats,
+        )
         return {
             "status": "success",
             "scan_id": scan_id,
-            "message": f"تم حفظ نتائج أداة {req.tool} بنجاح في قاعدة البيانات!",
+            "already_persisted": reused_existing_nuclei,
+            "message": (
+                f"تم تأكيد وتحديث حفظ جلسة فحص {req.tool} في قاعدة البيانات دون تكرار!"
+                if reused_existing_nuclei
+                else f"تم حفظ نتائج أداة {req.tool} بنجاح في قاعدة البيانات!"
+            ),
         }
     except Exception as e:
         raise HTTPException(

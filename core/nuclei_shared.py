@@ -10,6 +10,7 @@ JSON output parsers, and execution provenance definitions shared between:
 Maintains strict provenance, classification truth, and zero duplicate logic.
 """
 
+import ipaddress
 import os
 import json
 from urllib.parse import urlparse
@@ -88,7 +89,11 @@ def normalize_target_origin(url_str: str) -> Optional[str]:
         if proto not in ("http", "https"):
             return None
     else:
-        raw = f"http://{raw}"
+        try:
+            ipaddress.ip_address(raw)
+            raw = f"http://[{raw}]" if ":" in raw else f"http://{raw}"
+        except ValueError:
+            raw = f"http://{raw}"
     try:
         parsed = urlparse(raw)
         scheme = (parsed.scheme or "http").lower()
@@ -97,12 +102,13 @@ def normalize_target_origin(url_str: str) -> Optional[str]:
         hostname = (parsed.hostname or "").lower().rstrip(".")
         if not hostname:
             return None
+        fmt_host = f"[{hostname}]" if ":" in hostname else hostname
         port = parsed.port
         if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) or port is None:
-            return f"{scheme}://{hostname}"
+            return f"{scheme}://{fmt_host}"
         if port is not None:
-            return f"{scheme}://{hostname}:{port}"
-        return f"{scheme}://{hostname}"
+            return f"{scheme}://{fmt_host}:{port}"
+        return f"{scheme}://{fmt_host}"
     except Exception:
         return None
 

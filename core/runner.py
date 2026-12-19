@@ -2,6 +2,7 @@ import os
 import subprocess
 import shutil
 import threading
+import time
 import uuid
 import atexit
 from typing import List, Tuple, Optional, Dict, Set
@@ -11,6 +12,54 @@ _ACTIVE_PROCS: Dict[str, Set[subprocess.Popen]] = {}
 _ACTIVE_CONTAINERS: Dict[str, Set[str]] = {}
 _CANCELLED_SCANS: Set[str] = set()
 _LOCK = threading.Lock()
+_CANCEL_REDIS_PREFIX = "yemenscan:scan:cancelled:"
+_CANCEL_REDIS_TTL_SECONDS = 3600
+_CANCEL_REDIS_FAIL_UNTIL: float = 0.0
+_CANCEL_REDIS_CLIENT = None
+
+
+def _get_cancel_redis_client():
+    """Returns a short-timeout Redis client for cross-container cancellation, with failure backoff."""
+    global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
+    now = time.monotonic()
+    if now < _CANCEL_REDIS_FAIL_UNTIL:
+        return None
+    if _CANCEL_REDIS_CLIENT is not None:
+        return _CANCEL_REDIS_CLIENT
+    try:
+        import redis
+        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0").strip()
+        if not redis_url:
+            _CANCEL_REDIS_FAIL_UNTIL = now + 30.0
+            return None
+        client = redis.Redis.from_url(
+            redis_url,
+            socket_connect_timeout=0.25,
+            socket_timeout=0.25,
+            decode_responses=True,
+        )
+        client.ping()
+        _CANCEL_REDIS_CLIENT = client
+        return client
+    except Exception:
+        _CANCEL_REDIS_CLIENT = None
+        _CANCEL_REDIS_FAIL_UNTIL = now + 15.0
+        return None
+
+
+def _cancel_marker_path(scan_id: Optional[str]) -> Optional[str]:
+    """Resolves the shared-volume cancellation marker file inside the scan session directory."""
+    if not scan_id or not isinstance(scan_id, str):
+        return None
+    clean_sid = scan_id.strip()
+    if not clean_sid or "/" in clean_sid or "\\" in clean_sid or ".." in clean_sid:
+        return None
+    try:
+        from core.session import get_session_dir
+        sdir = get_session_dir(clean_sid)
+        return os.path.join(sdir, ".cancelled")
+    except Exception:
+        return None
 
 def get_docker_cmd() -> str:
     """Finds the docker executable path, prioritizing native environment CLI."""
@@ -45,44 +94,115 @@ class ScanCancelledException(Exception):
     pass
 
 def mark_scan_cancelled(scan_id: str) -> None:
-    """Marks a scan session as cancelled and terminates any active subprocesses or containers for that scan."""
+    """
+    Marks a scan session as cancelled across BOTH local process memory and shared
+    cross-container channels (shared session_dir `.cancelled` marker + Redis key),
+    and immediately terminates any active local subprocesses or containers.
+    """
+    global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
+    if not scan_id:
+        return
+
     with _LOCK:
         _CANCELLED_SCANS.add(scan_id)
-        
-        # Terminate all active subprocesses belonging to this scan
         procs = list(_ACTIVE_PROCS.get(scan_id, set()))
-        for proc in procs:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-                
-        # Remove and stop all active docker containers belonging to this scan
         containers = list(_ACTIVE_CONTAINERS.get(scan_id, set()))
-        for container_name in containers:
-            try:
-                subprocess.run(
-                    [get_docker_cmd(), "rm", "-f", container_name],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5
-                )
-            except Exception:
-                pass
+
+    # 1. Cross-container shared-volume marker (fast, zero network dependency when session_dir exists)
+    marker_path = _cancel_marker_path(scan_id)
+    if marker_path and os.path.isdir(os.path.dirname(marker_path)):
+        try:
+            with open(marker_path, "w", encoding="utf-8") as mf:
+                mf.write(str(int(time.time())))
+        except Exception:
+            pass
+
+    # 2. Cross-container Redis cancellation key (covers pre-directory/distributed workers)
+    r_client = _get_cancel_redis_client()
+    if r_client is not None:
+        try:
+            r_client.setex(f"{_CANCEL_REDIS_PREFIX}{scan_id}", _CANCEL_REDIS_TTL_SECONDS, "1")
+        except Exception:
+            _CANCEL_REDIS_CLIENT = None
+            _CANCEL_REDIS_FAIL_UNTIL = time.monotonic() + 15.0
+
+    # 3. Terminate all active local subprocesses belonging to this scan
+    for proc in procs:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    # 4. Remove and stop all active local docker containers belonging to this scan
+    for container_name in containers:
+        try:
+            subprocess.run(
+                [get_docker_cmd(), "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5
+            )
+        except Exception:
+            pass
+
 
 def is_scan_cancelled(scan_id: str) -> bool:
-    """Checks if a scan has been flagged as cancelled."""
+    """
+    Checks if a scan has been flagged as cancelled in local memory, shared session_dir
+    `.cancelled` marker, or Redis cross-container cancellation key.
+    """
+    global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
+    if not scan_id:
+        return False
+
     with _LOCK:
-        return scan_id in _CANCELLED_SCANS
+        if scan_id in _CANCELLED_SCANS:
+            return True
+
+    marker_path = _cancel_marker_path(scan_id)
+    if marker_path and os.path.isfile(marker_path):
+        with _LOCK:
+            _CANCELLED_SCANS.add(scan_id)
+        return True
+
+    r_client = _get_cancel_redis_client()
+    if r_client is not None:
+        try:
+            if r_client.exists(f"{_CANCEL_REDIS_PREFIX}{scan_id}"):
+                with _LOCK:
+                    _CANCELLED_SCANS.add(scan_id)
+                return True
+        except Exception:
+            _CANCEL_REDIS_CLIENT = None
+            _CANCEL_REDIS_FAIL_UNTIL = time.monotonic() + 15.0
+
+    return False
+
 
 def clear_scan_cancelled(scan_id: str) -> None:
-    """Cleans up cancellation flags and process records for a scan session."""
+    """Cleans up cancellation flags (memory, marker file, Redis) and process records for a scan session."""
+    global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
+    if not scan_id:
+        return
     with _LOCK:
         _CANCELLED_SCANS.discard(scan_id)
         _ACTIVE_PROCS.pop(scan_id, None)
         _ACTIVE_CONTAINERS.pop(scan_id, None)
 
-import time
+    marker_path = _cancel_marker_path(scan_id)
+    if marker_path and os.path.isfile(marker_path):
+        try:
+            os.remove(marker_path)
+        except OSError:
+            pass
+
+    r_client = _get_cancel_redis_client()
+    if r_client is not None:
+        try:
+            r_client.delete(f"{_CANCEL_REDIS_PREFIX}{scan_id}")
+        except Exception:
+            _CANCEL_REDIS_CLIENT = None
+            _CANCEL_REDIS_FAIL_UNTIL = time.monotonic() + 15.0
 
 def get_docker_volume_path(local_path: str) -> str:
     """
@@ -179,7 +299,7 @@ def _communicate_with_idle_watchdog(
     volume_dir disk mutations. Only triggers idle timeout when a container is genuinely
     silent and inactive; never prematurely kills active crawls or scans.
     """
-    if not isinstance(proc, subprocess.Popen):
+    if not (isinstance(subprocess.Popen, type) and isinstance(proc, subprocess.Popen)):
         return proc.communicate(timeout=hard_timeout)
 
     stdout_chunks: List[str] = []
@@ -280,6 +400,7 @@ def run_docker_tool(
     extra_hosts: Optional[Dict[str, str]] = None,
     retries: int = 0,
     idle_timeout: Optional[int] = None,
+    combine_stderr_on_success: bool = False,
 ) -> Tuple[bool, str]:
     """
     Executes a security tool inside a temporary Docker container mounting volume_dir to /data
@@ -307,7 +428,13 @@ def run_docker_tool(
                     for host_p, cont_p in extra_volumes:
                         translated = translated.replace(cont_p, host_p)
                 local_args.append(translated)
-            return run_local_tool([local_bin] + local_args, cwd=volume_dir, timeout=timeout, scan_id=scan_id)
+            return run_local_tool(
+                [local_bin] + local_args,
+                cwd=volume_dir,
+                timeout=timeout,
+                scan_id=scan_id,
+                combine_stderr_on_success=combine_stderr_on_success,
+            )
 
     # 2. Strict Docker Execution
     if not is_docker_available():
@@ -385,6 +512,9 @@ def run_docker_tool(
                 raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
 
             if proc.returncode == 0:
+                if combine_stderr_on_success and stderr:
+                    combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
+                    return True, combined
                 return True, stdout
             else:
                 err_msg = (stderr or "").strip()
@@ -409,11 +539,30 @@ def run_docker_tool(
             if isinstance(partial_stdout, bytes):
                 partial_stdout = partial_stdout.decode("utf-8", errors="replace")
 
-            # Check if volume directory produced valid output files before timeout
+            # Check if volume directory produced real output evidence before timeout
+            # (strictly exclude pre-existing input/manifest files such as nuclei_targets.txt)
+            _ignored_input_files = {
+                "nuclei_targets.txt",
+                "targets.txt",
+                "input.txt",
+                "hosts.txt",
+                "domains.txt",
+                "urls.txt",
+                "status.json",
+                "nuclei_frozen_selection.json",
+                "nuclei_template_manifest.json",
+            }
             has_vol_evidence = False
             try:
                 if volume_dir and os.path.exists(volume_dir):
-                    ev_files = [f for f in os.listdir(volume_dir) if f.endswith((".jsonl", ".txt", ".json")) and os.path.getsize(os.path.join(volume_dir, f)) > 0]
+                    ev_files = [
+                        f for f in os.listdir(volume_dir)
+                        if not f.startswith(".")
+                        and f.lower() not in _ignored_input_files
+                        and f.endswith((".jsonl", ".txt", ".json"))
+                        and os.path.isfile(os.path.join(volume_dir, f))
+                        and os.path.getsize(os.path.join(volume_dir, f)) > 0
+                    ]
                     if ev_files:
                         has_vol_evidence = True
             except Exception:
@@ -457,7 +606,8 @@ def run_local_tool(
     cmd: List[str],
     cwd: str,
     timeout: int = 60,
-    scan_id: Optional[str] = None
+    scan_id: Optional[str] = None,
+    combine_stderr_on_success: bool = False,
 ) -> Tuple[bool, str]:
     """Executes a local command line tool with working directory, timeout, and scan cancellation support."""
     if scan_id and is_scan_cancelled(scan_id):
@@ -487,6 +637,9 @@ def run_local_tool(
             raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")
 
         if proc.returncode == 0:
+            if combine_stderr_on_success and stderr:
+                combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
+                return True, combined
             return True, stdout
         else:
             return False, f"Process returned code {proc.returncode}: {stderr}"

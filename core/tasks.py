@@ -13,6 +13,7 @@ import logging
 from typing import Optional, Dict, Any
 
 from core.celery_app import celery_app, is_celery_broker_reachable
+from core.fs_utils import atomic_write_json
 from core.session import (
     create_standalone_session,
     get_session_dir,
@@ -142,6 +143,38 @@ def celery_run_standalone_tool(
 
     session_dir = get_session_dir(scan_id)
     opts = options or {}
+
+    # Cross-container cancellation guard: abort cleanly if user stopped scan while queued
+    from core.runner import is_scan_cancelled
+    if is_scan_cancelled(scan_id):
+        stopped_res = {
+            "tool": tool_clean,
+            "status": "stopped",
+            "scan_id": scan_id,
+            "target": str(clean_target),
+            "total_findings": 0,
+            "findings": [],
+            "error_message": "تم إيقاف الفحص بواسطة المستخدم قبل بدء التنفيذ.",
+        }
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool=tool_clean,
+            progress=100,
+            is_completed=True,
+            has_error=False,
+            error=None,
+            tool_status={tool_clean: "stopped"},
+            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} قبل البدء بناءً على طلب المستخدم.",
+        )
+        try:
+            with SessionLocal() as db:
+                complete_scan_session(db, scan_id, status="stopped")
+        except Exception:
+            pass
+        return stopped_res
+
     logger.info("[Celery Worker] Starting standalone tool %s for scan %s (target=%s)", tool_clean, scan_id, clean_target)
 
     update_status(
@@ -205,16 +238,28 @@ def celery_run_standalone_tool(
         else:
             raise ValueError(f"Unhandled tool: {tool_clean}")
 
-        # Persist results in session directory
+        # Persist results atomically in session directory
         results_file = os.path.join(session_dir, "results.json")
         try:
-            with open(results_file, "w", encoding="utf-8") as rf:
-                json.dump(res, rf, ensure_ascii=False, indent=2)
+            atomic_write_json(
+                results_file,
+                res,
+                indent=2,
+                ensure_ascii=False,
+                prefix=".results.",
+                suffix=".tmp",
+            )
         except Exception as fe:
             logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
 
         # Resolve honest completion status (supporting completed, partial, stopped, failed)
+        # Never overwrite a user-issued cross-container stop with completed/failed
         res_status = str(res.get("status") or "failed").lower()
+        if is_scan_cancelled(scan_id) and res_status != "stopped":
+            res_status = "stopped"
+            if isinstance(res, dict):
+                res["status"] = "stopped"
+                res.setdefault("error_message", "تم إيقاف الفحص بواسطة المستخدم.")
         if res_status == "success":
             final_status = "completed"
             final_stage = "completed"
@@ -232,7 +277,7 @@ def celery_run_standalone_tool(
             final_stage = "failed"
             has_err = True
 
-        # Save results and 7-state template_lifecycle directly in status.json
+        # Save results and 7-state template_lifecycle atomically in status.json
         status_file = os.path.join(session_dir, "status.json")
         try:
             if os.path.exists(status_file):
@@ -241,20 +286,94 @@ def celery_run_standalone_tool(
                 s_dict["results"] = res
                 if isinstance(res.get("template_lifecycle"), dict):
                     s_dict["template_lifecycle"] = res["template_lifecycle"]
-                with open(status_file, "w", encoding="utf-8") as sf:
-                    json.dump(s_dict, sf, ensure_ascii=False, indent=2)
+                atomic_write_json(
+                    status_file,
+                    s_dict,
+                    indent=2,
+                    ensure_ascii=False,
+                    prefix=".status.",
+                    suffix=".tmp",
+                )
         except Exception:
             pass
 
-        # Persist findings and final session state in PostgreSQL for catalog-driven Nuclei scans
+        # Persist audit asset, findings, and final session state in PostgreSQL for catalog-driven Nuclei scans
         if tool_clean == "nuclei" and opts.get("profile") == "independent_catalog":
             try:
-                from core.db_service import ingest_vulnerabilities
+                from urllib.parse import urlparse as _nuc_urlparse
+                from core.db_service import ingest_vulnerabilities, save_discovered_assets
+
+                raw_cat_findings = [f for f in (res.get("findings") or []) if isinstance(f, dict)]
+                max_cat_findings = 500
+                cat_findings_capped = len(raw_cat_findings) > max_cat_findings
+                capped_cat_findings = raw_cat_findings[:max_cat_findings]
+                lc_dict = res.get("template_lifecycle") if isinstance(res.get("template_lifecycle"), dict) else {}
+                up_ver = str(res.get("upstream_version") or "").strip()
+                diag_st = str(res.get("diagnosis_status") or ("findings_found" if capped_cat_findings else "clean_no_findings"))
+                tgt_str = str(res.get("target") or clean_target or "").strip()
+                parsed_tgt = _nuc_urlparse(tgt_str if "://" in tgt_str else f"https://{tgt_str}")
+                dom_lbl = (parsed_tgt.hostname or tgt_str or "standalone-target").strip().rstrip(".").lower()
+                fmt_dom = f"[{dom_lbl}]" if ":" in dom_lbl and not dom_lbl.startswith("[") else dom_lbl
+                audit_url = tgt_str if tgt_str.lower().startswith(("http://", "https://")) else f"https://{fmt_dom}"
+                exec_cnt = lc_dict.get("executed", 0)
+                sel_cnt = lc_dict.get("selected", 0)
+                nuclei_audit_asset = [{
+                    "url": audit_url,
+                    "title": f"Nuclei Audit: {dom_lbl} ({up_ver or 'catalog'} / {diag_st})",
+                    "webserver": "ProjectDiscovery Nuclei",
+                    "tech": [t for t in ["Nuclei", up_ver or None, diag_st, f"exec:{exec_cnt}/{sel_cnt}" if sel_cnt else None] if t],
+                    "provider": "Vulnerability Template Scanner (Nuclei)",
+                    "hosting_type": "nuclei_audit",
+                    "scope_badge": str(res.get("summary") or f"{len(capped_cat_findings)} findings ({exec_cnt}/{sel_cnt} templates)"),
+                }]
+
+                catalog_stats = {
+                    "tool": "nuclei",
+                    "mode": "standalone",
+                    "profile": "independent_catalog",
+                    "repository_version_id": res.get("repository_version_id"),
+                    "upstream_version": up_ver or None,
+                    "policy_version": res.get("policy_version"),
+                    "template_lifecycle": lc_dict,
+                    "severity_counts": res.get("severity_counts") if isinstance(res.get("severity_counts"), dict) else {},
+                    "diagnosis_status": diag_st,
+                    "dns_unresolved": bool(res.get("dns_unresolved", False)),
+                    "execution_duration_seconds": res.get("execution_duration_seconds"),
+                    "raw_counts": res.get("raw_counts") if isinstance(res.get("raw_counts"), dict) else {},
+                    "total_assets": 1,
+                    "in_scope_assets": 1,
+                    "third_party_assets": 0,
+                    "total_vulnerabilities": len(capped_cat_findings),
+                    "vulnerability_count": len(capped_cat_findings),
+                    "reported_findings_count": len(raw_cat_findings),
+                    "findings_capped": cat_findings_capped,
+                }
                 with SessionLocal() as db:
-                    findings_list = res.get("findings") or []
-                    if findings_list:
-                        ingest_vulnerabilities(db, scan_id, findings_list)
-                    complete_scan_session(db, scan_id, status=final_status)
+                    try:
+                        with db.begin_nested():
+                            save_discovered_assets(db, scan_id, nuclei_audit_asset, [])
+                    except Exception as asset_err:
+                        logger.warning(
+                            "[Celery Worker] Audit asset warning for catalog nuclei %s: %s",
+                            scan_id,
+                            asset_err,
+                        )
+                        catalog_stats["total_assets"] = 0
+                        catalog_stats["in_scope_assets"] = 0
+                    if capped_cat_findings:
+                        try:
+                            with db.begin_nested():
+                                ingest_vulnerabilities(db, scan_id, capped_cat_findings)
+                        except Exception as ingest_err:
+                            logger.warning(
+                                "[Celery Worker] Nested vuln ingestion warning for catalog nuclei %s: %s",
+                                scan_id,
+                                ingest_err,
+                            )
+                            catalog_stats["total_vulnerabilities"] = 0
+                            catalog_stats["vulnerability_count"] = 0
+                            catalog_stats["vuln_ingest_warning"] = str(ingest_err)[:240]
+                    complete_scan_session(db, scan_id, status=final_status, stats_summary=catalog_stats)
             except Exception as db_err:
                 logger.warning("[Celery Worker] DB ingestion warning for standalone nuclei %s: %s", scan_id, db_err)
 

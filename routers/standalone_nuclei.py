@@ -39,6 +39,7 @@ from core.standalone_nuclei_service import (
 )
 from core.template_selection_service import (
     MAX_PAGE_SIZE,
+    MAX_SELECTION_SIZE,
     PaginationParams,
     ScanMode,
     TemplateSelectionService,
@@ -344,12 +345,19 @@ def get_single_nuclei_template_endpoint(
         rec = svc.get_template(v_info.version_id, clean_tid)
         if not rec:
             raise HTTPException(status_code=404, detail=f"القالب '{clean_tid}' غير موجود في هذا الإصدار.")
+        if not rec.independent_eligible:
+            raise HTTPException(
+                status_code=403,
+                detail=f"القالب '{clean_tid}' غير مؤهل للاستخدام في الفحص المستقل وفق سياسة الأمان المعتمدة.",
+            )
         return {
             "version_id": v_info.version_id,
             "template": serialize_template_record(rec),
         }
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.post("/stats")
@@ -388,6 +396,8 @@ def get_nuclei_selection_stats_endpoint(
         }
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.post("/templates/matching-ids")
@@ -417,10 +427,14 @@ def get_matching_template_ids_endpoint(
             "version_id": v_info.version_id,
             "scan_mode": ScanMode.INDEPENDENT.value,
             "total_matching": len(ids),
+            "max_selection_size": MAX_SELECTION_SIZE,
+            "exceeds_selection_limit": len(ids) > MAX_SELECTION_SIZE,
             "template_ids": ids,
         }
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +481,8 @@ def manage_nuclei_selection_endpoint(
         )
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.get("/selections/{selection_id}")
@@ -526,6 +542,8 @@ def validate_nuclei_selection_endpoint(
         }
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.post("/preview")
@@ -551,6 +569,8 @@ def preview_nuclei_scan_endpoint(
         )
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.post("/evaluate")
@@ -577,6 +597,8 @@ def evaluate_nuclei_target_readiness_endpoint(
         )
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 # ---------------------------------------------------------------------------
@@ -609,6 +631,8 @@ def start_independent_nuclei_scan_endpoint(
         )
     except StandaloneNucleiApiError as err:
         _raise_api_error(err)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @router.get("/scans")
@@ -616,7 +640,7 @@ def list_nuclei_scans_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """قائمة جلسات فحص Nuclei المستقل المملوكة للمستخدم الحالي (أو الكل لمدير النظام)."""
+    """قائمة جلسات فحص Nuclei المستقل المملوكة للمستخدم الحالي فقط (عزل صارم لكل مستخدم)."""
     try:
         return list_user_nuclei_scans(db, current_user)
     except StandaloneNucleiApiError as err:

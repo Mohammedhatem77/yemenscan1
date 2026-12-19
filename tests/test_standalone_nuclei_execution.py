@@ -470,17 +470,25 @@ def test_04_full_celery_execution_seven_states_and_db_persistence(exec_env: Dict
     assert f0["template_id"] == "exec-test-cve-1"
     assert f0["cve_ids"] == ["CVE-2024-8888"]
     assert f0["cwe_ids"] == ["CWE-94"]
-    assert f0["cvss_score"] == 9.8
+    assert f0["scanner_cvss_score"] == 9.8
+    assert f0["category"] == "CVEs"
+    assert f0["template_path"] == exec_env["rel1"]
     assert f0["references"] == ["https://nvd.nist.gov/vuln/detail/CVE-2024-8888"]
     assert f0["remediation"] == "Patch immediately."
     assert f0["evidence"]
     assert f0["detection_status"] == "confirmed"
+    assert r_data["diagnosis_status"] == "findings_found"
+    assert r_data["severity_counts"]["critical"] == 1
+    assert r_data["execution_duration_seconds"] >= 0
 
     # Findings persisted in PostgreSQL & linked to ScanSessions + VulnerabilityCatalog
     db_sess = exec_env["db"].query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
     assert db_sess is not None
     assert db_sess.owner_id == exec_env["user_op"].id
     assert db_sess.status == "completed"
+    assert isinstance(db_sess.stats_summary, dict)
+    assert db_sess.stats_summary.get("repository_version_id") == exec_env["active_vid"]
+    assert db_sess.stats_summary.get("diagnosis_status") == "findings_found"
     db_findings = exec_env["db"].query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).all()
     assert len(db_findings) == 1
     assert db_findings[0].catalog_entry is not None
