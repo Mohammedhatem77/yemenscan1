@@ -138,9 +138,6 @@ def migrate_schema() -> bool:
             # VulnerabilityCatalog (Reference-Only Security Enrichment Extensions)
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS reference_links JSONB;",
-            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
-            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
-            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cve_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
@@ -184,6 +181,9 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS source_provenance JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS legacy_audit_snapshot JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS last_enriched_at TIMESTAMP WITH TIME ZONE;",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             # CWEDefinition Reference Table Extensions (zero default CVSS)
             """CREATE TABLE IF NOT EXISTS cwe_definitions (
                 cwe_id VARCHAR(20) PRIMARY KEY,
@@ -357,7 +357,8 @@ def migrate_schema() -> bool:
         with engine.begin() as conn:
             for stmt in pg_migrations:
                 try:
-                    conn.execute(text(stmt))
+                    with conn.begin_nested():
+                        conn.execute(text(stmt))
                 except Exception as ex:
                     logger.warning("Migration statement note: %s (%s)", stmt.strip()[:120], ex)
             _migrate_nuclei_templates_to_17_columns_pg(conn)
