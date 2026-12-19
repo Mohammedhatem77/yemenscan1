@@ -633,6 +633,21 @@ def run_full_pipeline(
             }
             fin_timings["metadata_packaging_ms"] = round((time.perf_counter() - t_meta) * 1000.0, 2)
             meta_payload["terminal_reason"] = eff_terminal_reason
+            # Execution accounting: scoped strictly to this attempt; None clears any stale prior-attempt summary.
+            try:
+                from core.db_service import build_nuclei_execution_summary
+                nuc_exec_summary = build_nuclei_execution_summary(
+                    (meta_payload.get("tools") or {}).get("nuclei"), att_id
+                )
+            except Exception:
+                nuc_exec_summary = None
+            meta_payload["execution_finished"] = True
+            meta_payload["scan_completed_fully"] = (final_status == "completed")
+            if nuc_exec_summary:
+                meta_payload["nuclei_execution_summary"] = nuc_exec_summary
+                if "execution_evidence_complete" in nuc_exec_summary:
+                    meta_payload["execution_evidence_complete"] = nuc_exec_summary["execution_evidence_complete"]
+            stats_upd["nuclei_execution_summary"] = nuc_exec_summary
             meta_payload["progress_percentage"] = eff_progress
             meta_payload["finalization_timings_ms"] = fin_timings
             if extra_pub.get("terminal_reason_detail"):

@@ -1091,6 +1091,12 @@ def get_scan_status(
                     "active_attempt_id": None if is_term_db else (stats.get("active_attempt_id") if isinstance(stats, dict) else None),
                     "published_attempt_id": stats.get("published_attempt_id") if isinstance(stats, dict) else None,
                     "terminal_reason": stats.get("terminal_reason") if isinstance(stats, dict) else None,
+                    "final_status": db_session.status,
+                    "execution_evidence_complete": (
+                        (stats.get("nuclei_execution_summary") or {}).get("execution_evidence_complete")
+                        if isinstance(stats, dict) and isinstance(stats.get("nuclei_execution_summary"), dict)
+                        else None
+                    ),
                     "status": db_session.status,
                     "stats": stats,
                     "created_at": db_session.started_at.isoformat() if db_session.started_at else "",

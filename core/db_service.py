@@ -1205,6 +1205,9 @@ def complete_scan_session(
         if stats_summary:
             merged_summary = dict(session.stats_summary or {})
             merged_summary.update(stats_summary)
+            # An explicit None means the published attempt has no valid summary: drop any stale one.
+            if merged_summary.get("nuclei_execution_summary") is None:
+                merged_summary.pop("nuclei_execution_summary", None)
             session.stats_summary = merged_summary
         else:
             # Dynamically compute summary counts from database tables
@@ -1339,6 +1342,116 @@ def get_or_set_system_setting(
         return default_value or ""
 
 
+_NUCLEI_SUMMARY_COUNT_KEYS = (
+    "eligible_templates_count",
+    "planned_templates_count",
+    "blocked_templates_count",
+    "submitted_templates_count",
+    "verified_executed_templates_count",
+    "verified_errored_templates_count",
+    "unverified_execution_templates_count",
+    "runtime_blocked_templates_count",
+    "matched_templates_count",
+    "detected_findings_count",
+    "loaded_by_engine_aggregate",
+    "planned_pairs_count",
+    "submitted_pairs_count",
+    "unprocessed_batches_count",
+)
+
+
+def build_nuclei_execution_summary(
+    nuclei_meta: Any, attempt_id: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """
+    Builds a structured, redaction-safe execution-accounting summary from the original
+    Nuclei metadata counters (no re-estimation, no zero-filling of missing values).
+    Returns None when the metadata is absent/unusable or belongs to a different attempt.
+    Error text is never copied; only record counts are exposed.
+    """
+    if not isinstance(nuclei_meta, dict):
+        return None
+    meta_att = nuclei_meta.get("attempt_id")
+    if attempt_id and meta_att != attempt_id:
+        return None
+    summary: Dict[str, Any] = {}
+    for key in _NUCLEI_SUMMARY_COUNT_KEYS:
+        val = nuclei_meta.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            summary[key] = val
+    if isinstance(nuclei_meta.get("execution_evidence_complete"), bool):
+        summary["execution_evidence_complete"] = nuclei_meta["execution_evidence_complete"]
+    if not summary:
+        return None
+
+    errors = nuclei_meta.get("errors")
+    total = nuclei_meta.get("total_errors_count")
+    if isinstance(errors, list):
+        retained = len(errors)
+        summary["retained_errors_count"] = retained
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            summary["total_errors_count"] = total
+            if total >= retained:
+                summary["omitted_errors_count"] = total - retained
+                summary["errors_truncated"] = total > retained
+            else:
+                # Contradictory source data: keep originals, infer neither omission nor truncation.
+                logger.warning(
+                    "nuclei summary inconsistency: total_errors_count=%d < retained_errors_count=%d",
+                    total, retained,
+                )
+    if isinstance(meta_att, str) and meta_att and len(meta_att) <= 200:
+        summary["attempt_id"] = meta_att
+    return summary
+
+
+_NUCLEI_SUMMARY_NONNEG_INT_KEYS = _NUCLEI_SUMMARY_COUNT_KEYS + (
+    "retained_errors_count", "total_errors_count", "omitted_errors_count",
+)
+_NUCLEI_SUMMARY_BOOL_KEYS = ("execution_evidence_complete", "errors_truncated")
+
+
+def _sanitize_nuclei_summary(cand: Any) -> Optional[Dict[str, Any]]:
+    """Allow-list of known summary fields and types; everything else (error text, URLs, secrets) is dropped."""
+    if not isinstance(cand, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for key in _NUCLEI_SUMMARY_NONNEG_INT_KEYS:
+        val = cand.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    for key in _NUCLEI_SUMMARY_BOOL_KEYS:
+        if isinstance(cand.get(key), bool):
+            out[key] = cand[key]
+    att = cand.get("attempt_id")
+    if isinstance(att, str) and att and len(att) <= 200:
+        out["attempt_id"] = att
+    return out or None
+
+
+def _resolve_attempt_scoped_nuclei_summary(
+    session_dir: str, status_stats: Dict[str, Any], attempt_id: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Returns the nuclei summary only if provably produced by `attempt_id`; never borrows other attempts' data."""
+    if not attempt_id:
+        return _sanitize_nuclei_summary(status_stats.get("nuclei_execution_summary"))
+    meta_path = os.path.join(session_dir, "scan_metadata.json")
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                smeta = json.load(mf) or {}
+            if isinstance(smeta, dict) and smeta.get("attempt_id") == attempt_id:
+                cand = smeta.get("nuclei_execution_summary")
+                if isinstance(cand, dict) and cand.get("attempt_id") == attempt_id:
+                    return _sanitize_nuclei_summary(cand)
+        except Exception:
+            pass
+    cand = status_stats.get("nuclei_execution_summary")
+    if isinstance(cand, dict) and cand.get("attempt_id") == attempt_id:
+        return _sanitize_nuclei_summary(cand)
+    return None
+
+
 def ingest_scan_from_directory(
     db: Session,
     scan_id: str,
@@ -1450,6 +1563,12 @@ def ingest_scan_from_directory(
     if effective_attempt_id:
         stats_summary["published_attempt_id"] = effective_attempt_id
         stats_summary["last_attempt_id"] = effective_attempt_id
+    stats_summary.pop("nuclei_execution_summary", None)
+    _nuc_sum = _resolve_attempt_scoped_nuclei_summary(
+        session_dir, dict(status_data.get("stats") or {}) if isinstance(status_data.get("stats"), dict) else {}, effective_attempt_id
+    )
+    # None (not absent) tells complete_scan_session to clear any stale previous-attempt summary.
+    stats_summary["nuclei_execution_summary"] = _nuc_sum or None
     if effective_token is not None:
         stats_summary["published_fencing_token"] = int(effective_token)
         stats_summary["publication_state"] = "committed"

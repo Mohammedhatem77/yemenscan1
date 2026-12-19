@@ -1528,6 +1528,7 @@ class ExecutionRunResult:
     egress_isolation_enforced: bool = False
     egress_verification_detail: str = ""
     errors: List[str] = field(default_factory=list)
+    total_errors_count: Optional[int] = None
     redacted_artifacts_dir: Optional[str] = None
     # Deprecated alias retained solely for backward attribute visibility (never stores unredacted raw outputs).
     raw_output_preserved_dir: Optional[str] = None
@@ -4661,6 +4662,7 @@ class NucleiExecutionEngine:
             egress_isolation_enforced=run_egress_enforced,
             egress_verification_detail=egress_res.reason,
             errors=run_errors[:50],
+            total_errors_count=len(run_errors),
             redacted_artifacts_dir=preserve_dir,
             raw_output_preserved_dir=None,
             artifact_classification=run_art_class,
