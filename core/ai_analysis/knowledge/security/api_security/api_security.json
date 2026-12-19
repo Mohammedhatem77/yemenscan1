@@ -1,0 +1,217 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "api_security",
+  "items": [
+    {
+      "knowledge_id": "SKB-API-AUTH-RES-01",
+      "knowledge_type": "security_kb",
+      "title": "API Authentication, Unrestricted Resource Consumption, and Sensitive Business Flows (API2, API4, API6:2023)",
+      "content": "OWASP API Security Top 10:2023 defines API2:2023 Broken Authentication (weak API keys, improper JWT signature or claim verification, lack of token expiration, or credential stuffing exposure), API4:2023 Unrestricted Resource Consumption (missing rate limiting, unbounded pagination, payload size, or compute-heavy GraphQL/batch queries leading to DoS or operational cost exhaustion), and API6:2023 Unrestricted Access to Sensitive Business Flows (automated abuse of legitimate workflows such as checkout, referral, or OTP dispatch without anti-automation controls).",
+      "source_name": "OWASP API Security Top 10:2023",
+      "source_url": "https://owasp.org/API-Security/editions/2023/en/0x11-t10/",
+      "source_version": "2023 Edition",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "api_findings",
+        "auth_analysis",
+        "rate_limiting_analysis"
+      ],
+      "limitations": [
+        "Absence of rate-limit response headers (e.g., X-RateLimit-*) does not prove rate limiting is absent at a reverse proxy or WAF.",
+        "Testing API4 resource exhaustion aggressively is unsafe and out of scope for non-intrusive automated scans."
+      ],
+      "integrity_hash": "41142e4ab674a207a13681176893fa4b755a6446ab2604851e6c1c2607f8e26c",
+      "review_status": "draft",
+      "domain": "api_security",
+      "source_section": "API2:2023 Broken Authentication, API4:2023 Unrestricted Resource Consumption, API6:2023 Business Flows",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions follow OWASP API Security Top 10:2023; caution against inferring missing rate limits from missing headers alone is ISAE guidance.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IAM-AUTH-01",
+        "SKB-API-AUTHZ-01",
+        "SKB-LIMIT-SCANNER-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "API Authentication, Resource Limits, and Business Flow Protection",
+        "preconditions": [
+          "API fails to enforce cryptographic token validation, rate/size quotas, or workflow abuse controls."
+        ],
+        "supporting_evidence_types": [
+          "Observed acceptance of expired/unsigned tokens or unauthenticated access to protected endpoints.",
+          "Evidence of missing request quotas verified safely under authorized load/rate testing."
+        ],
+        "insufficient_evidence_examples": [
+          "Absence of X-RateLimit headers in a single HTTP response.",
+          "Discovery of an authentication or GraphQL endpoint without testing token verification or depth limits."
+        ],
+        "potential_impacts": [
+          "Potential unauthorized account/API access (API2), service degradation or resource exhaustion (API4), or workflow abuse (API6)."
+        ],
+        "interpretation_rules": [
+          "Note explicitly when rate-limiting or business-flow protections were not tested by non-intrusive scanning."
+        ],
+        "prohibited_inferences": [
+          "Do not claim an API lacks rate limiting solely because rate-limit headers are absent.",
+          "Do not claim JWT signature bypass without explicit evidence of forged-token acceptance."
+        ],
+        "remediation_guidance": [
+          "Enforce strict JWT/token signature, issuer, audience, and expiration validation on every protected API route.",
+          "Apply gateway and application-level rate limiting, pagination caps, and request payload size limits."
+        ],
+        "verification_requirements": [
+          "Review API gateway/application rate-limit configurations and verify token validation logic."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-API-AUTHZ-01",
+      "knowledge_type": "security_kb",
+      "title": "API Object and Function Level Authorization (OWASP API1, API3, API5:2023)",
+      "content": "OWASP API Security Top 10:2023 highlights three core API authorization failures: API1:2023 Broken Object Level Authorization (BOLA / IDOR, CWE-639), where an API fails to validate that the caller is authorized to access a requested object ID; API3:2023 Broken Object Property Level Authorization (BOPLA, combining excessive data exposure and mass assignment, CWE-915/CWE-213); and API5:2023 Broken Function Level Authorization (BFLA, CWE-285), where administrative or privileged API actions are accessible to lower-privileged callers. Crucially, discovering an API path, observing HTTP 200 on public data, seeing an object identifier in a URL, observing HTTP 401/403, or finding a Swagger/OpenAPI document does NOT by itself prove BOLA, BOPLA, or BFLA. Conversely, HTTP 401/403 does NOT by itself prove an effective authorization control (it may originate from a WAF, path rule, or partial check bypassable under other methods or roles), and a published Swagger/OpenAPI schema is NOT necessarily unintended Information Disclosure when an API is intentionally public.",
+      "source_name": "OWASP API Security Top 10:2023",
+      "source_url": "https://owasp.org/API-Security/editions/2023/en/0x11-t10/",
+      "source_version": "2023 Edition",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "api_findings",
+        "authorization_analysis",
+        "openapi_exposure"
+      ],
+      "limitations": [
+        "Unauthenticated scans generally cannot evaluate peer-to-peer horizontal authorization matrices, though unauthenticated access to strictly private functions or verified source review can demonstrate certain authorization failures without two accounts.",
+        "Publicly intended catalog endpoints and public OpenAPI specifications legitimately return HTTP 200."
+      ],
+      "integrity_hash": "eae2707c27044639332aab8ea79543d766965d36ffd4473bab23ee12c4c5742c",
+      "review_status": "draft",
+      "domain": "api_security",
+      "source_section": "API1:2023 BOLA, API3:2023 BOPLA, API5:2023 BFLA",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Vulnerability definitions come directly from OWASP API Security Top 10:2023; explicit bidirectional non-proof boundaries (preventing both false BOLA claims and false assurance from HTTP 401/403 or Swagger presence) are ISAE epistemic rules.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IAM-AUTHZ-01",
+        "SKB-EVID-DAST-01",
+        "SKB-LIMIT-SCANNER-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "API Authorization (BOLA, BOPLA, BFLA)",
+        "preconditions": [
+          "API endpoint exposes restricted user-owned objects or privileged functions.",
+          "Server fails to verify caller ownership or role authorization against the target object, property, or function."
+        ],
+        "supporting_evidence_types": [
+          "Authorized multi-principal test (e.g., two accounts/roles) demonstrating unauthorized cross-tenant object read/write (BOLA) or privileged action (BFLA).",
+          "Verified unauthenticated access to a strictly private administrative operation or authoritative server-side code review confirming missing authorization enforcement."
+        ],
+        "insufficient_evidence_examples": [
+          "Discovering an API route or numeric object identifier in a URL path.",
+          "Observing HTTP 200 on an unauthenticated endpoint without confirming the returned data is restricted.",
+          "Observing HTTP 401/403 alone (neither proves Broken Authorization nor proves robust authorization across all methods/roles/object IDs).",
+          "Discovering a Swagger/OpenAPI schema alone without confirming whether the API documentation is meant to be internal-only."
+        ],
+        "potential_impacts": [
+          "If confirmed: potential cross-tenant data disclosure, unauthorized record modification, or privileged administrative actions."
+        ],
+        "interpretation_rules": [
+          "Classify a discovered Swagger/OpenAPI schema as an API documentation/inventory observation whose sensitivity depends on whether the API is intentionally public or restricted—not automatically Information Disclosure or BOLA.",
+          "Treat HTTP 401/403 as an access-denial signal for that specific unauthenticated request, not conclusive proof of effective authorization controls.",
+          "Recognize that two-account testing is a common method for horizontal/vertical authorization verification, not an exclusive requirement for every broken-access-control case."
+        ],
+        "prohibited_inferences": [
+          "Do not conclude BOLA is present merely because an API endpoint or object ID was discovered.",
+          "Do not treat HTTP 401 or 403 alone as proof of Broken Authorization OR as standalone proof of an effective authorization control.",
+          "Do not classify every exposed Swagger/OpenAPI schema automatically as unintended Information Disclosure or confirmed BOLA."
+        ],
+        "remediation_guidance": [
+          "Enforce object-ownership and role-based authorization checks on every API endpoint server-side.",
+          "Use explicit response DTO allowlists to prevent excessive property exposure and bind allowed writable fields strictly (preventing mass assignment)."
+        ],
+        "verification_requirements": [
+          "Perform authorized authorization-matrix testing (multi-principal where applicable) or server-side authorization handler review."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-API-MISCONFIG-01",
+      "knowledge_type": "security_kb",
+      "title": "API SSRF, Security Misconfiguration, Improper Inventory, and Unsafe API Consumption (API7–API10:2023)",
+      "content": "OWASP API Security Top 10:2023 covers four architectural and operational API risks: API7:2023 Server-Side Request Forgery (unvalidated server-side URL fetching from API parameters), API8:2023 Security Misconfiguration (permissive CORS, verbose stack traces, unnecessary HTTP methods, missing TLS/security headers, or unhardened API gateways), API9:2023 Improper Inventory Management (shadow, deprecated, or undocumented API versions such as legacy /v1 endpoints left exposed alongside /v2 with weaker controls), and API10:2023 Unsafe Consumption of APIs (blindly trusting data or redirects returned by third-party APIs without validation).",
+      "source_name": "OWASP API Security Top 10:2023",
+      "source_url": "https://owasp.org/API-Security/editions/2023/en/0x11-t10/",
+      "source_version": "2023 Edition",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "api_findings",
+        "attack_surface_analysis",
+        "misconfiguration_analysis"
+      ],
+      "limitations": [
+        "API10 (Unsafe Consumption of third-party APIs) is rarely visible from external black-box scans.",
+        "Finding an older API version path requires checking whether it is intentionally maintained or deprecated."
+      ],
+      "integrity_hash": "cbc753ec07f228941b6f85daf0b0902698cd04651b956cad610a1d8705b93404",
+      "review_status": "draft",
+      "domain": "api_security",
+      "source_section": "API7:2023 SSRF, API8:2023 Security Misconfiguration, API9:2023 Improper Inventory, API10:2023 Unsafe Consumption",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions derive from OWASP API Top 10:2023; distinguishing documented multi-version APIs from shadow/deprecated APIs requires inventory confirmation.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-API-AUTHZ-01",
+        "SKB-WEB-CSRF-SSRF-01",
+        "SKB-SURFACE-EXT-01",
+        "SKB-MISCFG-HEADERS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "API Misconfiguration, Inventory, and SSRF",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Evaluate exposed legacy API paths (e.g., /api/v1 alongside /api/v2) as inventory exposure needing deprecation verification.",
+          "Assess permissive CORS on APIs in light of whether credentials (Access-Control-Allow-Credentials: true) are permitted."
+        ],
+        "prohibited_inferences": [
+          "Do not assume Access-Control-Allow-Origin: * on a public unauthenticated API exposes private user data.",
+          "Do not assume an older API version is unpatched without verifying its actual behavior and auth controls."
+        ],
+        "remediation_guidance": [
+          "Maintain an authoritative API inventory, retire deprecated API versions, restrict CORS to trusted origins, and disable unnecessary HTTP methods."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

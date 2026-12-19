@@ -793,7 +793,6 @@ def seed_system_settings(db: Session) -> None:
     defaults = [
         ("app_name", "YemenScan Cyber Security Platform", "Name of the security platform"),
         ("version", "2.0.0", "Current system version"),
-        ("gemini_model", "gemini-1.5-flash", "Primary Gemini AI model for assessment analysis"),
         ("max_concurrent_scans", "3", "Maximum number of parallel scan pipelines"),
         ("subdomain_concurrency", "100", "Default concurrency rate for subfinder/amass"),
         ("default_scan_mode", "full", "Default scan mode: surface, fast, full, or nuclei_only"),

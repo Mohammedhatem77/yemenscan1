@@ -1,0 +1,36 @@
+{
+  "prompt_id": "PROMPT-TASK-SYNTH-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "final_analysis_synthesis",
+  "title": "Scan-Level Security Posture Synthesis",
+  "instruction_text": "Synthesize accepted batch observations and authoritative scan statistics into atomic security_posture_assessment claims. Clearly disclose any failed or incomplete scan stages, missing enrichment, and unverified hypotheses; never hide failed/missing batches or recompute system statistics.",
+  "required_context_sections": [
+    "trusted_system_instructions",
+    "task_definition",
+    "project_scope_and_boundaries",
+    "project_knowledge",
+    "security_knowledge",
+    "observed_facts",
+    "enriched_facts",
+    "computed_facts",
+    "asset_context",
+    "finding_context",
+    "evidence_context",
+    "data_availability",
+    "scan_coverage",
+    "analysis_scope",
+    "data_limitations",
+    "prohibited_inferences",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "PKB-ANALYSIS-TRUST-01",
+    "SKB-LIMIT-COVERAGE-01",
+    "SKB-UNCERT-EXPRESS-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "86298a55f1ade54e5a3a490a157d6ca416d06d0a3af8ee9785c105ca6bcb3c18"
+}

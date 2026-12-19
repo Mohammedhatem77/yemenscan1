@@ -137,7 +137,7 @@ class TestStage4UiReporting(unittest.TestCase):
     def test_other_user_and_admin_are_denied_403(self):
         for uid, role in ((999001, "analyst"), (999002, "admin")):
             self._as(uid, role)
-            for suffix in ("status", "vulnerabilities", "export/json", "report"):
+            for suffix in ("status", "vulnerabilities", "export/json"):
                 res = self.client.get(f"/api/scan/{self.test_scan_id}/{suffix}")
                 self.assertEqual(res.status_code, 403, (role, suffix))
 
@@ -154,14 +154,20 @@ class TestStage4UiReporting(unittest.TestCase):
             self.assertEqual(res.status_code, 403, role)
 
     def test_index_html_has_waf_elements(self):
-        html_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")
-        with open(html_path, "r", encoding="utf-8") as f:
-            html = f.read()
+        """Modern React UI is the sole interface served at / and /react (legacy templates/index.html removed)."""
+        legacy_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")
+        self.assertFalse(os.path.exists(legacy_path))
 
-        self.assertIn("statWafStatus", html)
-        self.assertIn("metricWafCard", html)
-        self.assertIn("originBypassBadge", html)
-        self.assertIn("سيرفر الأصل", html)
+        dist_index = os.path.join(_PROJECT_ROOT, "frontend", "dist", "index.html")
+        self.assertTrue(os.path.exists(dist_index))
+
+        root_res = self.client.get("/")
+        react_res = self.client.get("/react")
+        self.assertEqual(root_res.status_code, 200)
+        self.assertEqual(react_res.status_code, 200)
+        self.assertIn('id="root"', root_res.text)
+        self.assertIn('id="root"', react_res.text)
+        self.assertIn("/assets/", root_res.text)
 
 
 if __name__ == "__main__":

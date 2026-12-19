@@ -122,11 +122,40 @@ export interface FindingItem {
   sources: string[];
   detectionStatus: 'Verified' | 'Unverified' | 'Observed';
   cveId?: string;
+  cveIds?: string[];
   cweId?: string;
+  cweIds?: string[];
   owaspCategory?: string;
+  owasp2025Categories?: string[];
+  owasp2021Categories?: string[];
+  owaspApi2023Categories?: string[];
+  owaspMappingSource?: string;
   cvssScore?: number;
+  cvssVector?: string;
+  cvssVersion?: string;
   cvssSource?: string;
+  cvssSeverity?: string;
+  cvssStatus?: string;
+  cvssIsStale?: boolean;
+  hasSourceDivergence?: boolean;
+  hasInternalConflict?: boolean;
+  internalConflictDetails?: string[];
+  scannerSeverity?: string;
+  effectiveSeverity?: string;
+  severitySource?: string;
+  isCisaKev?: boolean;
+  kevDateAdded?: string;
+  kevDueDate?: string;
+  kevRansomwareUse?: string;
+  kevStatus?: string;
+  epssScore?: number;
+  epssPercentile?: number;
+  epssDate?: string;
+  epssStatus?: string;
+  enrichmentStatus?: string;
+  findingCategory?: string;
   templateId?: string;
+  wapitiLevel?: number;
   stage?: string;
   evidenceRef?: string;
   remediation?: string;
@@ -153,12 +182,44 @@ export interface ArtifactItem {
   previewText?: string;
 }
 
+export interface CoverageDisclosure {
+  total_raw_findings: number;
+  total_unique_findings: number;
+  displayed_findings_count: number;
+  omitted_findings_count: number;
+  max_detailed_findings: number;
+  is_partial_summary: boolean;
+  summary_scope: string;
+  disclosure_note: string;
+}
+
+export interface ReferenceFidelityAudit {
+  status: string;
+  checked_findings?: number;
+  unrecognized_cves?: string[];
+  unrecognized_cwes?: string[];
+  unmatched_cvss_scores?: string[];
+  disallowed_priority_labels?: string[];
+}
+
 export interface AiAnalysisItem {
   id: string;
   scanId: string;
   target: string;
+  reportType?: 'executive' | 'technical';
   modelName: string;
-  status: 'Not Requested' | 'Created / Scheduled' | 'Running' | 'Completed' | 'Failed';
+  recordedModelName?: string | null;
+  reportOrigin?: string | null;
+  provenanceStatus?: string | null;
+  aiBacked?: boolean | null;
+  provenanceVerified?: boolean;
+  provenanceNote?: string | null;
+  storageSource?: string | null;
+  legacyExternalAiBlocked?: boolean;
+  deterministicSummaryAvailable?: boolean;
+  coverageDisclosure?: CoverageDisclosure | null;
+  referenceFidelityAudit?: ReferenceFidelityAudit | null;
+  status: 'Not Requested' | 'Created / Scheduled' | 'Running' | 'Completed' | 'Failed' | 'No Stored Report';
   createdAt: string;
   completedAt?: string;
   summary?: string;

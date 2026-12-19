@@ -27,7 +27,6 @@ from models import (
     VulnerabilityCatalog,
     FindingCVELink,
     VulnerabilityFindings,
-    AIReports,
     SystemSettings,
 )
 from core.vuln_normalizer import normalize_vulnerability
@@ -1090,7 +1089,7 @@ def complete_scan_session(
         session.current_stage = current_stage or status
         if progress is not None:
             session.progress = progress
-        elif status in ("completed", "stopped", "failed", "partial"):
+        elif status in ("completed", "failed", "partial"):
             session.progress = 100
 
         session.completed_at = now_utc
@@ -1126,60 +1125,6 @@ def complete_scan_session(
     except Exception as exc:
         db.rollback()
         logger.error("Failed to complete scan_session %s: %s", scan_id, exc)
-        raise exc
-
-
-def save_ai_report(
-    db: Session,
-    scan_id: str,
-    executive_report: Optional[str] = None,
-    technical_report: Optional[str] = None,
-    model_used: Optional[str] = None,
-    report_metadata: Optional[Dict[str, Any]] = None,
-) -> AIReports:
-    """
-    Saves or updates AI-generated reports (executive and/or technical) for a scan session.
-
-    :param db: Active SQLAlchemy Session
-    :param scan_id: Unique scan identifier
-    :param executive_report: Markdown or plain text executive report
-    :param technical_report: Markdown or plain text technical report
-    :param model_used: Name of AI model used (e.g. gemini-1.5-flash)
-    :param report_metadata: JSON-serializable report metadata dict
-    :return: AIReports record
-    """
-    try:
-        report = db.query(AIReports).filter(AIReports.scan_id == scan_id).first()
-        if not report:
-            report = AIReports(
-                scan_id=scan_id,
-                executive_report=executive_report,
-                technical_report=technical_report,
-                model_used=model_used or "gemini-1.5-flash",
-                report_metadata=report_metadata,
-                created_at=datetime.now(timezone.utc),
-            )
-            db.add(report)
-        else:
-            if executive_report is not None:
-                report.executive_report = executive_report
-            if technical_report is not None:
-                report.technical_report = technical_report
-            if model_used is not None:
-                report.model_used = model_used
-            if report_metadata is not None:
-                merged_meta = dict(report.report_metadata or {})
-                merged_meta.update(report_metadata)
-                report.report_metadata = merged_meta
-
-        db.commit()
-        db.refresh(report)
-        logger.info("Successfully saved AI report for scan_id: %s (model: %s)", scan_id, report.model_used)
-        return report
-
-    except Exception as exc:
-        db.rollback()
-        logger.error("Failed to save AI report for scan_id %s: %s", scan_id, exc)
         raise exc
 
 
@@ -1255,30 +1200,6 @@ def ingest_scan_from_directory(
 
     target_domain = domain or status_data.get("target_domain") or "unknown-target.local"
 
-    # Accurately resolve status respecting manual stop, failure, partial, or completion
-    status_val = status_data.get("status") or ""
-    stage = status_data.get("current_stage", "")
-    has_err = status_data.get("has_error", False)
-
-    if stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
-        final_status = "stopped"
-    elif stage == "failed" or status_val == "failed":
-        final_status = "failed"
-    elif stage == "blocked_no_targets" or status_val == "blocked_no_targets":
-        final_status = "blocked_no_targets"
-    elif stage == "partial" or status_val == "partial":
-        final_status = "partial"
-    elif status_data.get("is_completed") and not has_err:
-        final_status = "completed"
-    elif has_err:
-        final_status = "partial" if (active_urls or api_endpoints) else "failed"
-    else:
-        final_status = status_val or stage or "completed"
-
-    progress = status_data.get("progress_percentage", status_data.get("progress", 100 if final_status in ("completed", "stopped", "blocked_no_targets", "partial") else 0))
-    stats_summary = status_data.get("stats")
-    execution_logs = status_data.get("logs")
-
     # 2. Register Target and ScanSession
     _raw_owner = status_data.get("owner_id")
     try:
@@ -1313,9 +1234,36 @@ def ingest_scan_from_directory(
         except Exception as e:
             logger.warning("Error reading api_endpoints.json: %s", e)
 
+    # Accurately resolve status respecting manual stop, failure, partial, or completion
+    status_val = status_data.get("status") or ""
+    stage = status_data.get("current_stage", "")
+    has_err = status_data.get("has_error", False)
+
+    if stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
+        final_status = "stopped"
+    elif stage == "failed" or status_val == "failed":
+        final_status = "failed"
+    elif stage == "blocked_no_targets" or status_val == "blocked_no_targets":
+        final_status = "blocked_no_targets"
+    elif stage == "partial" or status_val == "partial":
+        final_status = "partial"
+    elif status_data.get("is_completed") and not has_err:
+        final_status = "completed"
+    elif has_err:
+        final_status = "partial" if (active_urls or api_endpoints) else "failed"
+    else:
+        final_status = status_val or stage or "completed"
+
+    progress = status_data.get(
+        "progress_percentage",
+        status_data.get("progress", 100 if final_status in ("completed", "blocked_no_targets", "partial") else 0),
+    )
+    stats_summary = status_data.get("stats")
+    execution_logs = status_data.get("logs")
+
     saved_assets = save_discovered_assets(db, scan_id, active_urls, api_endpoints)
 
-    # 4. Read and ingest Vulnerabilities
+    # 4. Read and ingest Vulnerabilities (replace prior rows on resumed full-directory re-ingestion to avoid duplicates)
     vulnerabilities: List[Dict[str, Any]] = []
     unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
     if not os.path.exists(unified_file):
@@ -1328,53 +1276,17 @@ def ingest_scan_from_directory(
         except Exception as e:
             logger.warning("Error reading vulnerabilities file: %s", e)
 
+    if vulnerabilities:
+        existing_findings = db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).all()
+        if existing_findings:
+            for ef in existing_findings:
+                db.delete(ef)
+            db.flush()
+
     saved_findings = ingest_vulnerabilities(db, scan_id, vulnerabilities)
 
-    # 5. Read and ingest AI Reports (if available)
-    exec_md_file = os.path.join(session_dir, "ai_report_executive.md")
-    tech_md_file = os.path.join(session_dir, "ai_report_technical.md")
-    ai_json_file = os.path.join(session_dir, "ai_report.json")
-    exec_report = None
-    tech_report = None
-    model_used = None
-    report_metadata = None
-
-    if os.path.exists(ai_json_file):
-        try:
-            with open(ai_json_file, "r", encoding="utf-8") as f:
-                ai_data = json.load(f)
-                model_used = ai_data.get("model_used")
-                report_metadata = {
-                    "generated_at": ai_data.get("generated_at"),
-                    "cached": ai_data.get("cached", False),
-                    "execution_time_sec": ai_data.get("execution_time_sec"),
-                }
-        except Exception:
-            pass
-
-    if os.path.exists(exec_md_file):
-        try:
-            with open(exec_md_file, "r", encoding="utf-8") as f:
-                exec_report = f.read()
-        except Exception:
-            pass
-
-    if os.path.exists(tech_md_file):
-        try:
-            with open(tech_md_file, "r", encoding="utf-8") as f:
-                tech_report = f.read()
-        except Exception:
-            pass
-
-    if exec_report or tech_report:
-        save_ai_report(
-            db,
-            scan_id,
-            executive_report=exec_report,
-            technical_report=tech_report,
-            model_used=model_used or "gemini-1.5-flash",
-            report_metadata=report_metadata,
-        )
+    # 5. Legacy AI report files on disk are intentionally NOT ingested (legacy engine removed;
+    #    historical `ai_reports` rows remain untouched and are never attributed to ISAE).
 
     # 6. Complete Session
     complete_scan_session(

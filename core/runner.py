@@ -44,43 +44,110 @@ class ScanCancelledException(Exception):
     """Raised when a scan has been cancelled by the user."""
     pass
 
+def _cancel_marker_path(scan_id: str) -> Optional[str]:
+    """Returns cross-process cancellation sentinel path inside the scan directory if it exists."""
+    if not scan_id or "/" in scan_id or "\\" in scan_id or ".." in scan_id:
+        return None
+    try:
+        from core.session import get_session_dir
+        session_dir = get_session_dir(scan_id)
+    except Exception:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        session_dir = os.path.join(base_dir, "scans", scan_id)
+    if not os.path.isdir(session_dir):
+        return None
+    return os.path.join(session_dir, ".cancelled")
+
+
+def _remove_scan_containers_by_prefix(scan_id: str) -> None:
+    """Best-effort cross-process removal of Docker containers named ys_<clean_scan_id>_*."""
+    if not scan_id or not is_docker_available():
+        return
+    clean_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in scan_id)
+    if not clean_name:
+        return
+    prefix = f"ys_{clean_name}_"
+    try:
+        res = subprocess.run(
+            [get_docker_cmd(), "ps", "-q", "--filter", f"name=^{prefix}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        cids = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+        if cids:
+            subprocess.run(
+                [get_docker_cmd(), "rm", "-f", *cids],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+    except Exception:
+        pass
+
+
 def mark_scan_cancelled(scan_id: str) -> None:
-    """Marks a scan session as cancelled and terminates any active subprocesses or containers for that scan."""
+    """Marks a scan session as cancelled (in-process + cross-process marker) and terminates active subprocesses/containers."""
     with _LOCK:
         _CANCELLED_SCANS.add(scan_id)
-        
-        # Terminate all active subprocesses belonging to this scan
         procs = list(_ACTIVE_PROCS.get(scan_id, set()))
-        for proc in procs:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-                
-        # Remove and stop all active docker containers belonging to this scan
         containers = list(_ACTIVE_CONTAINERS.get(scan_id, set()))
-        for container_name in containers:
-            try:
-                subprocess.run(
-                    [get_docker_cmd(), "rm", "-f", container_name],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5
-                )
-            except Exception:
-                pass
+
+    marker = _cancel_marker_path(scan_id)
+    if marker:
+        try:
+            with open(marker, "w", encoding="utf-8") as mf:
+                mf.write("cancelled\n")
+        except Exception:
+            pass
+
+    for proc in procs:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    for container_name in containers:
+        try:
+            subprocess.run(
+                [get_docker_cmd(), "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5
+            )
+        except Exception:
+            pass
+
+    if not containers:
+        _remove_scan_containers_by_prefix(scan_id)
+
 
 def is_scan_cancelled(scan_id: str) -> bool:
-    """Checks if a scan has been flagged as cancelled."""
+    """Checks if a scan has been flagged as cancelled locally or via cross-process marker."""
     with _LOCK:
-        return scan_id in _CANCELLED_SCANS
+        if scan_id in _CANCELLED_SCANS:
+            return True
+    marker = _cancel_marker_path(scan_id)
+    if marker and os.path.exists(marker):
+        return True
+    return False
+
 
 def clear_scan_cancelled(scan_id: str) -> None:
-    """Cleans up cancellation flags and process records for a scan session."""
+    """Cleans up cancellation flags, cross-process marker, and process records for a scan session."""
     with _LOCK:
         _CANCELLED_SCANS.discard(scan_id)
         _ACTIVE_PROCS.pop(scan_id, None)
         _ACTIVE_CONTAINERS.pop(scan_id, None)
+    marker = _cancel_marker_path(scan_id)
+    if marker and os.path.exists(marker):
+        try:
+            os.remove(marker)
+        except Exception:
+            pass
 
 import time
 
@@ -481,7 +548,14 @@ def run_local_tool(
 
         disable_timeout = os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes")
         effective_timeout = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else timeout
-        stdout, stderr = proc.communicate(timeout=effective_timeout)
+        stdout, stderr = _communicate_with_idle_watchdog(
+            proc=proc,
+            cmd=cmd,
+            volume_dir=cwd,
+            hard_timeout=effective_timeout,
+            idle_timeout=None,
+            scan_id=scan_id,
+        )
 
         if scan_id and is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")

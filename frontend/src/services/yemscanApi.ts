@@ -8,22 +8,113 @@ import {
   ToolId,
 } from '../types/yemscan';
 
+const ACCESS_TOKEN_KEY = 'yemenscan_access_token';
+const REFRESH_TOKEN_KEY = 'yemenscan_refresh_token';
+const USER_STORAGE_KEY = 'yemenscan_user';
+
 let _accessToken: string | null = null;
+
+function readStorage(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function setAuthToken(token: string | null): void {
   _accessToken = token;
+  writeStorage(ACCESS_TOKEN_KEY, token);
 }
 
 export function getAuthToken(): string | null {
+  if (!_accessToken) {
+    _accessToken = readStorage(ACCESS_TOKEN_KEY);
+  }
   return _accessToken;
+}
+
+export function setRefreshToken(token: string | null): void {
+  writeStorage(REFRESH_TOKEN_KEY, token);
+}
+
+export function getRefreshToken(): string | null {
+  return readStorage(REFRESH_TOKEN_KEY);
+}
+
+export function persistAuthUser(user: AuthUser | null): void {
+  if (!user) {
+    writeStorage(USER_STORAGE_KEY, null);
+    return;
+  }
+  writeStorage(USER_STORAGE_KEY, JSON.stringify(user));
+}
+
+export function readStoredAuthUser(): AuthUser | null {
+  const raw = readStorage(USER_STORAGE_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.username === 'string') {
+      const roleStr = String(parsed.role || 'user').toLowerCase();
+      return {
+        id: String(parsed.id ?? ''),
+        fullName: String(parsed.fullName || parsed.username),
+        username: parsed.username,
+        role: roleStr === 'admin' ? 'admin' : 'user',
+        status: parsed.status === 'Disabled' || parsed.is_active === false ? 'Disabled' : 'Active',
+        createdAt: String(parsed.createdAt || parsed.created_at || ''),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearAuthSession(): void {
+  _accessToken = null;
+  writeStorage(ACCESS_TOKEN_KEY, null);
+  writeStorage(REFRESH_TOKEN_KEY, null);
+  writeStorage(USER_STORAGE_KEY, null);
 }
 
 export function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
-  if (_accessToken) {
-    headers.Authorization = `Bearer ${_accessToken}`;
+  const token = getAuthToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+export async function refreshAuthToken(): Promise<string | null> {
+  const refresh = getRefreshToken();
+  if (!refresh) return null;
+  const res = await fetch('/api/auth/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refresh }),
+  });
+  if (!res.ok) return null;
+  const payload = (await res.json().catch(() => ({}))) as Partial<LoginResponseDto>;
+  if (payload.access_token) {
+    setAuthToken(payload.access_token);
+    if (payload.refresh_token) setRefreshToken(payload.refresh_token);
+    return payload.access_token;
+  }
+  return null;
 }
 
 export interface BackendUserDto {
@@ -77,6 +168,10 @@ export async function loginWithBackend(
   }
   const data = payload as LoginResponseDto;
   setAuthToken(data.access_token);
+  if (data.refresh_token) {
+    setRefreshToken(data.refresh_token);
+  }
+  persistAuthUser(mapBackendUserToAuthUser(data.user));
   return data;
 }
 
@@ -207,10 +302,26 @@ export async function fetchBackendScanStatus(scanId: string): Promise<BackendSca
   return payload.data as BackendScanStatusData;
 }
 
+async function fetchWithAuthRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, {
+    ...init,
+    headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
+  });
+  if (res.status === 401) {
+    const refreshed = await refreshAuthToken().catch(() => null);
+    if (refreshed) {
+      return fetch(input, {
+        ...init,
+        headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
+      });
+    }
+  }
+  return res;
+}
+
 export async function stopBackendScan(scanId: string): Promise<void> {
-  const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}/stop`, {
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/stop`, {
     method: 'POST',
-    headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const payload = await res.json().catch(() => ({}));
@@ -360,40 +471,103 @@ export async function fetchBackendFindings(scanId: string): Promise<FindingItem[
     (Array.isArray(payload.data) && payload.data) ||
     [];
 
-  return rawList.map((item, idx) => ({
-    id: String(item.id || item.finding_id || `fnd-${scanId}-${idx}`),
-    scanId,
-    title: String(item.title || item.name || item.template_id || 'Security Finding'),
-    description: String(item.description || item.owasp_category || 'Detected security issue'),
-    severity: normalizeSeverity(item.severity),
-    asset: String(item.url || item.matched_at || item.target || 'N/A'),
-    sources: [String(item.tool || 'Nuclei')],
-    detectionStatus: item.verified ? 'Verified' : 'Observed',
-    cveId: item.cve_id ? String(item.cve_id) : undefined,
-    cweId: item.cwe_id ? String(item.cwe_id) : undefined,
-    owaspCategory: item.owasp_category ? String(item.owasp_category) : undefined,
-    cvssScore: typeof item.cvss_score === 'number' ? item.cvss_score : undefined,
-    cvssSource: item.cvss_score !== undefined ? 'NVD / Normalizer' : undefined,
-    templateId: item.template_id ? String(item.template_id) : undefined,
-    stage: item.tool ? String(item.tool) : undefined,
-    evidenceRef: item.matched_at ? String(item.matched_at) : undefined,
-    remediation: item.remediation ? String(item.remediation) : undefined,
-    remediationSource: 'Reference',
-    detectedAt: String(item.discovered_at || new Date().toISOString().slice(0, 16).replace('T', ' ')),
-  }));
+  return rawList.map((item, idx) => {
+    const strList = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.map((x) => String(x)).filter(Boolean) : undefined;
+    const optStr = (v: unknown): string | undefined =>
+      v !== undefined && v !== null && String(v).trim() !== '' ? String(v) : undefined;
+    const optNum = (v: unknown): number | undefined =>
+      typeof v === 'number' && !Number.isNaN(v) ? v : undefined;
+
+    const toolOrSource = optStr(item.source) || optStr(item.tool) || 'Scanner';
+    const cveIds = strList(item.cve_ids);
+    const cweIds = strList(item.cwe_ids);
+
+    return {
+      id: String(item.id || item.finding_id || `fnd-${scanId}-${idx}`),
+      scanId,
+      title: String(item.title || item.name || item.template_id || 'Security Finding'),
+      description: String(item.description || item.owasp_category || 'Detected security issue'),
+      severity: normalizeSeverity(item.effective_severity || item.severity),
+      asset: String(item.url || item.matched_at || item.target || 'N/A'),
+      sources: [toolOrSource],
+      detectionStatus: item.verified ? 'Verified' : 'Observed',
+      cveId: optStr(item.cve_id) || (cveIds && cveIds[0]),
+      cveIds,
+      cweId: optStr(item.cwe_id) || (cweIds && cweIds[0]),
+      cweIds,
+      owaspCategory: optStr(item.owasp_category),
+      owasp2025Categories: strList(item.owasp_2025_categories),
+      owasp2021Categories: strList(item.owasp_2021_categories),
+      owaspApi2023Categories: strList(item.owasp_api_2023_categories),
+      owaspMappingSource: optStr(item.owasp_mapping_source),
+      cvssScore: optNum(item.cvss_score),
+      cvssVector: optStr(item.cvss_vector),
+      cvssVersion: optStr(item.cvss_version),
+      cvssSource: optStr(item.cvss_source),
+      cvssSeverity: optStr(item.cvss_severity),
+      cvssStatus: optStr(item.cvss_status),
+      cvssIsStale: typeof item.cvss_is_stale === 'boolean' ? item.cvss_is_stale : undefined,
+      hasSourceDivergence:
+        typeof item.has_source_divergence === 'boolean' ? item.has_source_divergence : undefined,
+      hasInternalConflict:
+        typeof item.has_internal_conflict === 'boolean' ? item.has_internal_conflict : undefined,
+      internalConflictDetails: strList(item.internal_conflict_details),
+      scannerSeverity: optStr(item.scanner_severity),
+      effectiveSeverity: optStr(item.effective_severity),
+      severitySource: optStr(item.severity_source),
+      isCisaKev: typeof item.is_cisa_kev === 'boolean' ? item.is_cisa_kev : undefined,
+      kevDateAdded: optStr(item.kev_date_added),
+      kevDueDate: optStr(item.kev_due_date),
+      kevRansomwareUse: optStr(item.kev_ransomware_use),
+      kevStatus: optStr(item.kev_status),
+      epssScore: optNum(item.epss_score),
+      epssPercentile: optNum(item.epss_percentile),
+      epssDate: optStr(item.epss_date),
+      epssStatus: optStr(item.epss_status),
+      enrichmentStatus: optStr(item.enrichment_status),
+      findingCategory: optStr(item.finding_category),
+      templateId: optStr(item.template_id),
+      wapitiLevel: optNum(item.wapiti_level),
+      stage: optStr(item.tool) || optStr(item.source),
+      evidenceRef: optStr(item.evidence) || optStr(item.matched_at),
+      remediation: optStr(item.remediation),
+      remediationSource: 'Reference',
+      detectedAt: String(item.discovered_at || new Date().toISOString().slice(0, 16).replace('T', ' ')),
+    };
+  });
 }
 
 
-function mapBackendScanStatus(rawStatus: unknown, isCompleted?: boolean, hasError?: boolean): ScanJobItem['status'] {
-  const s = String(rawStatus || '').toLowerCase();
-  if (s === 'stopped' || s === 'cancelled' || s === 'canceled') return 'Cancelled';
-  if (s === 'failed' || s === 'error') return 'Failed';
+export function mapBackendScanStatus(rawStatus: unknown, isCompleted?: boolean, hasError?: boolean): ScanJobItem['status'] {
+  const s = String(rawStatus || '').toLowerCase().trim();
+  if (s === 'stopped' || s === 'cancelled' || s === 'canceled' || s === 'interrupted' || s === 'aborted') {
+    return 'Cancelled';
+  }
+  if (s === 'scheduling_failed') return 'Scheduling Failed';
+  if (s === 'blocked' || s === 'blocked_no_targets') return 'Blocked — No Targets';
+  if (s === 'failed' || s === 'error' || s === 'timeout') return 'Failed';
   if (s === 'partial' || s === 'partially_completed') return 'Partially Completed';
-  if (s === 'blocked') return 'Blocked — No Targets';
   if (s === 'completed' || isCompleted) return hasError ? 'Partially Completed' : 'Completed';
   if (s === 'pending' || s === 'scheduled' || s === 'queued') return 'Scheduled';
-  if (s === 'running' || s === 'in_progress') return 'Running';
-  return 'Created';
+  if (s === 'running' || s === 'resuming' || s === 'in_progress' || s.startsWith('phase') || s.startsWith('stage') || s.startsWith('running_')) return 'Running';
+  return hasError ? 'Failed' : 'Cancelled';
+}
+
+const VALID_TOOL_IDS = new Set<string>(['subfinder', 'naabu', 'httpx', 'kiterunner', 'nuclei', 'wapiti']);
+
+function inferStandaloneTool(scanId: string, rawTool: unknown): ToolId | undefined {
+  if (rawTool) {
+    const clean = String(rawTool).toLowerCase().trim();
+    if (VALID_TOOL_IDS.has(clean)) return clean as ToolId;
+  }
+  if (scanId.startsWith('standalone_')) {
+    const parts = scanId.split('_');
+    if (parts.length >= 2 && VALID_TOOL_IDS.has(parts[1].toLowerCase())) {
+      return parts[1].toLowerCase() as ToolId;
+    }
+  }
+  return undefined;
 }
 
 export async function fetchAllBackendScans(): Promise<ScanJobItem[]> {
@@ -409,13 +583,20 @@ export async function fetchAllBackendScans(): Promise<ScanJobItem[]> {
         const isCompleted = Boolean(s.is_completed);
         const hasError = Boolean(s.has_error);
         const rawMode = String(s.mode || '').toLowerCase();
+        const rawSessionType = String(s.session_type || '').toLowerCase();
         const scanId = String(s.scan_id || '');
-        const isIndependent = rawMode === 'independent' || scanId.startsWith('indep_') || scanId.startsWith('tool_');
+        const isIndependent =
+          rawMode === 'independent' ||
+          rawSessionType === 'standalone' ||
+          scanId.startsWith('standalone_') ||
+          scanId.startsWith('indep_') ||
+          scanId.startsWith('tool_');
+        const inferredTool = inferStandaloneTool(scanId, s.tool);
         results.push({
           scanId,
           target: String(s.target_domain || s.target || 'unknown'),
           mode: isIndependent ? 'independent' : 'sequential',
-          tool: s.tool ? (String(s.tool) as ToolId) : undefined,
+          tool: isIndependent ? inferredTool : undefined,
           status: mapBackendScanStatus(s.status, isCompleted, hasError),
           progressPercentage: Number(s.progress ?? (isCompleted ? 100 : 0)),
           createdAt: String(s.created_at || '').slice(0, 16).replace('T', ' '),
@@ -671,13 +852,12 @@ export async function fetchStandaloneToolResults(scanId: string): Promise<Record
 }
 
 export async function stopBackendNucleiScan(scanId: string): Promise<void> {
-  const res = await fetch(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/stop`, {
+  const res = await fetchWithAuthRetry(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/stop`, {
     method: 'POST',
-    headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const payload = await res.json().catch(() => ({}));
-    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : payload.detail?.message || `HTTP ${res.status}`);
   }
 }
 
@@ -693,67 +873,13 @@ export async function deleteBackendScan(scanId: string): Promise<void> {
 }
 
 export async function resumeBackendScan(scanId: string): Promise<void> {
-  const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}/resume`, {
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/resume`, {
     method: 'POST',
-    headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const payload = await res.json().catch(() => ({}));
-    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : payload.detail?.message || `HTTP ${res.status}`);
   }
-}
-
-export interface BackendAiReportDto {
-  status: string;
-  scan_id: string;
-  report_type: string;
-  model_used?: string;
-  cached?: boolean;
-  ai_report_markdown: string;
-}
-
-export async function fetchBackendAiReport(
-  scanId: string,
-  reportType: 'executive' | 'technical' = 'executive',
-  refresh = false
-): Promise<BackendAiReportDto> {
-  const params = new URLSearchParams({
-    report_type: reportType,
-    refresh: String(refresh),
-  });
-  const res = await fetch(
-    `/api/scans/${encodeURIComponent(scanId)}/ai-report?${params.toString()}`,
-    { headers: getAuthHeaders() }
-  );
-  const payload = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
-  }
-  return payload as BackendAiReportDto;
-}
-
-export async function downloadBackendReport(
-  scanId: string,
-  format: 'markdown' | 'html' | 'json',
-  reportType: 'executive' | 'technical' = 'executive'
-): Promise<void> {
-  const params = format === 'json' ? '' : `?report_type=${encodeURIComponent(reportType)}`;
-  const res = await fetch(
-    `/api/scans/${encodeURIComponent(scanId)}/export/${format}${params}`,
-    { headers: getAuthHeaders() }
-  );
-  if (!res.ok) {
-    const payload = await res.json().catch(() => ({}));
-    throw new Error(typeof payload.detail === 'string' ? payload.detail : `Export failed (HTTP ${res.status})`);
-  }
-  const blob = await res.blob();
-  const ext = format === 'markdown' ? 'md' : format;
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `YemenScan_${reportType}_${scanId}.${ext}`;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 export async function fetchBackendHealth(): Promise<{

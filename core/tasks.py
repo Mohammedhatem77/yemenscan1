@@ -47,6 +47,9 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
     logger.info("[Celery Worker] Starting full scan (resume=%s) for %s (Scan ID: %s, Profile: %s)", resume, domain, scan_id, scan_profile)
     try:
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
+        cur_st = get_status(scan_id) or {}
+        if cur_st.get("status") == "running" and not cur_st.get("is_completed"):
+            return {"status": "superseded", "scan_id": scan_id, "domain": domain, "scan_profile": scan_profile, "resume": resume}
         try:
             with SessionLocal() as db:
                 ingest_scan_from_directory(db, scan_id, domain=domain)
@@ -139,6 +142,26 @@ def celery_run_standalone_tool(
         logger.error("[Celery Worker] %s", err)
         update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err, log_message=err)
         raise ValueError(err)
+
+    from core.runner import ScanCancelledException, is_scan_cancelled
+    if is_scan_cancelled(scan_id):
+        logger.info("[Celery Worker] Standalone tool %s for %s cancelled before start.", tool_clean, scan_id)
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool=tool_clean,
+            is_completed=True,
+            has_error=False,
+            tool_status={tool_clean: "stopped"},
+            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} قبل البدء بناءً على طلب المستخدم.",
+        )
+        try:
+            with SessionLocal() as db:
+                complete_scan_session(db, scan_id, status="stopped")
+        except Exception:
+            pass
+        return {"tool": tool_clean, "status": "stopped", "scan_id": scan_id}
 
     session_dir = get_session_dir(scan_id)
     opts = options or {}
@@ -302,6 +325,24 @@ def celery_run_standalone_tool(
             log_message=status_msg_map.get(final_status, ""),
         )
         return res
+    except ScanCancelledException:
+        logger.info("[Celery Worker] Standalone tool %s for %s stopped by user.", tool_clean, scan_id)
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool=tool_clean,
+            is_completed=True,
+            has_error=False,
+            tool_status={tool_clean: "stopped"},
+            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} بواسطة المستخدم.",
+        )
+        try:
+            with SessionLocal() as db:
+                complete_scan_session(db, scan_id, status="stopped")
+        except Exception:
+            pass
+        return {"tool": tool_clean, "status": "stopped", "scan_id": scan_id}
     except Exception as e:
         logger.error("[Celery Worker] Error executing standalone tool %s for %s: %s", tool_clean, scan_id, e)
         update_status(
@@ -494,6 +535,9 @@ def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "
     try:
         from core.pipeline import run_full_pipeline
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
+        cur_st = get_status(scan_id) or {}
+        if cur_st.get("status") == "running" and not cur_st.get("is_completed"):
+            return
         try:
             with SessionLocal() as db:
                 ingest_scan_from_directory(db, scan_id, domain=domain)

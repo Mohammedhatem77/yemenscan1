@@ -1,0 +1,128 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "testing_limitations",
+  "items": [
+    {
+      "knowledge_id": "SKB-LIMIT-COVERAGE-01",
+      "knowledge_type": "security_kb",
+      "title": "Incomplete Coverage, Rate Limiting/WAF Effects, Zero Findings != Safe, and Scan vs Analysis Coverage",
+      "content": "Under NIST SP 800-115, a scan reporting zero vulnerabilities NEVER proves a target is secure or free of flaws—zero findings can result from incomplete asset discovery, authentication barriers, WAF blocking, rate limiting, tool timeouts, skipped scan stages, or vulnerability classes outside tool templates. Furthermore, Analysis Coverage (the fraction of collected scan inputs processed by the security analysis engine) is strictly distinct from Scan Coverage (the fraction of the target's real attack surface actually exercised by scanning tools): 100% analysis coverage of a partial or unauthenticated scan still reflects partial scan coverage.",
+      "source_name": "NIST SP 800-115 — Technical Guide to Information Security Testing and Assessment",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "Final (September 2008)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "testing_limitations",
+        "coverage_analysis",
+        "epistemic_safety"
+      ],
+      "limitations": [
+        "Absence of evidence from a bounded automated scan is never evidence of absence of vulnerabilities."
+      ],
+      "integrity_hash": "32083dd96e5eae836657027da88af6438eca5b892a4a66108c3027783d370d7e",
+      "review_status": "draft",
+      "domain": "testing_limitations",
+      "source_section": "Section 2.4 (Testing Constraints) & Section 7.2 (Coverage Caveats in Reporting)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Coverage caveat principles follow NIST SP 800-115; distinguishing Analysis Coverage from Scan Coverage and enforcing 'Zero Findings != Safe' directly implement ISAE v2.2 epistemic policy.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-LIMIT-SCANNER-01",
+        "SKB-TERM-PAIRS-04",
+        "SKB-UNCERT-FP-FN-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Zero Findings and Coverage Separation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Always report Zero Findings as 'no vulnerabilities detected within the executed scan scope and tool limits', never as 'target is secure'.",
+          "Keep Scan Coverage (tool execution & target reachability) strictly separate from Analysis Coverage (AI input processing)."
+        ],
+        "prohibited_inferences": [
+          "Do not conclude a target is secure or safe because a scan returned Zero Findings.",
+          "Do not present 100% Analysis Coverage as 100% Scan Coverage of the target system."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-LIMIT-SCANNER-01",
+      "knowledge_type": "security_kb",
+      "title": "Limitations of Automated, Black-Box, Unauthenticated, Template, and DAST Testing",
+      "content": "NIST SP 800-115 and OWASP WSTG v4.2 emphasize inherent structural boundaries of external automated security testing: (1) Black-box testing cannot inspect source code, internal database schemas, server-side cryptographic storage, or internal microservice trust boundaries; (2) Unauthenticated scanning cannot exercise post-login workflows, role hierarchies, BOLA/BFLA authorization matrices, or authenticated state changes; (3) Template scanners only detect patterns explicitly codified in loaded templates; and (4) DAST crawlers struggle with complex SPAs, undocumented APIs, multi-step business logic, and race conditions.",
+      "source_name": "NIST SP 800-115 & OWASP WSTG v4.2",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "NIST SP 800-115 (2008) & OWASP WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "testing_limitations",
+        "coverage_analysis",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "Automated scan outputs must always be framed within the actual scanning mode, authentication state, and enabled tools."
+      ],
+      "integrity_hash": "7cc2d8cf826b9a4e94b9c6871a54d6acf7cc63b8066d0931bb2423799edb0d58",
+      "review_status": "draft",
+      "domain": "testing_limitations",
+      "source_section": "Section 2.2 (Review vs Target Identification vs Validation) & Section 4.4 Limitations",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Testing limitations derive directly from NIST SP 800-115 and OWASP WSTG v4.2; grounding scan-scope caveats in these limits prevents overstated security posture conclusions.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Web Security Testing Guide (WSTG)",
+          "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+          "source_version": "v4.2",
+          "source_section": "Section 2 (OWASP Testing Framework — Automated vs Manual Scope)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-LIMIT-COVERAGE-01",
+        "SKB-UNCERT-FP-FN-01",
+        "SKB-WEB-INFO-COMP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Automated and Black-Box Testing Blind Spots",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Explicitly list untested domains (authenticated workflows, business logic, internal code/config) in coverage and limitation claims."
+        ],
+        "prohibited_inferences": [
+          "Do not claim an application is free of authorization, business-logic, or source-code vulnerabilities based on unauthenticated automated scans."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

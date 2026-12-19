@@ -1,175 +1,414 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Eye, FileBarChart2, Plus, X } from 'lucide-react';
-import { AiAnalysisItem, ReportItem, ScanJobItem } from '../types/yemscan';
-import { downloadBackendReport } from '../services/yemscanApi';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Download,
+  Eye,
+  FilePlus2,
+  Loader2,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
+import { AuthUser, ScanJobItem } from '../types/yemscan';
+import {
+  ISAEAnalysisListItem,
+  ISAEReportAudience,
+  ISAEReportFormat,
+  ISAEReportLanguage,
+  ISAEReportMetadata,
+} from '../types/isae';
+import {
+  createIsaeReport,
+  fetchIsaeReportDownload,
+  ISAEApiError,
+  listIsaeScanAnalyses,
+  listIsaeScanReports,
+  triggerBlobDownload,
+} from '../services/isaeApi';
+import { ReportOriginBadge } from '../components/isae/IsaeStatusBadges';
+import { ReportPreviewModal } from '../components/isae/ReportPreviewModal';
 
 interface ReportsPageProps {
-  reports: ReportItem[];
   scans: ScanJobItem[];
-  analyses: AiAnalysisItem[];
-  onGenerateReport: (scanId: string, analysisId: string, type: 'Executive' | 'Technical') => void;
+  authUser?: AuthUser | null;
+  initialScanId?: string;
 }
 
 export const ReportsPage: React.FC<ReportsPageProps> = ({
-  reports,
   scans,
-  analyses,
-  onGenerateReport,
+  authUser,
+  initialScanId,
 }) => {
-  const [tab, setTab] = useState<'all' | 'Executive' | 'Technical'>('all');
-  const [modalOpen, setModalOpen] = useState(false);
-  const [selectedScanId, setSelectedScanId] = useState(scans[0]?.scanId || '');
-  const [reportType, setReportType] = useState<'Executive' | 'Technical'>('Executive');
-  const [previewReport, setPreviewReport] = useState<ReportItem | null>(null);
+  const [selectedScanId, setSelectedScanId] = useState<string>(initialScanId || scans[0]?.scanId || '');
 
-  const filtered = useMemo(() => {
-    if (tab === 'all') return reports;
-    return reports.filter((r) => r.type === tab);
-  }, [reports, tab]);
+  const [liveReports, setLiveReports] = useState<ISAEReportMetadata[]>([]);
+  const [liveAnalyses, setLiveAnalyses] = useState<ISAEAnalysisListItem[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
 
-  const completedAnalysisForScan = analyses.find(
-    (a) => a.scanId === selectedScanId && a.status === 'Completed'
+  const [audience, setAudience] = useState<ISAEReportAudience>('executive');
+  const [language, setLanguage] = useState<ISAEReportLanguage>('ar');
+  const [reportFormat, setReportFormat] = useState<ISAEReportFormat>('html');
+
+  const [generating, setGenerating] = useState(false);
+  const [actionError, setActionError] = useState<{ code: string; message: string } | null>(null);
+  const [searchTerm, setSearchTerm] = useState('');
+
+  const [previewReport, setPreviewReport] = useState<ISAEReportMetadata | null>(null);
+  const [previewText, setPreviewText] = useState<string | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const effectiveScanId = selectedScanId || scans[0]?.scanId || '';
+
+  useEffect(() => {
+    if (initialScanId) setSelectedScanId(initialScanId);
+  }, [initialScanId]);
+
+  const loadReportingState = useCallback(async (scanId: string) => {
+    if (!scanId) {
+      setLiveReports([]);
+      setLiveAnalyses([]);
+      return;
+    }
+    setLoadingList(true);
+    try {
+      const [repRes, anlRes] = await Promise.all([
+        listIsaeScanReports(scanId),
+        listIsaeScanAnalyses(scanId).catch(() => ({
+          scan_id: scanId,
+          count: 0,
+          analyses: [] as ISAEAnalysisListItem[],
+          production_mode_blocked: false,
+        })),
+      ]);
+      setLiveReports(repRes.reports || []);
+      setLiveAnalyses(anlRes.analyses || []);
+    } catch (err) {
+      setLiveReports([]);
+      if (err instanceof ISAEApiError) {
+        setActionError({ code: err.errorCode, message: err.message });
+      }
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setActionError(null);
+    void loadReportingState(effectiveScanId);
+  }, [effectiveScanId, loadReportingState]);
+
+  const eligibleAnalysesCount = useMemo(
+    () =>
+      liveAnalyses.filter(
+        (a) =>
+          a.publishable &&
+          a.status === 'completed' &&
+          (a.validation_status === 'accepted' || a.validation_status === 'accepted_with_warnings')
+      ).length,
+    [liveAnalyses]
   );
 
-  const handleDownload = async (r: ReportItem, format: 'markdown' | 'html' | 'json' = 'markdown') => {
-    const rType = r.type === 'Technical' ? 'technical' : 'executive';
+  const handleGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveScanId) return;
+    setGenerating(true);
+    setActionError(null);
     try {
-      await downloadBackendReport(r.scanId, format, rType);
-    } catch {
-      const content = [
-        `YemScan ${r.type} Security Report`,
-        `Report ID: ${r.reportId}`,
-        `Scan ID: ${r.scanId}`,
-        `Target: ${r.target}`,
-        `Generated At: ${r.completedAt || r.createdAt}`,
-        `--------------------------------------------------`,
-        r.summaryText || 'Report generated from completed AI Analysis and verified findings.',
-      ].join('\n');
-      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${r.reportId.toLowerCase()}.txt`;
-      a.click();
-      URL.revokeObjectURL(url);
+      await createIsaeReport(effectiveScanId, {
+        audience,
+        language,
+        report_format: reportFormat,
+      });
+      await loadReportingState(effectiveScanId);
+    } catch (err) {
+      if (err instanceof ISAEApiError) {
+        setActionError({ code: err.errorCode, message: err.message });
+      } else {
+        setActionError({ code: 'REPORT_FAILED', message: 'Failed to generate report.' });
+      }
+    } finally {
+      setGenerating(false);
     }
   };
 
+  const handlePreview = async (rep: ISAEReportMetadata) => {
+    setPreviewReport(rep);
+    setPreviewText(null);
+    setPreviewError(null);
+    setLoadingPreview(true);
+    try {
+      const dl = await fetchIsaeReportDownload(rep.scan_id, rep.report_id, rep.filename || undefined);
+      const fmt = (rep.report_format || 'html').toLowerCase();
+      if (fmt === 'pdf') {
+        setPreviewText(null);
+      } else {
+        const text = await dl.blob.text();
+        setPreviewText(text);
+      }
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : 'Unable to load preview.');
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleDownload = async (rep: ISAEReportMetadata) => {
+    setDownloadingId(rep.report_id);
+    setActionError(null);
+    try {
+      const dl = await fetchIsaeReportDownload(rep.scan_id, rep.report_id, rep.filename || undefined);
+      triggerBlobDownload(dl.blob, dl.filename);
+    } catch (err) {
+      if (err instanceof ISAEApiError) {
+        setActionError({ code: err.errorCode, message: err.message });
+      }
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const filteredReports = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return liveReports;
+    return liveReports.filter((r) =>
+      `${r.report_id} ${r.report_type} ${r.audience || ''} ${r.report_format || ''}`.toLowerCase().includes(q)
+    );
+  }, [liveReports, searchTerm]);
+
+  const role = String(authUser?.role || '').toLowerCase();
+  const canCreate = role === 'admin' || role === 'analyst';
+  const execCount = liveReports.filter((r) => r.audience === 'executive').length;
+  const techCount = liveReports.filter((r) => r.audience === 'technical').length;
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <FileBarChart2 className="w-5 h-5 text-[#2563EB]" />
-            <span>Reports</span>
-          </h1>
-          <p className="text-xs text-slate-500">
-            Executive and Technical reports generated from completed scan analyses
-          </p>
-        </div>
+      {/* Header Bar */}
+      <div className="enterprise-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-lg font-bold text-[#0F1E36]">Reports</h1>
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
-          className="px-3.5 py-2 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] flex items-center gap-1.5"
+          onClick={() => loadReportingState(effectiveScanId)}
+          disabled={!effectiveScanId || loadingList}
+          className="px-2.5 py-1.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-xs text-slate-700 inline-flex items-center gap-1.5 disabled:opacity-50"
         >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Generate Report</span>
+          <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
         </button>
       </div>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-2 border-b border-[#E2E8F0] pb-2">
-        {(
-          [
-            { id: 'all', label: `All Reports (${reports.length})` },
-            { id: 'Executive', label: `Executive Reports (${reports.filter((r) => r.type === 'Executive').length})` },
-            { id: 'Technical', label: `Technical Reports (${reports.filter((r) => r.type === 'Technical').length})` },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-              tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      {actionError && (
+        <div className="bg-red-50 border border-red-200 rounded-[6px] px-4 py-2.5 flex items-center gap-2 text-xs text-red-900">
+          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+          <span className="font-semibold">{actionError.code}:</span>
+          <span>{actionError.message}</span>
+        </div>
+      )}
+
+      {/* Compact KPIs */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="enterprise-card p-3.5">
+          <div className="text-[11px] text-slate-500">Total Reports</div>
+          <div className="text-xl font-bold text-[#0F1E36] tabular-tech mt-1">{liveReports.length}</div>
+        </div>
+        <div className="enterprise-card p-3.5">
+          <div className="text-[11px] text-slate-500">Executive Reports</div>
+          <div className="text-xl font-bold text-[#2563EB] tabular-tech mt-1">{execCount}</div>
+        </div>
+        <div className="enterprise-card p-3.5">
+          <div className="text-[11px] text-slate-500">Technical Reports</div>
+          <div className="text-xl font-bold text-[#0F1E36] tabular-tech mt-1">{techCount}</div>
+        </div>
+        <div className="enterprise-card p-3.5">
+          <div className="text-[11px] text-slate-500">Validated Analyses</div>
+          <div className="text-xl font-bold text-emerald-700 tabular-tech mt-1">{eligibleAnalysesCount}</div>
+        </div>
       </div>
 
-      {/* Table */}
+      {/* Generate Report Form (Strictly 3 Options: Report Type, Language, Export Format) */}
+      <form onSubmit={handleGenerate} className="enterprise-card p-4 space-y-4">
+        <div>
+          <label htmlFor="report-scan-select" className="block text-[11px] font-semibold text-slate-600 mb-1">
+            Select Scan
+          </label>
+          <select
+            id="report-scan-select"
+            value={effectiveScanId}
+            onChange={(e) => setSelectedScanId(e.target.value)}
+            className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#2563EB]"
+          >
+            {scans.length === 0 ? (
+              <option value="">No scans available</option>
+            ) : (
+              scans.map((s) => (
+                <option key={s.scanId} value={s.scanId}>
+                  {s.target} — {s.scanId}
+                </option>
+              ))
+            )}
+          </select>
+        </div>
+
+        {/* Option 1: Report Type */}
+        <div>
+          <span className="block text-[11px] font-semibold text-slate-600 mb-1.5">Report Type</span>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setAudience('executive')}
+              className={`text-left p-3.5 rounded-[6px] border transition-colors flex items-center gap-3 ${
+                audience === 'executive'
+                  ? 'border-[#2563EB] bg-blue-50/40 ring-1 ring-[#2563EB]'
+                  : 'border-[#CBD5E1] bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="p-2 rounded bg-[#0F1E36] text-white shrink-0">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <span className="text-xs font-bold text-[#0F1E36]">Executive Report</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAudience('technical')}
+              className={`text-left p-3.5 rounded-[6px] border transition-colors flex items-center gap-3 ${
+                audience === 'technical'
+                  ? 'border-[#2563EB] bg-blue-50/40 ring-1 ring-[#2563EB]'
+                  : 'border-[#CBD5E1] bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="p-2 rounded bg-[#0F1E36] text-white shrink-0">
+                <Terminal className="w-4 h-4" />
+              </div>
+              <span className="text-xs font-bold text-[#0F1E36]">Technical Report</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Option 2 & 3: Language + Export Format + Submit */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label htmlFor="report-language-select" className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Language
+            </label>
+            <select
+              id="report-language-select"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as ISAEReportLanguage)}
+              className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px]"
+            >
+              <option value="ar">Arabic (RTL)</option>
+              <option value="en">English (LTR)</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="report-format-select" className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Export Format
+            </label>
+            <select
+              id="report-format-select"
+              value={reportFormat}
+              onChange={(e) => setReportFormat(e.target.value as ISAEReportFormat)}
+              className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px]"
+            >
+              <option value="html">HTML</option>
+              <option value="markdown">Markdown</option>
+              <option value="json">JSON</option>
+              <option value="pdf">PDF</option>
+            </select>
+          </div>
+
+          <button
+            type="submit"
+            disabled={!canCreate || !effectiveScanId || generating}
+            className="w-full px-4 py-2 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+          >
+            {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FilePlus2 className="w-3.5 h-3.5" />}
+            <span>Generate Report</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Report History Table */}
       <div className="enterprise-card overflow-hidden">
+        <div className="px-4 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">Report History</h2>
+          <div className="relative w-56">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Filter reports..."
+              className="w-full pl-8 pr-3 py-1 text-xs bg-white border border-[#CBD5E1] rounded-[4px]"
+            />
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
-                <th className="py-2.5 px-3">Report ID</th>
-                <th className="py-2.5 px-3">Scan / Target</th>
-                <th className="py-2.5 px-3">Type</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3">Created At</th>
-                <th className="py-2.5 px-3">Size</th>
-                <th className="py-2.5 px-3 text-center">Actions</th>
+              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-semibold text-slate-600">
+                <th className="py-2.5 px-4">Report ID</th>
+                <th className="py-2.5 px-4">Type</th>
+                <th className="py-2.5 px-4">Source</th>
+                <th className="py-2.5 px-4">Format</th>
+                <th className="py-2.5 px-4">Created</th>
+                <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {filtered.length === 0 ? (
+              {filteredReports.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-500">
-                    No Reports available yet.
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    {loadingList ? 'Loading reports...' : 'No reports generated for this scan yet.'}
                   </td>
                 </tr>
               ) : (
-                filtered.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-3 tabular-tech font-semibold text-[#0F1E36]">{r.reportId}</td>
-                    <td className="py-2.5 px-3 tabular-tech text-[#2563EB]">{r.target}</td>
-                    <td className="py-2.5 px-3 font-medium">{r.type}</td>
-                    <td className="py-2.5 px-3 font-semibold">{r.status}</td>
-                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{r.createdAt}</td>
-                    <td className="py-2.5 px-3 tabular-tech">{r.fileSize || '—'}</td>
-                    <td className="py-2.5 px-3 text-center">
-                      {r.status === 'Completed' ? (
-                        <div className="flex items-center justify-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewReport(r)}
-                            className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                            title="View"
-                          >
-                            <Eye className="w-3.5 h-3.5 text-[#2563EB]" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDownload(r, 'markdown')}
-                            className="px-2 py-1 text-[10px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 inline-flex items-center gap-1"
-                            title="Download Markdown (.md)"
-                          >
-                            <Download className="w-3 h-3 text-[#0F1E36]" />
-                            <span>MD</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDownload(r, 'html')}
-                            className="px-2 py-1 text-[10px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                            title="Download HTML (.html)"
-                          >
-                            HTML
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDownload(r, 'json')}
-                            className="px-2 py-1 text-[10px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                            title="Download JSON (.json)"
-                          >
-                            JSON
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">Pending</span>
-                      )}
+                filteredReports.map((rep) => (
+                  <tr key={rep.report_id} className="hover:bg-slate-50/70">
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-[#0F1E36]">
+                      {rep.report_id.slice(0, 14)}...
+                    </td>
+                    <td className="py-2.5 px-4 capitalize font-medium text-slate-800">
+                      {rep.audience || rep.report_type}
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <ReportOriginBadge origin={rep.report_origin} />
+                    </td>
+                    <td className="py-2.5 px-4 uppercase font-mono text-[11px] text-slate-600">
+                      {rep.report_format || 'html'} / {(rep.language || 'ar').toUpperCase()}
+                    </td>
+                    <td className="py-2.5 px-4 tabular-tech text-slate-500 text-[11px]">
+                      {rep.created_at ? new Date(rep.created_at).toLocaleString() : '—'}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handlePreview(rep)}
+                          className="px-2.5 py-1 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-[#0F1E36] text-[11px] font-medium inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Preview</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownload(rep)}
+                          disabled={downloadingId === rep.report_id}
+                          className="px-2.5 py-1 rounded-[4px] bg-[#0F1E36] hover:bg-slate-800 text-white text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          {downloadingId === rep.report_id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Download className="w-3 h-3" />
+                          )}
+                          <span>Download</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -179,93 +418,20 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         </div>
       </div>
 
-      {/* Generate Report Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
-              <h3 className="text-sm font-bold text-[#0F1E36]">Generate Report</h3>
-              <button type="button" onClick={() => setModalOpen(false)}>
-                <X className="w-4 h-4 text-slate-500" />
-              </button>
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">Select Scan</label>
-              <select
-                value={selectedScanId}
-                onChange={(e) => setSelectedScanId(e.target.value)}
-                className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[4px] bg-white tabular-tech"
-              >
-                {scans.map((s) => (
-                  <option key={s.scanId} value={s.scanId}>
-                    {s.scanId} ({s.target})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">Report Type</label>
-              <select
-                value={reportType}
-                onChange={(e) => setReportType(e.target.value as 'Executive' | 'Technical')}
-                className="w-full px-3 py-2 border border-[#E2E8F0] rounded-[4px] bg-white"
-              >
-                <option value="Executive">Executive Report</option>
-                <option value="Technical">Technical Report</option>
-              </select>
-            </div>
-            {!completedAnalysisForScan ? (
-              <div className="p-2.5 rounded-[4px] bg-amber-50 border border-amber-200 text-amber-800">
-                A completed AI Analysis for this exact scan is required before generating a report.
-              </div>
-            ) : (
-              <div className="p-2.5 rounded-[4px] bg-green-50 border border-green-200 text-[#16A34A]">
-                Verified Analysis: <span className="tabular-tech font-semibold">{completedAnalysisForScan.modelName}</span>
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="px-3 py-1.5 border border-[#E2E8F0] rounded-[4px]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={!completedAnalysisForScan}
-                onClick={() => {
-                  if (completedAnalysisForScan) {
-                    onGenerateReport(selectedScanId, completedAnalysisForScan.id, reportType);
-                    setModalOpen(false);
-                  }
-                }}
-                className="px-4 py-1.5 font-semibold text-white bg-[#2563EB] disabled:opacity-50 rounded-[4px]"
-              >
-                Generate Report
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Preview Report Modal */}
       {previewReport && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
-              <span className="tabular-tech font-bold text-sm text-[#0F1E36]">
-                {previewReport.reportId} ({previewReport.type})
-              </span>
-              <button type="button" onClick={() => setPreviewReport(null)}>
-                <X className="w-4 h-4 text-slate-500" />
-              </button>
-            </div>
-            <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
-              {previewReport.summaryText || 'Executive/Technical report generated from verified scan findings.'}
-            </p>
-          </div>
-        </div>
+        <ReportPreviewModal
+          report={previewReport}
+          contentText={previewText}
+          loadingContent={loadingPreview}
+          previewError={previewError}
+          downloading={downloadingId === previewReport.report_id}
+          onClose={() => {
+            setPreviewReport(null);
+            setPreviewText(null);
+            setPreviewError(null);
+          }}
+          onDownload={handleDownload}
+        />
       )}
     </div>
   );

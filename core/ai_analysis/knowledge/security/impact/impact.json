@@ -1,0 +1,129 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "impact",
+  "items": [
+    {
+      "knowledge_id": "SKB-IMPACT-EVIDENCE-01",
+      "knowledge_type": "security_kb",
+      "title": "Theoretical vs Potential vs Evidence-Backed vs Unknown Impact",
+      "content": "Impact statements must distinguish four strict evidentiary tiers grounded in NIST SP 800-30 Rev. 1: (1) Theoretical Impact (worst-case consequences described in generic CWE/CVE literature if all preconditions hold), (2) Potential Target Impact (plausible technical effects bounded by observed target context if the finding is confirmed), (3) Evidence-Backed Impact (concrete unauthorized effect directly observed in safe verification evidence), and (4) Unknown Business Impact (organizational, financial, legal, or reputational harm that cannot be determined without owner business context). Analysts must NEVER assert confirmed database breach, customer data theft, ransomware, or financial loss without direct proof.",
+      "source_name": "NIST SP 800-30 Rev. 1 — Guide for Conducting Risk Assessments",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "Rev. 1 (September 2012)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "impact_analysis",
+        "epistemic_safety",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "External automated scans almost never yield business criticality or verified data-exfiltration counts."
+      ],
+      "integrity_hash": "10c7603064fafe0bb551191045b18ec9d9c632b9cae66f855c5ebcf97a162774",
+      "review_status": "draft",
+      "domain": "impact",
+      "source_section": "Section 2.3 (Risk Factors — Impact) & Section 3.2 (Determine Impact)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Impact principles derive from NIST SP 800-30 Rev. 1; the 4-tier epistemic impact ladder is ISAE engineering guidance preventing alarmist or fabricated breach claims.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IMPACT-TAXONOMY-01",
+        "SKB-RISK-LIMITS-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Epistemic Impact Framing",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Label unverified scanner findings strictly as Theoretical or Potential Impact, never Confirmed Impact.",
+          "Explicitly state that business, financial, and regulatory impact are Unknown without asset-owner context."
+        ],
+        "prohibited_inferences": [
+          "Do not assert database breach, customer PII theft, or financial loss occurred without direct evidence.",
+          "Do not present generic CWE worst-case scenarios as confirmed consequences on the scanned host."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-IMPACT-TAXONOMY-01",
+      "knowledge_type": "security_kb",
+      "title": "Security Impact Taxonomy (CIA, Account Compromise, Privilege Gain, Disruption)",
+      "content": "Under NIST SP 800-30 Rev. 1 and FIRST CVSS v3.1/v4.0 Impact Metrics, technical security impacts are categorized across Confidentiality Loss (unauthorized disclosure of sensitive data or secrets), Integrity Loss (unauthorized modification of application state, records, or configuration), and Availability Loss (service disruption or resource exhaustion). Operational manifestations include unauthorized read/write access, account compromise, horizontal or vertical privilege gain, subsequent-system impact (CVSS v4.0 SC/SI/SA), and service degradation. Technical impact depends on component privilege level, data sensitivity, and isolation boundaries.",
+      "source_name": "NIST SP 800-30 Rev. 1 & FIRST CVSS v4.0 Specification",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "NIST SP 800-30 Rev. 1 & CVSS v4.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "impact_analysis",
+        "risk_interpretation",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "Technical scan data does not reveal organizational data classification, financial exposure, or regulatory penalties."
+      ],
+      "integrity_hash": "525cd00bec9279e0b12beda002ca6db7ec0ace40f72e702feefb1a3a76565b9c",
+      "review_status": "draft",
+      "domain": "impact",
+      "source_section": "Appendix H (Assessment Scale — Impact) & CVSS v4.0 Section 2.2 (VC/VI/VA & SC/SI/SA)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Impact dimensions follow NIST SP 800-30 Rev. 1 and FIRST CVSS v4.0; separating technical effects from unobserved business harm is essential ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "FIRST CVSS v4.0 Specification",
+          "source_url": "https://www.first.org/cvss/v4.0/specification-document",
+          "source_version": "v4.0 (November 2023)",
+          "source_section": "Section 2.2 — Vulnerable System vs Subsequent System Impact Metrics",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IMPACT-EVIDENCE-01",
+        "SKB-FUND-CIA-01",
+        "SKB-STD-CVSS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Technical Security Impact Classification",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Tie every impact statement explicitly to CIA dimensions and the affected component's privilege boundary.",
+          "Distinguish vulnerable-system impact from potential subsequent-system impact (e.g., victim browser or downstream service)."
+        ],
+        "prohibited_inferences": [
+          "Do not claim enterprise-wide compromise from a single isolated component finding without lateral-movement evidence."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

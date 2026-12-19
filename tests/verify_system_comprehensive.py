@@ -196,12 +196,8 @@ def main() -> int:
                 ("GET", f"/api/scan/{target_scan_id}/discovery", "Discovery Results"),
                 ("GET", f"/api/scan/{target_scan_id}/endpoints", "Endpoints & Services"),
                 ("GET", f"/api/scan/{target_scan_id}/vulnerabilities", "Vulnerability Findings"),
-                ("GET", f"/api/scan/{target_scan_id}/report", "Unified Report (JSON)"),
                 ("GET", f"/api/scan/{target_scan_id}/results", "Combined Results"),
-                ("GET", f"/api/scan/{target_scan_id}/ai-report", "AI Security Report"),
-                ("GET", f"/api/scan/{target_scan_id}/export/html", "Export HTML"),
                 ("GET", f"/api/scan/{target_scan_id}/export/json", "Export JSON"),
-                ("GET", f"/api/scan/{target_scan_id}/export/markdown", "Export Markdown"),
             ]
 
             for method, path, desc in scan_endpoints:
@@ -211,10 +207,6 @@ def main() -> int:
                     extra = ""
                     if "export" in path:
                         extra = f"Content-Length: {len(r.content)} bytes"
-                    elif "ai-report" in path and passed:
-                        j = r.json()
-                        audit = (j.get("reference_fidelity_audit") or {}).get("status", "N/A")
-                        extra = f"Model: {j.get('model_used')}, Audit: {audit}"
                     elif "vulnerabilities" in path and passed:
                         extra = f"{len(r.json().get('vulnerabilities', []))} vulns"
                     print(f"  {'[PASS]' if passed else '[FAIL]'} {desc} ({path}) -> {r.status_code} {extra}")

@@ -1,0 +1,24 @@
+{
+  "prompt_id": "PROMPT-TASK-RISK-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "risk_and_priority_interpretation",
+  "title": "Contextual Risk and Remediation Priority Interpretation",
+  "instruction_text": "Emit atomic risk_interpretation and remediation_priority claims keeping Reference Severity (CVSS/tool severity) strictly separate from Contextual Risk and Remediation Priority. Never fabricate custom numeric risk scores, percentage confidence values, banned P1–P5 labels, or unobserved business criticality.",
+  "required_context_sections": [
+    "finding_context",
+    "enriched_facts",
+    "computed_facts",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "SKB-RISK-MODEL-01",
+    "SKB-RISK-LIMITS-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "7bceb8df85f0e091c88d7f398c4452aced6e2f1731139646224a51dd6861608c"
+}

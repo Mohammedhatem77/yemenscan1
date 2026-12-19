@@ -1,0 +1,24 @@
+{
+  "prompt_id": "PROMPT-TASK-REMED-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "remediation_guidance",
+  "title": "Defensive Remediation Guidance",
+  "instruction_text": "Produce atomic remediation_recommendation claims focused on defensive root-cause fixes and authorized post-fix verification. Distinguish interim mitigation (e.g., WAF) from permanent remediation, mark all advisory code blocks non-executable with manual verification required, and NEVER invent patched software version numbers absent from verified enrichment inputs.",
+  "required_context_sections": [
+    "finding_context",
+    "asset_context",
+    "enriched_facts",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "SKB-REMED-CONFIG-01",
+    "SKB-REMED-APP-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "3f87148abfbefe971f4fa57b824a20d544a4d755af3054dc8e22d2ac4103f994"
+}

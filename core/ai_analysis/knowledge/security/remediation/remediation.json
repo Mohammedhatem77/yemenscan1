@@ -1,0 +1,195 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "remediation",
+  "items": [
+    {
+      "knowledge_id": "SKB-REMED-APP-01",
+      "knowledge_type": "security_kb",
+      "title": "Application-Layer Remediation: Input Validation, Encoding, Parameterization, Auth/AuthZ, and Secrets",
+      "content": "OWASP Cheat Sheet Series and ASVS specify structural root-cause defenses for application-layer weaknesses: (1) Parameterized queries / prepared statements for SQL and safe non-shell APIs for OS interactions (never relying on blocklist regexes alone); (2) Strict server-side input validation using allowlists for type, length, format, and range; (3) Context-aware output encoding (and maintained HTML sanitization only when rich HTML is required) for XSS; (4) Server-side deny-by-default authorization checking both role and object ownership on every request; (5) Hardened authentication/session lifecycle with MFA and short-lived properly validated tokens; and (6) Immediate rotation and vault-based management for any exposed credentials or secrets.",
+      "source_name": "OWASP Cheat Sheet Series (SQLi, XSS, Authorization, Session Management)",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html",
+      "source_version": "OWASP Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "remediation_guidance",
+        "web_findings",
+        "api_findings"
+      ],
+      "limitations": [
+        "Code-level remediation snippets must remain defensive and conceptual unless the exact application framework is verified."
+      ],
+      "integrity_hash": "0791b6c75777823d5228b517cbe57b94cc0cfb746036d1945d66d21e4724f164",
+      "review_status": "draft",
+      "domain": "remediation",
+      "source_section": "Primary Application Defenses Across SQLi, XSS, Authorization, and Sessions",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Remediation patterns come directly from the OWASP Cheat Sheet Series; ensuring zero offensive payloads and stack-appropriate framing is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP SQL Injection Prevention Cheat Sheet",
+          "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html",
+          "source_version": "Cheat Sheet Series (verified 2026-12-09)",
+          "source_section": "Option 1: Prepared Statements & Option 3: Allow-list Input Validation",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-WEB-INJECTION-01",
+        "SKB-WEB-XSS-SSTI-01",
+        "SKB-API-AUTHZ-01",
+        "SKB-REMED-CONFIG-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Application-Layer Root-Cause Remediation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Prioritize structural root-cause fixes (parameterization, encoding, server-side authorization) over superficial input blocklisting."
+        ],
+        "prohibited_inferences": [
+          "Do not recommend regex-only blocklists as a sufficient standalone defense against SQL Injection or XSS."
+        ],
+        "remediation_guidance": [
+          "Use parameterized queries, context-aware output encoding, server-side allowlist validation, and deny-by-default authorization checks on every endpoint.",
+          "Revoke and rotate any credential confirmed exposed in public responses or files and store secrets in managed secret stores."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-REMED-CONFIG-01",
+      "knowledge_type": "security_kb",
+      "title": "Remediation Fundamentals: Component Updates, Exposure Reduction, and WAF as Temporary Mitigation",
+      "content": "Effective vulnerability remediation (NIST SP 800-53 SI-2 Flaw Remediation; OWASP ASVS) prioritizes eliminating root causes: updating confirmed vulnerable software to vendor-supported patched releases, hardening insecure configurations, and reducing external attack surface by closing unneeded ports, administrative portals, and legacy APIs. Critically, a Web Application Firewall (WAF) or virtual patch provides temporary defense-in-depth mitigation only—it is NOT a permanent root-cause fix. Analysts must NEVER invent or guess specific fixed/patched software version numbers that are not verified in authoritative vendor advisories or enrichment inputs.",
+      "source_name": "NIST SP 800-53 Rev. 5 (SI-2 Flaw Remediation) & OWASP ASVS",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+      "source_version": "NIST SP 800-53 Rev. 5 & OWASP ASVS",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "remediation_guidance",
+        "component_findings",
+        "misconfiguration_analysis"
+      ],
+      "limitations": [
+        "Specific target patch versions cannot be recommended unless explicitly confirmed in authoritative advisory/enrichment data."
+      ],
+      "integrity_hash": "75e405e6c0f20ef4a0196a8912e233989f0c659dbf2445f8c9acb4fdfd0f3a7c",
+      "review_status": "draft",
+      "domain": "remediation",
+      "source_section": "SI-2 (Flaw Remediation), CM-7 (Least Functionality), & Defense-in-Depth Mitigation Limits",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Flaw remediation lifecycle follows NIST SP 800-53 SI-2; prohibiting fabricated patch versions and clarifying WAF as mitigation rather than root-cause remediation are core ISAE rules.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-REMED-APP-01",
+        "SKB-REMED-HTTP-TLS-01",
+        "SKB-TERM-PAIRS-04"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Patching, Exposure Reduction, and WAF Mitigation Limits",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Direct teams to consult official vendor advisories to confirm the exact patched release rather than inventing version numbers.",
+          "Clearly distinguish temporary Mitigations (e.g., WAF rules, IP restrictions) from permanent Root-Cause Remediation."
+        ],
+        "prohibited_inferences": [
+          "Do not invent or fabricate patched software version numbers not present in verified inputs.",
+          "Do not recommend a WAF alone as a permanent root-cause fix for application vulnerabilities."
+        ],
+        "remediation_guidance": [
+          "Verify installed package versions and upgrade to vendor-patched supported releases per official advisories.",
+          "Reduce external exposure by removing non-public services and administrative consoles from the public Internet.",
+          "Use WAF/IP restrictions strictly as interim compensating mitigations while completing root-cause fixes."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-REMED-HTTP-TLS-01",
+      "knowledge_type": "security_kb",
+      "title": "HTTP/TLS Hardening, Error Handling, Monitoring, and Defensive Post-Fix Verification",
+      "content": "Completing remediation under NIST SP 800-53 (SI-2, SI-11, AU-6) and OWASP Cheat Sheets requires hardening transport and operational layers alongside verification: enforce TLS 1.3 / strong TLS 1.2 with valid certificates and HTTPS redirection; deploy tailored HTTP security headers (HSTS, CSP, nosniff, Referrer-Policy, Frame-Ancestors) and strict CORS allowlists; suppress verbose error responses while logging exceptions securely server-side with alerting; and conduct controlled, authorized defensive verification (regression tests, configuration audits, and targeted re-scans) to confirm remediation succeeded without introducing regressions.",
+      "source_name": "NIST SP 800-53 Rev. 5 & OWASP Error Handling / HTTP Headers Cheat Sheets",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html",
+      "source_version": "NIST SP 800-53 Rev. 5 / OWASP Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "remediation_guidance",
+        "http_analysis",
+        "tls_findings",
+        "verification_guidance"
+      ],
+      "limitations": [
+        "Post-fix verification should combine automated re-scanning with targeted unit/integration tests and configuration inspection."
+      ],
+      "integrity_hash": "c6efceb05426e6fb21e00a7f6eb634b7004458377fe7608cd837dd6856e36905",
+      "review_status": "draft",
+      "domain": "remediation",
+      "source_section": "SI-2 (Flaw Remediation Verification), SI-11 (Error Handling), & Defensive Re-Testing",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Post-fix verification and logging practices derive from NIST SP 800-53 and OWASP Cheat Sheets; ensuring verification steps remain strictly defensive and authorized is ISAE guidance.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-HTTP-HEADERS-01",
+        "SKB-HTTP-TLS-01",
+        "SKB-REMED-CONFIG-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "HTTP/TLS Hardening and Post-Fix Verification",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Include concrete, non-destructive defensive verification steps alongside every remediation recommendation."
+        ],
+        "prohibited_inferences": [
+          "Do not propose unauthorized active exploitation to verify fixes."
+        ],
+        "remediation_guidance": [
+          "Harden TLS and HTTP security headers, return generic client error messages while preserving structured server-side security logs, and verify fixes via authorized regression testing and targeted re-scans."
+        ],
+        "verification_requirements": [
+          "Re-verify fixed endpoints with authorized automated tests, configuration checks, and targeted non-destructive re-scans."
+        ]
+      },
+      "terminology": null
+    }
+  ]
+}

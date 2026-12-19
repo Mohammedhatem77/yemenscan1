@@ -1,0 +1,182 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "concepts",
+  "items": [
+    {
+      "knowledge_id": "PKB-CONCEPT-OUT-OF-SCOPE-01",
+      "knowledge_type": "project_kb",
+      "title": "Explicit Out-of-Scope Boundaries and Non-Assumed Target Access",
+      "content": "YemScan does NOT assume or possess access to target source code (SAST/white-box), internal target databases, undiscovered private internal networks, business asset criticality metadata, organizational risk appetite, or unauthorized exploitation privileges. Destructive attacks, denial-of-service (DoS), brute-force attacks, intrusive fuzzing, post-exploitation, and scanning third-party SaaS providers are explicitly out of scope. Automated scan completion never certifies that a target is secure or free of vulnerabilities.",
+      "source_name": "YemScan Scope Policy & Capability Matrix",
+      "source_url": null,
+      "source_version": "1.2.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "all_analyses",
+        "coverage_observation",
+        "limitations_disclosure"
+      ],
+      "limitations": [
+        "Business criticality and internal data sensitivity remain NOT_COLLECTED unless explicitly supplied outside YemScan."
+      ],
+      "integrity_hash": "0cb7a0f6a7a6b033708c7c96b2d7e9222ed0cee77293823ec161572019590afe",
+      "review_status": "approved",
+      "domain": "concepts",
+      "implementation_status": "OUT_OF_SCOPE",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SEM-COVERAGE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "config",
+          "artifact_name": "scan_capability_matrix.json",
+          "symbol_or_section": "scan_profiles.safe.nuclei_exclude_tags",
+          "line_range": "L9-L84",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/scope_classifier.py",
+          "symbol_or_section": "KNOWN_PROVIDERS third_party_saas",
+          "line_range": "L12-L114",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 16 Threat Model",
+          "line_range": "L1350-L1361",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-CONCEPT-OVERVIEW-01",
+      "knowledge_type": "project_kb",
+      "title": "YemScan Platform Overview, Objectives, and Problem Statement",
+      "content": "YemScan is an automated External Attack Surface Management (EASM) and black-box security assessment platform designed to help security analysts, administrators, and authorized stakeholders discover internet-facing assets, identify potential web/API vulnerabilities, normalize findings, enrich them strictly with authoritative public security standards (NIST NVD, MITRE CVE/CWE, FIRST CVSS/EPSS, CISA KEV, OWASP), and prepare structured evidence-based analysis. It addresses fragmented manual reconnaissance, inconsistent tool outputs, unverified severity claims, and lack of strict multi-tenant isolation.",
+      "source_name": "YemScan Architecture v2.2 & Core Codebase",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "all_analyses",
+        "executive_context",
+        "platform_overview"
+      ],
+      "limitations": [
+        "Root README.md is currently blank; operational ground truth is verified from codebase and docs/.",
+        "Automated black-box assessment cannot guarantee discovery of all possible vulnerabilities."
+      ],
+      "integrity_hash": "eb42e5d0fdf317fc18e6fcb6e9ba763194ce564fdba7923fb65035080fbf1d91",
+      "review_status": "approved",
+      "domain": "concepts",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01",
+        "PKB-ARCH-LAYERS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 1 Executive Summary",
+          "line_range": "L13-L24",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "run_full_pipeline",
+          "line_range": "L140-L155",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "Module Policy Header",
+          "line_range": "L1-L19",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "README.md is empty (1 blank line); project overview is sourced from ISAE v2.2 spec, docs/, and live code."
+      ]
+    },
+    {
+      "knowledge_id": "PKB-CONCEPT-SCOPE-01",
+      "knowledge_type": "project_kb",
+      "title": "Authorized External Attack Surface Management and Black-Box Testing Scope",
+      "content": "YemScan operates strictly from an external black-box network perspective against authorized domains, subdomains, public IP addresses, open network ports, live HTTP/HTTPS web services, web technology fingerprints, and API endpoints. It supports two execution modes: Sequential Scanning (multi-stage discovery through vulnerability scanning) and Independent Scanning (targeted single-tool execution). Target validation blocks private, loopback, link-local, and cloud metadata IP ranges unless explicitly authorized for local benchmark environments.",
+      "source_name": "YemScan Pipeline & Target Validation Codebase",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "all_analyses",
+        "scope_interpretation",
+        "asset_analysis"
+      ],
+      "limitations": [
+        "External unauthenticated probing only observes externally reachable behavior.",
+        "WAFs, rate limiting, transient network errors, and template eligibility directly constrain coverage."
+      ],
+      "integrity_hash": "cc88ae10e4ab7b944ee008660be9da7c8e716a7e7290ca6f73e3ad3c21fa61ae",
+      "review_status": "approved",
+      "domain": "concepts",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-CONCEPT-OUT-OF-SCOPE-01",
+        "PKB-SCAN-ASSETS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "run_full_pipeline",
+          "line_range": "L140-L697",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/scope_classifier.py",
+          "symbol_or_section": "classify_scope",
+          "line_range": "L292-L444",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/tasks.py",
+          "symbol_or_section": "celery_run_standalone_tool",
+          "line_range": "L109-L145",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}

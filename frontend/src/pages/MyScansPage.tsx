@@ -7,9 +7,9 @@ import { ConfirmModal } from '../components/modals/ConfirmModal';
 interface MyScansPageProps {
   scans: ScanJobItem[];
   onViewDetails: (scanId: string) => void;
-  onCancelScan: (scanId: string) => void;
+  onCancelScan: (scanId: string) => Promise<void> | void;
   onDeleteScan?: (scanId: string) => void;
-  onResumeScan?: (scanId: string) => void;
+  onResumeScan?: (scanId: string) => Promise<void> | void;
   onRefresh?: () => void;
   onNewScan: () => void;
 }
@@ -37,6 +37,8 @@ export const MyScansPage: React.FC<MyScansPageProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | ScanJobStatus>('all');
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [resumingId, setResumingId] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -233,21 +235,30 @@ export const MyScansPage: React.FC<MyScansPageProps> = ({
                           {canCancel && (
                             <button
                               type="button"
+                              disabled={cancellingId === s.scanId}
                               onClick={() => setCancelTargetId(s.scanId)}
-                              className="px-2.5 py-1 text-[11px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded-[4px] hover:bg-red-100 inline-flex items-center gap-1"
+                              className="px-2.5 py-1 text-[11px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded-[4px] hover:bg-red-100 disabled:opacity-60 inline-flex items-center gap-1"
                             >
                               <XCircle className="w-3 h-3" />
-                              <span>Cancel Scan</span>
+                              <span>{cancellingId === s.scanId ? 'Cancelling...' : 'Cancel Scan'}</span>
                             </button>
                           )}
-                          {onResumeScan && s.mode === 'sequential' && (s.status === 'Cancelled' || s.status === 'Failed' || s.status === 'Partially Completed') && (
+                          {onResumeScan && s.mode === 'sequential' && (s.status === 'Cancelled' || s.status === 'Failed' || s.status === 'Partially Completed' || s.status === 'Scheduling Failed') && (
                             <button
                               type="button"
-                              onClick={() => onResumeScan(s.scanId)}
-                              className="px-2.5 py-1 text-[11px] font-semibold border border-blue-200 bg-blue-50 text-[#2563EB] rounded-[4px] hover:bg-blue-100 inline-flex items-center gap-1"
+                              disabled={resumingId === s.scanId}
+                              onClick={async () => {
+                                setResumingId(s.scanId);
+                                try {
+                                  await onResumeScan(s.scanId);
+                                } finally {
+                                  setResumingId((cur) => (cur === s.scanId ? null : cur));
+                                }
+                              }}
+                              className="px-2.5 py-1 text-[11px] font-semibold border border-blue-200 bg-blue-50 text-[#2563EB] rounded-[4px] hover:bg-blue-100 disabled:opacity-60 inline-flex items-center gap-1"
                             >
                               <Play className="w-3 h-3" />
-                              <span>Resume</span>
+                              <span>{resumingId === s.scanId ? 'Resuming...' : 'Resume'}</span>
                             </button>
                           )}
                           {onDeleteScan && !canCancel && (
@@ -276,7 +287,12 @@ export const MyScansPage: React.FC<MyScansPageProps> = ({
         title="Cancel Scan Operation"
         message={`Are you sure you want to cancel scan ${cancelTargetId}? Valid partial results will be preserved.`}
         onConfirm={() => {
-          if (cancelTargetId) onCancelScan(cancelTargetId);
+          const targetId = cancelTargetId;
+          if (!targetId) return;
+          setCancellingId(targetId);
+          void Promise.resolve(onCancelScan(targetId)).finally(() => {
+            setCancellingId((cur) => (cur === targetId ? null : cur));
+          });
         }}
         onCancel={() => setCancelTargetId(null)}
       />

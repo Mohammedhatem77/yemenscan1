@@ -1,0 +1,24 @@
+{
+  "prompt_id": "PROMPT-TASK-CORR-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "cross_finding_correlation",
+  "title": "Cross-Finding Correlation Hypotheses",
+  "instruction_text": "Identify plausible cross-finding analytical relationships strictly as correlation_hypothesis claims with at least two subject_refs, explicit supporting evidence_refs, and explicit missing_evidence_to_confirm. Set is_confirmed_attack_path=false always; never present correlations as confirmed attack paths.",
+  "required_context_sections": [
+    "finding_context",
+    "asset_context",
+    "evidence_context",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "SKB-SURFACE-CONTEXT-01",
+    "SKB-UNCERT-EXPRESS-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "882d5f5d71b2cb6161fe5ca6a92b9a40a63d53c7a298468bb53597bdc7f53bc6"
+}

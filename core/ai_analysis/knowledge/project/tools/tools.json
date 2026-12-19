@@ -1,0 +1,443 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "tools",
+  "items": [
+    {
+      "knowledge_id": "PKB-TOOL-HTTPX-01",
+      "knowledge_type": "project_kb",
+      "title": "httpx: Live Web Service Probing and Technology Fingerprinting (v1.12.0)",
+      "content": "Tool: ProjectDiscovery httpx (pinned container projectdiscovery/httpx:v1.12.0). Official capability: Multi-purpose HTTP/HTTPS probing, status codes, titles, TLS/ASN/CNAME metadata, and technology fingerprinting. YemScan usage: Runs in Phase 2 Web Probing strictly on host:port targets from ports.txt (never invents default URLs or Python requests fallbacks) or standalone on supplied targets. Outputs: httpx_input.txt, httpx_raw.jsonl, active_urls.json, active_urls.txt, and httpx_metadata.json. Downstream: Feeds Scope Classifier (scope_classifier.py), technology tag extraction for Nuclei, Kiterunner, and Wapiti. Epistemic limit: Detecting a web server or framework (e.g., nginx, WordPress) via httpx is a technology fingerprint ONLY and NEVER proves that a specific CVE applies to or is exploitable on the target.",
+      "source_name": "ProjectDiscovery httpx Docs & YemScan Stage 2",
+      "source_url": "https://docs.projectdiscovery.io/tools/httpx/overview",
+      "source_version": "v1.12.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_httpx",
+        "phase2_web_probing",
+        "asset_analysis",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Technology banners can be spoofed, proxied by CDNs, or omit backported OS security patches.",
+        "Services returning timeouts or blocked by WAF may be omitted from active_urls."
+      ],
+      "integrity_hash": "3d4384537fdf555a9c6a2a18fb388392f9680f8a1f9b73b4f72f9aff1abe0a61",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-TOOL-NAABU-01",
+        "PKB-TOOL-KITERUNNER-01",
+        "PKB-SCAN-ASSETS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage2_web_probing.py",
+          "symbol_or_section": "run_httpx",
+          "line_range": "L96-L160",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage3_vulnerabilities.py",
+          "symbol_or_section": "extract_technologies_from_httpx",
+          "line_range": "L359-L494",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "projectdiscovery/httpx",
+          "symbol_or_section": "httpx Overview",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-TOOL-KITERUNNER-01",
+      "knowledge_type": "project_kb",
+      "title": "Kiterunner: Content-Aware API Route Discovery (v1.0.2-yemscan1)",
+      "content": "Tool: Assetnote Kiterunner (pinned container yemscan/kiterunner:v1.0.2-yemscan1 with routes-small.kite wordlist). Official capability: Context-aware API endpoint brute-forcing using compiled .kite route tables across HTTP methods. YemScan usage: Runs in Phase 2 Web Probing strictly on in-scope live web URLs after Scope Guard (or standalone on a target URL). Applies negative-canary baseline filtering and fuzzy cluster deduplication (filter_spurious_api_endpoints) to suppress soft-404 and catch-all responses. Outputs: kiterunner_raw.jsonl, api_endpoints.json/txt, and kiterunner_metadata.json. Downstream: Discovered API endpoints enrich Nuclei targets and API context classification. Epistemic limit: Discovering an API route proves route presence/response only; it does NOT prove broken access control, missing authentication, or an exploitable API vulnerability.",
+      "source_name": "Assetnote Kiterunner Docs & YemScan Stage 2",
+      "source_url": "https://github.com/assetnote/kiterunner",
+      "source_version": "v1.0.2-yemscan1",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_kiterunner",
+        "phase2_web_probing",
+        "api_context",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Wordlist-bounded (routes-small.kite): custom, authenticated, or undocumented paths absent from the wordlist will not be discovered.",
+        "Catch-all SPA routers and WAF rate limits can reduce recall or produce noise requiring filtering."
+      ],
+      "integrity_hash": "fb8d42a3604cba7a33dbf8b4880c470f89bf5c9fbbe8827e85f6f05bff9da5b9",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-TOOL-HTTPX-01",
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-ENRICH-CWE-OWASP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage2_web_probing.py",
+          "symbol_or_section": "filter_spurious_api_endpoints & run_kiterunner_or_api_probing",
+          "line_range": "L900-L1100",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/standalone_tools/kiterunner_standalone.py",
+          "symbol_or_section": "run_standalone_kiterunner",
+          "line_range": "L1-L100",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "assetnote/kiterunner",
+          "symbol_or_section": "Kiterunner Repository",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-TOOL-NAABU-01",
+      "knowledge_type": "project_kb",
+      "title": "Naabu: Network Port Discovery (v2.6.1)",
+      "content": "Tool: ProjectDiscovery Naabu (pinned container projectdiscovery/naabu:v2.6.1). Official capability: Fast SYN/CONNECT TCP port scanner supporting custom port lists and top-port presets. YemScan usage: Runs in Phase 1 Discovery (after Subfinder) or standalone. Inputs: Root domain, validated Subfinder subdomains, and verified safe Origin IP (if found in Stage 0). Profile behavior: 'safe' scans curated web and non-standard service ports; 'deep' scans Top 1000 ports (-tp 1000). Outputs: naabu_raw.jsonl, validated host:port pairs in ports.txt, and naabu_metadata.json. Downstream: Feeds ports.txt strictly to httpx. Epistemic limit: An open TCP port proves network reachability on that port only; it does NOT identify the underlying application security posture or prove any vulnerability.",
+      "source_name": "ProjectDiscovery Naabu Docs & YemScan Stage 1",
+      "source_url": "https://docs.projectdiscovery.io/tools/naabu/overview",
+      "source_version": "v2.6.1",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_naabu",
+        "phase1_discovery",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Does not scan all 65,535 TCP ports or UDP services by default; non-scanned ports remain unobserved.",
+        "Firewalls, IDS/IPS, and rate limiting can cause missed ports or false open/filtered states."
+      ],
+      "integrity_hash": "c86625803ed94da97d0a2a2dc7b850ba07d286b6f17f5a19e436ddefd7a24d62",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-TOOL-SUBFINDER-01",
+        "PKB-TOOL-HTTPX-01",
+        "PKB-SCAN-GUARDS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage1_discovery.py",
+          "symbol_or_section": "run_naabu",
+          "line_range": "L301-L365",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/standalone_tools/naabu_standalone.py",
+          "symbol_or_section": "run_standalone_naabu",
+          "line_range": "L1-L100",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "projectdiscovery/naabu",
+          "symbol_or_section": "Naabu Overview",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-TOOL-NUCLEI-01",
+      "knowledge_type": "project_kb",
+      "title": "Nuclei: Template-Based Vulnerability Scanning and Shared Template Catalog (v3.11.1)",
+      "content": "Tool: ProjectDiscovery Nuclei (pinned container projectdiscovery/nuclei:v3.11.1). Official capability: YAML template-driven scanning for known CVEs, exposures, misconfigurations, panels, and DAST checks. YemScan usage: Runs in Phase 3 Vulnerability Scanning on in-scope prepared targets (live URLs + API routes) using safe default exclusions (dos, fuzz, bruteforce, intrusive, local) and adaptive technology-tag selection — with strictly NO native Python fallback. Separately, YemScan built a shared PostgreSQL template infrastructure (v10.5.1 upstream, Policy v1.2.0: 13,897 indexed executable templates, 12,113 eligible, 1,784 ineligible) with 6 independent filter dimensions via routers/standalone_nuclei.py; that repository version currently remains in 'staging' until activation approval. Outputs: nuclei_raw.jsonl, nuclei_findings.json, nuclei_metadata.json. Epistemic limit: A Nuclei match with verification_status='open' is a template signature signal, NOT automatic proof of post-exploitation or full exploitability.",
+      "source_name": "ProjectDiscovery Nuclei Docs & YemScan Stage 3 / Shared Infrastructure",
+      "source_url": "https://docs.projectdiscovery.io/tools/nuclei/overview",
+      "source_version": "v3.11.1 / templates-v10.5.1-staging",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_nuclei",
+        "phase3_vulnerabilities",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Only checks conditions encoded in eligible selected templates; zero-day flaws and custom business logic are uncovered.",
+        "Shared template repository version v10.5.1 currently remains in staging status until formal activation approval.",
+        "Template matches can produce false positives on custom error pages or backported vendor packages."
+      ],
+      "integrity_hash": "10da2f71379a6ff43f802ea962227e643a2053e3e7b16c72c1408666b3f0b0b8",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SCAN-INDEPENDENT-01",
+        "PKB-TOOL-WAPITI-01",
+        "PKB-PROC-NORMALIZATION-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage3_vulnerabilities.py",
+          "symbol_or_section": "run_nuclei",
+          "line_range": "L1014-L1070",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/nuclei_shared.py",
+          "symbol_or_section": "Pinned Nuclei Image",
+          "line_range": "L1-L80",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "docs/NUCLEI_SHARED_INFRASTRUCTURE.md",
+          "symbol_or_section": "Section 1 & Section 7",
+          "line_range": "L1-L121",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "projectdiscovery/nuclei",
+          "symbol_or_section": "Nuclei Overview",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "docs/NUCLEI_SHARED_INFRASTRUCTURE.md (L15) confirms shared catalog v10.5.1 remains in 'staging' pending activation, while live sequential run_nuclei uses nuclei_runtime_templates / nuclei_templates_official."
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-ORIGIN-01",
+      "knowledge_type": "project_kb",
+      "title": "Origin Recon and WAF/CDN Detection Module (Stage 0 / Standalone origin)",
+      "content": "Type: Custom Python reconnaissance module (core/origin_recon.py; standalone tool 'origin'). Stage: Stage 0 in Sequential Scanning (before Subfinder) or standalone execution. Inputs: Target root domain. Outputs: waf_bypass.json containing is_behind_waf, waf_provider (Cloudflare, CloudFront/AWS, Fastly, Akamai, Imperva/Incapsula, Sucuri), current_ips, and verified_origins. Mechanism: Matches DNS A records against known CDN CIDRs, inspects HTTP response headers, correlates unproxied direct subdomains under Scope Guard pre-filtering (excluding third-party SaaS), and validates candidate origin IPs via Host-header/SNI checks. Verified safe public Origin IPs are forwarded to Naabu and httpx. Limits: Cannot guarantee finding hidden origins; private/loopback/metadata IPs are rejected by target_validator.",
+      "source_name": "YemScan Origin Recon Module",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_origin_recon",
+        "sequential_scan",
+        "independent_scan",
+        "asset_analysis"
+      ],
+      "limitations": [
+        "Absence of detected WAF does not guarantee no inline firewall or upstream filtering exists.",
+        "Discovering an Origin IP is an infrastructure exposure observation requiring verification, not an exploit confirmation."
+      ],
+      "integrity_hash": "dd6582a4b6337365b0bbafd5adf69de94fcadb7b7115df6b5f1ffae72d28704a",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NAABU-01",
+        "PKB-TOOL-HTTPX-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/origin_recon.py",
+          "symbol_or_section": "detect_waf_presence & run_origin_recon",
+          "line_range": "L1-L357",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "Phase 0 Origin Gateway",
+          "line_range": "L192-L235",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/standalone_tools/origin_standalone.py",
+          "symbol_or_section": "run_standalone_origin_recon",
+          "line_range": "L1-L120",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-TOOL-SUBFINDER-01",
+      "knowledge_type": "project_kb",
+      "title": "Subfinder: Passive Subdomain Enumeration (v2.17.0)",
+      "content": "Tool: ProjectDiscovery Subfinder (pinned container projectdiscovery/subfinder:v2.17.0). Official capability: Passive subdomain discovery across external intelligence sources. YemScan usage: Runs in Phase 1 Discovery (or standalone) with flags -d, -all, -silent, -duc, -timeout 15, -max-time 5, -cs, -json. Inputs: Normalized root domain. Outputs: subfinder_raw.jsonl, validated deduplicated subdomains.txt (never injects the root domain as a subdomain, never uses DNS brute-forcing or synthetic fallback lists), and subfinder_metadata.json. Downstream: Feeds subdomains + root domain to Naabu. Epistemic limit: Discovering a subdomain in Subfinder only proves historical/passive DNS or source listing; it does NOT prove the host resolves today, hosts a live service, belongs to first-party infrastructure, or is vulnerable.",
+      "source_name": "ProjectDiscovery Subfinder Docs & YemScan Stage 1",
+      "source_url": "https://docs.projectdiscovery.io/tools/subfinder/overview",
+      "source_version": "v2.17.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_subfinder",
+        "phase1_discovery",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Passive sources can return stale, decommissioned, or third-party-pointed subdomains.",
+        "Subfinder does not perform active DNS brute-forcing in YemScan; private or unlisted subdomains will not appear."
+      ],
+      "integrity_hash": "77e0c834a86ff02fa5ada703f5fa5fce888bb0a66b23508521acd8528829f932",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NAABU-01",
+        "PKB-SCAN-ASSETS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage1_discovery.py",
+          "symbol_or_section": "run_subfinder",
+          "line_range": "L87-L160",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/standalone_tools/subfinder_standalone.py",
+          "symbol_or_section": "run_standalone_subfinder",
+          "line_range": "L1-L100",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "projectdiscovery/subfinder",
+          "symbol_or_section": "Subfinder Overview",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-TOOL-WAPITI-01",
+      "knowledge_type": "project_kb",
+      "title": "Wapiti: Dynamic Application Security Testing / DAST (v3.3.2)",
+      "content": "Tool: Wapiti Web Vulnerability Scanner (pinned container yemscan/wapiti:3.3.2, verified fail-closed via verify_wapiti_image_identity). Official capability: Black-box web crawler and DAST engine testing headers, cookies, CSP, CSRF, open redirects, and injection classes. YemScan usage: Runs in Phase 3 Vulnerability Scanning on in-scope live URLs (strictly excluding third-party SaaS) or standalone. Profile controls: 'safe' runs passive headers, CSP, cookie flags, and info disclosure with wapiti_form_submission=false; 'dast_light' adds CSRF and open-redirect form testing; 'deep' adds non-destructive injection modules (SQLi, XSS, LFI, SSRF, CRLF, LDAP) with adaptive WAF throttling and circuit breaker (waf_false_positive_filter.py). Outputs: wapiti_raw.json, deduplicated wapiti_findings.json, wapiti_metadata.json. Epistemic limit: Wapiti findings are automated black-box DAST signals requiring evidence review and manual confirmation before claiming confirmed exploitation.",
+      "source_name": "Wapiti Official Docs & YemScan Stage 3",
+      "source_url": "https://wapiti-scanner.github.io/",
+      "source_version": "3.3.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "tool_wapiti",
+        "phase3_vulnerabilities",
+        "sequential_scan",
+        "independent_scan"
+      ],
+      "limitations": [
+        "Crawl depth, max origins, max parameters, attack time budgets, authentication absence, and WAF blocks limit DAST coverage.",
+        "Known pending non-Nuclei test discrepancy: test_27_max_scan_time_documentation (240 vs 120 in core/security_scan_planner.py)."
+      ],
+      "integrity_hash": "9cf6d1183721f2a49c58f84af36b85fd22ad2b0914642e6131b1cfd3824d28f2",
+      "review_status": "approved",
+      "domain": "tools",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-PROC-NORMALIZATION-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/stage3_vulnerabilities.py",
+          "symbol_or_section": "run_wapiti_dast & deduplicate_wapiti_findings",
+          "line_range": "L1688-L2170",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "config",
+          "artifact_name": "scan_capability_matrix.json",
+          "symbol_or_section": "scan_profiles & wapiti capabilities",
+          "line_range": "L9-L160",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/waf_false_positive_filter.py",
+          "symbol_or_section": "filter_waf_block_false_positives & WAFCircuitBreaker",
+          "line_range": "L51-L184",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "wapiti-scanner",
+          "symbol_or_section": "Wapiti Official Site",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "docs/NUCLEI_SHARED_INFRASTRUCTURE.md (L109) notes a known pending test mismatch in tests/test_nuclei_wapiti_integration.py (test_27_max_scan_time_documentation: 240 != 120 in core/security_scan_planner.py)."
+      ]
+    }
+  ]
+}

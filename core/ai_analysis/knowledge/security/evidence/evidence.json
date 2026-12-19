@@ -1,0 +1,283 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "evidence",
+  "items": [
+    {
+      "knowledge_id": "SKB-EVID-DAST-01",
+      "knowledge_type": "security_kb",
+      "title": "Interpreting Template Scanner Matches, DAST Findings, and Discovered Endpoints",
+      "content": "Signature/template scanners (such as Nuclei) match defined HTTP/network patterns against target responses, while active DAST crawlers (such as Wapiti) probe discovered forms and parameters for behavioral anomalies (NIST SP 800-115; OWASP WSTG v4.2). Template matches vary sharply in evidentiary strength: passive metadata/header/version checks only confirm a surface string matched, whereas active matches still require checking for custom Soft-404 pages, WAF interception pages, or catch-all SPA routing. Crucially, discovering a URL path or HTTP 200 response does NOT always prove a functional application endpoint exists (particularly under Soft-404 or catch-all routing), nor does it prove broken authorization or a confirmed vulnerability.",
+      "source_name": "NIST SP 800-115 & OWASP WSTG v4.2",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "NIST SP 800-115 (2008) & OWASP WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "nuclei_findings",
+        "wapiti_findings",
+        "katana_findings"
+      ],
+      "limitations": [
+        "Automated template matches and path crawlers can trigger false positives on catch-all HTTP 200 single-page applications (SPAs) and Soft-404 handlers.",
+        "Crawler coverage is bounded by unauthenticated reachability, JavaScript complexity, and rate limits."
+      ],
+      "integrity_hash": "8be5cb472fdf0a6cf2ad60f5eac107d7d8deb8ffee8f8ed2c4701ee65530dbe2",
+      "review_status": "draft",
+      "domain": "evidence",
+      "source_section": "Section 4.4 (Vulnerability Scanning) & Section 5.2 (Manual Validation of Automated Findings)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Automated scanning validation limits follow NIST SP 800-115; applying them to template matchers and DAST/crawler outputs (including Soft-404/catch-all endpoint non-proof) is ISAE guidance.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-UNCERT-FP-FN-01",
+        "SKB-LIMIT-SCANNER-01",
+        "SKB-API-AUTHZ-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Automated Template Match and DAST Evidence",
+        "preconditions": [],
+        "supporting_evidence_types": [
+          "Matched request/response excerpt showing exact expected vulnerable artifact plus non-catch-all baseline contrast."
+        ],
+        "insufficient_evidence_examples": [
+          "A template ID match with missing or empty response evidence excerpt.",
+          "An HTTP 200 match on a site whose catch-all SPA or Soft-404 router returns 200 HTML for arbitrary nonexistent paths.",
+          "Discovery of a candidate API path or OpenAPI file without verifying functional behavior or authorization enforcement."
+        ],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Weigh evidentiary strength by inspecting the actual matched response excerpt, not merely the template title or severity label.",
+          "Verify whether a discovered path is a real functional endpoint rather than a Soft-404 or catch-all fallback.",
+          "Flag missing matched-response excerpts as a verification limitation."
+        ],
+        "prohibited_inferences": [
+          "Do not assume every discovered path proves a functional backend endpoint exists when Soft-404 or catch-all behavior has not been ruled out.",
+          "Do not treat every automated template or DAST alert as an independently confirmed vulnerability.",
+          "Do not assume endpoint discovery proves unauthorized access or BOLA."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": [
+          "Validate matched responses against a known-nonexistent baseline route to rule out Soft-404 and catch-all behavior."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-EVID-FINGERPRINT-01",
+      "knowledge_type": "security_kb",
+      "title": "Interpreting HTTP Headers, Service Banners, and Technology Fingerprints",
+      "content": "Technology fingerprints derived from HTTP headers (Server, X-Powered-By), HTML meta tags, JavaScript asset filenames, cookies, TLS certificates, or Nmap service banners (OWASP WSTG-INFO-02/08; NIST SP 800-115) provide heuristic identification of software stacks. Fingerprints are inherently probabilistic: reverse proxies, CDNs, WAFs, custom headers, and Linux distribution security backports frequently obscure real backend versions. Consequently, a detected technology or banner version is an observed signal—NOT standalone proof that a specific CVE applies to or is exploitable on the target.",
+      "source_name": "OWASP Web Security Testing Guide (WSTG)",
+      "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+      "source_version": "WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "httpx_findings",
+        "nmap_findings",
+        "nuclei_findings"
+      ],
+      "limitations": [
+        "Banner strings may reflect an edge proxy/CDN rather than the origin server.",
+        "Enterprise Linux packages backport security fixes without incrementing upstream minor version banners."
+      ],
+      "integrity_hash": "9903d3e9e302ea83180cce2b2cc4b25a10db14717348c5a9c35d66497bcb190f",
+      "review_status": "draft",
+      "domain": "evidence",
+      "source_section": "WSTG-INFO-02 (Fingerprint Web Server) & WSTG-INFO-08 (Fingerprint Web Application Framework)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Fingerprinting techniques derive from OWASP WSTG v4.2; prohibiting automatic CVE confirmation from technology fingerprints alone is a core ISAE epistemic rule.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-PRECOND-EVAL-01",
+        "SKB-NET-PORTS-01",
+        "SKB-UNCERT-FP-FN-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Technology Fingerprints and Service Banners",
+        "preconditions": [],
+        "supporting_evidence_types": [
+          "Corroborated multi-signal fingerprint plus behavioral or package-manifest confirmation of unpatched state."
+        ],
+        "insufficient_evidence_examples": [
+          "A Server or X-Powered-By header alone.",
+          "A CMS/framework name without version or vulnerable-endpoint verification."
+        ],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Treat technology fingerprints as contextual asset metadata and candidate scoping signals.",
+          "Explicitly note CDN/proxy masking and OS security backport uncertainty when discussing banner versions."
+        ],
+        "prohibited_inferences": [
+          "Do not treat technology detection alone as proof that a CVE applies or is exploitable on the target.",
+          "Do not invent a software version number when only a product family name was detected."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": [
+          "Verify exact installed versions and patch levels from authoritative host package records or SBOMs."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-EVID-HTTP-01",
+      "knowledge_type": "security_kb",
+      "title": "Interpreting HTTP Responses, Status Codes, and Error Messages (Including HTTP 500)",
+      "content": "HTTP response excerpts, status codes, and error messages are primary black-box evidence artifacts (IETF RFC 9110; OWASP WSTG v4.2). Strong diagnostic evidence includes reproducible response differentials paired with specific application/database error signatures or verified unsafe output context. Per IETF RFC 9110 Section 15.6.1, HTTP 500 (Internal Server Error) indicates solely that the server encountered an unexpected condition that prevented it from fulfilling the request. Analysts must strictly separate this protocol meaning from any security hypothesis: a standalone HTTP 500 does NOT prove an unhandled application code exception, SQL Injection, database access, command execution, or any confirmed vulnerability—it may originate from a reverse proxy, gateway misconfiguration, upstream timeout, resource limit, or generic error masking.",
+      "source_name": "IETF RFC 9110 (Section 15.6.1) & OWASP WSTG v4.2",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.1",
+      "source_version": "RFC 9110 (June 2022) & OWASP WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "web_findings",
+        "wapiti_findings",
+        "nuclei_findings"
+      ],
+      "limitations": [
+        "Generic error pages hide root cause and cannot confirm whether an unexpected condition occurred in a reverse proxy, WAF, web server, framework, or database."
+      ],
+      "integrity_hash": "d9ed773744242192f0d5d9b40f26456a51295e592a243fa9eaf823cce38e6370",
+      "review_status": "draft",
+      "domain": "evidence",
+      "source_section": "RFC 9110 Section 15.6.1 (500 Internal Server Error) & WSTG-ERRH-01 / WSTG-INPV-05",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "The exact protocol meaning of HTTP 500 comes directly from IETF RFC 9110 Section 15.6.1 and testing context from OWASP WSTG v4.2; the defensive evidence rubric separating protocol signals from unconfirmed security hypotheses is ISAE engineering guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Web Security Testing Guide (WSTG)",
+          "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+          "source_version": "v4.2",
+          "source_section": "WSTG-ERRH-01 (Testing for Improper Error Handling) & WSTG-INPV-05 (Testing for SQL Injection)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-HTTP-STATUS-01",
+        "SKB-WEB-INJECTION-01",
+        "SKB-EVID-TRUNCATED-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "HTTP 500 and Error Message Evidence Interpretation",
+        "preconditions": [
+          "A repeatable request/response comparison with baseline behavior exists.",
+          "Response body or controlled differential evidence isolates the condition to a specific backend interpreter or security control."
+        ],
+        "supporting_evidence_types": [
+          "Explicit database or template engine error stack/message tied to a specific parameter.",
+          "Consistent differential behavior between benign baseline and structured syntax probe."
+        ],
+        "insufficient_evidence_examples": [
+          "A single HTTP 500 Internal Server Error with a generic error page.",
+          "A transient 500/502/503/504 response without reproducible parameter sensitivity."
+        ],
+        "potential_impacts": [
+          "Potential availability/reliability fault or improper error handling (OWASP A10:2025) if verbose internals are exposed; injection or code-execution impact remains completely unconfirmed until verified."
+        ],
+        "interpretation_rules": [
+          "State the protocol meaning of HTTP 500 accurately per RFC 9110 Section 15.6.1 (unexpected condition preventing request fulfillment) before discussing any unconfirmed security hypothesis.",
+          "Treat a standalone HTTP 500 as an ambiguous diagnostic signal warranting targeted log correlation and verification.",
+          "Check whether verbose internal stack traces or file paths were leaked in the 500 body as a separate information-disclosure observation."
+        ],
+        "prohibited_inferences": [
+          "Do not claim HTTP 500 proves an unhandled application code exception occurred.",
+          "Do not conclude SQL Injection is confirmed from an HTTP 500 response alone.",
+          "Do not claim database access, command execution, or a confirmed security vulnerability based on an HTTP 500 status code."
+        ],
+        "remediation_guidance": [
+          "Inspect server, application, and reverse-proxy logs corresponding to the HTTP 500 event to identify the true root cause.",
+          "Implement strict server-side input validation and structured error handling returning generic client error responses."
+        ],
+        "verification_requirements": [
+          "Correlate server/proxy logs and perform authorized controlled differential verification of the affected endpoint."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-EVID-TRUNCATED-01",
+      "knowledge_type": "security_kb",
+      "title": "Interpreting Truncated, Missing, Redacted, and Differential Evidence",
+      "content": "When evidence excerpts are truncated for size limits, redacted for privacy protection, or absent from tool output, analytical certainty must decrease specifically for claims that depend on the omitted or redacted content (NIST SP 800-115 Reporting Accuracy)—while independent observations clearly intact in the visible portion (such as an unaffected status code or security header) remain valid within their own scope. A redacted placeholder proves only that the redaction filter matched a sensitive pattern; it does NOT prove that the original value was definitively a live secret (it could be a decoy, test fixture, or pattern false positive). Response-difference evidence is meaningful only when dynamic noise (timestamps, nonces, load-balanced nodes, caching) is accounted for.",
+      "source_name": "NIST SP 800-115 — Technical Guide to Information Security Testing and Assessment",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "Final (September 2008)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "uncertainty_handling",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "Privacy redaction intentionally removes pattern-matched values before external analysis; analysts must neither guess redacted content nor assume every redacted match was a live production secret."
+      ],
+      "integrity_hash": "2e375efdddb9f46224e72d6f6f5168e28ed3f89b726a09eab51a1a9de102ea9b",
+      "review_status": "draft",
+      "domain": "evidence",
+      "source_section": "Section 7.2 (Analysis of Findings and Evidence Completeness)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Evidence completeness requirements derive from NIST SP 800-115; scoped certainty degradation for redacted/truncated segments aligns SKB directly with ISAE Phase 4 privacy constraints.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-EVID-HTTP-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Truncated, Redacted, and Missing Evidence Handling",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Lower certainty and record missing evidence specifically for claims that rely on truncated, redacted, or absent portions, without needlessly invalidating independent intact observations.",
+          "Treat a redaction marker as proof of pattern matching only—never as proof that the original value was a confirmed live credential or secret.",
+          "Never infer hidden values behind redaction markers or outside truncated excerpts."
+        ],
+        "prohibited_inferences": [
+          "Do not claim a redacted placeholder proves the original value was definitively a live production secret.",
+          "Do not reconstruct or guess redacted values or truncated response bodies.",
+          "Do not issue high-certainty confirmation claims for conclusions that depend on missing or truncated evidence."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

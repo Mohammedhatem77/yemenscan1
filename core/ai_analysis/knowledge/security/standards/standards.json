@@ -1,0 +1,403 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "standards",
+  "items": [
+    {
+      "knowledge_id": "SKB-STD-CVE-01",
+      "knowledge_type": "security_kb",
+      "title": "CVE Program Semantics, Record States, and Scope Boundaries",
+      "content": "The Common Vulnerabilities and Exposures (CVE) Program assigns unique identifiers (CVE-YYYY-NNNN+) to publicly disclosed cybersecurity vulnerabilities across identifiable software, firmware, hardware, and eligible hosted/cloud services through authorized CVE Numbering Authorities (CNAs) under CVE Program rules. Official CVE JSON 5.x records exist in explicit lifecycle states: RESERVED (assigned prior to public disclosure), PUBLISHED (publicly documented vulnerability), and REJECTED (withdrawn, duplicate, or invalid—must not be treated as valid active vulnerabilities). A CVE identifier names a disclosed flaw; it does NOT by itself prove target applicability, patch status, or exploitation, and absence of an NVD CVE/CVSS entry does not preclude an authoritative assessment from a CNA or vendor advisory.",
+      "source_name": "CVE Program Official Documentation",
+      "source_url": "https://www.cve.org/",
+      "source_version": "CVE Record Format 5.x (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "cve_analysis"
+      ],
+      "limitations": [
+        "Custom single-deployment application flaws and site-specific host misconfigurations generally do not receive CVE IDs.",
+        "Authoritative CVE identifiers in YemScan come exclusively from the Security Enrichment Engine—AI must never invent or alter CVE IDs."
+      ],
+      "integrity_hash": "c5420579c0ad05911f95c779e96e8c629a2457192aa234d1044043675993b0b9",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "About CVE — Identifier Syntax, CNA Model, Scope (Products & Services), and Record States (Reserved/Published/Rejected)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "CVE lifecycle states and product/service scope follow cve.org; prohibiting AI from inventing CVE IDs or treating REJECTED CVEs as active flaws aligns SKB with YemScan ISAE v2.2 boundaries.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-VULN-RELATIONS-01",
+        "SKB-STD-CWE-01",
+        "SKB-STD-CVSS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "CVE Reference Semantics",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Interpret CVE IDs strictly as provided by YemScan's Security Enrichment Engine.",
+          "Flag any REJECTED or disputed CVE status explicitly rather than treating it as an active vulnerability."
+        ],
+        "prohibited_inferences": [
+          "Do not fabricate, guess, or modify CVE identifiers.",
+          "Do not assume a Published CVE applies to a target without version, patch, and component verification."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-STD-CVSS-01",
+      "knowledge_type": "security_kb",
+      "title": "FIRST CVSS v3.1 and v4.0 Semantics, Metric Groups, Multi-Source Variance, and Severity vs Risk",
+      "content": "The Common Vulnerability Scoring System (FIRST CVSS) standardizes technical vulnerability severity on a 0.0–10.0 scale (None, Low, Medium, High, Critical) across co-existing editions that must never be conflated. CVSS v3.1 (Section 2 Base [2.1 Exploitability: AV, AC, PR, UI None/Required; 2.2 Scope; 2.3 Impact], Section 3 Temporal [E, RL, RC], Section 4 Environmental) uses three metric groups. CVSS v4.0 (Section 2 Base [2.1 Exploitability: AV, AC, AT, PR, UI None/Passive/Active; 2.2 Impact: VC/VI/VA + SC/SI/SA], Section 3 Threat [Exploit Maturity E], Section 4 Environmental, Section 5 Supplemental) uses four metric groups, introduces Attack Requirements (AT — v4.0 ONLY), narrows Attack Complexity (AC), expands User Interaction to None/Passive/Active, and replaces Scope with Vulnerable/Subsequent System impacts. CVSS Threat Metrics (E) are distinct from independent FIRST EPSS scores and CISA KEV membership. Both v3.1 (Current Project/NVD Operational Baseline) and v4.0 (Current Upstream Standard) co-exist in enrichment data, and NVD vs CNA Base scores can legitimately differ. Per FIRST's specification, CVSS Base Score measures intrinsic technical severity—NOT risk, NOT exploitation proof, and NOT standalone remediation priority.",
+      "source_name": "FIRST CVSS v4.0 & v3.1 Official Specifications",
+      "source_url": "https://www.first.org/cvss/v4.0/specification-document",
+      "source_version": "Upstream: CVSS v4.0 (Nov 2023) | Operational Baseline: CVSS v3.1 (June 2019)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "risk_interpretation"
+      ],
+      "limitations": [
+        "Missing CVSS score means score unavailable or not applicable—NEVER CVSS 0.0; absence of an NVD score does not rule out a verified CNA or vendor assessment.",
+        "AI must never compute, alter, or invent CVSS scores or vectors."
+      ],
+      "integrity_hash": "db7a46759b6a63b13d34c0390342ef2508af172b97b9312ee8c610f0038b2073",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "CVSS v4.0 Section 1 (Severity vs Risk), Section 2 (Base: 2.1 Exploitability, 2.2 Impact), Section 3 (Threat), Section 4 (Environmental), Section 5 (Supplemental)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Exact metric groups, section numbers, AC/AT split, UI granularity, and 'CVSS is not risk' derive directly from FIRST CVSS v3.1/v4.0 specifications and FAQ; preserving v3.1/v4.0 and NVD/CNA source attribution aligns with ISAE v2.2.",
+      "additional_sources": [
+        {
+          "source_name": "FIRST CVSS v3.1 Specification",
+          "source_url": "https://www.first.org/cvss/v3.1/specification-document",
+          "source_version": "v3.1 (June 2019 — co-existing operational baseline alongside v4.0)",
+          "source_section": "Section 2 (Base: 2.1 Exploitability, 2.2 Scope, 2.3 Impact), Section 3 (Temporal), Section 4 (Environmental)",
+          "source_status": "historical_reference",
+          "divergence_note": "CVSS v3.1 uses 3 groups (Base/Temporal/Environmental), binary UI (N/R), Scope (S), and has NO Attack Requirements (AT) metric; scores across v3.1 and v4.0 are not directly interchangeable."
+        },
+        {
+          "source_name": "FIRST CVSS v4.0 Frequently Asked Questions",
+          "source_url": "https://www.first.org/cvss/v4.0/faq",
+          "source_version": "v4.0 FAQ (verified 2026-12-09)",
+          "source_section": "CVSS v4.0 vs v3.1 Metric Changes, Severity vs Risk, and Relationship to EPSS/KEV",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "CVSS v3.1 and CVSS v4.0 use different metric groups, section structures, UI scales, AC semantics, and formulas (AT exists only in v4.0); never mix a v3.1 vector with a v4.0 label.",
+        "NVD and CNA primary/secondary assessments for the same CVE can yield different CVSS Base scores; preserve source attribution rather than averaging or inventing a single score."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-RISK-MODEL-01",
+        "SKB-EXPLOIT-LIMITS-01",
+        "SKB-VULN-RELATIONS-01",
+        "SKB-STD-EPSS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "CVSS v3.1 / v4.0 Interpretation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Always cite the exact CVSS version (3.1 vs 4.0) and authoritative source (NVD vs CNA/vendor) supplied by enrichment.",
+          "Keep CVSS v4.0-only metrics (AT, VC/VI/VA + SC/SI/SA, Passive/Active UI, Supplemental) strictly separate from CVSS v3.1 metrics (Scope S, Temporal, binary UI).",
+          "Keep CVSS Threat Metrics (E) distinct from FIRST EPSS and CISA KEV.",
+          "Explain that CVSS Base Score reflects technical severity only, while actual risk depends on exposure, preconditions, threat signals, and controls."
+        ],
+        "prohibited_inferences": [
+          "Do not attribute Attack Requirements (AT) or Passive/Active User Interaction to CVSS v3.1.",
+          "Do not conflate CVSS Threat Metrics with EPSS or CISA KEV.",
+          "Do not equate High or Critical CVSS with proof of active or successful exploitation.",
+          "Do not treat missing CVSS as CVSS 0.0.",
+          "Do not compute, alter, average, or fabricate CVSS scores or vector strings."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-STD-CWE-01",
+      "knowledge_type": "security_kb",
+      "title": "MITRE CWE Hierarchy, Project Baseline (v4.21) vs Upstream Release (v5.0), and Usage Limits",
+      "content": "MITRE's Common Weakness Enumeration (CWE) is a community-developed taxonomy of software, firmware, hardware, and service weakness conditions organized hierarchically by abstraction level: Pillar (highest-level theme), Class (broad category independent of specific technology), Base (specific enough for detection and mitigation—preferred for vulnerability mapping), Variant (narrow technology-specific flaw), and Compound elements (Chains where one weakness enables another, and Composites requiring multiple simultaneous weaknesses). Version Separation: Current Project Baseline in YemScan's Security Enrichment Engine (`core/data/mitre_cwe_owasp_official.json`) is MITRE CWE v4.21, whereas Current Upstream Release from MITRE is CWE v5.0 (published October 28, 2026 with Schema 8.0). SKB intentionally maintains compatibility with the live CWE v4.21 Project Baseline without altering the Enrichment Engine, while documenting upstream CWE v5.0 transparently.",
+      "source_name": "MITRE Common Weakness Enumeration (CWE)",
+      "source_url": "https://cwe.mitre.org/news/",
+      "source_version": "Project Baseline: CWE v4.21 | Upstream: CWE v5.0 (Oct 28, 2026)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "cwe_analysis"
+      ],
+      "limitations": [
+        "CWE IDs carry no inherent numeric severity score.",
+        "Authoritative CWE mappings in YemScan come from the Security Enrichment Engine (CWE v4.21 baseline)."
+      ],
+      "integrity_hash": "dc9dea4fde6e6ac10908a77a9d4b17d82c0d2fa75a345b70dadc35a54cbeb338",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "CWE News (v5.0 Release Oct 28, 2026) & CWE Glossary — Abstraction Levels (Pillar, Class, Base, Variant, Chain, Composite)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Abstraction levels and release dates derive from cwe.mitre.org and cwe.mitre.org/news/; explicitly separating Current Project Baseline from Current Upstream Release avoids silent version drift with YemScan's enrichment engine.",
+      "additional_sources": [
+        {
+          "source_name": "MITRE CWE Official Portal",
+          "source_url": "https://cwe.mitre.org/",
+          "source_version": "CWE v4.21 (Current Project Baseline aligned with YemScan Enrichment)",
+          "source_section": "CWE Glossary — Abstraction Levels and Weakness Definitions",
+          "source_status": "historical_reference",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "Current Project Baseline (YemScan Enrichment: CWE v4.21) differs from Current Upstream Release (MITRE CWE v5.0, Oct 28, 2026); preserve the exact CWE IDs and version emitted by enrichment without modifying enrichment rules."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-VULN-RELATIONS-01",
+        "SKB-STD-CVE-01",
+        "SKB-STD-OWASP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "MITRE CWE Root-Cause Taxonomy & Baseline Separation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Use enrichment-provided CWE IDs to explain the underlying weakness condition and structural remediation.",
+          "Distinguish Current Project Baseline (CWE v4.21 in YemScan enrichment) from Current Upstream Release (CWE v5.0) whenever version nuance is relevant."
+        ],
+        "prohibited_inferences": [
+          "Do not invent or reassign CWE identifiers not present in enrichment inputs.",
+          "Do not infer a numeric severity score from a CWE identifier alone."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-STD-EPSS-01",
+      "knowledge_type": "security_kb",
+      "title": "FIRST EPSS Probability, Percentile, and Contrast with CVSS",
+      "content": "The Exploit Prediction Scoring System (FIRST EPSS) is a data-driven model estimating the probability (between 0.0 and 1.0, or 0%–100%) that a specific published CVE will observe exploitation activity in the wild within the next 30 days, accompanied by a Percentile ranking relative to all scored CVEs. Whereas CVSS rates intrinsic technical severity if exploited, EPSS estimates near-term exploitation likelihood across the global Internet. Critically, EPSS is a dynamic CVE-level statistical estimate—it is NOT the probability that a specific scanned organization will be compromised, and a low EPSS score does NOT guarantee a vulnerability will never be exploited.",
+      "source_name": "FIRST Exploit Prediction Scoring System (EPSS)",
+      "source_url": "https://www.first.org/epss/",
+      "source_version": "EPSS Official Model Documentation (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "risk_interpretation"
+      ],
+      "limitations": [
+        "EPSS applies only to published CVEs and fluctuates daily as threat signals evolve.",
+        "EPSS does not know whether a specific target is exposed, patched, or protected by compensating controls."
+      ],
+      "integrity_hash": "e4a4069694c4261660bbe0ac4615aee95d44adb0205f9650d5bbfd51cd0aad77",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "EPSS Overview, Probability vs Percentile, and Scope Limitations",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "EPSS probability/percentile definitions follow first.org/epss; preventing conflation of EPSS with organization breach probability is a mandatory ISAE epistemic rule.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-STD-CVSS-01",
+        "SKB-STD-KEV-01",
+        "SKB-EXPLOIT-LIMITS-01",
+        "SKB-RISK-MODEL-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "EPSS Threat-Likelihood Interpretation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Explain EPSS strictly as a 30-day global CVE exploitation activity estimate complementing CVSS severity.",
+          "Note EPSS percentile alongside raw probability when both are provided by enrichment."
+        ],
+        "prohibited_inferences": [
+          "Do not interpret EPSS as the probability that a specific organization or scanned host will be breached.",
+          "Do not interpret a low EPSS score as proof that exploitation is impossible or that a finding can be ignored.",
+          "Do not invent or modify EPSS values."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-STD-KEV-01",
+      "knowledge_type": "security_kb",
+      "title": "CISA Known Exploited Vulnerabilities (KEV) Catalog Criteria and Limits",
+      "content": "The CISA Known Exploited Vulnerabilities (KEV) Catalog lists CVEs with verified active exploitation in the wild. Per CISA's official inclusion criteria, a vulnerability is added to KEV only when all three thresholds are met: (1) it has an assigned CVE ID, (2) there is reliable evidence of active exploitation in the wild (mere proof-of-concept code, theoretical research, or routine vulnerability scanning does NOT qualify), and (3) there is a clear remediation action for the affected product. KEV listing is a high-signal remediation prioritization factor, NOT proof that the scanned host was breached; conversely, absence from KEV NEVER proves a vulnerability is unexploited or safe.",
+      "source_name": "CISA Known Exploited Vulnerabilities (KEV) Catalog",
+      "source_url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+      "source_version": "Current CISA KEV Program Criteria (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "prioritization_analysis"
+      ],
+      "limitations": [
+        "KEV covers only CVEs with known public vendor remediation; zero-days without patches or custom web bugs are excluded by design.",
+        "KEV status in YemScan comes strictly from the Security Enrichment Engine."
+      ],
+      "integrity_hash": "c322638a65649baa08859e860d78f350a982e31f6638018dd2fb8462777e4cc4",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "KEV Inclusion Criteria (3 Thresholds) & Catalog Scope",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "The 3 inclusion criteria come directly from cisa.gov; the explicit non-proof rule ('not in KEV does not prove unexploited') is a core ISAE epistemic guardrail.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-STD-EPSS-01",
+        "SKB-EXPLOIT-LIMITS-01",
+        "SKB-RISK-MODEL-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "CISA KEV Interpretation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Use enrichment-verified KEV presence to elevate remediation urgency when target applicability is plausible.",
+          "State clearly that KEV absence only means the CVE is not currently listed in CISA's catalog."
+        ],
+        "prohibited_inferences": [
+          "Do not treat absence from CISA KEV as proof that a vulnerability is not being exploited.",
+          "Do not treat presence in CISA KEV as proof that the specific scanned host has been compromised."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-STD-OWASP-01",
+      "knowledge_type": "security_kb",
+      "title": "OWASP Top 10:2025 vs 2021 and OWASP API Security Top 10:2023 Reconciliation",
+      "content": "OWASP publishes periodic risk awareness taxonomies whose category codes shift across editions and must NEVER be mixed silently. In OWASP Top 10:2025 (official release), the ten categories are: A01 Broken Access Control (incorporating SSRF), A02 Security Misconfiguration, A03 Software Supply Chain Failures, A04 Cryptographic Failures, A05 Injection, A06 Insecure Design, A07 Authentication Failures, A08 Software or Data Integrity Failures, A09 Security Logging and Alerting Failures, and A10 Mishandling of Exceptional Conditions. By contrast, OWASP Top 10:2021 placed Cryptographic Failures at A02, Injection at A03, Security Misconfiguration at A05, Vulnerable Components at A06, and SSRF at A10. For API-specific findings, OWASP API Security Top 10:2023 (API1–API10) applies distinctly. Always cite the exact OWASP taxonomy and edition returned by enrichment.",
+      "source_name": "OWASP Top 10:2025 & OWASP API Security Top 10:2023",
+      "source_url": "https://top10.owasp.org/2025/",
+      "source_version": "Upstream: OWASP Top 10:2025 & API 2023 | Project Baseline: 2025/2021/API 2023",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "standards_reference",
+        "web_findings",
+        "api_findings"
+      ],
+      "limitations": [
+        "OWASP Top 10 is an awareness standard, not an exhaustive compliance checklist or severity scoring system.",
+        "Authoritative OWASP labels in YemScan are supplied by the Security Enrichment Engine."
+      ],
+      "integrity_hash": "7eecab4ac5c217de910efb08c9e824fad0fd05700d970d759c4e3f74650dacf1",
+      "review_status": "draft",
+      "domain": "standards",
+      "source_section": "OWASP Top 10:2025 Category List, Reconciliation with 2021 Historical Baseline, & API Top 10:2023",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Category titles and version shifts verified directly from top10.owasp.org/2025/ and owasp.org/API-Security/editions/2023/ (matching YemScan's MITRE/OWASP official dataset).",
+      "additional_sources": [
+        {
+          "source_name": "OWASP API Security Top 10:2023",
+          "source_url": "https://owasp.org/API-Security/editions/2023/en/0x11-t10/",
+          "source_version": "2023 Edition",
+          "source_section": "API1:2023 through API10:2023",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 renumbered multiple categories compared to OWASP Top 10:2021 (e.g., Injection A03:2021 -> A05:2025; Misconfiguration A05:2021 -> A02:2025; SSRF A10:2021 -> merged into A01:2025).",
+        "OWASP Top 10 (Web) and OWASP API Security Top 10 (API1–API10) are complementary taxonomies and must not be conflated."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-STD-CWE-01",
+        "SKB-WEB-INJECTION-01",
+        "SKB-API-AUTHZ-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "OWASP Taxonomy Version Discipline",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Always preserve the exact OWASP edition label (e.g., A05:2025 vs A03:2021 vs API1:2023) provided by enrichment.",
+          "Do not claim full web application security compliance based solely on OWASP Top 10 categories."
+        ],
+        "prohibited_inferences": [
+          "Do not mix OWASP Top 10:2021 and OWASP Top 10:2025 category numbers without explicit edition tags.",
+          "Do not invent OWASP classifications absent from enrichment data."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

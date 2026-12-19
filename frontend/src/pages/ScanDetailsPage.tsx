@@ -8,6 +8,7 @@ import {
   Eye,
   FileCode2,
   Lock,
+  Play,
   RefreshCw,
   X,
   XCircle,
@@ -33,7 +34,8 @@ interface ScanDetailsPageProps {
   reports: ReportItem[];
   onBackToScans: () => void;
   onRefresh: () => void;
-  onCancelScan: (scanId: string) => void;
+  onCancelScan: (scanId: string) => Promise<void> | void;
+  onResumeScan?: (scanId: string) => Promise<void> | void;
   onNavigateToAi: () => void;
   onNavigateToReports: () => void;
 }
@@ -48,12 +50,15 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   onBackToScans,
   onRefresh,
   onCancelScan,
+  onResumeScan,
   onNavigateToAi,
   onNavigateToReports,
 }) => {
   const [tab, setTab] = useState<'overview' | 'assets' | 'findings' | 'artifacts' | 'ai' | 'reports'>('overview');
   const [expandedStageId, setExpandedStageId] = useState<string | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   const scanAssets = assets.filter((a) => a.scanId === scan.scanId);
   const scanFindings = findings.filter((f) => f.scanId === scan.scanId);
@@ -62,6 +67,10 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   const scanReports = reports.filter((r) => r.scanId === scan.scanId);
 
   const canCancel = ['Created', 'Scheduled', 'Running'].includes(scan.status);
+  const canResume =
+    Boolean(onResumeScan) &&
+    scan.mode === 'sequential' &&
+    ['Cancelled', 'Failed', 'Partially Completed', 'Scheduling Failed'].includes(scan.status);
 
   return (
     <div className="space-y-4">
@@ -109,14 +118,40 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh</span>
           </button>
+          {canResume && onResumeScan && (
+            <button
+              type="button"
+              disabled={resuming}
+              onClick={async () => {
+                setResuming(true);
+                try {
+                  await onResumeScan(scan.scanId);
+                } finally {
+                  setResuming(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-[4px] flex items-center gap-1"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{resuming ? 'Resuming...' : 'Resume Scan'}</span>
+            </button>
+          )}
           {canCancel && (
             <button
               type="button"
-              onClick={() => onCancelScan(scan.scanId)}
-              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#DC2626] rounded-[4px] flex items-center gap-1"
+              disabled={cancelling}
+              onClick={async () => {
+                setCancelling(true);
+                try {
+                  await onCancelScan(scan.scanId);
+                } finally {
+                  setCancelling(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#DC2626] hover:bg-red-700 disabled:opacity-60 rounded-[4px] flex items-center gap-1"
             >
               <XCircle className="w-3.5 h-3.5" />
-              <span>Cancel Scan</span>
+              <span>{cancelling ? 'Cancelling...' : 'Cancel Scan'}</span>
             </button>
           )}
         </div>

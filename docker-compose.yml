@@ -46,6 +46,28 @@ services:
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - ISAE_EXTERNAL_AI_ENABLED=${ISAE_EXTERNAL_AI_ENABLED:-}
+      - ISAE_GEMINI_ACCOUNT_TIER=${ISAE_GEMINI_ACCOUNT_TIER:-}
+      - ISAE_DPA_TERMS_REVIEWED=${ISAE_DPA_TERMS_REVIEWED:-}
+      - ISAE_FREE_TIER_TERMS_ACKNOWLEDGED=${ISAE_FREE_TIER_TERMS_ACKNOWLEDGED:-}
+      - ISAE_ZERO_DATA_RETENTION_CONFIRMED=${ISAE_ZERO_DATA_RETENTION_CONFIRMED:-}
+      - ISAE_TERMS_SOURCE_URL=${ISAE_TERMS_SOURCE_URL:-}
+      - ISAE_TERMS_REVIEWED_DATE=${ISAE_TERMS_REVIEWED_DATE:-}
+      - ISAE_GEMINI_MODEL_ID=${ISAE_GEMINI_MODEL_ID:-}
+      - ISAE_TEMPERATURE=${ISAE_TEMPERATURE:-}
+      - ISAE_MAX_OUTPUT_TOKENS=${ISAE_MAX_OUTPUT_TOKENS:-}
+      - ISAE_MAX_FINDINGS_PER_BATCH=${ISAE_MAX_FINDINGS_PER_BATCH:-}
+      - ISAE_CONNECT_TIMEOUT_SEC=${ISAE_CONNECT_TIMEOUT_SEC:-}
+      - ISAE_READ_TIMEOUT_SEC=${ISAE_READ_TIMEOUT_SEC:-}
+      - ISAE_MAX_RETRIES=${ISAE_MAX_RETRIES:-}
+      - ISAE_RETRY_INITIAL_DELAY_SEC=${ISAE_RETRY_INITIAL_DELAY_SEC:-}
+      - ISAE_RETRY_MAX_DELAY_SEC=${ISAE_RETRY_MAX_DELAY_SEC:-}
+      - ISAE_REQUEST_TOTAL_DEADLINE_SEC=${ISAE_REQUEST_TOTAL_DEADLINE_SEC:-}
+      - ISAE_EPHEMERAL_TTL_SECONDS=${ISAE_EPHEMERAL_TTL_SECONDS:-}
+      - ISAE_EPHEMERAL_RAM_DIR=/run/yemenscan_isae_ram
+      - ISAE_HMAC_KEY_VALIDATION_BINDING=${ISAE_HMAC_KEY_VALIDATION_BINDING:-}
+      - ISAE_HMAC_KEY_PRIVACY_ATTESTATION=${ISAE_HMAC_KEY_PRIVACY_ATTESTATION:-}
+      - ISAE_HMAC_KEY_HUMAN_REVIEW_AUTH=${ISAE_HMAC_KEY_HUMAN_REVIEW_AUTH:-}
       - PREFER_LOCAL_TOOLS=true
       - YEMENSCAN_USE_DOCKER=true
       - WAPITI_ALLOW_LOCAL_BUILD=${WAPITI_ALLOW_LOCAL_BUILD:-true}
@@ -56,6 +78,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./scans:/app/scans
+      - ./storage:/app/storage
       - ./nuclei_templates:/app/nuclei_templates
       - ./nuclei_runtime_templates:/app/nuclei_runtime_templates
       - ./nuclei_templates_official:/app/nuclei_templates_official
@@ -70,6 +93,7 @@ services:
       - ./frontend/dist:/app/frontend/dist
       - ./init_db.py:/app/init_db.py
       - ./core:/app/core
+      - isae_ephemeral_ram:/run/yemenscan_isae_ram
     depends_on:
       db:
         condition: service_healthy
@@ -87,6 +111,28 @@ services:
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - ISAE_EXTERNAL_AI_ENABLED=${ISAE_EXTERNAL_AI_ENABLED:-}
+      - ISAE_GEMINI_ACCOUNT_TIER=${ISAE_GEMINI_ACCOUNT_TIER:-}
+      - ISAE_DPA_TERMS_REVIEWED=${ISAE_DPA_TERMS_REVIEWED:-}
+      - ISAE_FREE_TIER_TERMS_ACKNOWLEDGED=${ISAE_FREE_TIER_TERMS_ACKNOWLEDGED:-}
+      - ISAE_ZERO_DATA_RETENTION_CONFIRMED=${ISAE_ZERO_DATA_RETENTION_CONFIRMED:-}
+      - ISAE_TERMS_SOURCE_URL=${ISAE_TERMS_SOURCE_URL:-}
+      - ISAE_TERMS_REVIEWED_DATE=${ISAE_TERMS_REVIEWED_DATE:-}
+      - ISAE_GEMINI_MODEL_ID=${ISAE_GEMINI_MODEL_ID:-}
+      - ISAE_TEMPERATURE=${ISAE_TEMPERATURE:-}
+      - ISAE_MAX_OUTPUT_TOKENS=${ISAE_MAX_OUTPUT_TOKENS:-}
+      - ISAE_MAX_FINDINGS_PER_BATCH=${ISAE_MAX_FINDINGS_PER_BATCH:-}
+      - ISAE_CONNECT_TIMEOUT_SEC=${ISAE_CONNECT_TIMEOUT_SEC:-}
+      - ISAE_READ_TIMEOUT_SEC=${ISAE_READ_TIMEOUT_SEC:-}
+      - ISAE_MAX_RETRIES=${ISAE_MAX_RETRIES:-}
+      - ISAE_RETRY_INITIAL_DELAY_SEC=${ISAE_RETRY_INITIAL_DELAY_SEC:-}
+      - ISAE_RETRY_MAX_DELAY_SEC=${ISAE_RETRY_MAX_DELAY_SEC:-}
+      - ISAE_REQUEST_TOTAL_DEADLINE_SEC=${ISAE_REQUEST_TOTAL_DEADLINE_SEC:-}
+      - ISAE_EPHEMERAL_TTL_SECONDS=${ISAE_EPHEMERAL_TTL_SECONDS:-}
+      - ISAE_EPHEMERAL_RAM_DIR=/run/yemenscan_isae_ram
+      - ISAE_HMAC_KEY_VALIDATION_BINDING=${ISAE_HMAC_KEY_VALIDATION_BINDING:-}
+      - ISAE_HMAC_KEY_PRIVACY_ATTESTATION=${ISAE_HMAC_KEY_PRIVACY_ATTESTATION:-}
+      - ISAE_HMAC_KEY_HUMAN_REVIEW_AUTH=${ISAE_HMAC_KEY_HUMAN_REVIEW_AUTH:-}
       - PREFER_LOCAL_TOOLS=true
       - YEMENSCAN_USE_DOCKER=true
       - WAPITI_ALLOW_LOCAL_BUILD=${WAPITI_ALLOW_LOCAL_BUILD:-true}
@@ -96,6 +142,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./scans:/app/scans
+      - ./storage:/app/storage
       - ./nuclei_templates:/app/nuclei_templates
       - ./nuclei_runtime_templates:/app/nuclei_runtime_templates
       - ./nuclei_templates_official:/app/nuclei_templates_official
@@ -110,6 +157,7 @@ services:
       - ./frontend/dist:/app/frontend/dist
       - ./init_db.py:/app/init_db.py
       - ./core:/app/core
+      - isae_ephemeral_ram:/run/yemenscan_isae_ram
     depends_on:
       db:
         condition: service_healthy
@@ -153,8 +201,13 @@ services:
       - FLOWER_UNAUTHENTICATED_API=true
     volumes:
       - ./core:/app/core
+      - ./models:/app/models
+      - ./models.py:/app/models.py
+      - ./database.py:/app/database.py
       - ./scans:/app/scans
     depends_on:
+      db:
+        condition: service_healthy
       redis:
         condition: service_healthy
 
@@ -163,3 +216,9 @@ volumes:
     driver: local
   redis_data:
     driver: local
+  isae_ephemeral_ram:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=128m,mode=0700"

@@ -410,6 +410,8 @@ class VulnerabilityFindings(Base):
 class AIReports(Base):
     """
     AIReports Table.
+    LEGACY / DEPRECATED (read-only historical data): written only by the removed legacy AI engine.
+    Retained untouched for historical records; never attributed to ISAE. Superseded by DB3 	arget_reports/	arget_analyses.
     Stores generated executive and technical reports produced by Gemini AI
     alongside an immutable reference snapshot inside `report_metadata`.
     """

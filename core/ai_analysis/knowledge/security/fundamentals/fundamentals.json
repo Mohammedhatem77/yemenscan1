@@ -1,0 +1,141 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "fundamentals",
+  "items": [
+    {
+      "knowledge_id": "SKB-FUND-CIA-01",
+      "knowledge_type": "security_kb",
+      "title": "Security Objectives, Trust Boundaries, Least Privilege, and Defense in Depth",
+      "content": "Core information security objectives defined in NIST SP 800-53 Rev. 5 and the NIST CSRC Glossary center on Confidentiality (preventing unauthorized information disclosure), Integrity (guarding against improper modification or destruction), and Availability (ensuring timely and reliable access to systems and information). Supporting security properties include Authentication (verifying claimed identity), Authorization (enforcing privileges on resources), Accountability (attributing actions to entities via audit logs), and Non-Repudiation. Architectural safeguards rely on explicit Trust Boundaries separating untrusted external inputs from privileged components, Least Privilege (granting only minimum required permissions), and Defense in Depth (layering independent controls so a single control gap does not cause full system compromise).",
+      "source_name": "NIST SP 800-53 Rev. 5 — Security and Privacy Controls for Information Systems and Organizations",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+      "source_version": "Rev. 5 (September 2020, updated December 2020)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "all_security_analysis",
+        "impact_analysis",
+        "architecture_review"
+      ],
+      "limitations": [
+        "High-level security principles do not identify specific target vulnerabilities without supporting scan evidence.",
+        "Non-repudiation and internal accountability controls cannot be verified purely from unauthenticated external scans."
+      ],
+      "integrity_hash": "66a91e55e1e2c9e8e72ab1d2bc864b66288d5c450261dba23f4d70ec69e08e0d",
+      "review_status": "draft",
+      "domain": "fundamentals",
+      "source_section": "Chapter 1, Section 3.1 (Access Control AC-6 Least Privilege), and Appendix B Glossary",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions follow NIST SP 800-53 Rev. 5 and NIST CSRC Glossary; mapping them to external black-box scan interpretation is engineering guidance for ISAE.",
+      "additional_sources": [
+        {
+          "source_name": "NIST CSRC Glossary",
+          "source_url": "https://csrc.nist.gov/glossary",
+          "source_version": "Current Online Edition (verified 2026-12-09)",
+          "source_section": "Definitions: Confidentiality, Integrity, Availability, Trust Boundary, Defense in Depth",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-FUND-CONCEPTS-01",
+        "SKB-IMPACT-TAXONOMY-01",
+        "SKB-SECCFG-CORE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Core Security Objectives and Defense in Depth",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Classify observed technical effects against Confidentiality, Integrity, and Availability explicitly.",
+          "Recognize that absence of one defense-in-depth layer (e.g., an HTTP header) weakens posture without proving total compromise."
+        ],
+        "prohibited_inferences": [
+          "Do not assume missing defense-in-depth controls guarantee breach of Confidentiality, Integrity, or Availability.",
+          "Do not claim internal accountability or audit logging failed when external scans cannot observe server logs."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-FUND-CONCEPTS-01",
+      "knowledge_type": "security_kb",
+      "title": "Threats, Weaknesses, Vulnerabilities, Exposures, Controls, and Risk Fundamentals",
+      "content": "Under NIST SP 800-30 Rev. 1 and MITRE CWE terminology, distinct security concepts must not be conflated: a Threat is any circumstance or event with the potential to adversely impact operations or assets; a Weakness is a recurring flaw type in software, firmware, hardware, or configuration (cataloged by CWE); a Vulnerability is a specific instance of a weakness in a system or product that can be exploited by a threat source; an Exposure is a condition or configuration that increases accessibility or reveals information to external actors without necessarily constituting a directly exploitable flaw; Security Controls are safeguards reducing likelihood or impact; and Risk is a measure of the extent to which an entity is threatened by a potential event, combining adverse impact and likelihood of occurrence.",
+      "source_name": "NIST SP 800-30 Rev. 1 — Guide for Conducting Risk Assessments",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "Rev. 1 (September 2012)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "all_security_analysis",
+        "risk_interpretation",
+        "terminology_alignment"
+      ],
+      "limitations": [
+        "Automated external scanners observe surface exposures and candidate findings, not complete organizational risk.",
+        "Risk assessment requires asset value, threat context, and internal controls typically absent from scan inputs."
+      ],
+      "integrity_hash": "7ed2e2b05799584302c08850dc166420d5ceb450bc83e107535abefc6c05c0bb",
+      "review_status": "draft",
+      "domain": "fundamentals",
+      "source_section": "Chapter 2 (The Fundamentals) & Appendix B (Glossary)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Concept definitions derive directly from NIST SP 800-30 Rev. 1 and MITRE CWE; operationalizing strict boundaries between exposure, weakness, vulnerability, and risk for automated analysis is engineering guidance.",
+      "additional_sources": [
+        {
+          "source_name": "MITRE Common Weakness Enumeration (CWE)",
+          "source_url": "https://cwe.mitre.org/",
+          "source_version": "v4.21",
+          "source_section": "About CWE — Weakness vs Vulnerability Distinction",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-FUND-CIA-01",
+        "SKB-VULN-TAXONOMY-01",
+        "SKB-RISK-MODEL-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Threat, Weakness, Vulnerability, Exposure, and Risk Separation",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Label unverified scanner matches as findings or exposures until preconditions and evidence justify stronger framing.",
+          "Distinguish abstract weakness classes (CWE) from target-specific vulnerability instances."
+        ],
+        "prohibited_inferences": [
+          "Do not equate an external exposure alone with a confirmed exploitable vulnerability.",
+          "Do not equate a vulnerability severity score alone with organizational risk."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

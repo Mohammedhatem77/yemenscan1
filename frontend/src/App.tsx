@@ -17,19 +17,25 @@ import {
 } from './types/yemscan';
 import {
   BackendScanStatusData,
+  clearAuthSession,
   deleteBackendScan,
   fetchAllBackendScans,
-  fetchBackendAiReport,
   fetchBackendAssets,
   fetchBackendFindings,
   fetchBackendNucleiScanResults,
   fetchBackendNucleiScanStatus,
   fetchBackendScanStatus,
+  fetchCurrentUser,
   fetchStandaloneToolResults,
   fetchStandaloneToolStatus,
+  getAuthToken,
+  mapBackendScanStatus,
+  mapBackendUserToAuthUser,
+  persistAuthUser,
+  readStoredAuthUser,
+  refreshAuthToken,
   resumeBackendScan,
   runBackendIndependentTool,
-  setAuthToken,
   startBackendNucleiScan,
   startBackendScan,
   stopBackendNucleiScan,
@@ -83,16 +89,19 @@ function buildInitialStages(): ScanStageItem[] {
 function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
   const toolStatuses = data.tool_statuses || {};
   const currentTool = (data.current_tool || '').toLowerCase();
-  const isCompleted = Boolean(data.is_completed);
+  const rawScanStatus = String(data.status || '').toLowerCase().trim();
+  const isCompletedCleanly = rawScanStatus === 'completed';
+  const isCancelledScan = rawScanStatus === 'stopped' || rawScanStatus === 'cancelled' || rawScanStatus === 'canceled';
   const doneSet = new Set(['success', 'empty', 'completed']);
 
   return SEQUENTIAL_STAGES_TEMPLATE.map((tpl) => {
     const tStat = (toolStatuses[tpl.key] || '').toLowerCase();
     let status: ScanStageItem['status'] = 'Pending';
-    if (isCompleted || doneSet.has(tStat)) status = 'Completed';
+    if (isCompletedCleanly || doneSet.has(tStat)) status = 'Completed';
     else if (tStat === 'failed') status = 'Failed';
     else if (tStat === 'skipped') status = 'Skipped';
-    else if (currentTool === tpl.key || tStat === 'running') status = 'Running';
+    else if (isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Cancelled';
+    else if (!isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Running';
 
     return {
       id: tpl.id,
@@ -100,7 +109,18 @@ function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
       tool: tpl.tool,
       status,
       attemptCount: status === 'Pending' ? 0 : 1,
-      outputSummary: status === 'Completed' ? 'Stage completed' : status === 'Running' ? 'Executing...' : 'Pending',
+      outputSummary:
+        status === 'Completed'
+          ? 'Stage completed'
+          : status === 'Running'
+          ? 'Executing...'
+          : status === 'Cancelled'
+          ? 'Cancelled by user'
+          : status === 'Failed'
+          ? 'Stage failed'
+          : status === 'Skipped'
+          ? 'Skipped'
+          : 'Pending',
       outputCount: 0,
     };
   });
@@ -113,7 +133,7 @@ const PAGE_TITLES: Record<PageId, { title: string; crumbs: string[] }> = {
   scanDetails: { title: 'Scan Details', crumbs: ['YemScan', 'My Scans', 'Scan Details'] },
   assets: { title: 'Assets', crumbs: ['YemScan', 'Assets'] },
   findings: { title: 'Findings', crumbs: ['YemScan', 'Findings'] },
-  aiAnalysis: { title: 'AI Analysis', crumbs: ['YemScan', 'AI Analysis'] },
+  aiAnalysis: { title: 'Security Analysis', crumbs: ['YemScan', 'Security Analysis'] },
   reports: { title: 'Reports', crumbs: ['YemScan', 'Reports'] },
   accountSettings: { title: 'Account Settings', crumbs: ['YemScan', 'Account Settings'] },
   adminOverview: { title: 'System Overview', crumbs: ['YemScan', 'Administration', 'System Overview'] },
@@ -124,7 +144,10 @@ const PAGE_TITLES: Record<PageId, { title: string; crumbs: string[] }> = {
 };
 
 export function App() {
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
+    const token = getAuthToken();
+    return token ? readStoredAuthUser() : null;
+  });
   const [authScreen, setAuthScreen] = useState<AuthScreen>('login');
   const [activePage, setActivePage] = useState<PageId>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -134,9 +157,12 @@ export function App() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [findings, setFindings] = useState<FindingItem[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
-  const [analyses, setAnalyses] = useState<AiAnalysisItem[]>([]);
-  const [reports, setReports] = useState<ReportItem[]>([]);
+  // Legacy AI analysis/report stores were removed; ISAE (/api/v2/isae) is the sole system.
+  // ScanDetailsPage (out of scope) still declares these props, so empty constants are passed.
+  const analyses: AiAnalysisItem[] = [];
+  const reports: ReportItem[] = [];
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [pendingReportScanId, setPendingReportScanId] = useState<string | null>(null);
 
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([
     {
@@ -180,6 +206,47 @@ export function App() {
     ]);
   };
 
+  // Restore persisted JWT session across page reloads (with automatic /api/auth/refresh fallback)
+  useEffect(() => {
+    const token = getAuthToken();
+    if (!token) return;
+    let cancelled = false;
+
+    const hydrateSession = async () => {
+      try {
+        const dto = await fetchCurrentUser();
+        if (cancelled) return;
+        const mapped = mapBackendUserToAuthUser(dto);
+        persistAuthUser(mapped);
+        setAuthUser(mapped);
+        await loadWorkspaceData();
+      } catch {
+        const refreshed = await refreshAuthToken().catch(() => null);
+        if (cancelled) return;
+        if (refreshed) {
+          try {
+            const dto = await fetchCurrentUser();
+            if (cancelled) return;
+            const mapped = mapBackendUserToAuthUser(dto);
+            persistAuthUser(mapped);
+            setAuthUser(mapped);
+            await loadWorkspaceData();
+            return;
+          } catch {
+            // fall through to clear invalid session
+          }
+        }
+        clearAuthSession();
+        setAuthUser(null);
+      }
+    };
+
+    void hydrateSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Poll active running scans from backend
   useEffect(() => {
     const runningScans = scans.filter((s) =>
@@ -192,33 +259,24 @@ export function App() {
         try {
           if (rs.mode === 'independent' && rs.tool === 'nuclei') {
             const nData = await fetchBackendNucleiScanStatus(rs.scanId);
-            const rawSt = String(nData.status || '').toLowerCase();
-            const completed = Boolean(nData.is_completed) || rawSt === 'completed' || rawSt === 'partial';
-            const nextStatus: ScanJobItem['status'] =
-              rawSt === 'stopped' || rawSt === 'cancelled'
-                ? 'Cancelled'
-                : rawSt === 'failed'
-                ? 'Failed'
-                : rawSt === 'partial'
-                ? 'Partially Completed'
-                : completed
-                ? 'Completed'
-                : 'Running';
-            const pct = Number(nData.progress_percentage ?? (completed ? 100 : 50));
+            const nextStatus = mapBackendScanStatus(nData.status, Boolean(nData.is_completed), Boolean(nData.has_error));
+            const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
+            const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
+            const pct = Number(nData.progress_percentage ?? (nextStatus === 'Completed' ? 100 : rs.progressPercentage ?? 50));
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
                   ? {
                       ...item,
                       status: nextStatus,
-                      progressPercentage: completed ? 100 : pct,
+                      progressPercentage: nextStatus === 'Completed' ? 100 : pct,
                       findingsCount: Number(nData.total_findings ?? item.findingsCount),
-                      finishedAt: completed ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
+                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                     }
                   : item
               )
             );
-            if (completed) {
+            if (isDoneOk || nextStatus === 'Cancelled') {
               const realFindings = await fetchBackendNucleiScanResults(rs.scanId);
               setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
               setScans((prev) =>
@@ -226,34 +284,34 @@ export function App() {
                   item.scanId === rs.scanId ? { ...item, findingsCount: realFindings.length } : item
                 )
               );
-              showToast(`Nuclei scan ${rs.scanId} finished with ${realFindings.length} finding(s).`);
+              if (isDoneOk) {
+                showToast(`Nuclei scan ${rs.scanId} finished with ${realFindings.length} finding(s).`);
+              }
             }
             continue;
           }
 
           if (rs.mode === 'independent' && rs.tool) {
             const tData = await fetchStandaloneToolStatus(rs.scanId);
-            const rawSt = String(tData.status || '').toLowerCase();
-            const completed = Boolean(tData.is_completed) || rawSt === 'completed';
-            const nextStatus: ScanJobItem['status'] =
-              rawSt === 'failed' || Boolean(tData.has_error)
-                ? 'Failed'
-                : completed
-                ? 'Completed'
-                : 'Running';
+            const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
+            const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
+            const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
                   ? {
                       ...item,
                       status: nextStatus,
-                      progressPercentage: completed ? 100 : Number(tData.progress_percentage ?? 50),
-                      finishedAt: completed ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
+                      progressPercentage:
+                        nextStatus === 'Completed'
+                          ? 100
+                          : Number(tData.progress_percentage ?? item.progressPercentage ?? 50),
+                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                     }
                   : item
               )
             );
-            if (completed) {
+            if (isDoneOk) {
               const resData = await fetchStandaloneToolResults(rs.scanId);
               const fCount = Array.isArray(resData.findings)
                 ? resData.findings.length
@@ -285,15 +343,9 @@ export function App() {
           }
 
           const data = await fetchBackendScanStatus(rs.scanId);
-          const completed = Boolean(data.is_completed);
-          const nextStatus: ScanJobItem['status'] =
-            data.status === 'stopped'
-              ? 'Cancelled'
-              : data.status === 'failed'
-              ? 'Failed'
-              : completed
-              ? 'Completed'
-              : 'Running';
+          const nextStatus = mapBackendScanStatus(data.status, Boolean(data.is_completed), Boolean(data.has_error));
+          const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
+          const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
 
           setScans((prev) =>
             prev.map((item) =>
@@ -301,27 +353,29 @@ export function App() {
                 ? {
                     ...item,
                     status: nextStatus,
-                    progressPercentage: completed ? 100 : data.progress_percentage,
+                    progressPercentage: nextStatus === 'Completed' ? 100 : data.progress_percentage,
                     assetsCount:
                       (data.stats?.subdomains_count ?? 0) +
                       (data.stats?.open_ports_count ?? 0) +
                       (data.stats?.live_urls_count ?? 0),
                     findingsCount: data.stats?.vulnerabilities_count ?? item.findingsCount,
                     stages: mapStatusToStages(data),
-                    finishedAt: completed ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
+                    finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                   }
                 : item
             )
           );
 
-          if (completed) {
+          if (isTerminal) {
             const [realAssets, realFindings] = await Promise.all([
               fetchBackendAssets(rs.scanId, rs.target),
               fetchBackendFindings(rs.scanId),
             ]);
             setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...realAssets]);
             setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
-            showToast(`Scan ${rs.scanId} completed with ${realFindings.length} finding(s).`);
+            if (isDoneOk) {
+              showToast(`Scan ${rs.scanId} completed with ${realFindings.length} finding(s).`);
+            }
           }
         } catch {
           // transient poll skip
@@ -356,15 +410,16 @@ export function App() {
     if (targetScan.mode === 'independent' && targetScan.tool === 'nuclei') {
       const nData = await fetchBackendNucleiScanStatus(targetScan.scanId);
       const realFindings = await fetchBackendNucleiScanResults(targetScan.scanId);
-      const rawSt = String(nData.status || '').toLowerCase();
-      const completed = Boolean(nData.is_completed) || rawSt === 'completed' || rawSt === 'partial';
+      const nextStatus = mapBackendScanStatus(nData.status, Boolean(nData.is_completed), Boolean(nData.has_error));
       setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
       setScans((prev) =>
         prev.map((s) =>
           s.scanId === targetScan.scanId
             ? {
                 ...s,
-                progressPercentage: completed ? 100 : Number(nData.progress_percentage ?? s.progressPercentage),
+                status: nextStatus,
+                progressPercentage:
+                  nextStatus === 'Completed' ? 100 : Number(nData.progress_percentage ?? s.progressPercentage),
                 findingsCount: realFindings.length || Number(nData.total_findings ?? s.findingsCount),
               }
             : s
@@ -375,20 +430,27 @@ export function App() {
 
     if (targetScan.mode === 'independent' && targetScan.tool) {
       const tData = await fetchStandaloneToolStatus(targetScan.scanId);
-      const completed = Boolean(tData.is_completed) || String(tData.status || '').toLowerCase() === 'completed';
-      if (completed) {
+      const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
+      let fCount: number | undefined;
+      if (nextStatus === 'Completed' || nextStatus === 'Partially Completed') {
         const resData = await fetchStandaloneToolResults(targetScan.scanId);
-        const fCount = Array.isArray(resData.findings)
+        fCount = Array.isArray(resData.findings)
           ? resData.findings.length
           : Number(resData.total_findings ?? 0);
-        setScans((prev) =>
-          prev.map((s) =>
-            s.scanId === targetScan.scanId
-              ? { ...s, progressPercentage: 100, findingsCount: fCount }
-              : s
-          )
-        );
       }
+      setScans((prev) =>
+        prev.map((s) =>
+          s.scanId === targetScan.scanId
+            ? {
+                ...s,
+                status: nextStatus,
+                progressPercentage:
+                  nextStatus === 'Completed' ? 100 : Number(tData.progress_percentage ?? s.progressPercentage),
+                findingsCount: fCount !== undefined ? fCount : s.findingsCount,
+              }
+            : s
+        )
+      );
       return;
     }
 
@@ -397,6 +459,7 @@ export function App() {
       fetchBackendAssets(targetScan.scanId, targetScan.target).catch(() => []),
       fetchBackendFindings(targetScan.scanId).catch(() => []),
     ]);
+    const nextStatus = mapBackendScanStatus(statusData.status, Boolean(statusData.is_completed), Boolean(statusData.has_error));
     setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...realAssets]);
     setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
     setScans((prev) =>
@@ -404,7 +467,8 @@ export function App() {
         s.scanId === targetScan.scanId
           ? {
               ...s,
-              progressPercentage: statusData.is_completed ? 100 : statusData.progress_percentage,
+              status: nextStatus,
+              progressPercentage: nextStatus === 'Completed' ? 100 : statusData.progress_percentage,
               assetsCount: realAssets.length || s.assetsCount,
               findingsCount: realFindings.length || s.findingsCount,
               stages: mapStatusToStages(statusData),
@@ -431,11 +495,26 @@ export function App() {
       } else {
         await stopBackendScan(scanId);
       }
-    } catch {
-      // ignore if already stopped
+      setScans((prev) => prev.map((s) => (s.scanId === scanId ? { ...s, status: 'Cancelled' } : s)));
+      showToast(`Scan ${scanId} cancelled.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Cancel scan failed.');
+      if (found) {
+        void refreshScanDetails(found).catch(() => {});
+      }
     }
-    setScans((prev) => prev.map((s) => (s.scanId === scanId ? { ...s, status: 'Cancelled' } : s)));
-    showToast(`Scan ${scanId} cancelled.`);
+  };
+
+  const handleResumeScanById = async (scanId: string) => {
+    try {
+      await resumeBackendScan(scanId);
+      setScans((prev) =>
+        prev.map((s) => (s.scanId === scanId ? { ...s, status: 'Running' } : s))
+      );
+      showToast(`Scan ${scanId} resumed.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Resume failed.');
+    }
   };
 
   const handleLoginSuccess = (authenticatedUser: AuthUser) => {
@@ -621,7 +700,7 @@ export function App() {
           onNavigate={setActivePage}
           onLogout={() => {
             appendAdminLog('Security Events', 'AUTH_LOGOUT', authUser.username, 'Success', 'User logged out.');
-            setAuthToken(null);
+            clearAuthSession();
             setAuthUser(null);
           }}
         />
@@ -661,17 +740,7 @@ export function App() {
                   showToast(err instanceof Error ? err.message : 'Delete failed.');
                 }
               }}
-              onResumeScan={async (id) => {
-                try {
-                  await resumeBackendScan(id);
-                  setScans((prev) =>
-                    prev.map((s) => (s.scanId === id ? { ...s, status: 'Running' } : s))
-                  );
-                  showToast(`Scan ${id} resumed.`);
-                } catch (err) {
-                  showToast(err instanceof Error ? err.message : 'Resume failed.');
-                }
-              }}
+              onResumeScan={handleResumeScanById}
               onRefresh={() => {
                 void loadWorkspaceData().then(() => showToast('Scans list refreshed.'));
               }}
@@ -697,6 +766,7 @@ export function App() {
                 }
               }}
               onCancelScan={handleCancelScanById}
+              onResumeScan={handleResumeScanById}
               onNavigateToAi={() => setActivePage('aiAnalysis')}
               onNavigateToReports={() => setActivePage('reports')}
             />
@@ -725,101 +795,37 @@ export function App() {
           {activePage === 'aiAnalysis' && (
             <AiAnalysisPage
               scans={scans}
-              analyses={analyses}
-              onGenerateAnalysis={async (scanId) => {
-                const targetScan = scans.find((s) => s.scanId === scanId);
-                const payload = await fetchBackendAiReport(scanId, 'executive', false);
-                const newItem: AiAnalysisItem = {
-                  id: `ai-${Date.now()}`,
-                  scanId,
-                  target: targetScan?.target || scanId,
-                  modelName: payload.model_used || 'Gemini',
-                  status: 'Completed',
-                  createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                  completedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                  summary: payload.ai_report_markdown,
-                  riskPriorities: findings
-                    .filter((f) => f.scanId === scanId)
-                    .slice(0, 5)
-                    .map((f) => ({
-                      title: f.title,
-                      reason: f.description,
-                      severity: f.severity,
-                    })),
-                  recommendations: [
-                    { text: 'Prioritize remediation of verified Critical and High findings first.', reference: 'OWASP Top 10' },
-                  ],
-                };
-                setAnalyses((prev) => [newItem, ...prev]);
-                showToast('AI Analysis completed.');
-              }}
-              onViewFindingsForScan={openScanDetails}
-              onGenerateReportFromAnalysis={(scanId, analysisId) => {
-                const targetScan = scans.find((s) => s.scanId === scanId);
-                const matchedAnalysis = analyses.find((a) => a.id === analysisId);
-                setReports((prev) => [
-                  {
-                    id: `rep-${Date.now()}`,
-                    reportId: `YS-RPT-${Date.now().toString().slice(-6)}`,
-                    scanId,
-                    target: targetScan?.target || scanId,
-                    analysisId,
-                    type: 'Executive',
-                    status: 'Completed',
-                    createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                    completedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                    fileSize: `${Math.max(1, Math.round((matchedAnalysis?.summary?.length || 1400) / 1024))} KB`,
-                    summaryText: matchedAnalysis?.summary,
-                  },
-                  ...prev,
-                ]);
+              authUser={authUser}
+              assets={assets}
+              findings={findings}
+              onNavigateToReports={(scanId) => {
+                setPendingReportScanId(scanId || null);
                 setActivePage('reports');
               }}
+              onViewFindingsForScan={openScanDetails}
             />
           )}
 
           {activePage === 'reports' && (
             <ReportsPage
-              reports={reports}
               scans={scans}
-              analyses={analyses}
-              onGenerateReport={async (scanId, analysisId, type) => {
-                const targetScan = scans.find((s) => s.scanId === scanId);
-                const rType = type === 'Technical' ? 'technical' : 'executive';
-                let summaryText: string | undefined;
-                try {
-                  const res = await fetchBackendAiReport(scanId, rType, false);
-                  summaryText = res.ai_report_markdown;
-                } catch {
-                  summaryText = analyses.find((a) => a.id === analysisId)?.summary;
-                }
-                setReports((prev) => [
-                  {
-                    id: `rep-${Date.now()}`,
-                    reportId: `YS-RPT-${Date.now().toString().slice(-6)}`,
-                    scanId,
-                    target: targetScan?.target || scanId,
-                    analysisId,
-                    type,
-                    status: 'Completed',
-                    createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                    completedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                    fileSize: `${Math.max(1, Math.round((summaryText?.length || 1600) / 1024))} KB`,
-                    summaryText,
-                  },
-                  ...prev,
-                ]);
-                showToast(`${type} Report generated.`);
-              }}
+              authUser={authUser}
+              initialScanId={pendingReportScanId || undefined}
             />
           )}
 
           {activePage === 'accountSettings' && (
             <AccountSettingsPage
               user={authUser}
-              onUpdateFullName={(name) => setAuthUser((u) => (u ? { ...u, fullName: name } : u))}
+              onUpdateFullName={(name) => {
+                setAuthUser((u) => {
+                  const updated = u ? { ...u, fullName: name } : null;
+                  persistAuthUser(updated);
+                  return updated;
+                });
+              }}
               onLogout={() => {
-                setAuthToken(null);
+                clearAuthSession();
                 setAuthUser(null);
               }}
             />
