@@ -32,10 +32,12 @@ from core import runner, session as session_mod, target_validator as tv
 from core.dast_readiness import DastInputCollector
 from core.execution_engine import (
     run_stage1_pipeline,
-    run_standalone_naabu,
-    run_standalone_nuclei,
     run_tool_in_session,
 )
+from core.standalone_tools import run_standalone_nuclei_task as run_standalone_nuclei
+from core.standalone_tools.naabu_standalone import run_standalone_naabu
+from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
+from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
 from core.nuclei_standalone import build_standalone_nuclei_args
 from core.sequential_execution_planner import SequentialAssetCollector
 from core.stage1_discovery import run_naabu, run_subfinder
@@ -394,13 +396,15 @@ class TestPipelineAndToolIntegration:
     def test_standalone_naabu_forwards_explicit_ports(self, tmp_path):
         captured = {}
 
-        def fake_naabu(targets, work_dir, run_id, target_ports=None, network_mode=None):
-            captured["targets"] = targets
-            captured["target_ports"] = target_ports
-            captured["network_mode"] = network_mode
-            return True, [{"host": targets[0], "port": 8443}]
+        def fake_docker(*, image, args, volume_dir, timeout, scan_id):
+            captured["args"] = list(args)
+            targets_path = os.path.join(volume_dir, "naabu_targets.txt")
+            with open(targets_path, "r", encoding="utf-8") as tf:
+                captured["targets"] = [line.strip() for line in tf if line.strip()]
+            return True, '{"host":"example.com","port":8443}\n'
 
-        with patch("core.execution_engine.run_naabu", side_effect=fake_naabu):
+        with patch("core.standalone_tools.naabu_standalone.run_docker_tool", side_effect=fake_docker), \
+             patch("core.standalone_tools.naabu_standalone.update_standalone_status"):
             res = run_standalone_naabu(
                 "example.com:8443",
                 ports="80,443",
@@ -409,7 +413,8 @@ class TestPipelineAndToolIntegration:
             )
         assert res["status"] == "success"
         assert captured["targets"] == ["example.com"]
-        assert captured["target_ports"] == "8443,80,443"
+        p_flag_idx = captured["args"].index("-p")
+        assert captured["args"][p_flag_idx + 1] == "8443,80,443"
 
         # Also verify run_naabu actually formats `-p 8443,80,443` cleanly without brackets
         sess_nb = tmp_path / "sess_nb_ports"
@@ -466,7 +471,7 @@ class TestPipelineAndToolIntegration:
             decision = tv.validate_target_decision("http://dvwa-lab:8000", check_dns=False, verify_lab_network=True)
             status_payload = {"target_domain": "dvwa-lab", "target_spec": decision.to_audit_dict()}
             (tmp_path / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
-            with patch("core.execution_engine._run_standalone_nuclei_backend", return_value=[]) as mock_backend:
+            with patch("core.nuclei_standalone.run_standalone_nuclei", return_value=[]) as mock_backend:
                 run_standalone_nuclei("http://dvwa-lab:8000", session_dir=str(tmp_path), scan_id="nuc_lab")
                 assert mock_backend.call_args.kwargs.get("network_mode") == "yemenscan_lab_net"
 
@@ -870,7 +875,6 @@ class TestTargetedCorrectiveRegressions:
     def test_standalone_nuclei_ipv6_explicit_unsupported_and_ipv6_parsing(self):
         from core.nuclei_standalone import run_standalone_nuclei as raw_standalone_nuclei
         from core.sequential_execution_planner import _normalize_host_port_value
-        from core import execution_engine as ee
 
         # Direct nuclei_standalone MUST raise explicit TOOL_TARGET_TYPE_UNSUPPORTED on IPv6
         with pytest.raises(tv.TargetValidationError) as exc_info:
@@ -894,7 +898,7 @@ class TestTargetedCorrectiveRegressions:
         assert res_ok["total_findings"] == 0
 
         # Subfinder on IPv4/local_lab returns explicit "not_applicable"
-        res_sub_ip = ee.run_standalone_subfinder("1.1.1.1")
+        res_sub_ip = run_standalone_subfinder("1.1.1.1")
         assert res_sub_ip["status"] == "not_applicable"
 
         # IPv6 alias / host:port normalization preserves IPv6 without colon corruption
@@ -913,7 +917,6 @@ class TestTargetedCorrectiveRegressions:
     # --- Correction E & Sec 8: Display redaction vs execution sanitization & scan_job_id binding ---
 
     def test_secret_separation_and_scan_job_binding(self, clean_env, tmp_path, monkeypatch):
-        from core import execution_engine as ee
         from core import stage2_web_probing as s2
 
         client = TestClient(app)
@@ -982,9 +985,17 @@ class TestTargetedCorrectiveRegressions:
         assert seeds_data["seed_urls"] == ["https://example.com/search?q=books"]
         assert all("***REDACTED***" not in u and "my_ultra_secret_999" not in u for u in seeds_data["seed_urls"])
 
-        with patch.object(ee, "run_wapiti_dast", return_value=(True, [])) as mock_wap:
-            w_res = ee.run_standalone_wapiti("https://example.com/search?q=books&token=my_ultra_secret_999")
-        passed_seed = mock_wap.call_args[0][2][0]
+        wap_dir = tmp_path / "wap_sec"
+        wap_dir.mkdir(parents=True, exist_ok=True)
+        with patch("core.standalone_tools.wapiti_standalone.verify_wapiti_image_identity", return_value=True), \
+             patch("core.standalone_tools.wapiti_standalone.update_standalone_status"), \
+             patch("core.standalone_tools.wapiti_standalone.run_docker_tool", return_value=(True, "")) as mock_wap:
+            w_res = run_standalone_wapiti(
+                "https://example.com/search?q=books&token=my_ultra_secret_999",
+                session_dir=str(wap_dir),
+            )
+        cli_args = mock_wap.call_args.kwargs["args"]
+        passed_seed = cli_args[cli_args.index("-u") + 1]
         assert passed_seed == "https://example.com/search?q=books"
         assert "***REDACTED***" not in passed_seed
         assert "my_ultra_secret_999" not in passed_seed

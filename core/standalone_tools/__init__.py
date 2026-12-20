@@ -65,6 +65,19 @@ from core.standalone_tools.origin_standalone import (
 )
 
 
+def _status_from_validation_error(ve: Any) -> str:
+    """Classify validation/compatibility failure cleanly into `unsupported` vs `blocked`."""
+    from core.target_validator import TargetErrorCode
+
+    if ve.code in (
+        TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED,
+        TargetErrorCode.UNSUPPORTED_TARGET_SCHEME,
+        TargetErrorCode.UNSUPPORTED_TARGET_TYPE,
+    ):
+        return "unsupported"
+    return "blocked"
+
+
 def run_standalone_nuclei_task(
     target_url: str,
     severity: Optional[str] = None,
@@ -79,26 +92,88 @@ def run_standalone_nuclei_task(
     Delegates directly to `core.nuclei_standalone` without touching
     `core.execution_engine` or `core.stage3_vulnerabilities`.
     """
+    from core.session import get_session_execution_context
+    from core.target_validator import (
+        TargetErrorCode,
+        TargetValidationError,
+        parse_and_normalize_target,
+        redact_target_string,
+    )
+
     run_id = scan_id or f"nuclei_{uuid.uuid4().hex[:8]}"
+    safe_target = redact_target_string(target_url)
+    network_mode: Optional[str] = None
+
+    try:
+        if session_dir:
+            exec_ctx = get_session_execution_context(session_dir)
+            network_mode = exec_ctx.get("network_mode")
+        parsed_t = parse_and_normalize_target(target_url)
+        if parsed_t.target_kind == "ipv6":
+            return {
+                "tool": "nuclei",
+                "status": "unsupported",
+                "error_code": TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED,
+                "reason": (
+                    f"أداة Nuclei مقيدة حالياً بعناوين IPv4/النطاقات (-iv 4) "
+                    f"ولا تدعم IPv6 ({parsed_t.normalized_host})."
+                ),
+                "scan_id": run_id,
+                "target_url": safe_target,
+                "total_findings": 0,
+                "findings": [],
+            }
+    except TargetValidationError as ve:
+        return {
+            "tool": "nuclei",
+            "status": _status_from_validation_error(ve),
+            "error_code": ve.code,
+            "reason": ve.message,
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": 0,
+            "findings": [],
+        }
+
     if (options or {}).get("profile") == "independent_catalog" and session_dir:
         from core.nuclei_standalone import run_catalog_nuclei_scan
         return run_catalog_nuclei_scan(session_dir=session_dir, scan_id=run_id)
 
     from core.nuclei_standalone import run_standalone_nuclei as _run_legacy_nuclei
-    findings = _run_legacy_nuclei(
-        target_url=target_url,
-        category=category,
-        severity=severity,
-        tags=tags,
-    )
-    return {
+    backend_status: Dict[str, Any] = {}
+    try:
+        findings = _run_legacy_nuclei(
+            target_url=target_url,
+            category=category,
+            severity=severity,
+            tags=tags,
+            network_mode=network_mode,
+            execution_status_out=backend_status,
+        )
+    except TargetValidationError as ve:
+        return {
+            "tool": "nuclei",
+            "status": _status_from_validation_error(ve),
+            "error_code": ve.code,
+            "reason": ve.message,
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": 0,
+            "findings": [],
+        }
+
+    status_str = backend_status.get("status") or "success"
+    resp: Dict[str, Any] = {
         "tool": "nuclei",
-        "status": "success",
+        "status": status_str,
         "scan_id": run_id,
-        "target_url": str(target_url or "").strip(),
+        "target_url": safe_target,
         "total_findings": len(findings),
         "findings": findings,
     }
+    if backend_status.get("error"):
+        resp["reason"] = backend_status["error"]
+    return resp
 
 
 __all__ = [

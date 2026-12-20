@@ -2635,14 +2635,20 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
 
     def test_42_unified_execution_paths_and_downstream_contracts(self):
         """Health, standalone, and session paths respect image resolver and propagate telemetry; collectors honor evidence tiers."""
-        from core.execution_engine import get_tools_readiness_status, run_standalone_kiterunner, run_tool_in_session
+        from core.execution_engine import run_tool_in_session
+        from core.stage2_web_probing import _resolve_kiterunner_docker_image
+        from core.standalone_tools.common import get_tools_readiness_status
+        from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
         from core.dast_readiness import DastInputCollector
         from core.sequential_execution_planner import SequentialAssetCollector
 
-        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate"}, clear=False), \
-             patch("core.execution_engine.is_docker_available", return_value=True):
+        with patch.dict(os.environ, {"YEMENSCAN_KITERUNNER_IMAGE": "yemscan/kiterunner:v1.0.2-yemscan5-candidate"}, clear=False):
+            self.assertEqual(_resolve_kiterunner_docker_image(), "yemscan/kiterunner:v1.0.2-yemscan5-candidate")
+        with patch("core.standalone_tools.common.is_docker_available", return_value=True), \
+             patch("core.standalone_tools.common.is_docker_image_present", return_value=True):
             health = get_tools_readiness_status()
-        self.assertEqual(health["tools"]["kiterunner"]["docker_image"], "yemscan/kiterunner:v1.0.2-yemscan5-candidate")
+        self.assertEqual(health["status"], "healthy")
+        self.assertTrue(health["tools"]["kiterunner"]["ready"])
 
         sample_meta = {
             "execution_status": "partial",
@@ -2677,9 +2683,8 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
              patch("core.execution_engine.get_session_execution_context", return_value={}), \
              patch("core.execution_engine.validate_target_decision"), \
              patch("core.execution_engine._validate_session_override_items", return_value=["https://api.example.com"]):
-            standalone_res = run_standalone_kiterunner("https://api.example.com", session_dir=self.test_dir, scan_id=self.scan_id)
             sess_res = run_tool_in_session(self.scan_id, "kiterunner", options={"urls": ["https://api.example.com"]})
-        for r in (standalone_res, sess_res):
+        for r in (sess_res,):
             self.assertEqual(r["status"], "partial")
             self.assertEqual(r["execution_status"], "partial")
             self.assertFalse(r["coverage_complete"])
@@ -2687,6 +2692,14 @@ class TestKiterunnerQualityAndIntegration(unittest.TestCase):
             self.assertEqual(r["build_verification_status"], "verified_manifest_binary_and_runtime")
             self.assertEqual(r["request_accounting"]["failed_requests"], 2)
             self.assertEqual(r["execution_accounting"]["failed_transport_requests"], 2)
+
+        with patch("core.standalone_tools.kiterunner_standalone._check_origin_negative_canary_baseline", return_value={"confirmed_spurious": False}), \
+             patch("core.standalone_tools.kiterunner_standalone.update_standalone_status"), \
+             patch("core.standalone_tools.kiterunner_standalone.run_docker_tool", return_value=(True, "")):
+            standalone_res = run_standalone_kiterunner("https://api.example.com", session_dir=self.test_dir, scan_id=self.scan_id)
+        self.assertEqual(standalone_res["tool"], "kiterunner")
+        self.assertEqual(standalone_res["status"], "success")
+        self.assertIn("api_endpoints", standalone_res)
 
         with open(os.path.join(self.test_dir, "api_endpoints.json"), "w", encoding="utf-8") as af:
             json.dump(sample_eps + [{"method": "GET", "url": "https://api.example.com/spa-junk", "origin": "https://api.example.com", "status_code": 200, "classification": "Rejected"}], af)

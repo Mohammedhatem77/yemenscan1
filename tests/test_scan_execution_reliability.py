@@ -909,7 +909,7 @@ def test_rel_24_standalone_execution_no_regression(isolated_env):
         sid = disp["scan_id"]
         isolated_env["track_scan"](sid)
 
-    with patch.object(tasks_mod, "run_standalone_subfinder", return_value={"status": "success", "subdomains_count": 1, "subdomains": ["api.rel.example.com"]}):
+    with patch("core.standalone_tools.subfinder_standalone.run_standalone_subfinder", return_value={"status": "success", "subdomains_count": 1, "subdomains": ["api.rel.example.com"]}):
         res = tasks_mod.celery_run_standalone_tool(sid, "subfinder", "rel.example.com")
     assert res["status"] == "success"
     assert sess_mod.get_status(sid)["status"] == "completed"

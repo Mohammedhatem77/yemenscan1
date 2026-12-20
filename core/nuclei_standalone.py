@@ -826,6 +826,7 @@ def build_standalone_nuclei_args(
     concurrency: int = 25,
     additional_tags: Optional[List[str]] = None,
     isolated_lab_network: bool = False,
+    egress_proxy_url: Optional[str] = None,
 ) -> List[str]:
     """
     Constructs the CLI argument vector for standalone Nuclei Docker container execution.

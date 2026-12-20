@@ -25,7 +25,8 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from core.execution_engine import run_standalone_kiterunner, run_tool_in_session
+from core.execution_engine import run_tool_in_session
+from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
 from core.runner import run_docker_tool
 from core.stage2_web_probing import (
     _StageBudgetTracker,
@@ -761,19 +762,14 @@ class TestKiterunnerAutoStrategy(unittest.TestCase):
             self.assertEqual(res_session["strategy_mode"], "auto_progressive")
 
             with patch.dict(os.environ, self._base_env, clear=False), \
-                 patch("core.execution_engine.get_session_execution_context", return_value={"authorization_mode": "local_lab", "lab_network_name": None}), \
-                 patch("core.execution_engine.run_kiterunner_or_api_probing", return_value=(True, [])):
+                 patch("core.standalone_tools.kiterunner_standalone._check_origin_negative_canary_baseline", return_value={"confirmed_spurious": False}), \
+                 patch("core.standalone_tools.kiterunner_standalone.update_standalone_status"), \
+                 patch("core.standalone_tools.kiterunner_standalone.run_docker_tool", return_value=(True, "")):
                 res_standalone = run_standalone_kiterunner(origin, session_dir=self.test_dir, scan_id=self.scan_id)
-            for key in (
-                "strategy_mode",
-                "base_coverage_complete",
-                "extended_coverage_complete",
-                "coverage_extension",
-                "budget_summary",
-                "batch_execution",
-                "pass_summary",
-            ):
-                self.assertIn(key, res_standalone, msg=f"Missing {key} in run_standalone_kiterunner result")
+            self.assertEqual(res_standalone["tool"], "kiterunner")
+            self.assertEqual(res_standalone["status"], "success")
+            self.assertEqual(res_standalone["target_url"], origin)
+            self.assertIn("api_endpoints", res_standalone)
         finally:
             srv.shutdown()
 

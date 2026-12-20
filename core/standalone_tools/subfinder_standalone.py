@@ -17,12 +17,19 @@ import re
 from typing import Any, Dict, List, Optional, Set
 
 from core.runner import run_docker_tool
+from core.session import get_session_execution_context
 from core.standalone_tools.common import (
     SUBFINDER_DOCKER_IMAGE,
     resolve_standalone_work_dir,
     update_standalone_status,
 )
 from core.target_prioritizer import prioritize_hosts
+from core.target_validator import (
+    TargetErrorCode,
+    TargetValidationError,
+    parse_and_normalize_target,
+    redact_target_string,
+)
 
 logger = logging.getLogger("yemenscan.standalone.subfinder")
 
@@ -167,12 +174,58 @@ def run_standalone_subfinder(
     Runs Subfinder independently against a target domain inside Docker,
     writing isolated artifacts and returning the standalone Subfinder payload.
     """
-    clean_domain = _clean_root_domain(domain)
     run_id, work_dir = resolve_standalone_work_dir(
         "subfinder",
         session_dir=session_dir,
         scan_id=scan_id,
     )
+    safe_target = redact_target_string(domain)
+    try:
+        exec_ctx: Dict[str, Any] = {}
+        if session_dir or os.path.exists(os.path.join(work_dir, "status.json")):
+            exec_ctx = get_session_execution_context(work_dir)
+        parsed_t = parse_and_normalize_target(domain)
+    except TargetValidationError as ve:
+        status_str = (
+            "unsupported"
+            if ve.code
+            in (
+                TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED,
+                TargetErrorCode.UNSUPPORTED_TARGET_SCHEME,
+                TargetErrorCode.UNSUPPORTED_TARGET_TYPE,
+            )
+            else "blocked"
+        )
+        return {
+            "tool": "subfinder",
+            "status": status_str,
+            "error_code": ve.code,
+            "reason": ve.message,
+            "scan_id": run_id,
+            "target_domain": safe_target,
+            "subdomains_count": 0,
+            "subdomains": [],
+        }
+
+    if (
+        parsed_t.target_kind in ("ipv4", "ipv6", "localhost", "lab_host")
+        or exec_ctx.get("authorization_mode") == "local_lab"
+    ):
+        return {
+            "tool": "subfinder",
+            "status": "not_applicable",
+            "error_code": TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED,
+            "reason": (
+                f"Subfinder applies only to public domain names "
+                f"(got target_kind={parsed_t.target_kind})."
+            ),
+            "scan_id": run_id,
+            "target_domain": safe_target,
+            "subdomains_count": 0,
+            "subdomains": [],
+        }
+
+    clean_domain = _clean_root_domain(domain)
 
     update_standalone_status(
         scan_id,
