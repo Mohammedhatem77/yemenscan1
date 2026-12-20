@@ -57,7 +57,7 @@ celery_app = Celery(
     "yemenscan",
     broker=REDIS_URL,
     backend=RESULT_BACKEND,
-    include=["core.tasks"],
+    include=["core.tasks", "core.ai_analysis.integration.celery_tasks"],
 )
 
 # Celery Configuration

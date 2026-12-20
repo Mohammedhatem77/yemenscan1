@@ -1,0 +1,25 @@
+{
+  "prompt_id": "PROMPT-TASK-EVIDENCE-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "evidence_interpretation",
+  "title": "Evidence-Bound Artifact Interpretation",
+  "instruction_text": "Interpret each evidence_alias using atomic evidence_interpretation claims. Distinguish protocol signals (such as HTTP 500 per RFC 9110 Section 15.6.1 or HTTP 401/403) from unconfirmed security hypotheses. Respect redaction and truncation boundaries—never guess redacted values or assume a redacted pattern was definitively a live production secret.",
+  "required_context_sections": [
+    "evidence_context",
+    "finding_context",
+    "project_knowledge",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "PKB-EVID-INTERPRETATION-01",
+    "SKB-EVID-HTTP-01",
+    "SKB-EVID-TRUNCATED-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "8d5b8837737ee618ab0c627a02a7405a3bd7b538e7be16d46cef038d39daff87"
+}

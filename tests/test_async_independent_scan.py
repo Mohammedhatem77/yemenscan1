@@ -138,7 +138,7 @@ class TestUnifiedAsyncIndependentScanning(unittest.TestCase):
     # 2. Broker Connection Failure Handling (Section E)
     # -------------------------------------------------------------------------
     @patch("core.tasks.is_celery_broker_reachable", return_value=False)
-    @patch("core.execution_engine.run_subfinder")
+    @patch("core.standalone_tools.subfinder_standalone.run_standalone_subfinder")
     def test_07_broker_unreachable_fails_fast_and_never_runs_in_fastapi(self, mock_run_subfinder, mock_reachable):
         """When Redis is down, return HTTP 503 and NEVER execute tools inside FastAPI."""
         resp = self.client.post("/api/tools/subfinder", json={"domain": "example.com"})
@@ -195,9 +195,13 @@ class TestUnifiedAsyncIndependentScanning(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 5. Celery Worker Task Execution
     # -------------------------------------------------------------------------
-    @patch("core.execution_engine.run_subfinder")
-    def test_13_celery_task_executes_engine_and_saves_results(self, mock_run_subfinder):
-        mock_run_subfinder.return_value = (True, ["sub1.example.com", "sub2.example.com"])
+    @patch("core.standalone_tools.subfinder_standalone.run_docker_tool")
+    def test_13_celery_task_executes_engine_and_saves_results(self, mock_docker_tool):
+        mock_docker_tool.return_value = (
+            True,
+            '{"host":"sub1.example.com","sources":["crtsh"]}\n'
+            '{"host":"sub2.example.com","sources":["hackertarget"]}\n',
+        )
         
         # Dispatch session
         with patch("core.tasks.is_celery_broker_reachable", return_value=True), \
@@ -210,9 +214,10 @@ class TestUnifiedAsyncIndependentScanning(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["subdomains_count"], 2)
 
-        # Verify status updated to completed
+        # Verify status updated to completed without leaking sequential phase names
         status = get_status(scan_id)
         self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["current_stage"], "completed")
         self.assertTrue(status["is_completed"])
         self.assertEqual(status["results"]["subdomains_count"], 2)
 

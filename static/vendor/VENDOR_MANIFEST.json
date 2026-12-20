@@ -1,0 +1,76 @@
+{
+  "assets": [
+    {
+      "name": "dompurify",
+      "version": "3.5.1",
+      "license": "(MPL-2.0 OR Apache-2.0)",
+      "homepage": "https://github.com/cure53/DOMPurify",
+      "tarball_url": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.1.tgz",
+      "tarball_sri": "sha512-9fRTM0QJhaSDzR2y4Ym59AW3J3wvNIsQrFQmDilCsExEA/Daks2t5UXh75tE38PB7v8S2/3+JP1UT89Zo9YvEg==",
+      "advisories_addressed": [
+        "CVE-2025-26791",
+        "CVE-2026-0540",
+        "CVE-2026-3126",
+        "CVE-2026-41238"
+      ],
+      "files": {
+        "purify.min.js": {
+          "size_bytes": 31296,
+          "sha256": "a13be6d8a4a810f42894a3112b219d642e403146100afee22d923a0ae9476d64",
+          "sri_sha384": "sha384-0wW2WsM7JTc/TTsxe+kNSzU+dvZH64ADzDeTAofsegjyZ0zHFqR13c2PNlRYidAV"
+        },
+        "DOMPurify.LICENSE": {
+          "size_bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "sri_sha384": "sha384-II9e1ieUDl5AxyiVq3/FflTua1Sr0kMJ25e6imG7rXg7SiAsA2VemsvEqVsLqM7/"
+        }
+      }
+    },
+    {
+      "name": "marked",
+      "version": "18.4.0",
+      "license": "MIT",
+      "homepage": "https://github.com/markedjs/marked",
+      "tarball_url": "https://registry.npmjs.org/marked/-/marked-18.4.0.tgz",
+      "tarball_sri": "sha512-evbvoaiBPFO2lk2kSkIbrwjPMuX/HjKyefPdZbtwccsJWY91xlLF/SzB5hRsAOwStztmKC09i+IGsUcTYMt//A==",
+      "advisories_addressed": [
+        "CVE-2026-41680"
+      ],
+      "files": {
+        "marked.umd.js": {
+          "size_bytes": 57464,
+          "sha256": "ab94b9fb8f0be18b3f0e3e25982653014149e36edde6a16367e327f10e273bdc",
+          "sri_sha384": "sha384-q0Ed2cIgG59L08dbSZaVh5GSCi24H034ZHkNOQP6BLSNbmwkJR1wgtdzhmCWOcQy"
+        },
+        "marked.LICENSE": {
+          "size_bytes": 2942,
+          "sha256": "8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c",
+          "sri_sha384": "sha384-61EZB/aHzoKVT71zYfgKtxFiu+RWPSi9UH34kVJPMyzaTcFdbvH0liFiUwpiBNqY"
+        }
+      }
+    },
+    {
+      "name": "html2pdf.js",
+      "version": "0.14.0",
+      "license": "MIT",
+      "homepage": "https://github.com/eKoopmans/html2pdf.js",
+      "tarball_url": "https://registry.npmjs.org/html2pdf.js/-/html2pdf.js-0.14.0.tgz",
+      "tarball_sri": "sha512-yvNJgE/8yru2UeGflkPdjW8YEY+nDH5X7/2WG4uiuSCwYiCp8PZ8EKNiTAa6HxJ1NjC51fZSIEq6xld5CADKBQ==",
+      "advisories_addressed": [
+        "CVE-2026-22787"
+      ],
+      "files": {
+        "html2pdf.bundle.min.js": {
+          "size_bytes": 946030,
+          "sha256": "9563c45f032179c73454293a649929e60fc24c05a326e8ab2811cfa8f25c3607",
+          "sri_sha384": "sha384-EaWTV/aVUkLz3tfwg3+5ycX7Q/d9ET9ruOKUgUuFIRUCfzHO1eo2J62a844iWPmY"
+        },
+        "html2pdf.LICENSE": {
+          "size_bytes": 1074,
+          "sha256": "8ad8643de802761474f3db9d44441ff9d46848a166ed27a8b721831c7a277459",
+          "sri_sha384": "sha384-OOGojr7Hw3BENN3ApCz+PmZV+ZJZI6u1LzP0gNn49AtjHcjIOkC4XIQEQsAklMbr"
+        }
+      }
+    }
+  ]
+}

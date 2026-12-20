@@ -1,0 +1,142 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "vulnerabilities",
+  "items": [
+    {
+      "knowledge_id": "SKB-VULN-RELATIONS-01",
+      "knowledge_type": "security_kb",
+      "title": "CWE–CVE–Finding Relationships and Findings Without NVD CVE or CVSS",
+      "content": "In vulnerability management (CVE Program, MITRE CWE, NVD), a single CWE weakness can underlie many distinct CVE records, while custom site-specific application flaws (such as injection in proprietary code or host-specific misconfigurations) typically have no CVE identifier. Furthermore, absence of an NVD CVE or NVD CVSS score does NOT rule out a verified CVSS or severity assessment from another authoritative source (such as a CNA, vendor security advisory, or GitHub Security Advisory / GHSA), and absence of a CVSS score NEVER means the finding has zero severity, zero risk, or CVSS 0.0.",
+      "source_name": "CVE Program & NVD Vulnerability Metrics Documentation",
+      "source_url": "https://www.cve.org/",
+      "source_version": "CVE Program Specifications (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "enrichment_interpretation",
+        "finding_classification",
+        "custom_web_findings"
+      ],
+      "limitations": [
+        "Newly published CVEs may await NVD analysis while already carrying an authoritative CNA CVSS vector."
+      ],
+      "integrity_hash": "ea52a11df17c9b96573d7a2780f56f72a53a263e8900f10e813cf6078eee2388",
+      "review_status": "draft",
+      "domain": "vulnerabilities",
+      "source_section": "About CVE — Scope of CVE Assignment & Multi-Source Assessments",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "CVE assignment scope follows cve.org and NVD documentation; explicitly blocking 'missing CVSS == 0.0' and preserving non-NVD authoritative assessments are ISAE anti-hallucination guardrails.",
+      "additional_sources": [
+        {
+          "source_name": "NIST National Vulnerability Database (NVD)",
+          "source_url": "https://nvd.nist.gov/",
+          "source_version": "Current Online Documentation (verified 2026-12-09)",
+          "source_section": "Vulnerability Metrics & CNA/NVD Scoring Co-Existence",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-STD-CVE-01",
+        "SKB-STD-CWE-01",
+        "SKB-STD-CVSS-01",
+        "SKB-RISK-LIMITS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "CWE, CVE, and Missing NVD CVSS Semantics",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Treat missing CVSS as 'unavailable / not applicable'—never as CVSS 0.0 or 'benign'.",
+          "Recognize that an authoritative CNA or vendor CVSS assessment may exist even when NVD has not published a score.",
+          "Recognize that custom web application flaws (e.g., Wapiti findings) commonly map to CWE/OWASP without a CVE."
+        ],
+        "prohibited_inferences": [
+          "Do not equate absence of a CVSS score with CVSS 0.0 or zero severity.",
+          "Do not claim no authoritative severity assessment exists solely because NVD lacks a CVSS score.",
+          "Do not invent a CVE ID or custom numeric CVSS score when enrichment reports CVSS unavailable."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-VULN-TAXONOMY-01",
+      "knowledge_type": "security_kb",
+      "title": "Distinguishing Vulnerability, Weakness, Finding, Observation, Exposure, and Security Incident",
+      "content": "Rigorous security reporting separates seven distinct concepts aligned with MITRE CWE, CVE Program, and NIST CSRC Glossary / SP 800-115: (1) Weakness (CWE) is a condition in software, firmware, hardware, or service components that under certain circumstances could contribute to the introduction of vulnerabilities (not merely a theoretical abstraction—weaknesses exist concretely in code, design, and configuration); (2) Vulnerability is a weakness in an information system, security procedures, internal controls, or implementation that could be exploited or triggered by a threat source (successful active exploitation is NOT required to define a vulnerability); (3) Finding is a tool-reported candidate issue requiring evidence review; (4) Observation is a non-vulnerability technical signal (such as a banner or technology stack); (5) Exposure is reachability or visibility of an asset/service/data without proving an exploitable flaw; (6) Misconfiguration is a deviation from secure configuration defaults or baselines; and (7) Security Incident (NIST CSRC Glossary) is an occurrence that actually or imminently jeopardizes, without lawful authority, the confidentiality, integrity, or availability of information or an information system, or constitutes a violation or imminent threat of violation of law, security policies, procedures, or acceptable use policies—not limited exclusively to a confirmed breach, though routine automated vulnerability scan findings are not automatically security incidents.",
+      "source_name": "MITRE CWE & NIST CSRC Glossary",
+      "source_url": "https://csrc.nist.gov/glossary/term/security_incident",
+      "source_version": "MITRE CWE v4.21 Baseline & NIST CSRC Glossary (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "all_security_analysis",
+        "finding_classification",
+        "reporting_accuracy"
+      ],
+      "limitations": [
+        "Scanner severity labels (e.g., info/low/medium/high/critical) do not automatically distinguish confirmed vulnerabilities from exposures or misconfigurations."
+      ],
+      "integrity_hash": "fcae4af0e401bcf820f516d0df259678cd1916495dcdd2bbac7ffc0e48c3f203",
+      "review_status": "draft",
+      "domain": "vulnerabilities",
+      "source_section": "NIST CSRC Glossary (Security Incident, Vulnerability) & MITRE CWE Glossary (Weakness vs Vulnerability)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Definitions align directly with NIST CSRC Glossary (including exact Security Incident wording) and MITRE CWE; mapping automated scan outputs into these seven operational buckets is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "MITRE Common Weakness Enumeration (CWE)",
+          "source_url": "https://cwe.mitre.org/",
+          "source_version": "v4.21 (Project Baseline) / v5.0 (Upstream Oct 2026)",
+          "source_section": "CWE Glossary — Weakness and Vulnerability Definitions",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-FUND-CONCEPTS-01",
+        "SKB-VULN-RELATIONS-01",
+        "SKB-TERM-PAIRS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Finding vs Weakness vs Vulnerability vs Exposure vs Security Incident",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Preserve the exact distinction between a tool-reported Finding, a Weakness, a Vulnerability, an Exposure, a Misconfiguration, and a Security Incident.",
+          "Do not require proven active exploitation in order to recognize a verified Vulnerability, and do not restrict Security Incident solely to a proven data breach."
+        ],
+        "prohibited_inferences": [
+          "Do not promote an unverified scanner finding or technology detection automatically into a confirmed vulnerability or active security incident.",
+          "Do not characterize Weaknesses as purely theoretical or claim a Security Incident exists only after a completed data breach."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

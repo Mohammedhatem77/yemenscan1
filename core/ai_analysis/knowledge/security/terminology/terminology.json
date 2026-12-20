@@ -1,0 +1,239 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "terminology",
+  "items": [
+    {
+      "knowledge_id": "SKB-TERM-PAIRS-01",
+      "knowledge_type": "security_kb",
+      "title": "Security Terminology: Severity vs Risk (and Vulnerability vs Weakness)",
+      "content": "In cybersecurity standards (FIRST CVSS, NIST SP 800-30 Rev. 1, MITRE CWE), 'Severity' measures the intrinsic technical magnitude of a flaw in isolation (e.g., CVSS Base Score), whereas 'Risk' combines likelihood of occurrence and adverse impact within a specific organizational and deployment context. Similarly, a 'Weakness' (MITRE CWE) is a condition in software, firmware, hardware, or service components that under certain circumstances could contribute to the introduction of vulnerabilities (concrete in code/design/config, not merely theoretical), whereas a 'Vulnerability' is a weakness in an information system, security procedures, internal controls, or implementation that could be exploited or triggered by a threat source—successful active exploitation is NOT a prerequisite for defining a Vulnerability.",
+      "source_name": "NIST CSRC Glossary, FIRST CVSS, and MITRE CWE",
+      "source_url": "https://csrc.nist.gov/glossary",
+      "source_version": "Current Online Edition / CVSS v4.0 / CWE v4.21 Baseline",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "terminology_alignment",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "This entry defines general cybersecurity terminology; YemScan-specific schema fields are governed separately by PKB."
+      ],
+      "integrity_hash": "255bd9647edb0bb8f3b4ff23f79acba8ac44e36f2c85151c22e6eb0ba2ef250b",
+      "review_status": "draft",
+      "domain": "terminology",
+      "source_section": "Glossary Definitions: Severity, Risk, Weakness, Vulnerability",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions synthesize NIST CSRC Glossary, FIRST CVSS, and MITRE CWE; Arabic equivalents reflect standard cybersecurity usage.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-RISK-MODEL-01",
+        "SKB-VULN-TAXONOMY-01",
+        "SKB-TERM-PAIRS-02"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": null,
+      "terminology": {
+        "term_en": "Severity vs Risk (and Vulnerability vs Weakness)",
+        "term_ar": "الشدة مقابل المخاطر (والثغرة مقابل نقطة الضعف)",
+        "definition": "Severity is the intrinsic technical rating of a flaw independent of deployment context; Risk combines threat likelihood and adverse impact in target context. Weakness is a concrete condition in software/hardware/services that could contribute to vulnerabilities (CWE), while Vulnerability is a weakness in a system or implementation that could be exploited or triggered (without requiring prior successful exploitation).",
+        "related_terms": [
+          "CVSS",
+          "Remediation Priority",
+          "Weakness",
+          "Vulnerability",
+          "Likelihood",
+          "Impact"
+        ],
+        "appropriate_context": "Distinguishing technical CVSS/scanner severity from contextual risk and concrete weakness conditions from vulnerabilities.",
+        "commonly_confused_with": [
+          "Severity vs Risk",
+          "Vulnerability vs Weakness",
+          "Severity vs Remediation Priority"
+        ]
+      }
+    },
+    {
+      "knowledge_id": "SKB-TERM-PAIRS-02",
+      "knowledge_type": "security_kb",
+      "title": "Security Terminology: Exposure vs Exploitability (and Authentication vs Authorization)",
+      "content": "Under NIST CSRC Glossary and OWASP standards, 'Exposure' denotes a state in which an asset, port, service, or piece of information is reachable or visible to external actors, whereas 'Exploitability' denotes the technical feasibility and ease with which a threat actor can actively abuse a weakness given its preconditions and controls. Likewise, 'Authentication' verifies the claimed identity of a user or system, whereas 'Authorization' determines what actions and resources that identity is permitted to access.",
+      "source_name": "NIST CSRC Glossary & OWASP Authorization Cheat Sheet",
+      "source_url": "https://csrc.nist.gov/glossary",
+      "source_version": "Current Online Edition (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "terminology_alignment",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "General cybersecurity terminology only; YemScan RBAC implementation details reside in PKB."
+      ],
+      "integrity_hash": "e93d7a6380f2867318a469ce66c5da02f6045f603e9a8f060ddf3717e15862ac",
+      "review_status": "draft",
+      "domain": "terminology",
+      "source_section": "Glossary Definitions: Exposure, Exploitability, Authentication, Authorization",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions follow NIST CSRC Glossary and OWASP Cheat Sheets; paired contrasts target frequent terminology errors in automated security reports.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-NET-PORTS-01",
+        "SKB-EXPLOIT-DIMS-01",
+        "SKB-IAM-AUTHZ-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": null,
+      "terminology": {
+        "term_en": "Exposure vs Exploitability (and Authentication vs Authorization)",
+        "term_ar": "الانكشاف مقابل قابلية الاستغلال (والمصادقة مقابل التفويض)",
+        "definition": "Exposure is the reachability or visibility of a service, asset, or data; Exploitability is the feasibility of abusing a flaw under actual preconditions. Authentication verifies identity; Authorization enforces access permissions on resources and actions.",
+        "related_terms": [
+          "Attack Surface",
+          "Preconditions",
+          "RBAC",
+          "BOLA",
+          "BFLA",
+          "Open Port"
+        ],
+        "appropriate_context": "Separating reachable surface observations from confirmed exploitability and identity verification from access control.",
+        "commonly_confused_with": [
+          "Exposure vs Exploitability",
+          "Authentication vs Authorization",
+          "Open Port vs Vulnerability"
+        ]
+      }
+    },
+    {
+      "knowledge_id": "SKB-TERM-PAIRS-03",
+      "knowledge_type": "security_kb",
+      "title": "Security Terminology: Evidence vs Inference (and Asset vs Service)",
+      "content": "In security testing and analytical reasoning (NIST SP 800-115; NIST CSRC Glossary), 'Evidence' refers to verifiable, directly observed technical artifacts collected during testing (such as recorded HTTP responses, headers, port states, or scanner match excerpts), whereas 'Inference' refers to an analytical conclusion, hypothesis, or interpretation drawn from evidence and knowledge—which must never be promoted automatically into observed fact. In attack-surface modeling, an 'Asset' is a distinct host, domain, subdomain, IP endpoint, or application target, whereas a 'Service' is a specific network or application protocol listener running on an asset (e.g., HTTPS on TCP/443).",
+      "source_name": "NIST SP 800-115 & NIST CSRC Glossary",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "NIST SP 800-115 & NIST CSRC Glossary",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "terminology_alignment",
+        "epistemic_safety",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "General definitions here complement YemScan's 5-tier Information Trust Model documented in PKB."
+      ],
+      "integrity_hash": "9c5a70e877ced075d1b3b9ea9a97bc10addb349c64fa94f486a5094a65d4be42",
+      "review_status": "draft",
+      "domain": "terminology",
+      "source_section": "Section 7 (Evidence-Based Reporting) & Asset/Service Definitions",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Grounded in NIST SP 800-115 and NIST CSRC Glossary to enforce strict separation between directly observed evidence and AI-generated analytical inferences.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-EVID-HTTP-01",
+        "SKB-UNCERT-EXPRESS-01",
+        "SKB-SURFACE-EXT-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": null,
+      "terminology": {
+        "term_en": "Evidence vs Inference (and Asset vs Service)",
+        "term_ar": "الدليل مقابل الاستنتاج (والأصل مقابل الخدمة)",
+        "definition": "Evidence is a directly observed technical artifact captured during assessment; Inference is an analytical conclusion derived from evidence that carries uncertainty. An Asset is a host, domain, or endpoint; a Service is a protocol/software listener exposed on that asset.",
+        "related_terms": [
+          "Observed Fact",
+          "Hypothesis",
+          "Host",
+          "Port",
+          "Endpoint",
+          "Attack Surface"
+        ],
+        "appropriate_context": "Maintaining strict trust boundaries between scan observations and AI analysis claims.",
+        "commonly_confused_with": [
+          "Evidence vs Inference",
+          "Finding vs Confirmed Vulnerability",
+          "Asset vs Service"
+        ]
+      }
+    },
+    {
+      "knowledge_id": "SKB-TERM-PAIRS-04",
+      "knowledge_type": "security_kb",
+      "title": "Security Terminology: Mitigation vs Remediation, Scan vs Analysis Coverage, and Pseudonymization vs Anonymization",
+      "content": "Operational security governance (NIST SP 800-53 Rev. 5, NIST SP 800-115, NIST CSRC Glossary / NIST SP 800-188) distinguishes three critical pairs: (1) 'Mitigation' reduces likelihood or impact without eliminating the underlying flaw (e.g., WAF rules or temporary IP blocking), whereas 'Remediation' permanently eliminates the root cause (e.g., code fix or vendor patch); (2) 'Scan Coverage' measures how much of a target's real attack surface was tested by scanners, whereas 'Analysis Coverage' measures how much of the collected scan input was processed by the analysis engine; and (3) 'Pseudonymization' replaces identifying values with mapped aliases that remain re-linkable with the mapping key, whereas 'Anonymization' (NIST CSRC Glossary / SP 800-188) is a process intended to remove the association between an identifying dataset and the data subject without retaining a re-linking key—crucially, Anonymization is NOT an absolute guarantee that re-identification is impossible, because auxiliary data linkage or inference can still pose residual re-identification risk.",
+      "source_name": "NIST CSRC Glossary & NIST SP 800-53 Rev. 5",
+      "source_url": "https://csrc.nist.gov/glossary",
+      "source_version": "Current Online Edition (NIST SP 800-188 / NISTIR 8053) & NIST SP 800-53 Rev. 5",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "terminology_alignment",
+        "remediation_guidance",
+        "coverage_analysis",
+        "privacy_alignment"
+      ],
+      "limitations": [
+        "Neither Pseudonymization nor Anonymization provides an absolute mathematical guarantee of zero re-identification risk, and Pseudonymization alone does not make unapproved free-tier AI processing permissible for real scan data."
+      ],
+      "integrity_hash": "feaf344b0872679511cc7769de7be9bdaac5d0bcf6a20c99833b4c19ec4d76c1",
+      "review_status": "draft",
+      "domain": "terminology",
+      "source_section": "Glossary Definitions: Mitigation, Remediation, Pseudonymization, Anonymization / De-identification",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Definitions follow NIST CSRC Glossary (SP 800-188 / NISTIR 8053) and NIST SP 800-53 Rev. 5; avoiding absolute irreversibility claims for Anonymization and distinguishing Scan vs Analysis Coverage align terminology with ISAE v2.2.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-REMED-CONFIG-01",
+        "SKB-LIMIT-COVERAGE-01",
+        "SKB-TERM-PAIRS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": null,
+      "terminology": {
+        "term_en": "Mitigation vs Remediation, Scan vs Analysis Coverage, and Pseudonymization vs Anonymization",
+        "term_ar": "التخفيف مقابل المعالجة الجذرية، تغطية الفحص مقابل تغطية التحليل، والتمويه مقابل إزالة الهوية",
+        "definition": "Mitigation reduces risk without removing the root cause; Remediation permanently fixes the underlying flaw. Scan Coverage measures tested target surface; Analysis Coverage measures analyzed scan inputs. Pseudonymization uses mapped re-linkable aliases; Anonymization seeks to remove subject association without a re-linking key but does not guarantee absolute impossibility of re-identification against auxiliary data linkage.",
+        "related_terms": [
+          "WAF",
+          "Patching",
+          "Coverage",
+          "Privacy",
+          "De-identification"
+        ],
+        "appropriate_context": "Preventing false claims of permanent fixes, complete target testing, or absolute re-identification impossibility.",
+        "commonly_confused_with": [
+          "Mitigation vs Remediation",
+          "Scan Coverage vs Analysis Coverage",
+          "Pseudonymization vs Anonymization"
+        ]
+      }
+    }
+  ]
+}

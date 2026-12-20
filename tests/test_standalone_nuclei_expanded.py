@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from core.stage3_vulnerabilities import run_standalone_nuclei, NUCLEI_DOCKER_IMAGE
-from core.execution_engine import run_standalone_nuclei as run_standalone_nuclei_engine
+from core.standalone_tools import run_standalone_nuclei_task as run_standalone_nuclei_engine
 
 
 class TestStandaloneNucleiExpanded(unittest.TestCase):
@@ -85,7 +85,7 @@ class TestStandaloneNucleiExpanded(unittest.TestCase):
         tags_idx = args.index("-tags")
         self.assertIn("wordpress", args[tags_idx + 1])
 
-    @patch("core.stage3_vulnerabilities.run_docker_tool")
+    @patch("core.nuclei_standalone.run_docker_tool")
     def test_05_execution_engine_wrapper_integration(self, mock_docker):
         mock_docker.return_value = (True, "")
         res = run_standalone_nuclei_engine("https://example.com", severity="high", category="misconfiguration")

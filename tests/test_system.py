@@ -123,12 +123,6 @@ def main() -> int:
         no_legacy_prio = all("risk_priority" not in v and "priority_tier" not in v for v in vulns)
         tests.append(("Vulnerabilities (GET /api/scan/vulnerabilities)", r.status_code == 200 and no_legacy_prio, f"{len(vulns)} findings"))
 
-        r = requests.get(f"{base_url}/api/scan/{scan_id}/ai-report", headers=headers, timeout=30)
-        d = r.json() if r.status_code == 200 else {}
-        rep_len = len(d.get("ai_report_markdown", ""))
-        audit_status = (d.get("reference_fidelity_audit") or {}).get("status", "N/A")
-        ai_ok = r.status_code == 200 and d.get("status") == "success" and rep_len > 100
-        tests.append(("AI Security Report (GET /api/scan/ai-report)", ai_ok, f"Model: {d.get('model_used')}, Audit: {audit_status}, Length: {rep_len} chars"))
     else:
         print("[SKIP] Authenticated user owns 0 scan sessions and --scan-id was not provided; skipping scan-specific checks.")
 

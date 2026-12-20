@@ -1,0 +1,545 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "web_security",
+  "items": [
+    {
+      "knowledge_id": "SKB-WEB-ACCESS-FILE-01",
+      "knowledge_type": "security_kb",
+      "title": "Broken Access Control, Path Traversal, File Inclusion, and Insecure File Upload",
+      "content": "Broken Access Control (OWASP Top 10:2025 A01) encompasses failures to enforce least-privilege boundaries on resources and functions, including Path Traversal (CWE-22), Local/Remote File Inclusion (CWE-98), and Unrestricted File Upload (CWE-434). Path Traversal occurs when user input constructs file paths without canonicalization and root-directory confinement. Insecure File Upload arises when applications accept files without validating content type, size, storage location, and non-executable serving permissions.",
+      "source_name": "OWASP Top 10:2025 & Authorization Cheat Sheet",
+      "source_url": "https://top10.owasp.org/2025/",
+      "source_version": "2025",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "access_control_analysis",
+        "file_handling_findings"
+      ],
+      "limitations": [
+        "Unauthenticated scans cannot directly test multi-user authorization matrices or horizontal access boundaries.",
+        "Presence of an upload form or filename parameter alone does not confirm path traversal or unsafe file execution."
+      ],
+      "integrity_hash": "9f58303941a9197d23ba1d722f3533a0fbfd1aa64cb900e90e60ed36c18d6470",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "A01:2025 Broken Access Control (CWE-22, CWE-284, CWE-434, CWE-639)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Category scope follows OWASP Top 10:2025 A01 and the Authorization Cheat Sheet; distinguishing observed endpoint exposure from confirmed file-system compromise is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Authorization Cheat Sheet",
+          "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html",
+          "source_version": "Cheat Sheet Series (verified 2026-12-09)",
+          "source_section": "Enforce Least Privilege, Deny by Default, Validate Permissions on Every Request",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IAM-AUTHZ-01",
+        "SKB-API-AUTHZ-01",
+        "SKB-REMED-APP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Broken Access Control and File Handling Weaknesses",
+        "preconditions": [
+          "Server fails to verify caller authorization on every resource/action request (deny-by-default absent).",
+          "For path traversal/inclusion: user input reaches filesystem/include APIs without canonical root confinement.",
+          "For insecure upload: uploaded content is stored in an executable web root or served with unsafe Content-Type."
+        ],
+        "supporting_evidence_types": [
+          "Verified unauthorized access to a protected resource without required authentication or role.",
+          "Response containing verifiable contents of a server-side file outside the intended public web root."
+        ],
+        "insufficient_evidence_examples": [
+          "Discovery of a public /upload or /download endpoint returning HTTP 401/403.",
+          "A filename parameter that returns HTTP 404 or validation error on malformed paths."
+        ],
+        "potential_impacts": [
+          "Potential unauthorized disclosure or modification of restricted records or server configuration files.",
+          "Potential arbitrary code execution only if uploaded or included files are parsed by an active server interpreter."
+        ],
+        "interpretation_rules": [
+          "Separate public/intended static file serving from unauthorized restricted resource access.",
+          "Require explicit evidence before escalating file upload exposure to remote code execution impact."
+        ],
+        "prohibited_inferences": [
+          "Do not treat an HTTP 401/403 on an admin or upload path as a confirmed Broken Access Control vulnerability.",
+          "Do not assume file upload permits remote code execution without verifying storage location and execution handling."
+        ],
+        "remediation_guidance": [
+          "Enforce server-side deny-by-default authorization checks on every request using trusted server session state.",
+          "Resolve canonical paths and verify strict containment within an allowed base directory; prefer opaque file IDs over user-supplied paths.",
+          "Store uploads outside executable web roots, validate file signatures/sizes, and serve downloads with Content-Disposition: attachment and nosniff."
+        ],
+        "verification_requirements": [
+          "Perform authorized role-matrix testing or server-side handler review."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-WEB-AUTH-CRYPTO-01",
+      "knowledge_type": "security_kb",
+      "title": "Authentication, Session Management, and Cryptographic Failures",
+      "content": "Authentication Failures (OWASP Top 10:2025 A07; CWE-287/CWE-384) include weak credential policies, missing brute-force throttling, predictable or unrotated session identifiers, and improper logout invalidation. Cryptographic Failures (OWASP Top 10:2025 A04; CWE-319/CWE-327) cover transmission of sensitive data in cleartext, use of deprecated protocols or weak ciphers, improper certificate validation, and weak password hashing. Under OWASP ASVS v5.0.0 and NIST SP 800-63B-4 (Section 5), session tokens must possess sufficient cryptographic entropy, be transmitted exclusively over HTTPS, and use Secure, HttpOnly, and appropriate SameSite cookie attributes.",
+      "source_name": "OWASP Top 10:2025 & Session Management Cheat Sheet",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html",
+      "source_version": "OWASP Top 10:2025 / Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "session_findings",
+        "tls_findings",
+        "auth_analysis"
+      ],
+      "limitations": [
+        "External scans cannot observe password hashing algorithms, server-side session storage, or key management internals.",
+        "Missing cookie flags on non-sensitive UI preference cookies carry far lower impact than on session cookies."
+      ],
+      "integrity_hash": "34c6c0c744d9be5661e37219c3fd2eac85c88a2b2b40d13fff1484be091e01b2",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "Session ID Properties, Cookie Attributes, and A04/A07:2025",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Controls derive from OWASP Top 10:2025 and the Session Management Cheat Sheet; distinguishing session cookies from non-sensitive preference cookies is essential engineering guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Top 10:2025",
+          "source_url": "https://top10.owasp.org/2025/",
+          "source_version": "2025",
+          "source_section": "A04:2025 Cryptographic Failures & A07:2025 Authentication Failures",
+          "source_status": "current",
+          "divergence_note": "OWASP Top 10:2025 places Cryptographic Failures at A04 (formerly A02:2021)."
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 renumbered Cryptographic Failures to A04:2025 (from A02:2021)."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-IAM-AUTH-01",
+        "SKB-HTTP-HEADERS-01",
+        "SKB-HTTP-TLS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Authentication, Session, and Cryptographic Failures",
+        "preconditions": [
+          "Sensitive credentials or session identifiers are transmitted over unencrypted channels or exposed via weak cookie attributes.",
+          "Authentication endpoints lack rate limiting, lockout controls, or secure session regeneration."
+        ],
+        "supporting_evidence_types": [
+          "Observed Set-Cookie header for a session identifier missing Secure, HttpOnly, or SameSite attributes.",
+          "Verified cleartext HTTP submission of login forms or weak/deprecated TLS protocol negotiation."
+        ],
+        "insufficient_evidence_examples": [
+          "A non-session preference cookie (e.g., language/theme) missing HttpOnly.",
+          "Presence of a login page without evidence of weak policy or missing rate limits."
+        ],
+        "potential_impacts": [
+          "Potential interception or unauthorized reuse of session tokens when combined with network interception or XSS.",
+          "Potential unauthorized account access if weak credentials or unthrottled brute-force vectors exist."
+        ],
+        "interpretation_rules": [
+          "Inspect cookie name/role context before assuming a cookie carries authentication state.",
+          "Separate transport-layer cryptographic weaknesses (externally observable) from storage-layer cryptography (unobservable externally)."
+        ],
+        "prohibited_inferences": [
+          "Do not assert weak server-side password hashing from external black-box scan results.",
+          "Do not treat missing HttpOnly on a client-side non-sensitive UI cookie as session hijacking."
+        ],
+        "remediation_guidance": [
+          "Enforce HTTPS across all authenticated endpoints with HSTS and modern TLS configurations.",
+          "Set Secure, HttpOnly, and appropriate SameSite attributes on all session cookies and rotate session IDs on privilege changes."
+        ],
+        "verification_requirements": [
+          "Confirm cookie purpose and test session lifecycle behavior under authorized credentials."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-WEB-CSRF-SSRF-01",
+      "knowledge_type": "security_kb",
+      "title": "Cross-Site Request Forgery (CSRF) and Server-Side Request Forgery (SSRF)",
+      "content": "Cross-Site Request Forgery (CWE-352) tricks an authenticated victim browser into sending unintended state-changing requests when an application relies solely on ambient credentials (such as cookies) without anti-CSRF tokens, SameSite cookie controls, or Fetch Metadata/Origin checks. Server-Side Request Forgery (CWE-918; integrated under OWASP Top 10:2025 A01 Broken Access Control and API7:2023) occurs when a server fetches a remote resource using an unvalidated user-supplied URL or destination, potentially enabling access to internal services or cloud metadata endpoints depending on network egress controls.",
+      "source_name": "OWASP CSRF & SSRF Prevention Cheat Sheets",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
+      "source_version": "OWASP Top 10:2025 / Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "api_findings",
+        "access_control_analysis"
+      ],
+      "limitations": [
+        "Unauthenticated scans cannot reliably prove CSRF impact on state-changing authenticated workflows.",
+        "Presence of a URL parameter does not confirm SSRF without evidence of server-side outbound request execution."
+      ],
+      "integrity_hash": "aac5dae06dd6dc39da136075e35b8e4da1f78253d533645a687e9eeafadde938",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "Defense in Depth for SSRF & Synchronizer Token / SameSite Defenses for CSRF",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Mechanisms and mitigations follow OWASP CSRF/SSRF Cheat Sheets and OWASP Top 10:2025; non-proof boundaries for URL parameters and stateless bearer-token APIs are ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Cross-Site Request Forgery Prevention Cheat Sheet",
+          "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html",
+          "source_version": "Cheat Sheet Series (verified 2026-12-09)",
+          "source_section": "Token-Based Mitigation, SameSite Cookie Attribute, and Verifying Origin",
+          "source_status": "current",
+          "divergence_note": null
+        },
+        {
+          "source_name": "OWASP Top 10:2025",
+          "source_url": "https://top10.owasp.org/2025/",
+          "source_version": "2025",
+          "source_section": "A01:2025 Broken Access Control (SSRF rolled into A01 from A10:2021)",
+          "source_status": "current",
+          "divergence_note": "OWASP Top 10:2025 rolled SSRF into A01:2025, whereas OWASP Top 10:2021 listed SSRF separately as A10:2021."
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 incorporates SSRF into A01:2025 Broken Access Control, whereas OWASP Top 10:2021 listed it separately as A10:2021."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-API-MISCONFIG-01",
+        "SKB-HTTP-HEADERS-01",
+        "SKB-STD-OWASP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "CSRF and SSRF Analysis",
+        "preconditions": [
+          "For CSRF: endpoint performs a state-changing action authenticated by browser-attached ambient credentials (e.g., cookies) without CSRF token/SameSite/Origin validation.",
+          "For SSRF: server accepts user-controlled destination input and initiates outbound network requests without strict allowlisting and private-network blocking."
+        ],
+        "supporting_evidence_types": [
+          "For CSRF: state-changing form/endpoint using session cookies with missing anti-CSRF token and permissive SameSite/CORS behavior.",
+          "For SSRF: server response reflecting fetched remote content or verified out-of-band callback from the target server."
+        ],
+        "insufficient_evidence_examples": [
+          "A stateless REST API using Authorization Bearer headers (non-cookie) flagged for missing CSRF token.",
+          "An endpoint accepting a URL parameter used only for client-side redirects or stored as plain text."
+        ],
+        "potential_impacts": [
+          "For CSRF: potential unauthorized state changes performed with a victim's authenticated privileges.",
+          "For SSRF: potential internal network reconnaissance, access to internal services, or metadata exposure depending on egress rules."
+        ],
+        "interpretation_rules": [
+          "Verify whether authentication relies on browser-managed cookies before treating missing CSRF tokens as exploitable.",
+          "Distinguish client-side open redirect from server-side request forgery."
+        ],
+        "prohibited_inferences": [
+          "Do not assume SSRF exposes cloud metadata services without evidence of cloud hosting and reachable metadata responses.",
+          "Do not claim CSRF on read-only endpoints or purely Bearer-token endpoints without cookie fallback."
+        ],
+        "remediation_guidance": [
+          "For CSRF: enforce synchronizer tokens or double-submit patterns alongside SameSite=Lax/Strict cookies and Origin validation.",
+          "For SSRF: enforce strict domain/scheme/port allowlists, disable unneeded URL redirects, and block private/link-local egress at network and application layers."
+        ],
+        "verification_requirements": [
+          "Confirm authentication mechanism (cookies vs explicit headers) for CSRF and server-side fetch behavior for SSRF."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-WEB-INFO-COMP-01",
+      "knowledge_type": "security_kb",
+      "title": "Information Disclosure, Vulnerable Components, Deserialization, and Business Logic",
+      "content": "Modern web security assessments address four recurring classes beyond classic injection: (1) Information Disclosure / Mishandling of Exceptional Conditions (OWASP Top 10:2025 A10; CWE-200/CWE-209), where stack traces, debug modes, or verbose errors expose internal paths or software details; (2) Software Supply Chain / Vulnerable Components (OWASP Top 10:2025 A03; formerly A06:2021), where outdated third-party libraries or frameworks introduce known CVEs subject to reachability and version verification; (3) Software or Data Integrity Failures including Insecure Deserialization (OWASP A08:2025; CWE-502), where untrusted serialized objects are reconstructed without integrity verification or type allowlists; and (4) Insecure Design / Business Logic Flaws (OWASP A06:2025), which automated scanners rarely detect reliably because they violate domain-specific workflow invariants.",
+      "source_name": "OWASP Top 10:2025 & Error Handling Cheat Sheet",
+      "source_url": "https://top10.owasp.org/2025/",
+      "source_version": "2025",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "component_findings",
+        "error_disclosure",
+        "deserialization"
+      ],
+      "limitations": [
+        "Automated external scans rarely detect business logic flaws or confirm whether a vulnerable function inside a library is actually invoked.",
+        "Version banners may be masked, backported by OS distributions, or spoofed by reverse proxies."
+      ],
+      "integrity_hash": "d8c7b679453a06b15505bdf8a9e9af40dc24a455d3af77104d12982b12635a38",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "A03:2025 Supply Chain, A06:2025 Insecure Design, A08:2025 Integrity, A10:2025 Exceptional Conditions",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Categories align with OWASP Top 10:2025 and the Error Handling Cheat Sheet; caution on distro backports and automated scanner blindness to business logic is engineering guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Error Handling Cheat Sheet",
+          "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html",
+          "source_version": "Cheat Sheet Series (verified 2026-12-09)",
+          "source_section": "Generic Error Messages and Logging Internal Details Server-Side Only",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 expanded A06:2021 (Vulnerable and Outdated Components) into A03:2025 (Software Supply Chain Failures) and introduced A10:2025 (Mishandling of Exceptional Conditions)."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-EVID-FINGERPRINT-01",
+        "SKB-LIMIT-SCANNER-01",
+        "SKB-STD-OWASP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Information Disclosure, Components, Deserialization, and Logic Flaws",
+        "preconditions": [
+          "For vulnerable components: exact vulnerable version is active, backport patches are absent, and the vulnerable code path is reachable.",
+          "For insecure deserialization: untrusted input reaches a native deserializer capable of instantiating dangerous types without signature verification."
+        ],
+        "supporting_evidence_types": [
+          "Observed stack trace, debug page, or exposed build metadata confirming unintended internal detail disclosure.",
+          "Confirmed component version plus evidence of unpatched vulnerable behavior or package manifest verification."
+        ],
+        "insufficient_evidence_examples": [
+          "A generic server banner alone (e.g., nginx or Apache without exact version or distro patch status).",
+          "Generic assumption of business logic safety because automated scans returned zero logic findings."
+        ],
+        "potential_impacts": [
+          "Information disclosure aids attacker reconnaissance and can leak sensitive internal state or configuration.",
+          "Vulnerable components and insecure deserialization range from DoS to remote code execution depending on specific CVE and reachability."
+        ],
+        "interpretation_rules": [
+          "Treat version-banner CVE associations as candidate exposures until patch backports and reachability are verified.",
+          "Note explicitly that automated scanning does not evaluate application-specific business logic."
+        ],
+        "prohibited_inferences": [
+          "Do not assume a banner version implies an unpatched CVE without considering distribution security backports.",
+          "Do not claim an application has secure business logic based on automated DAST/template scans."
+        ],
+        "remediation_guidance": [
+          "Disable debug modes in production, return generic client error messages, and log stack traces exclusively server-side.",
+          "Verify installed package versions from authoritative lockfiles/SBOMs and upgrade to vendor-supported releases.",
+          "Avoid deserializing untrusted native objects; use strict schema-validated data formats such as JSON."
+        ],
+        "verification_requirements": [
+          "Confirm actual server-side package versions via package manager/SBOM and review deserialization sinks in source code."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-WEB-INJECTION-01",
+      "knowledge_type": "security_kb",
+      "title": "Injection Weaknesses and SQL Injection Defensive Analysis",
+      "content": "Injection (OWASP Top 10:2025 A05; CWE-74/CWE-89/CWE-78) occurs when untrusted user-supplied data is concatenated into commands or queries sent to an interpreter (SQL engine, OS shell, LDAP, or NoSQL parser) without strict separation of code and data. In SQL Injection (CWE-89), untrusted input alters query structure because parameterized queries or prepared statements are not used. OWASP WSTG v4.2 and the SQL Injection Prevention Cheat Sheet emphasize that reliable identification requires controlled behavioral evidence (such as consistent syntax-dependent query errors or reproducible boolean/timing differentials isolated from server noise) rather than isolated transient error responses.",
+      "source_name": "OWASP Top 10:2025 & SQL Injection Prevention Cheat Sheet",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html",
+      "source_version": "OWASP Top 10:2025 / Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "wapiti_findings",
+        "nuclei_findings",
+        "injection_analysis"
+      ],
+      "limitations": [
+        "Black-box scanners cannot inspect backend query construction or ORM bindings directly.",
+        "Database privilege scope (read-only vs administrative DB user) is unknown unless directly evidenced."
+      ],
+      "integrity_hash": "0d6b1a3df9d7d3a843f37647e2c66be44193587e16b73ac913c7a7a1ba11b76f",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "A05:2025 Injection & Primary Defenses (Prepared Statements, Allowlist Validation)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Weakness definitions and primary defenses follow OWASP Top 10:2025, WSTG v4.2, and the SQLi Cheat Sheet; evidence sufficiency thresholds for passive/automated scan review are engineering synthesis.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Top 10:2025",
+          "source_url": "https://top10.owasp.org/2025/",
+          "source_version": "2025",
+          "source_section": "A05:2025 — Injection (reclassified from A03:2021)",
+          "source_status": "current",
+          "divergence_note": "OWASP Top 10:2025 places Injection at A05 (whereas 2021 placed it at A03)."
+        },
+        {
+          "source_name": "OWASP Web Security Testing Guide (WSTG)",
+          "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+          "source_version": "v4.2",
+          "source_section": "WSTG-INPV-05 Testing for SQL Injection",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 assigns Injection to A05:2025, whereas OWASP Top 10:2021 assigned it to A03:2021; cite the exact edition present in enrichment."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-HTTP-STATUS-01",
+        "SKB-EVID-HTTP-01",
+        "SKB-REMED-APP-01",
+        "SKB-STD-OWASP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Injection and SQL Injection Analysis",
+        "preconditions": [
+          "Untrusted input reaches a backend interpreter (SQL, command, LDAP, or NoSQL engine).",
+          "Input is dynamically concatenated into query/command syntax rather than bound via parameterized APIs.",
+          "Input validation or allowlisting does not neutralize syntax-breaking characters for the interpreter context."
+        ],
+        "supporting_evidence_types": [
+          "Explicit database engine syntax error message tied directly to malformed input in a specific parameter.",
+          "Reproducible differential responses across control vs test inputs recorded by DAST with baseline comparison.",
+          "Verified code review confirming dynamic query concatenation without parameterization."
+        ],
+        "insufficient_evidence_examples": [
+          "A single generic HTTP 500 Internal Server Error without database-specific error details or baseline differential.",
+          "A WAF block page (HTTP 403/406) triggered by test characters.",
+          "Technology detection indicating a SQL database exists behind the application."
+        ],
+        "potential_impacts": [
+          "Potential unauthorized reading, modification, or deletion of database records accessible to the DB account.",
+          "Potential authentication bypass if the vulnerable query participates in credential verification."
+        ],
+        "interpretation_rules": [
+          "Treat a generic HTTP 500 error as an unconfirmed anomaly requiring manual verification, not confirmed SQL Injection.",
+          "Bound potential impact to the data accessible to the application database role; do not assume OS command execution."
+        ],
+        "prohibited_inferences": [
+          "Do not conclude SQL Injection is confirmed solely from an HTTP 500 response.",
+          "Do not claim full database exfiltration or server takeover occurred without direct evidence."
+        ],
+        "remediation_guidance": [
+          "Use parameterized queries / prepared statements with bound variables across all database access paths.",
+          "Apply strict server-side allowlist validation for dynamic identifiers such as sort columns or table names.",
+          "Enforce least privilege on database accounts and suppress raw database error messages in HTTP responses."
+        ],
+        "verification_requirements": [
+          "Inspect server-side query construction or perform authorized controlled differential verification."
+        ]
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-WEB-XSS-SSTI-01",
+      "knowledge_type": "security_kb",
+      "title": "Cross-Site Scripting (XSS) and Server-Side Template Injection (SSTI)",
+      "content": "Cross-Site Scripting (CWE-79; within OWASP A05:2025 Injection) arises when untrusted input is included in web output without context-appropriate output encoding or trusted HTML sanitization, enabling client-side script execution in a victim browser across Reflected, Stored, or DOM-based flows. Server-Side Template Injection (CWE-1336) occurs when untrusted input is embedded directly into a server-side template expression rather than passed as data, potentially allowing server-side code or expression evaluation. Reflection of input in an HTTP response alone is insufficient to confirm XSS without verifying HTML/JS execution context, Content-Type, encoding, and CSP controls.",
+      "source_name": "OWASP Cross Site Scripting Prevention Cheat Sheet & WSTG v4.2",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html",
+      "source_version": "Cheat Sheet Series / WSTG v4.2 (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "web_findings",
+        "wapiti_findings",
+        "nuclei_findings",
+        "client_side_analysis"
+      ],
+      "limitations": [
+        "Static HTTP response inspection may miss DOM-based XSS executed solely in client-side JavaScript.",
+        "HttpOnly cookies and strict Content-Security-Policy significantly constrain real-world XSS impact."
+      ],
+      "integrity_hash": "76ee66f4a5ac708fa74b07b530ca14696be21219211a148a533fa27548d67cbf",
+      "review_status": "draft",
+      "domain": "web_security",
+      "source_section": "Context-Aware Output Encoding, HTML Sanitization, and WSTG-INPV-01/02/18",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Defense rules follow the OWASP XSS Prevention Cheat Sheet and WSTG v4.2; strict separation of reflection signals from confirmed browser execution is ISAE analytical guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Web Security Testing Guide (WSTG)",
+          "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+          "source_version": "v4.2",
+          "source_section": "WSTG-INPV-01 (Reflected XSS), WSTG-INPV-02 (Stored XSS), WSTG-INPV-18 (SSTI)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-HTTP-HEADERS-01",
+        "SKB-REMED-APP-01",
+        "SKB-EVID-HTTP-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Cross-Site Scripting (XSS) and SSTI Analysis",
+        "preconditions": [
+          "Untrusted input reaches a rendered HTML/DOM sink (XSS) or server-side template compiler (SSTI).",
+          "Context-appropriate output encoding or sanitization is absent or misapplied for the sink context.",
+          "For XSS, the response Content-Type is browser-rendered (e.g., text/html) and browser policies do not block execution."
+        ],
+        "supporting_evidence_types": [
+          "Response excerpt showing unencoded special syntax inside an active HTML, attribute, or script context with text/html Content-Type.",
+          "Controlled non-destructive template expression evaluation difference confirmed against baseline (for SSTI)."
+        ],
+        "insufficient_evidence_examples": [
+          "Input reflected inside a JSON response with Content-Type: application/json and X-Content-Type-Options: nosniff.",
+          "Input reflected with HTML entities properly escaped."
+        ],
+        "potential_impacts": [
+          "For XSS: potential unauthorized actions in victim browser sessions, DOM data disclosure, or credential phishing.",
+          "For SSTI: potential server-side data disclosure or code execution depending on template engine sandboxing."
+        ],
+        "interpretation_rules": [
+          "Check Content-Type, encoding state, and Content-Security-Policy before assessing XSS feasibility.",
+          "Distinguish reflected, stored, and DOM-based XSS clearly based on evidenced data flow."
+        ],
+        "prohibited_inferences": [
+          "Do not claim session cookie theft is confirmed if cookies carry HttpOnly or cookie attributes were not observed.",
+          "Do not treat reflected plain text in a JSON API response as confirmed XSS."
+        ],
+        "remediation_guidance": [
+          "Apply context-aware output encoding (HTML body, attribute, JavaScript, URL, CSS) via framework auto-escaping.",
+          "Use a maintained HTML sanitizer only when rich HTML is strictly required, and deploy a restrictive Content-Security-Policy.",
+          "For SSTI, pass untrusted input strictly as template data parameters and never concatenate input into template source."
+        ],
+        "verification_requirements": [
+          "Confirm response Content-Type, sink context, and absence of encoding in an authorized browser or source review."
+        ]
+      },
+      "terminology": null
+    }
+  ]
+}

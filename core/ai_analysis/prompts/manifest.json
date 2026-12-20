@@ -1,0 +1,274 @@
+{
+  "bundle_id": "yemenscan-isae-prompts",
+  "prompt_bundle_version": "prompt-1.0.0",
+  "schema_version": "1.0.0",
+  "output_contract_version": "1.1.0",
+  "created_at": "2026-12-09T00:00:00Z",
+  "schema_compatibility_notice": "Output JSON Schema is derived locally from Phase 3 AIAnalysisPayload; actual provider JSON Schema dialect compatibility (e.g., Gemini structured outputs) will be verified in Phase 8.",
+  "entries": [
+    {
+      "prompt_id": "PROMPT-SYS-CORE-01",
+      "prompt_kind": "system_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": null,
+      "file_path": "system_instructions/core_system.json",
+      "required_context_sections": [
+        "trusted_system_instructions",
+        "task_definition",
+        "project_scope_and_boundaries",
+        "project_knowledge",
+        "security_knowledge",
+        "observed_facts",
+        "enriched_facts",
+        "computed_facts",
+        "asset_context",
+        "finding_context",
+        "evidence_context",
+        "data_availability",
+        "scan_coverage",
+        "analysis_scope",
+        "data_limitations",
+        "prohibited_inferences",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-ANALYSIS-TRUST-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "5735fb723c1883190d91f948b2b321ca87c42e892f9fd58d5d50e555d26834a1"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-ASSET-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "asset_exposure_analysis",
+      "file_path": "task_instructions/asset_exposure_analysis.json",
+      "required_context_sections": [
+        "observed_facts",
+        "asset_context",
+        "evidence_context",
+        "project_knowledge",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-SCAN-ASSETS-01",
+        "SKB-NET-PORTS-01",
+        "SKB-SURFACE-EXT-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "48aa2a56b22aad53bb9ad89273088c163f19a39d1b6fd33b8ec0b1ba084eb902"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-CORR-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "cross_finding_correlation",
+      "file_path": "task_instructions/cross_finding_correlation.json",
+      "required_context_sections": [
+        "finding_context",
+        "asset_context",
+        "evidence_context",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "SKB-SURFACE-CONTEXT-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "882d5f5d71b2cb6161fe5ca6a92b9a40a63d53c7a298468bb53597bdc7f53bc6"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-COVERAGE-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "scan_coverage_assessment",
+      "file_path": "task_instructions/scan_coverage_assessment.json",
+      "required_context_sections": [
+        "scan_coverage",
+        "computed_facts",
+        "data_availability",
+        "data_limitations",
+        "project_knowledge",
+        "security_knowledge",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-SEM-COVERAGE-01",
+        "SKB-LIMIT-SCANNER-01",
+        "SKB-LIMIT-COVERAGE-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "0ccc07403b0a7ad158614f6a817da19bc5274682759a766701a4faee02484abd"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-EVIDENCE-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "evidence_interpretation",
+      "file_path": "task_instructions/evidence_interpretation.json",
+      "required_context_sections": [
+        "evidence_context",
+        "finding_context",
+        "project_knowledge",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-EVID-INTERPRETATION-01",
+        "SKB-EVID-HTTP-01",
+        "SKB-EVID-TRUNCATED-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "8d5b8837737ee618ab0c627a02a7405a3bd7b538e7be16d46cef038d39daff87"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-FINDING-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "finding_analysis",
+      "file_path": "task_instructions/finding_analysis.json",
+      "required_context_sections": [
+        "observed_facts",
+        "enriched_facts",
+        "finding_context",
+        "evidence_context",
+        "project_knowledge",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-ANALYSIS-TRUST-01",
+        "SKB-VULN-TAXONOMY-01",
+        "SKB-PRECOND-EVAL-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "d28b237bbf616f8ad3367b908822b6542cf998625e1b145ee68fcd98dcc56a1e"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-IMPACT-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "potential_impact_analysis",
+      "file_path": "task_instructions/potential_impact_analysis.json",
+      "required_context_sections": [
+        "finding_context",
+        "enriched_facts",
+        "evidence_context",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "SKB-IMPACT-TAXONOMY-01",
+        "SKB-IMPACT-EVIDENCE-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "93c5d1d8427c85725d53538c6e91127b6b6d3a891c05ca80eb49f3d458bc46e3"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-PRECOND-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "vulnerability_preconditions",
+      "file_path": "task_instructions/vulnerability_preconditions.json",
+      "required_context_sections": [
+        "finding_context",
+        "asset_context",
+        "evidence_context",
+        "enriched_facts",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "SKB-PRECOND-MATRIX-01",
+        "SKB-PRECOND-EVAL-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "c5f5c89343de30c2a98fa14b82a4b3356efc595e77d24b96292fb7fc28ec1a3c"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-REMED-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "remediation_guidance",
+      "file_path": "task_instructions/remediation_guidance.json",
+      "required_context_sections": [
+        "finding_context",
+        "asset_context",
+        "enriched_facts",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "SKB-REMED-CONFIG-01",
+        "SKB-REMED-APP-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "3f87148abfbefe971f4fa57b824a20d544a4d755af3054dc8e22d2ac4103f994"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-RISK-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "risk_and_priority_interpretation",
+      "file_path": "task_instructions/risk_and_priority_interpretation.json",
+      "required_context_sections": [
+        "finding_context",
+        "enriched_facts",
+        "computed_facts",
+        "security_knowledge",
+        "data_limitations",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "SKB-RISK-MODEL-01",
+        "SKB-RISK-LIMITS-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "7bceb8df85f0e091c88d7f398c4452aced6e2f1731139646224a51dd6861608c"
+    },
+    {
+      "prompt_id": "PROMPT-TASK-SYNTH-01",
+      "prompt_kind": "task_instruction",
+      "prompt_version": "prompt-1.0.0",
+      "task_type": "final_analysis_synthesis",
+      "file_path": "task_instructions/final_analysis_synthesis.json",
+      "required_context_sections": [
+        "trusted_system_instructions",
+        "task_definition",
+        "project_scope_and_boundaries",
+        "project_knowledge",
+        "security_knowledge",
+        "observed_facts",
+        "enriched_facts",
+        "computed_facts",
+        "asset_context",
+        "finding_context",
+        "evidence_context",
+        "data_availability",
+        "scan_coverage",
+        "analysis_scope",
+        "data_limitations",
+        "prohibited_inferences",
+        "output_contract"
+      ],
+      "required_knowledge_ids": [
+        "PKB-ANALYSIS-TRUST-01",
+        "SKB-LIMIT-COVERAGE-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "output_contract_version": "1.1.0",
+      "integrity_hash": "86298a55f1ade54e5a3a490a157d6ca416d06d0a3af8ee9785c105ca6bcb3c18"
+    }
+  ],
+  "bundle_fingerprint": "ec5f5ff9b1d314291ea831d35e110c8f481a406568ed809fde468576c21439f2"
+}

@@ -1,0 +1,24 @@
+{
+  "prompt_id": "PROMPT-TASK-IMPACT-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "potential_impact_analysis",
+  "title": "Potential Technical Impact Analysis",
+  "instruction_text": "Emit atomic potential_impact claims framed across Confidentiality, Integrity, and Availability. Distinguish Theoretical, Potential, Evidence-Backed, and Unknown Business Impact. Never claim confirmed database breach, customer PII exfiltration, or financial loss without direct evidence.",
+  "required_context_sections": [
+    "finding_context",
+    "enriched_facts",
+    "evidence_context",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "SKB-IMPACT-TAXONOMY-01",
+    "SKB-IMPACT-EVIDENCE-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "93c5d1d8427c85725d53538c6e91127b6b6d3a891c05ca80eb49f3d458bc46e3"
+}

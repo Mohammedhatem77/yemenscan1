@@ -14,20 +14,13 @@ import logging
 from typing import Optional, Dict, Any
 
 from core.celery_app import celery_app, is_celery_broker_reachable
-from core.pipeline import run_full_pipeline
 from core.runner import cleanup_scan_containers, ScanCancelledException
-from core.execution_engine import (
-    run_stage1_pipeline,
-    run_stage2_pipeline,
-    run_stage3_pipeline,
-    run_tool_in_session,
-    run_standalone_subfinder,
-    run_standalone_naabu,
-    run_standalone_httpx,
-    run_standalone_kiterunner,
-    run_standalone_nuclei,
-    run_standalone_wapiti,
-)
+
+
+def run_full_pipeline(*args, **kwargs):
+    """Lazy proxy to core.pipeline.run_full_pipeline preserving standalone import isolation and test patchability."""
+    from core.pipeline import run_full_pipeline as _run_full_pipeline_impl
+    return _run_full_pipeline_impl(*args, **kwargs)
 from core.session import (
     create_standalone_session,
     get_session_dir,
@@ -55,7 +48,7 @@ class BrokerConnectionError(Exception):
     pass
 
 
-ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti"}
+ALLOWED_STANDALONE_TOOLS = {"subfinder", "naabu", "httpx", "kiterunner", "nuclei", "wapiti", "origin"}
 ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules", "profile", "targets"}
 
 
@@ -744,6 +737,7 @@ def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
 def celery_run_stage1(self, scan_id: str, domain: str):
     """Executes stage 1 (Discovery) via Celery worker under scan lease."""
+    from core.execution_engine import run_stage1_pipeline
     _verify_worker_session_target(scan_id, domain)
     return _run_stage_with_lease(scan_id, self, lambda: run_stage1_pipeline(scan_id, domain))
 
@@ -751,6 +745,7 @@ def celery_run_stage1(self, scan_id: str, domain: str):
 @celery_app.task(bind=True, name="yemenscan.tasks.stage2_web_probing")
 def celery_run_stage2(self, scan_id: str):
     """Executes stage 2 (Web Probing) via Celery worker under scan lease."""
+    from core.execution_engine import run_stage2_pipeline
     _verify_worker_session_target(scan_id)
     return _run_stage_with_lease(scan_id, self, lambda: run_stage2_pipeline(scan_id))
 
@@ -759,6 +754,7 @@ def celery_run_stage2(self, scan_id: str):
                  soft_time_limit=1800, time_limit=2400)
 def celery_run_stage3(self, scan_id: str, scan_profile: str = "comprehensive"):
     """Executes stage 3 (Vulnerabilities) via Celery worker under scan lease and comprehensive policy."""
+    from core.execution_engine import run_stage3_pipeline
     from core.security_scan_planner import normalize_sequential_scan_policy
     scan_profile = normalize_sequential_scan_policy(scan_profile)
     _verify_worker_session_target(scan_id)
@@ -768,6 +764,7 @@ def celery_run_stage3(self, scan_id: str, scan_profile: str = "comprehensive"):
 @celery_app.task(bind=True, name="yemenscan.tasks.tool_in_session")
 def celery_run_tool(self, scan_id: str, tool_name: str, options: Dict[str, Any]):
     """Executes an individual tool in a session via Celery worker under scan lease."""
+    from core.execution_engine import run_tool_in_session
     _verify_worker_session_target(scan_id)
     return _run_stage_with_lease(scan_id, self, lambda: run_tool_in_session(scan_id, tool_name, options))
 
@@ -815,6 +812,26 @@ def celery_run_standalone_tool(
         update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err, log_message=err)
         raise ValueError(err)
 
+    from core.runner import ScanCancelledException, is_scan_cancelled
+    if is_scan_cancelled(scan_id):
+        logger.info("[Celery Worker] Standalone tool %s for %s cancelled before start.", tool_clean, scan_id)
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool=tool_clean,
+            is_completed=True,
+            has_error=False,
+            tool_status={tool_clean: "stopped"},
+            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} قبل البدء بناءً على طلب المستخدم.",
+        )
+        try:
+            with SessionLocal() as db:
+                complete_scan_session(db, scan_id, status="stopped")
+        except Exception:
+            pass
+        return {"tool": tool_clean, "status": "stopped", "scan_id": scan_id}
+
     session_dir = get_session_dir(scan_id)
     opts = options or {}
     logger.info("[Celery Worker] Starting standalone tool %s for scan %s (target=%s)", tool_clean, scan_id, redact_target_string(clean_target))
@@ -830,25 +847,30 @@ def celery_run_standalone_tool(
 
     try:
         if tool_clean == "subfinder":
+            from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
             res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "naabu":
+            from core.standalone_tools.naabu_standalone import run_standalone_naabu
             ports = opts.get("ports")
             res = run_standalone_naabu(target=str(clean_target), ports=ports, session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "httpx":
+            from core.standalone_tools.httpx_standalone import run_standalone_httpx
             targets = clean_target if isinstance(clean_target, list) else [str(clean_target)]
             res = run_standalone_httpx(targets=targets, session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "kiterunner":
+            from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
             res = run_standalone_kiterunner(target_url=str(clean_target), session_dir=session_dir, scan_id=scan_id)
         elif tool_clean == "nuclei":
+            from core.standalone_tools import run_standalone_nuclei_task
             if opts.get("profile") == "independent_catalog":
-                res = run_standalone_nuclei(
+                res = run_standalone_nuclei_task(
                     target_url=str(clean_target),
                     session_dir=session_dir,
                     scan_id=scan_id,
                     options=opts,
                 )
             else:
-                res = run_standalone_nuclei(
+                res = run_standalone_nuclei_task(
                     target_url=str(clean_target),
                     severity=opts.get("severity"),
                     category=opts.get("category"),
@@ -857,12 +879,20 @@ def celery_run_standalone_tool(
                     scan_id=scan_id,
                 )
         elif tool_clean == "wapiti":
+            from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
             res = run_standalone_wapiti(
                 target_url=str(clean_target),
                 modules=opts.get("modules"),
                 profile=opts.get("profile", "safe"),
                 session_dir=session_dir,
                 scan_id=scan_id
+            )
+        elif tool_clean == "origin":
+            from core.standalone_tools.origin_standalone import run_standalone_origin_recon
+            res = run_standalone_origin_recon(
+                domain=str(clean_target),
+                session_dir=session_dir,
+                scan_id=scan_id,
             )
         else:
             raise ValueError(f"Unhandled tool: {tool_clean}")
@@ -977,6 +1007,24 @@ def celery_run_standalone_tool(
             log_message=log_msg,
         )
         return res
+    except ScanCancelledException:
+        logger.info("[Celery Worker] Standalone tool %s for %s stopped by user.", tool_clean, scan_id)
+        update_status(
+            scan_id,
+            status="stopped",
+            stage="stopped",
+            tool=tool_clean,
+            is_completed=True,
+            has_error=False,
+            tool_status={tool_clean: "stopped"},
+            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} بواسطة المستخدم.",
+        )
+        try:
+            with SessionLocal() as db:
+                complete_scan_session(db, scan_id, status="stopped")
+        except Exception:
+            pass
+        return {"tool": tool_clean, "status": "stopped", "scan_id": scan_id}
     except Exception as e:
         logger.error("[Celery Worker] Error executing standalone tool %s for %s: %s", tool_clean, scan_id, e)
         update_status(
@@ -1110,6 +1158,7 @@ def dispatch_stage1(scan_id: str, domain: str, background_tasks=None) -> str:
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage1_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage1_pipeline, scan_id, domain)
     else:
@@ -1125,6 +1174,7 @@ def dispatch_stage2(scan_id: str, background_tasks=None) -> str:
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage2_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage2_pipeline, scan_id)
     else:
@@ -1157,6 +1207,7 @@ def dispatch_stage3(scan_id: str, scan_profile: str = "comprehensive", backgroun
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_stage3_pipeline
     if background_tasks:
         background_tasks.add_task(run_stage3_pipeline, scan_id, scan_profile)
     else:
@@ -1172,6 +1223,7 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
             return "celery"
         except Exception:
             pass
+    from core.execution_engine import run_tool_in_session
     if background_tasks:
         background_tasks.add_task(run_tool_in_session, scan_id, tool_name, options)
     else:

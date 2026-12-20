@@ -1,0 +1,26 @@
+{
+  "prompt_id": "PROMPT-TASK-ASSET-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "asset_exposure_analysis",
+  "title": "Asset & Attack Surface Exposure Analysis",
+  "instruction_text": "Evaluate each asset_alias in the current batch using atomic asset_analysis and security_observation claims. Summarize externally observed hosts, ports, services, and technologies strictly from observed facts. Never classify an open port or discovered path as a confirmed vulnerability automatically, and respect CDN/WAF and ownership boundaries.",
+  "required_context_sections": [
+    "observed_facts",
+    "asset_context",
+    "evidence_context",
+    "project_knowledge",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "PKB-SCAN-ASSETS-01",
+    "SKB-NET-PORTS-01",
+    "SKB-SURFACE-EXT-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "48aa2a56b22aad53bb9ad89273088c163f19a39d1b6fd33b8ec0b1ba084eb902"
+}

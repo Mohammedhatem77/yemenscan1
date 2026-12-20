@@ -295,10 +295,20 @@ def list_all_scans() -> List[Dict[str, Any]]:
         if os.path.isdir(item_path):
             status = get_status(item)
             if isinstance(status, dict):
+                sid = status.get("scan_id") or item
+                is_standalone = status.get("session_type") == "standalone" or str(sid).startswith("standalone_")
+                tool_val = status.get("tool")
+                if not tool_val and str(sid).startswith("standalone_"):
+                    parts = str(sid).split("_")
+                    if len(parts) >= 2 and parts[1]:
+                        tool_val = parts[1]
                 scans.append({
-                    "scan_id": status.get("scan_id") or item,
+                    "scan_id": sid,
                     "owner_id": status.get("owner_id"),
                     "target_domain": status.get("target_domain") or "unknown",
+                    "mode": "independent" if is_standalone else "sequential",
+                    "session_type": status.get("session_type"),
+                    "tool": tool_val,
                     "created_at": status.get("created_at") or status.get("updated_at") or "",
                     "status": status.get("status") or status.get("current_stage"),
                     "current_stage": status.get("current_stage"),
@@ -423,11 +433,15 @@ def resume_scan_session(scan_id: str) -> bool:
         status_dict["updated_at"] = datetime.now().isoformat()
         status_dict["status"] = "running"
         status_dict["current_stage"] = "resuming"
+        status_dict["current_tool"] = "none"
         status_dict["is_completed"] = False
         status_dict["has_error"] = False
         status_dict["error_message"] = None
         status_dict["cancellation_reason"] = None
         status_dict["manual_recovery_required"] = False
+        if isinstance(status_dict.get("tool_statuses"), dict):
+            status_dict["tool_statuses"].pop("cancellation", None)
+            status_dict["tool_statuses"].pop("pipeline_error", None)
         timestamp_str = datetime.now().strftime("%H:%M:%S")
         if "logs" not in status_dict:
             status_dict["logs"] = []

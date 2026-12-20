@@ -727,8 +727,10 @@ class TargetFindingReference(TargetBase):
 
 class TargetAIAnalysis(TargetBase):
     """
-    Target `ai_analyses` entity (8 attributes).
-    Enforces UNIQUE(id, scan_id) so downstream `reports` cannot bind across scan boundaries.
+    Target `ai_analyses` entity (DB3 Revision 2 — Phase 11 ISAE Persistence Contract).
+    Separates all four lifecycle axes (`status`, `validation_status`, `coverage_status`,
+    `publishable`), enforces atomic active-run deduplication via partial unique index
+    `uq_ai_analyses_active_run`, and preserves `ADR-007` centralized data protection slots.
     """
 
     __tablename__ = "ai_analyses"
@@ -745,12 +747,37 @@ class TargetAIAnalysis(TargetBase):
         ForeignKey("scan_jobs.id", ondelete="CASCADE"),
         nullable=False,
     )
+    provider_name = Column(String(100), nullable=False, default="gemini")
     model_name = Column(String(100), nullable=False)
+    input_fingerprint = Column(String(64), nullable=False)
+    effective_config_hash = Column(String(64), nullable=False)
+    content_hash = Column(String(64), nullable=True)
+
+    # Four strictly separated lifecycle axes (ISAE v2.2 Section 13 & 15)
+    status = Column(String(32), nullable=False, default="pending")
+    validation_status = Column(String(32), nullable=False, default="not_validated")
+    coverage_status = Column(String(40), nullable=False, default="incomplete")
+    publishable = Column(Boolean, nullable=False, default=False)
+
+    repair_attempts_used = Column(Integer, nullable=False, default=0)
+    versions_manifest = Column(JSONB_TYPE, nullable=False, default=dict)
+    reference_snapshot = Column(JSONB_TYPE, nullable=True)
+    validation_report = Column(JSONB_TYPE, nullable=True)
     analysis_result = Column(JSONB_TYPE, nullable=True)
-    status = Column(String(50), nullable=False)
+
+    # ADR-007 integration metadata slot for future Centralized Data Protection & Key Management
+    data_protection_envelope = Column(JSONB_TYPE, nullable=True)
+
+    celery_task_id = Column(String(255), nullable=True)
+    worker_claim_id = Column(String(128), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    cancel_requested = Column(Boolean, nullable=False, default=False)
     error_message = Column(Text, nullable=True)
+
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    started_at = Column(DateTime(timezone=True), nullable=True)
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    cancelled_at = Column(DateTime(timezone=True), nullable=True)
 
     scan_job = relationship("TargetScanJob", back_populates="ai_analyses")
     reports = relationship(
@@ -759,18 +786,324 @@ class TargetAIAnalysis(TargetBase):
         passive_deletes=True,
         overlaps="scan_job,reports",
     )
+    checkpoints = relationship(
+        "TargetAIAnalysisCheckpoint",
+        back_populates="analysis",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    repair_budgets = relationship(
+        "TargetAIAnalysisRepairBudget",
+        back_populates="analysis",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    human_reviews = relationship(
+        "TargetAIHumanReview",
+        back_populates="analysis",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("id", "scan_id", name="uq_ai_analyses_id_scan"),
+        CheckConstraint(
+            "status IN ('pending', 'preparing', 'analyzing', 'validating', 'completed', 'rejected', 'failed', 'cancelled')",
+            name="ck_ai_analyses_status",
+        ),
+        CheckConstraint(
+            "validation_status IN ('not_validated', 'accepted', 'accepted_with_warnings', 'review_required', 'rejected')",
+            name="ck_ai_analyses_validation_status",
+        ),
+        CheckConstraint(
+            "coverage_status IN ('complete', 'incomplete', 'zero_findings_completed_scan', "
+            "'zero_findings_incomplete_scan', 'zero_findings_failed_scan', 'zero_findings_no_vuln_scanner')",
+            name="ck_ai_analyses_coverage_status",
+        ),
+        CheckConstraint(
+            "input_fingerprint ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_analyses_input_fp_hex",
+        ),
+        CheckConstraint(
+            "effective_config_hash ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_analyses_config_hash_hex",
+        ),
+        CheckConstraint(
+            "content_hash IS NULL OR content_hash ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_analyses_content_hash_hex",
+        ),
+        CheckConstraint(
+            "repair_attempts_used >= 0 AND repair_attempts_used <= 2",
+            name="ck_ai_analyses_repair_attempts_bounds",
+        ),
+        CheckConstraint(
+            "(publishable = FALSE) OR ("
+            "status = 'completed' "
+            "AND validation_status IN ('accepted', 'accepted_with_warnings') "
+            "AND coverage_status IN ('complete', 'zero_findings_completed_scan') "
+            "AND content_hash IS NOT NULL "
+            "AND completed_at IS NOT NULL"
+            ")",
+            name="ck_ai_analyses_publishable_invariants",
+        ),
+        # Atomic duplicate active-run prevention across concurrent requests while preserving history
+        Index(
+            "uq_ai_analyses_active_run",
+            "scan_id",
+            "input_fingerprint",
+            "provider_name",
+            "model_name",
+            "effective_config_hash",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'preparing', 'analyzing', 'validating')"),
+        ),
         Index("ix_ai_analyses_scan_status", "scan_id", "status"),
+        Index("ix_ai_analyses_scan_created", "scan_id", text("created_at DESC")),
+        Index(
+            "ix_ai_analyses_celery_task",
+            "celery_task_id",
+            postgresql_where=text("celery_task_id IS NOT NULL"),
+        ),
+    )
+
+
+class TargetAIAnalysisCheckpoint(TargetBase):
+    """
+    Target `ai_analysis_checkpoints` entity (DB3 Revision 2 — Phase 11 Resumable Batch Checkpoints).
+    Strictly bound to `(analysis_id, scan_id)` + `owner_id` + fingerprints/versions.
+    NEVER stores `PseudonymizationMap` or HMAC signing keys.
+    """
+
+    __tablename__ = "ai_analysis_checkpoints"
+
+    id = Column(
+        UUID_TYPE,
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
+    checkpoint_key = Column(String(128), nullable=False)
+    analysis_id = Column(UUID_TYPE, nullable=False)
+    scan_id = Column(UUID_TYPE, nullable=False)
+    owner_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    batch_index = Column(Integer, nullable=False)
+    batch_id = Column(String(64), nullable=False)
+    unit_keys = Column(ARRAY_STR_TYPE, nullable=False, default=list)
+    input_fingerprint = Column(String(64), nullable=False)
+    snapshot_digest = Column(String(64), nullable=False)
+    context_versions_hash = Column(String(64), nullable=False)
+    provider_config_hash = Column(String(64), nullable=False)
+    validation_policy_version = Column(String(64), nullable=False)
+    pseudonymizer_context_digest = Column(String(64), nullable=False)
+    checkpoint_hash = Column(String(64), nullable=False)
+    status = Column(String(32), nullable=False, default="saved")
+    invalidation_reason = Column(String(256), nullable=True)
+    batch_payload = Column(JSONB_TYPE, nullable=True)
+    data_protection_envelope = Column(JSONB_TYPE, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    analysis = relationship(
+        "TargetAIAnalysis",
+        back_populates="checkpoints",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["analysis_id", "scan_id"],
+            ["ai_analyses.id", "ai_analyses.scan_id"],
+            name="fk_ai_checkpoints_analysis_scan",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("analysis_id", "checkpoint_key", name="uq_ai_checkpoints_analysis_key"),
+        CheckConstraint("batch_index >= 0", name="ck_ai_checkpoints_batch_index_nonneg"),
+        CheckConstraint(
+            "status IN ('saved', 'invalidated', 'superseded')",
+            name="ck_ai_checkpoints_status",
+        ),
+        CheckConstraint(
+            "checkpoint_hash ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_checkpoints_hash_hex",
+        ),
+        Index("ix_ai_checkpoints_analysis_batch", "analysis_id", "batch_index", "status"),
+        Index("ix_ai_checkpoints_owner_scan", "owner_id", "scan_id"),
+    )
+
+
+class TargetAIAnalysisRepairBudget(TargetBase):
+    """
+    Target `ai_analysis_repair_budgets` entity (DB3 Revision 2 — Durable Non-Resettable Repair Ledger).
+    Survives Celery worker restarts, task redeliveries, and batch_id/claim_id renaming.
+    """
+
+    __tablename__ = "ai_analysis_repair_budgets"
+
+    id = Column(
+        UUID_TYPE,
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
+    analysis_id = Column(UUID_TYPE, nullable=False)
+    scan_id = Column(UUID_TYPE, nullable=False)
+    owner_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    input_fingerprint = Column(String(64), nullable=False)
+    scope_kind = Column(String(32), nullable=False)
+    scope_key = Column(String(255), nullable=False)
+    attempts_used = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    analysis = relationship(
+        "TargetAIAnalysis",
+        back_populates="repair_budgets",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["analysis_id", "scan_id"],
+            ["ai_analyses.id", "ai_analyses.scan_id"],
+            name="fk_ai_repair_budgets_analysis_scan",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "analysis_id",
+            "input_fingerprint",
+            "scope_kind",
+            "scope_key",
+            name="uq_ai_repair_budgets_scope",
+        ),
+        CheckConstraint(
+            "scope_kind IN ('analysis_global', 'subject_signature', 'batch')",
+            name="ck_ai_repair_budgets_scope_kind",
+        ),
+        CheckConstraint("attempts_used >= 0", name="ck_ai_repair_budgets_used_nonneg"),
+        CheckConstraint("max_attempts >= 1 AND max_attempts <= 50", name="ck_ai_repair_budgets_max_bounds"),
+        CheckConstraint("attempts_used <= max_attempts", name="ck_ai_repair_budgets_within_cap"),
+        Index("ix_ai_repair_budgets_analysis_owner", "analysis_id", "owner_id"),
+    )
+
+
+class TargetAIHumanReview(TargetBase):
+    """
+    Target `ai_human_reviews` entity (DB3 Revision 2 — Scoped AI Claim Human Review Audit).
+    Strictly separate from Security Knowledge Base (SKB) human sign-off (`review_scope_kind`).
+    """
+
+    __tablename__ = "ai_human_reviews"
+
+    id = Column(
+        UUID_TYPE,
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+        nullable=False,
+    )
+    review_id = Column(String(128), nullable=False)
+    analysis_id = Column(UUID_TYPE, nullable=False)
+    scan_id = Column(UUID_TYPE, nullable=False)
+    owner_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    reviewer_user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    reviewer_role = Column(String(64), nullable=False)
+    authorization_token_id = Column(String(128), nullable=False)
+    claim_id = Column(String(64), nullable=False)
+    claim_content_hash = Column(String(64), nullable=False)
+    evidence_context_digest = Column(String(64), nullable=False)
+    knowledge_versions_digest = Column(String(64), nullable=True)
+    validation_policy_version = Column(String(64), nullable=False)
+    reviewed_violation_codes = Column(ARRAY_STR_TYPE, nullable=False, default=list)
+    review_decision = Column(String(32), nullable=False)
+    review_rationale = Column(Text, nullable=False)
+    versions_manifest = Column(JSONB_TYPE, nullable=False, default=dict)
+    review_scope_kind = Column(String(40), nullable=False, default="ai_claim_human_review")
+    data_protection_envelope = Column(JSONB_TYPE, nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    analysis = relationship(
+        "TargetAIAnalysis",
+        back_populates="human_reviews",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["analysis_id", "scan_id"],
+            ["ai_analyses.id", "ai_analyses.scan_id"],
+            name="fk_ai_human_reviews_analysis_scan",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("analysis_id", "review_id", name="uq_ai_human_reviews_analysis_review_id"),
+        CheckConstraint(
+            "review_decision IN ('approved_after_review', 'rejected_after_review', 'needs_more_evidence')",
+            name="ck_ai_human_reviews_decision",
+        ),
+        CheckConstraint(
+            "review_scope_kind = 'ai_claim_human_review'",
+            name="ck_ai_human_reviews_scope_kind",
+        ),
+        CheckConstraint(
+            "claim_content_hash ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_human_reviews_claim_hash_hex",
+        ),
+        CheckConstraint(
+            "evidence_context_digest ~ '^[0-9a-fA-F]{64}$'",
+            name="ck_ai_human_reviews_ev_digest_hex",
+        ),
+        Index("ix_ai_human_reviews_analysis_claim", "analysis_id", "claim_id"),
+        Index("ix_ai_human_reviews_owner_scan", "owner_id", "scan_id"),
+    )
+
+
+class TargetPrivacyAttestationUse(TargetBase):
+    """
+    Target `ai_privacy_attestation_uses` entity (DB3 Revision 2 — Atomic Cross-Worker Replay Guard).
+    Stores ONLY opaque attestation nonces and use counts (ZERO raw target data or secrets).
+    """
+
+    __tablename__ = "ai_privacy_attestation_uses"
+
+    nonce = Column(String(64), primary_key=True, nullable=False)
+    uses_count = Column(Integer, nullable=False, default=1)
+    max_uses = Column(Integer, nullable=False, default=1)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("uses_count >= 1", name="ck_ai_att_uses_pos"),
+        CheckConstraint("max_uses >= 1 AND max_uses <= 3", name="ck_ai_att_max_bounds"),
+        CheckConstraint("uses_count <= max_uses", name="ck_ai_att_within_max"),
+        Index("ix_ai_att_uses_expires", "expires_at"),
     )
 
 
 class TargetReport(TargetBase):
     """
-    Target `reports` entity (10 attributes).
-    Strictly bound to one `ai_analyses` row within the exact same `scan_job` via
-    composite FK `(analysis_id, scan_id) -> ai_analyses(id, scan_id)`.
+    Target `reports` entity (DB3 Revision 2 — Phase 11 Schema Readiness; generation in Phase 12).
+    Supports BOTH:
+      - `report_origin = 'ai_assisted_validated'` (`analysis_id NOT NULL`, bound via composite FK
+        `(analysis_id, scan_id) -> ai_analyses(id, scan_id)`)
+      - `report_origin = 'deterministic_rule_engine'` (`analysis_id IS NULL`, strictly independent of AI)
     """
 
     __tablename__ = "reports"
@@ -787,12 +1120,14 @@ class TargetReport(TargetBase):
         ForeignKey("scan_jobs.id", ondelete="CASCADE"),
         nullable=False,
     )
-    analysis_id = Column(UUID_TYPE, nullable=False)
+    analysis_id = Column(UUID_TYPE, nullable=True)
+    report_origin = Column(String(40), nullable=False, default="ai_assisted_validated")
     report_type = Column(String(50), nullable=False)
     file_path = Column(String(1024), nullable=True)
     content_hash = Column(String(64), nullable=True)
     status = Column(String(50), nullable=False, default="created")
     error_message = Column(Text, nullable=True)
+    data_protection_envelope = Column(JSONB_TYPE, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -809,6 +1144,15 @@ class TargetReport(TargetBase):
             ["ai_analyses.id", "ai_analyses.scan_id"],
             name="fk_reports_analysis_scan",
             ondelete="NO ACTION",
+        ),
+        CheckConstraint(
+            "report_origin IN ('ai_assisted_validated', 'deterministic_rule_engine')",
+            name="ck_reports_origin",
+        ),
+        CheckConstraint(
+            "(report_origin = 'deterministic_rule_engine' AND analysis_id IS NULL) OR "
+            "(report_origin = 'ai_assisted_validated' AND analysis_id IS NOT NULL)",
+            name="ck_reports_origin_analysis_binding",
         ),
         CheckConstraint(
             "status IN ('created', 'scheduled', 'running', 'completed', 'failed')",
@@ -847,5 +1191,9 @@ __all__ = [
     "TargetSecurityReference",
     "TargetFindingReference",
     "TargetAIAnalysis",
+    "TargetAIAnalysisCheckpoint",
+    "TargetAIAnalysisRepairBudget",
+    "TargetAIHumanReview",
+    "TargetPrivacyAttestationUse",
     "TargetReport",
 ]

@@ -1,0 +1,228 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "http_tls",
+  "items": [
+    {
+      "knowledge_id": "SKB-HTTP-HEADERS-01",
+      "knowledge_type": "security_kb",
+      "title": "HTTP Security Headers, CORS, Caching, and Cookie Security Attributes",
+      "content": "HTTP response headers provide browser-enforced defense-in-depth protections documented in the OWASP HTTP Headers Cheat Sheet, RFC 6797 (HSTS), and RFC 6265 (HTTP State Management): Strict-Transport-Security (HSTS) enforces HTTPS-only browser connections; Content-Security-Policy (CSP) constrains script/resource origins and frame embedding (frame-ancestors); X-Content-Type-Options: nosniff prevents MIME-type sniffing; Referrer-Policy limits cross-origin URL leakage; Cache-Control: no-store protects sensitive responses from shared/browser caching; CORS headers (Access-Control-Allow-Origin and Access-Control-Allow-Credentials) control cross-origin reads; and Set-Cookie attributes (Secure, HttpOnly, SameSite) protect session cookies. Missing headers are hardening/posture observations whose impact depends on endpoint sensitivity and whether an exploitable flaw (e.g., XSS or MitM) exists.",
+      "source_name": "OWASP HTTP Headers Cheat Sheet, RFC 6797, and RFC 6265",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html",
+      "source_version": "OWASP Cheat Sheet Series (verified 2026-12-09) / RFC 6797 / RFC 6265",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "http_analysis",
+        "web_findings",
+        "hardening_recommendations"
+      ],
+      "limitations": [
+        "Missing hardening headers on static public marketing pages carry minimal risk compared to authenticated web applications.",
+        "Some headers (e.g., X-XSS-Protection) are deprecated in modern browsers and should not be recommended over CSP."
+      ],
+      "integrity_hash": "862a2f8f3e751f73e6902d53093b4574b1a9e9eff1ae3e09fdd4eda9553e3560",
+      "review_status": "draft",
+      "domain": "http_tls",
+      "source_section": "HSTS, CSP, X-Content-Type-Options, Referrer-Policy, CORS, and Cookie Attributes",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Header semantics derive from OWASP HTTP Headers Cheat Sheet, RFC 6797, and RFC 6265; avoiding over-escalation of missing defense-in-depth headers is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "IETF RFC 6797 — HTTP Strict Transport Security (HSTS)",
+          "source_url": "https://www.rfc-editor.org/info/rfc6797",
+          "source_version": "RFC 6797 (November 2012)",
+          "source_section": "Section 6 (Syntax) & Section 12 (Security Considerations)",
+          "source_status": "current",
+          "divergence_note": null
+        },
+        {
+          "source_name": "IETF RFC 6265 — HTTP State Management Mechanism",
+          "source_url": "https://www.rfc-editor.org/info/rfc6265",
+          "source_version": "RFC 6265 (April 2011 — active baseline; RFC 6265bis IETF draft in progress)",
+          "source_section": "Section 4.1.2 (Secure & HttpOnly Attributes) & Section 8 (Security Considerations)",
+          "source_status": "current",
+          "divergence_note": "SameSite attribute is standardized in the ongoing IETF RFC 6265bis update and widely enforced by browsers alongside OWASP Cheat Sheet guidance."
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-WEB-XSS-SSTI-01",
+        "SKB-MISCFG-HEADERS-01",
+        "SKB-SECCFG-CORE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "HTTP Security Headers and Cookies",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Classify missing security headers as hardening/misconfiguration observations unless paired with evidenced exploitation context.",
+          "Assess CORS risk by checking whether Access-Control-Allow-Credentials: true is combined with wildcard or reflected untrusted origins."
+        ],
+        "prohibited_inferences": [
+          "Do not claim missing CSP or HSTS alone proves active XSS or active MitM compromise.",
+          "Do not recommend deprecated X-XSS-Protection headers as a modern XSS control."
+        ],
+        "remediation_guidance": [
+          "Configure Strict-Transport-Security on HTTPS responses, adopt a tailored Content-Security-Policy with frame-ancestors, set X-Content-Type-Options: nosniff, and enforce Secure/HttpOnly/SameSite on session cookies."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-HTTP-STATUS-01",
+      "knowledge_type": "security_kb",
+      "title": "HTTP Methods (Safe, Idempotent, State-Changing), Status Codes, Redirects, and HTTP 500",
+      "content": "IETF RFC 9110 (HTTP Semantics, Section 9.2) classifies request methods along distinct properties that must not be conflated: Safe methods (Section 9.2.1: GET, HEAD, OPTIONS, TRACE) have read-only semantics and are inherently idempotent; Idempotent methods (Section 9.2.2) produce the same intended server state when repeated identically—which includes all safe methods PLUS state-changing PUT and DELETE (both are idempotent despite NOT being safe); and non-idempotent state-changing methods such as POST and PATCH (partial modification, which is NOT guaranteed idempotent unless explicit application safeguards enforce idempotency). RFC 9110 Section 15 defines five status code classes (1xx–5xx). Per Section 15.6.1, HTTP 500 indicates solely that the server encountered an unexpected condition that prevented it from fulfilling the request. It is a surface protocol signal that may stem from a reverse proxy, configuration fault, upstream timeout, resource limit, or generic error masking—it does NOT prove an unhandled application exception, SQL Injection, database access, command execution, or any confirmed vulnerability.",
+      "source_name": "IETF RFC 9110 — HTTP Semantics",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.1",
+      "source_version": "RFC 9110 (June 2022)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "http_analysis",
+        "web_findings",
+        "evidence_interpretation"
+      ],
+      "limitations": [
+        "Applications frequently customize status codes (e.g., returning 200 with an error body, or 404 to hide protected paths) or misuse safe methods for state changes.",
+        "Redirect chains (301/302/307/308) may change host, scheme, or security headers between hops."
+      ],
+      "integrity_hash": "be6494929e996fa137f0275749ed4380d09f0dee0d2ce2d575a8a3b6b7f954e0",
+      "review_status": "draft",
+      "domain": "http_tls",
+      "source_section": "Section 9.2 / 9.2.1 / 9.2.2 (Safe & Idempotent Methods) & Section 15 / 15.6.1 (Status Codes — 500 Internal Server Error)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Method properties (Safe vs Idempotent vs State-Changing) and HTTP 500 semantics follow IETF RFC 9110 Sections 9.2 and 15.6.1 directly; separating protocol signals from security hypotheses is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "IETF RFC 9110 — Section 9.2 Common Method Properties",
+          "source_url": "https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2",
+          "source_version": "RFC 9110 (June 2022)",
+          "source_section": "Section 9.2.1 (Safe Methods) & Section 9.2.2 (Idempotent Methods: PUT, DELETE vs POST, PATCH)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-EVID-HTTP-01",
+        "SKB-WEB-INJECTION-01",
+        "SKB-API-AUTHZ-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "HTTP Method Properties, Status Codes, and Redirect Semantics",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Distinguish Safe methods (GET, HEAD, OPTIONS, TRACE), Idempotent state-changing methods (PUT, DELETE), and non-idempotent state-changing methods (POST, PATCH).",
+          "Separate the protocol meaning of HTTP 500 (unexpected condition preventing request fulfillment per RFC 9110 Section 15.6.1) from any security hypothesis.",
+          "Treat HTTP 401/403 as an access-denial response for that request—neither proving broken authorization nor conclusively proving effective authorization across all paths/methods.",
+          "Track redirect targets carefully to distinguish HTTP-to-HTTPS upgrades from open-redirect candidates."
+        ],
+        "prohibited_inferences": [
+          "Do not describe PUT or DELETE as Safe methods, and do not describe PATCH as guaranteed Idempotent.",
+          "Do not claim HTTP 500 proves an unhandled software exception, SQL Injection, database access, command execution, or a confirmed vulnerability.",
+          "Do not assume HTTP 200 on an endpoint proves sensitive data exposure without inspecting response content.",
+          "Do not assume HTTP 403 proves either an underlying vulnerability or a complete, bypass-proof authorization control."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-HTTP-TLS-01",
+      "knowledge_type": "security_kb",
+      "title": "HTTPS, TLS 1.3 (RFC 9846) Transport Security, Certificates, and Service Identity (RFC 9525)",
+      "content": "IETF RFC 9846 (published July 2026; obsoleting RFC 8446) specifies TLS 1.3, removing static RSA and static Diffie-Hellman cipher suites in favor of AEAD ciphers and explicitly prohibiting legacy TLS 1.0/1.1 negotiation. Standard public-key TLS 1.3 key exchanges use ephemeral (EC)DHE to provide forward secrecy; however, PSK-only key exchanges without ephemeral DHE (psk_ke) and 0-RTT early data do NOT provide full forward secrecy, and 0-RTT early data introduces replay risks that must be restricted to safe/idempotent or replay-protected operations. TLS 1.2 remains acceptable for interoperability only when restricted to strong ephemeral AEAD suites. Under IETF RFC 9525 (obsoleting RFC 6125), HTTPS service identity verification relies on X.509 Subject Alternative Name (SAN) DNS-ID matching, valid expiry windows, and trusted CA chains—distinguishing an untrusted self-signed certificate on a public Internet endpoint from a certificate issued by a private enterprise PKI trusted within an internal trust store.",
+      "source_name": "IETF RFC 9846 — The Transport Layer Security (TLS) Protocol Version 1.3",
+      "source_url": "https://www.rfc-editor.org/info/rfc9846/",
+      "source_version": "RFC 9846 (July 2026 — obsoletes RFC 8446)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "tls_findings",
+        "http_analysis",
+        "network_findings",
+        "crypto_analysis"
+      ],
+      "limitations": [
+        "Supporting TLS 1.2 with strong ephemeral AEAD cipher suites alongside TLS 1.3 is still acceptable for compatibility; only deprecated protocols (SSLv2/3, TLS 1.0/1.1) or weak ciphers indicate protocol weakness.",
+        "External scans cannot tell whether a privately signed certificate is intentionally trusted inside a private enterprise PKI trust store unless context is supplied."
+      ],
+      "integrity_hash": "690013ed6a14e163435aba0ad05beda0838e6ec018c547842d2c3d1b24246c78",
+      "review_status": "draft",
+      "domain": "http_tls",
+      "source_section": "TLS 1.3 Handshake, Ephemeral Forward Secrecy vs PSK/0-RTT Constraints, & Legacy TLS 1.0/1.1 Prohibition",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "TLS 1.3 protocol rules, PSK/0-RTT forward-secrecy limits, and legacy TLS 1.0/1.1 prohibition follow IETF RFC 9846; X.509 service identity rules follow IETF RFC 9525; contextual handling of private PKI vs untrusted public certificates is ISAE analytical guidance.",
+      "additional_sources": [
+        {
+          "source_name": "IETF RFC 9525 — Service Identity in TLS",
+          "source_url": "https://www.rfc-editor.org/info/rfc9525",
+          "source_version": "RFC 9525 (November 2023 — obsoletes RFC 6125)",
+          "source_section": "Section 3 & Section 6 (Representing and Verifying Application Service Identities via X.509 SAN)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "IETF RFC 9846 (July 2026) officially obsoletes RFC 8446 (August 2018); historical scanner outputs referencing RFC 8446 should be interpreted against RFC 9846."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-WEB-AUTH-CRYPTO-01",
+        "SKB-HTTP-HEADERS-01",
+        "SKB-REMED-HTTP-TLS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "HTTPS, TLS 1.3 (RFC 9846), and Service Identity (RFC 9525)",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Verify whether deprecated protocols (SSLv3/TLS 1.0/1.1), weak cipher suites, expired certificates, or SAN identity mismatches (RFC 9525) were directly observed.",
+          "Distinguish an untrusted self-signed certificate on a public service from a private-CA certificate trusted inside an organization's private PKI.",
+          "Account for PSK-only and 0-RTT limitations when discussing TLS 1.3 forward secrecy and replay protection."
+        ],
+        "prohibited_inferences": [
+          "Do not claim TLS 1.3 unconditionally guarantees forward secrecy in PSK-only (non-DHE) or 0-RTT early-data modes.",
+          "Do not flag TLS 1.2 with strong ephemeral AEAD cipher suites as insecure solely because TLS 1.3 also exists.",
+          "Do not assume active traffic interception occurred solely from missing HSTS or weak TLS support."
+        ],
+        "remediation_guidance": [
+          "Enable TLS 1.3 (per RFC 9846, using ephemeral DHE key exchange and restricting 0-RTT replay exposure) and strong ephemeral TLS 1.2 AEAD suites, disable SSLv3/TLS 1.0/TLS 1.1, maintain valid certificates with accurate RFC 9525 SAN entries, and redirect HTTP to HTTPS."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

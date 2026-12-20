@@ -1,0 +1,150 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "network_security",
+  "items": [
+    {
+      "knowledge_id": "SKB-NET-EXPOSURE-01",
+      "knowledge_type": "security_kb",
+      "title": "Administrative Services, Databases, Legacy Protocols, and DNS Exposure",
+      "content": "Exposing administrative or internal-tier network services directly to the public Internet—such as remote management interfaces (SSH, RDP, SMB, SNMP), unauthenticated caches or databases (Redis, MongoDB, PostgreSQL, MySQL, Elasticsearch), or legacy cleartext protocols (Telnet, unencrypted FTP)—materially expands attack surface under NIST SP 800-53 (SC-7 Boundary Protection, CM-7 Least Functionality). DNS-layer exposure also includes zone transfer misconfigurations (AXFR) and stale subdomain records (potential subdomain takeover candidates, which require verifying an unclaimed third-party target service rather than assuming takeover from a CNAME alone).",
+      "source_name": "NIST SP 800-53 Rev. 5 — Boundary Protection & Least Functionality",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+      "source_version": "Rev. 5 (September 2020, updated December 2020)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "network_findings",
+        "nmap_findings",
+        "dns_findings",
+        "misconfiguration_analysis"
+      ],
+      "limitations": [
+        "Internet reachability of SSH (22) or database ports does not prove weak credentials or unauthenticated access unless verified.",
+        "Subdomain takeover cannot be confirmed from a CNAME record without verifying the target provider reports an unclaimed resource."
+      ],
+      "integrity_hash": "87742f2b0fa5cf9c443bca684dfbadda71cf17e0207100990dec137fed03c46a",
+      "review_status": "draft",
+      "domain": "network_security",
+      "source_section": "CM-7 (Least Functionality), SC-7 (Boundary Protection), SC-8 (Transmission Confidentiality)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Control baselines derive from NIST SP 800-53 Rev. 5; operational distinction between exposure severity and confirmed unauthorized access is ISAE analytical guidance.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-NET-PORTS-01",
+        "SKB-MISCFG-EXPOSED-01",
+        "SKB-REMED-CONFIG-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Sensitive Network Service and DNS Exposure",
+        "preconditions": [
+          "Administrative, database, or legacy protocol port is reachable from untrusted public networks.",
+          "Network boundary controls (firewall/VPN/bastion) do not restrict source addresses."
+        ],
+        "supporting_evidence_types": [
+          "Observed open database/admin port banner or confirmed cleartext protocol negotiation.",
+          "Observed DNS CNAME/NS record paired with provider unclaimed-service fingerprint for takeover hypotheses."
+        ],
+        "insufficient_evidence_examples": [
+          "An open SSH port alone without evidence of password auth, weak ciphers, or vulnerable version.",
+          "A dangling DNS record without verifying the referenced external service is actually claimable."
+        ],
+        "potential_impacts": [
+          "Heightened exposure to credential brute-force, protocol interception (cleartext), or direct exploitation if vulnerabilities exist."
+        ],
+        "interpretation_rules": [
+          "Distinguish high-concern exposure (e.g., Internet-reachable database port) from confirmed unauthorized access."
+        ],
+        "prohibited_inferences": [
+          "Do not claim an exposed database port is unauthenticated or compromised unless authentication failure/bypass was directly evidenced.",
+          "Do not claim confirmed subdomain takeover solely from a DNS resolution error."
+        ],
+        "remediation_guidance": [
+          "Remove databases and administrative interfaces from public Internet exposure; require VPN/bastion access and disable legacy cleartext protocols.",
+          "Audit and decommission stale DNS records pointing to deprovisioned external services."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-NET-PORTS-01",
+      "knowledge_type": "security_kb",
+      "title": "Open Ports, Network Service Exposure, and Banner/Service Fingerprinting",
+      "content": "In network security assessments (NIST SP 800-115), TCP/UDP port scanning identifies listening network sockets and maps reachable services via protocol probes and banner analysis. An open port is a network-layer exposure indicator showing that a service accepts connections; it is NOT automatically a vulnerability. Public-facing hosts intentionally expose operational ports such as HTTPS (443) or HTTP (80) or DNS (53). Evaluating risk requires understanding service necessity, authentication requirements, encryption, patch level, and exposure boundary. Service banners can also be absent, customized, or masked by load balancers and proxies.",
+      "source_name": "NIST SP 800-115 — Technical Guide to Information Security Testing and Assessment",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "Final (September 2008)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "network_findings",
+        "nmap_findings",
+        "attack_surface_analysis"
+      ],
+      "limitations": [
+        "Port scans reflect reachability only from the scanner's network vantage point and may be shaped by firewalls or rate limiters.",
+        "A filtered port does not prove absence of a service; an open port does not prove a vulnerability."
+      ],
+      "integrity_hash": "819218284c067ebc1facf1b1ac7d3cbf7fa46bacc2cc1530a5039b75e46485a5",
+      "review_status": "draft",
+      "domain": "network_security",
+      "source_section": "Section 4.2 (Network Discovery) & Section 4.3 (Network Port and Service Identification)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Port and service identification principles derive from NIST SP 800-115; the explicit epistemic rule separating open ports from vulnerabilities is a core ISAE guardrail.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-NET-EXPOSURE-01",
+        "SKB-EVID-FINGERPRINT-01",
+        "SKB-SURFACE-EXT-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Open Ports and Service Exposure",
+        "preconditions": [
+          "For an open port to represent a vulnerability, the listening service must exhibit a flaw, weak auth, cleartext sensitive traffic, or unauthorized exposure."
+        ],
+        "supporting_evidence_types": [
+          "Port state (open), protocol/service fingerprint, TLS/cleartext status, and observed service response."
+        ],
+        "insufficient_evidence_examples": [
+          "Open TCP port 80 or 443 alone on a public web server.",
+          "A port number alone without service identification or vulnerability evidence."
+        ],
+        "potential_impacts": [
+          "Increased external attack surface; specific impact depends strictly on the exposed service's function and security controls."
+        ],
+        "interpretation_rules": [
+          "Always classify an open port as an observed network service/exposure first, not automatically a vulnerability.",
+          "Distinguish intentionally public services (e.g., HTTPS 443) from unexpected administrative or database ports."
+        ],
+        "prohibited_inferences": [
+          "Do not classify an Open Port as a vulnerability automatically.",
+          "Do not assume default port numbers guarantee the identity of the service listening on them without service probing."
+        ],
+        "remediation_guidance": [
+          "Close unnecessary listening ports and restrict non-public services behind firewalls, VPNs, or IP allowlists."
+        ],
+        "verification_requirements": [
+          "Verify business need and firewall allowlist rules with the asset owner."
+        ]
+      },
+      "terminology": null
+    }
+  ]
+}

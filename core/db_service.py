@@ -28,7 +28,6 @@ from models import (
     VulnerabilityCatalog,
     FindingCVELink,
     VulnerabilityFindings,
-    AIReports,
     SystemSettings,
 )
 from core.vuln_normalizer import normalize_vulnerability
@@ -1246,65 +1245,6 @@ def complete_scan_session(
         raise exc
 
 
-def save_ai_report(
-    db: Session,
-    scan_id: str,
-    executive_report: Optional[str] = None,
-    technical_report: Optional[str] = None,
-    model_used: Optional[str] = None,
-    report_metadata: Optional[Dict[str, Any]] = None,
-    commit: bool = True,
-) -> AIReports:
-    """
-    Saves or updates AI-generated reports (executive and/or technical) for a scan session.
-
-    :param db: Active SQLAlchemy Session
-    :param scan_id: Unique scan identifier
-    :param executive_report: Markdown or plain text executive report
-    :param technical_report: Markdown or plain text technical report
-    :param model_used: Name of AI model used (e.g. gemini-1.5-flash)
-    :param report_metadata: JSON-serializable report metadata dict
-    :return: AIReports record
-    """
-    try:
-        report = db.query(AIReports).filter(AIReports.scan_id == scan_id).first()
-        if not report:
-            report = AIReports(
-                scan_id=scan_id,
-                executive_report=executive_report,
-                technical_report=technical_report,
-                model_used=model_used or "gemini-1.5-flash",
-                report_metadata=report_metadata,
-                created_at=datetime.now(timezone.utc),
-            )
-            db.add(report)
-        else:
-            if executive_report is not None:
-                report.executive_report = executive_report
-            if technical_report is not None:
-                report.technical_report = technical_report
-            if model_used is not None:
-                report.model_used = model_used
-            if report_metadata is not None:
-                merged_meta = dict(report.report_metadata or {})
-                merged_meta.update(report_metadata)
-                report.report_metadata = merged_meta
-
-        if commit:
-            db.commit()
-            db.refresh(report)
-        else:
-            db.flush()
-        logger.info("Successfully saved AI report for scan_id: %s (model: %s)", scan_id, report.model_used)
-        return report
-
-    except Exception as exc:
-        if commit:
-            db.rollback()
-        logger.error("Failed to save AI report for scan_id %s: %s", scan_id, exc)
-        raise exc
-
-
 def get_or_set_system_setting(
     db: Session,
     key: str,
@@ -1651,64 +1591,6 @@ def ingest_scan_from_directory(
             replace_existing=replace_existing_findings,
             commit=False,
         )
-
-        # 5. Read and ingest AI Reports ONLY when matching current attempt
-        exec_md_file = os.path.join(session_dir, "ai_report_executive.md")
-        tech_md_file = os.path.join(session_dir, "ai_report_technical.md")
-        ai_json_file = os.path.join(session_dir, "ai_report.json")
-        exec_meta_file = os.path.join(session_dir, "ai_report_executive.json")
-        tech_meta_file = os.path.join(session_dir, "ai_report_technical.json")
-        exec_report = None
-        tech_report = None
-        model_used = None
-        report_metadata = None
-        disk_report_attempt_id = None
-
-        for meta_cand in (exec_meta_file, tech_meta_file, ai_json_file):
-            if os.path.exists(meta_cand):
-                try:
-                    with open(meta_cand, "r", encoding="utf-8") as f:
-                        ai_data = json.load(f)
-                        model_used = model_used or ai_data.get("model_used")
-                        if not disk_report_attempt_id:
-                            disk_report_attempt_id = ai_data.get("published_attempt_id")
-                        if report_metadata is None:
-                            report_metadata = {
-                                "generated_at": ai_data.get("generated_at"),
-                                "cached": ai_data.get("cached", False),
-                                "execution_time_sec": ai_data.get("execution_time_sec"),
-                            }
-                except Exception:
-                    pass
-
-        ai_report_matches_attempt = (not effective_attempt_id) or (disk_report_attempt_id == effective_attempt_id)
-        if ai_report_matches_attempt:
-            if effective_attempt_id:
-                report_metadata = dict(report_metadata or {})
-                report_metadata["published_attempt_id"] = effective_attempt_id
-            if os.path.exists(exec_md_file):
-                try:
-                    with open(exec_md_file, "r", encoding="utf-8") as f:
-                        exec_report = f.read()
-                except Exception:
-                    pass
-            if os.path.exists(tech_md_file):
-                try:
-                    with open(tech_md_file, "r", encoding="utf-8") as f:
-                        tech_report = f.read()
-                except Exception:
-                    pass
-
-        if (exec_report or tech_report) and ai_report_matches_attempt:
-            save_ai_report(
-                db,
-                scan_id,
-                executive_report=exec_report,
-                technical_report=tech_report,
-                model_used=model_used or "gemini-1.5-flash",
-                report_metadata=report_metadata,
-                commit=False,
-            )
 
         # 6. Complete Session & commit entire DB unit atomically
         complete_scan_session(

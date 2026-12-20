@@ -1,11 +1,24 @@
 import os
+import re
 import time
 import json
 import shutil
 import inspect
 from typing import Dict, Any, List, Optional, Tuple, Sequence
-from core.session import get_session_dir, update_status
+from core.session import get_session_dir, get_status, update_status
 from core.fs_utils import atomic_write_json
+from core.runtime_diagnostics import redact_diagnostic_text as _base_redact_diagnostic_text
+
+_ANY_SCHEME_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^@\s/]*)@")
+
+
+def _redact_diagnostic_text(text: Any, max_chars: int = 500) -> str:
+    """Redacts secrets across all URL schemes (including postgresql://) plus runtime diagnostics patterns."""
+    cleaned = _base_redact_diagnostic_text(str(text) if text is not None else "", max_chars=0)
+    cleaned = _ANY_SCHEME_URL_CREDS_RE.sub(r"\1\2:***REDACTED***@", cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars] + "...[truncated]"
+    return cleaned
 from core.runner import (
     is_scan_cancelled,
     clear_scan_cancelled,
@@ -456,7 +469,7 @@ def _build_terminal_reason_summary(
                 with open(meta_path, "r", encoding="utf-8") as mf:
                     mdata = json.load(mf) or {}
                 if mdata.get("error"):
-                    detail["error"] = str(mdata["error"])[:240]
+                    detail["error"] = _redact_diagnostic_text(str(mdata["error"]), max_chars=240)
                 elif mdata.get("status"):
                     detail["meta_status"] = str(mdata["status"])
                 if "verified_executed_templates_count" in mdata and "planned_templates_count" in mdata:
@@ -578,8 +591,12 @@ def run_full_pipeline(
         eff_error_text = error_text
         if has_error and not eff_error_text:
             eff_error_text = msg or f"انتهت عملية الفحص بالحالة {final_status} ({eff_terminal_reason})."
-        if eff_error_text and not extra_pub.get("terminal_reason_detail"):
-            extra_pub["terminal_reason_detail"] = str(eff_error_text)[:500]
+        if eff_error_text:
+            eff_error_text = _redact_diagnostic_text(str(eff_error_text), max_chars=500)
+        if extra_pub.get("terminal_reason_detail"):
+            extra_pub["terminal_reason_detail"] = _redact_diagnostic_text(str(extra_pub["terminal_reason_detail"]), max_chars=500)
+        elif eff_error_text:
+            extra_pub["terminal_reason_detail"] = eff_error_text
 
         stats_upd: Optional[Dict[str, Any]] = None
         fin_t0 = time.perf_counter()
@@ -1573,25 +1590,31 @@ def run_full_pipeline(
             in_mem_wap=locals().get("wapiti_findings"),
             exc_nuc=getattr(timeout_exc, "partial_findings", None),
         )
+        safe_timeout_err = _redact_diagnostic_text(str(timeout_exc), max_chars=400)
+        safe_abort_reason = _redact_diagnostic_text(
+            str(abort_snap.get("primary_abort_reason") or safe_timeout_err), max_chars=400
+        )
         _publish_terminal_outcome(
             "timed_out",
             True,
-            f"⏱️ توقّف الفحص عند المهلة ({reason_code}): {timeout_exc}",
+            f"⏱️ توقّف الفحص عند المهلة ({reason_code}): {safe_timeout_err}",
             partial_nuc,
             partial_wap,
             extra_fields={
                 "timeout_reason": reason_code,
                 "terminal_reason": reason_code,
                 "original_abort_cause": abort_snap.get("primary_abort_kind") or ("stalled" if is_stall else reason_code),
-                "original_abort_reason": abort_snap.get("primary_abort_reason") or str(timeout_exc),
+                "original_abort_reason": safe_abort_reason,
                 "partial_publication_provenance": provenance,
             },
             require_healthy_lease=False,
-            error_text=str(timeout_exc) or reason_code,
+            error_text=safe_timeout_err or reason_code,
         )
         raise
 
     except Exception as e:
+        safe_err_code = type(e).__name__
+        safe_err = _redact_diagnostic_text(str(e), max_chars=400)
         cleanup_scan_containers(scan_id, attempt_id=att_id)
         if attempt_context is not None:
             try:
@@ -1603,7 +1626,7 @@ def run_full_pipeline(
                     print(f"[!] [Publication] DB ingestion failed for {scan_id}; staged bundle preserved for recovery.", flush=True)
                     return {
                         "status": "failed",
-                        "error": str(e),
+                        "error": safe_err,
                         "publication_state": "db_ingest_failed",
                         "attempt_id": att_id,
                         "fencing_token": f_tok,
@@ -1617,9 +1640,9 @@ def run_full_pipeline(
         terminal_status = "partial" if has_prior else "failed"
         if lease_manager is not None and not lease_manager.has_ownership():
             raise OwnershipLostError(
-                f"Ownership lost before '{terminal_status}' error publication for {scan_id}: {e}",
+                f"Ownership lost before '{terminal_status}' error publication for {scan_id}: {safe_err}",
                 primary_cause=terminal_status,
-                primary_reason=str(e),
+                primary_reason=safe_err,
                 secondary_ownership_loss_reason="ownership_lost_before_error_publish",
             )
         partial_nuc, partial_wap, provenance = _collect_verified_findings_for_terminal_publish(
@@ -1630,7 +1653,7 @@ def run_full_pipeline(
             in_mem_nuc=locals().get("nuclei_findings"),
             in_mem_wap=locals().get("wapiti_findings"),
         )
-        err_msg = f"حدث استثناء غير متوقع أثناء تشغيل خط الفحص: {str(e)}"
+        err_msg = f"حدث استثناء غير متوقع أثناء تشغيل خط الفحص ({safe_err_code})."
         out = _publish_terminal_outcome(
             terminal_status,
             True,
@@ -1646,7 +1669,7 @@ def run_full_pipeline(
         )
         return {
             **out,
-            "error": str(e),
+            "error": safe_err,
         }
     finally:
         if attempt_context is not None or lease_manager is not None:

@@ -169,7 +169,6 @@ def _ingest(session_dir, attempt_id, status="partial"):
     with patch.object(dbs, "create_target_and_session", return_value=(target, MagicMock())), \
          patch.object(dbs, "save_discovered_assets", return_value=[]), \
          patch.object(dbs, "ingest_vulnerabilities", return_value=[]), \
-         patch.object(dbs, "save_ai_report"), \
          patch.object(dbs, "complete_scan_session", side_effect=fake_complete):
         dbs.ingest_scan_from_directory(
             MagicMock(), "scan1", domain="x.test", session_dir=session_dir, attempt_id=attempt_id,
@@ -253,8 +252,7 @@ def _real_pipeline(session_dir, attempt_id, prior_stats, status="partial"):
     target = SimpleNamespace(id=1, domain_name="x.test")
     with patch.object(dbs, "create_target_and_session", return_value=(target, MagicMock())), \
          patch.object(dbs, "save_discovered_assets", return_value=[]), \
-         patch.object(dbs, "ingest_vulnerabilities", return_value=[]), \
-         patch.object(dbs, "save_ai_report"):
+         patch.object(dbs, "ingest_vulnerabilities", return_value=[]):
         dbs.ingest_scan_from_directory(db, "scan1", domain="x.test", session_dir=session_dir,
                                        attempt_id=attempt_id, override_final_status=status)
     return record

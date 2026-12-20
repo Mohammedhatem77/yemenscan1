@@ -204,6 +204,10 @@ SUPPORTED_PIPELINE_TOOLS: Tuple[str, ...] = (
     "wapiti",
 )
 
+SUPPORTED_STANDALONE_TOOLS: Tuple[str, ...] = SUPPORTED_PIPELINE_TOOLS + (
+    "origin",
+)
+
 
 # ---------------------------------------------------------------------------
 # Central Contracts (Section 5 & Section 6)
@@ -1848,7 +1852,7 @@ def evaluate_tool_compatibility(
     if parsed.target_kind == "ipv6":
         return False, TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED
 
-    if t == "subfinder":
+    if t in ("subfinder", "origin"):
         if is_lab or parsed.target_kind in ("ipv4", "localhost", "lab_host"):
             return False, TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED
         return True, None
@@ -1894,7 +1898,7 @@ def adapt_target_for_tool(decision: ValidatedTargetDecision, tool_name: str) -> 
     eff_url_host = f"[{eff_host}]" if ":" in eff_host else eff_host
     eff_port = decision.effective_port
 
-    if t == "subfinder":
+    if t in ("subfinder", "origin"):
         return eff_host
 
     if t == "naabu":
@@ -2312,7 +2316,7 @@ def validate_standalone_target(
     for independent scans (applied at FastAPI ingestion AND re-verified in Celery Worker).
     """
     t_clean = str(tool_name or "").strip().lower()
-    if t_clean not in SUPPORTED_PIPELINE_TOOLS:
+    if t_clean not in SUPPORTED_STANDALONE_TOOLS:
         raise TargetValidationError(
             f"أداة غير معروفة: {tool_name}",
             status_code=400,
@@ -2377,6 +2381,8 @@ def validate_standalone_target(
                 target_kind=decision.parsed.target_kind,
                 authorization_mode="public",
             )
+        if t_clean == "origin":
+            return decision.effective_host
         return item_s
 
     if t_clean == "httpx":

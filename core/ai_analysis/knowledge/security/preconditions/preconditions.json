@@ -1,0 +1,143 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "preconditions",
+  "items": [
+    {
+      "knowledge_id": "SKB-PRECOND-EVAL-01",
+      "knowledge_type": "security_kb",
+      "title": "Precondition Evaluation States (Including NOT_APPLICABLE) and Presence vs Exploitability",
+      "content": "Each candidate vulnerability precondition should be evaluated into five explicit epistemic states (aligned with NIST SP 800-115 validation principles and ISAE data availability semantics): (1) MET (directly evidenced in scan data), (2) UNMET (contradicted by observed evidence), (3) UNKNOWN (applicable to the flaw class, but not observable from the scan mode or vantage point), (4) INSUFFICIENT_EVIDENCE (ambiguous, truncated, or conflicting signal), and (5) NOT_APPLICABLE (the precondition dimension does not apply to this vulnerability class—for example, User Interaction for an unauthenticated server-side network flaw—and MUST NOT be conflated with UNKNOWN). Presence of a technology, banner, or open service proves only that a component appears to exist—not that a specific CVE applies or is exploitable.",
+      "source_name": "NIST SP 800-115 — Technical Guide to Information Security Testing and Assessment",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "Final (September 2008)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "all_security_analysis",
+        "precondition_evaluation",
+        "epistemic_safety"
+      ],
+      "limitations": [
+        "Distinguishing UNMET from UNKNOWN requires positive contradicting evidence, and distinguishing NOT_APPLICABLE from UNKNOWN requires checking flaw-class applicability."
+      ],
+      "integrity_hash": "e214fb08432beb99a25257a994e7cb41c7f76e1ffc2f4e08e7856c49c35905e0",
+      "review_status": "draft",
+      "domain": "preconditions",
+      "source_section": "Section 5.2 (Vulnerability Validation) & Section 7 (Analysis and Reporting)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Validation rigor derives from NIST SP 800-115; the 5-state precondition evaluation taxonomy (MET / UNMET / UNKNOWN / INSUFFICIENT_EVIDENCE / NOT_APPLICABLE) is ISAE engineering design.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-PRECOND-MATRIX-01",
+        "SKB-EVID-FINGERPRINT-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Precondition Evaluation States and Technology Detection Non-Proof",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Use NOT_APPLICABLE when a precondition dimension does not pertain to the flaw class, and reserve UNKNOWN strictly for applicable but unobserved conditions.",
+          "Separate component presence (observed fact) from CVE applicability and exploitability (conditional inference)."
+        ],
+        "prohibited_inferences": [
+          "Do not conflate NOT_APPLICABLE preconditions with UNKNOWN preconditions.",
+          "Do not treat technology detection alone as proof that a specific CVE applies to the target.",
+          "Do not equate component presence with confirmed exploitability."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-PRECOND-MATRIX-01",
+      "knowledge_type": "security_kb",
+      "title": "ISAE Vulnerability Preconditions Analytical Framework (Informed by CVSS & NIST SP 800-115)",
+      "content": "As an ISAE engineering analytical framework informed by FIRST CVSS (v3.1 Section 2.1 Exploitability and v4.0 Section 2.1 Exploitability—noting that Attack Requirements AT is specific to CVSS v4.0 and absent in v3.1) and NIST SP 800-115 (NOT an independent official standard from FIRST or NIST), contextual vulnerability preconditions can be examined across up to nine dimensions where applicable to the flaw class: (1) Product/Technology Identity, (2) Vulnerable Version Range (accounting for OS/vendor security backports), (3) Active Affected Component/Module/Feature, (4) Vulnerable Configuration State, (5) Network/Endpoint Reachability, (6) Authentication and Privilege Level Required, (7) User Interaction (only where relevant to the flaw class), (8) Attack Complexity and Deployment/Execution Preconditions, and (9) Compensating Controls (WAF, proxy, segmentation, sandboxing). Not all nine dimensions are mandatory for every vulnerability; irrelevant dimensions should be marked Not Applicable rather than Unknown.",
+      "source_name": "FIRST CVSS v4.0 & v3.1 Specifications and NIST SP 800-115",
+      "source_url": "https://www.first.org/cvss/v4.0/specification-document",
+      "source_version": "CVSS v4.0 (November 2023), CVSS v3.1 (June 2019) & NIST SP 800-115",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "all_security_analysis",
+        "exploitability_analysis",
+        "precondition_evaluation"
+      ],
+      "limitations": [
+        "The 9-dimension checklist is an ISAE engineering synthesis grounded in official references, not a normative FIRST/NIST checklist.",
+        "Not every dimension applies to every vulnerability class (e.g., User Interaction is Not Applicable to unauthenticated server-side network flaws)."
+      ],
+      "integrity_hash": "5dc78b66cd31ffce13c42e451ca21647c4094688cad6fc1f19cad3f89a86fc75",
+      "review_status": "draft",
+      "domain": "preconditions",
+      "source_section": "CVSS v4.0 Section 2.1 (Exploitability: AV, AC, AT, PR, UI), CVSS v3.1 Section 2.1 (AV, AC, PR, UI), & NIST SP 800-115 Section 5",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Exploitability concepts derive from FIRST CVSS v4.0 (Section 2.1), CVSS v3.1 (Section 2.1), and NIST SP 800-115; organizing them into an optional, flaw-dependent 9-dimension checklist is explicitly an ISAE engineering framework, not a separate official standard.",
+      "additional_sources": [
+        {
+          "source_name": "FIRST CVSS v3.1 Specification",
+          "source_url": "https://www.first.org/cvss/v3.1/specification-document",
+          "source_version": "v3.1 (June 2019 — co-existing operational reference)",
+          "source_section": "Section 2.1 (Exploitability Metrics: AV, AC, PR, UI — does NOT include AT)",
+          "source_status": "historical_reference",
+          "divergence_note": null
+        },
+        {
+          "source_name": "NIST SP 800-115",
+          "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+          "source_version": "Final (September 2008)",
+          "source_section": "Section 5 (Vulnerability Validation and Contextual Preconditions)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-PRECOND-EVAL-01",
+        "SKB-EXPLOIT-DIMS-01",
+        "SKB-EVID-FINGERPRINT-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "ISAE Vulnerability Preconditions Dimensions",
+        "preconditions": [
+          "Relevant subset of: affected technology, unpatched version, active module, configuration state, reachability, required auth/interaction (if applicable), deployment preconditions, and absence of blocking controls."
+        ],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Evaluate only the preconditions relevant to the specific vulnerability class and mark irrelevant dimensions Not Applicable.",
+          "Distinguish clearly between evidenced, unmet, unknown, insufficient-evidence, and not-applicable preconditions."
+        ],
+        "prohibited_inferences": [
+          "Do not treat all 9 precondition dimensions as mandatory for every vulnerability class.",
+          "Do not present ISAE's 9-dimension checklist as an official standard issued by FIRST or NIST.",
+          "Do not assume unobserved preconditions (such as enabled optional modules or missing backports) are satisfied."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "uncertainty",
+  "items": [
+    {
+      "knowledge_id": "SKB-UNCERT-EXPRESS-01",
+      "knowledge_type": "security_kb",
+      "title": "Expressing Uncertainty, Handling Conflicting or Stale Evidence, and Verification Tiers",
+      "content": "Under NIST SP 800-30 Rev. 1 and NIST SP 800-115, credible security analysis communicates epistemic status transparently rather than masking gaps with confident prose. Four distinct verification tiers must be maintained: (1) Verified/Confirmed (strong, unambiguous direct evidence meeting preconditions), (2) Preliminary Signal / Candidate Finding (automated match or partial indicator requiring verification), (3) Analytical Hypothesis (correlation or potential impact conditional on unverified assumptions), and (4) Unavailable / Unknown (data not collected, redacted, or outside scan scope). When multiple sources or pieces of evidence conflict—or when enrichment/scan data is stale—analysts must report the conflict explicitly rather than silently choosing one side.",
+      "source_name": "NIST SP 800-30 Rev. 1 & NIST SP 800-115",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "NIST SP 800-30 Rev. 1 & NIST SP 800-115",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "uncertainty_handling",
+        "epistemic_safety",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "Communicating uncertainty truthfully requires separating facts, enrichment references, and inferences in every claim."
+      ],
+      "integrity_hash": "690a1d3dcf55b72085ff49673cea02c59245229550f18e404206fc42950e7eb9",
+      "review_status": "draft",
+      "domain": "uncertainty",
+      "source_section": "Section 2.3.5 (Uncertainty in Risk Assessments) & NIST SP 800-115 Section 7",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Uncertainty communication principles follow NIST SP 800-30 Rev. 1; the 4-tier epistemic ladder and conflict-preservation rule map directly to ISAE's `UncertaintyLevel` contract.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-UNCERT-FP-FN-01",
+        "SKB-EVID-TRUNCATED-01",
+        "SKB-PRECOND-EVAL-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Uncertainty Communication and Evidence Conflicts",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Disclose conflicting signals (e.g., differing NVD vs CNA CVSS scores or contradictory banners) explicitly.",
+          "Distinguish clearly between confirmed observations, candidate signals, hypotheses, and missing data."
+        ],
+        "prohibited_inferences": [
+          "Do not silently resolve conflicting enrichment or scan evidence by picking one value and hiding the conflict.",
+          "Do not present an analytical hypothesis with the language of a confirmed fact."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-UNCERT-FP-FN-01",
+      "knowledge_type": "security_kb",
+      "title": "False Positives, False Negatives, WAF Interference, and Ambiguous Fingerprints",
+      "content": "Automated security testing inherently produces both False Positives (reporting a vulnerability that does not actually exist on the target) and False Negatives (failing to detect a real vulnerability) (NIST SP 800-115; OWASP WSTG v4.2). Common false-positive drivers include catch-all SPA HTTP 200 responses, custom error pages, banner version mismatches due to OS backports, and WAF/honeypot responses. Common false-negative drivers include WAF/rate-limit blocking, authentication walls, dynamic client-side JavaScript workflows, non-standard API schemas, and untested ports or paths. Ambiguous fingerprints must always lower analytical certainty.",
+      "source_name": "NIST SP 800-115 — Technical Guide to Information Security Testing and Assessment",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "Final (September 2008)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "uncertainty_handling",
+        "all_security_analysis",
+        "evidence_interpretation"
+      ],
+      "limitations": [
+        "Automated analysis alone cannot definitively adjudicate borderline false positives without manual/source verification."
+      ],
+      "integrity_hash": "9704b51ae40e16631b4cf9c91b5aa6d0ffe2a81d53ebd44ff49d8df1ee43ac93",
+      "review_status": "draft",
+      "domain": "uncertainty",
+      "source_section": "Section 4.4 (Vulnerability Scanning Limitations — False Positives and False Negatives)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "False-positive and false-negative causes derive from NIST SP 800-115 and OWASP WSTG v4.2; codifying WAF/catch-all/backport interference rules directly supports ISAE uncertainty scoring.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-UNCERT-EXPRESS-01",
+        "SKB-LIMIT-SCANNER-01",
+        "SKB-EVID-DAST-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "False Positives, False Negatives, and Environmental Interference",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Actively inspect evidence for soft-404 catch-all pages, WAF block responses (403/406/429), and ambiguous banners before stating confidence.",
+          "Acknowledge false-negative blind spots whenever WAF throttling, auth barriers, or partial tool coverage occurred."
+        ],
+        "prohibited_inferences": [
+          "Do not treat WAF-blocked probes as confirmation of either vulnerability or safety.",
+          "Do not ignore plausible false-positive explanations when evidence excerpts are ambiguous."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

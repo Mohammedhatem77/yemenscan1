@@ -1,0 +1,173 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "processing",
+  "items": [
+    {
+      "knowledge_id": "PKB-PROC-CATEGORIES-01",
+      "knowledge_type": "project_kb",
+      "title": "Three-Category Observation Classification and QUARANTINED_TEST Exclusion",
+      "content": "core/vuln_normalizer.py (classify_finding_category & compute_operational_finding_stats) deterministically splits observations into three mutually exclusive categories so non-vulnerability detections never inflate vulnerability counts: (1) 'vulnerability' — confirmed CVE, actionable CWE, or security weakness finding; (2) 'technology_detection' — WAF, reverse proxy, framework/server fingerprint, banner, or metafile discovery without CVE/CWE; (3) 'informational' — other informational observations without CVE/CWE. Any record with enrichment_status == 'QUARANTINED_TEST' is strictly excluded from operational totals and forbidden inside authorized ISAE analysis payloads (counted only in quarantined_test_count).",
+      "source_name": "YemScan Normalizer & ISAE Input Contracts",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "processing",
+        "statistics",
+        "finding_analysis",
+        "security_posture"
+      ],
+      "limitations": [
+        "Never treat total_observations or technology_detection_count as vulnerability_count."
+      ],
+      "integrity_hash": "c0b0885007a23af29fa946ae660405eeb71b9a1d44c9b3c64f882b0f331e1752",
+      "review_status": "approved",
+      "domain": "processing",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-PROC-NORMALIZATION-01",
+        "PKB-SEM-FINDING-CAT-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "classify_finding_category & compute_operational_finding_stats",
+          "line_range": "L153-L218",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "compute_operational_finding_stats",
+          "line_range": "L1017-L1075",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/contracts/inputs.py",
+          "symbol_or_section": "_assert_no_quarantined_test_references",
+          "line_range": "L46-L68",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-PROC-NORMALIZATION-01",
+      "knowledge_type": "project_kb",
+      "title": "Finding Normalization, Structured Extraction, Fingerprinting, and Deduplication",
+      "content": "YemScan normalizes raw Nuclei JSONL and Wapiti JSON outputs through core/stage3_vulnerabilities.py (unify_and_save_vulnerabilities) and core/vuln_normalizer.py (normalize_vulnerability). CVE extraction (_extract_cves) reads strictly from structured fields (cve_ids, classification, template_id, source_rule, or leading CVE title token) and NEVER scrapes free-text prose descriptions to prevent false attribution. Deterministic SHA-256 deduplication fingerprints (generate_finding_fingerprint) normalize affected URLs by stripping query values while preserving sorted query keys, combined with CVE, CWE, and normalized title. Multi-CVE findings keep each CVE independent via FindingCVELink without merging or averaging metrics.",
+      "source_name": "YemScan Vulnerability Normalizer",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "processing",
+        "normalization",
+        "finding_analysis"
+      ],
+      "limitations": [
+        "Normalization does not verify exploitability; it standardizes tool output structure and links findings to assets and reference records."
+      ],
+      "integrity_hash": "d2104b54a4f436c74b3b9ae2acff006183ae163986e4105ed166a402dd822651",
+      "review_status": "approved",
+      "domain": "processing",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-PROC-CATEGORIES-01",
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ENRICH-POLICY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "generate_finding_fingerprint, _extract_cves, normalize_vulnerability",
+          "line_range": "L61-L480",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "FindingCVELink",
+          "line_range": "L239-L273",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-PROC-SEVERITY-01",
+      "knowledge_type": "project_kb",
+      "title": "Separation of Scanner Severity, Official Effective Severity, and Missing Severity",
+      "content": "YemScan strictly separates immutable scanner-reported severity (scanner_severity from Nuclei or Wapiti levels) from authoritative reference severity (effective_severity resolved via core/cvss_validator.py:resolve_effective_severity) and records provenance in severity_source via severity_source (e.g., official CVSS v3.1 from NIST NVD vs 'scanner_wapiti'). Official verified CVSS qualitative severity takes precedence for display when verified; otherwise scanner_severity is retained transparently. Missing severity is explicitly counted as 'unknown' — NEVER folded into 'informational' or defaulted to zero. Deprecated custom priority formulas (P1-P5) are permanently prohibited.",
+      "source_name": "YemScan CVSS Validator & Normalizer",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "processing",
+        "severity_interpretation",
+        "risk_interpretation"
+      ],
+      "limitations": [
+        "effective_severity reflects technical vulnerability severity, NOT operational remediation priority or business impact."
+      ],
+      "integrity_hash": "4a06539b418ae2a28c853100eb6feb2b3dfb8ccf6d278c2355dc1e220f8f2d73",
+      "review_status": "approved",
+      "domain": "processing",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-SEM-SEVERITY-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/cvss_validator.py",
+          "symbol_or_section": "resolve_effective_severity & normalize_scanner_severity",
+          "line_range": "L531-L639",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "VulnerabilityFindings severity columns",
+          "line_range": "L385-L388",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "compute_operational_finding_stats",
+          "line_range": "L1044-L1050",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}

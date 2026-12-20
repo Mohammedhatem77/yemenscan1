@@ -1,0 +1,223 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "analysis",
+  "items": [
+    {
+      "knowledge_id": "PKB-ANALYSIS-CLAIMS-01",
+      "knowledge_type": "project_kb",
+      "title": "Atomic Claim Architecture (11 Claim Types), Uncertainty, and Insufficient Evidence",
+      "content": "Instead of monolithic prose blobs, ISAE models analysis output as independent atomic SecurityClaim units across 11 ClaimType categories: evidence_interpretation, finding_analysis, potential_impact, risk_interpretation, asset_analysis, security_observation, correlation_hypothesis, remediation_recommendation, remediation_priority, coverage_observation, and security_posture_assessment. The AI emits DraftSecurityClaim objects; the system mints canonical claim_id values and enforces per-type evidence/reference matrices. Expressing uncertainty (grounded_in_evidence, moderate_uncertainty, high_uncertainty, insufficient_evidence) without fabricated numeric confidence percentages is mandatory; insufficient_evidence is an expected, valid outcome when evidence is lacking.",
+      "source_name": "YemScan Architecture v2.2 & Claim Contracts",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "all_analyses",
+        "claim_validation",
+        "anti_hallucination"
+      ],
+      "limitations": [
+        "Pydantic contracts (DraftSecurityClaim, SecurityClaim) are IMPLEMENTED in Phase 3; the Analysis Engine (Phase 9) and 15-gate Validation Gateway VG-01..VG-15 (Phase 10) are PLANNED."
+      ],
+      "integrity_hash": "206fd0fa80b43f37d55567ac482e4ddb5da3b52e9a769e65088e3a91d5829ca8",
+      "review_status": "approved",
+      "domain": "analysis",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-ANALYSIS-RISK-CORR-01",
+        "PKB-EVID-INTERPRETATION-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "ClaimType, UncertaintyLevel, VerificationRequirement",
+          "line_range": "L72-L103",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/claims.py",
+          "symbol_or_section": "DraftSecurityClaim & SecurityClaim",
+          "line_range": "L1-L379",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 7 & Section 10-11",
+          "line_range": "L264-L286",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-REPORTS-01",
+      "knowledge_type": "project_kb",
+      "title": "Security Reports (Executive vs Technical), Deterministic Summary, and Legacy vs Planned Reporting",
+      "content": "YemScan distinguishes Security Analysis (producing validated structured SecurityClaim records) from Security Reporting (formatting an Executive Report for leadership/decision-makers and a Technical Report for security engineers/developers). Under ADR-005, the rule-based Deterministic Security Summary Engine (report_origin='deterministic_rule_engine', ai_backed=false) is strictly independent and NEVER runs as a silent fallback when AI fails. Current live state: legacy reporting in main.py (backed by ai_reports) has undergone urgent security hardening (external AI disabled by default via ALLOW_LEGACY_EXTERNAL_AI=false, HTML/XSS escaping, authenticated JWT exports). Planned new ISAE Reporting Engine (Phase 12) will consume ONLY publishable=True analyses bound to their immutable reference_snapshot with local authorized de-pseudonymization and zero silent substitution of live enrichment values.",
+      "source_name": "YemScan Architecture v2.2 (ADR-005) & Hardened main.py",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "reporting",
+        "executive_context",
+        "technical_context"
+      ],
+      "limitations": [
+        "New ISAE Reporting Engine and DB3 reports table integration are PLANNED (Phase 12), not yet live.",
+        "Reports must never generate new analytical claims absent from the validated analysis."
+      ],
+      "integrity_hash": "9cd48f1199058872f414bf2965fb9f52e25e487393b5ea54205eef88c749eeaa",
+      "review_status": "approved",
+      "domain": "analysis",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ARCH-ISAE-BOUNDARY-01",
+        "PKB-SEM-LIFECYCLE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 2 ADR-005 & Section 15.3",
+          "line_range": "L52-L56",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 15.3 Historical Snapshot Reporting",
+          "line_range": "L1337-L1340",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "AIReports Legacy Table",
+          "line_range": "L410-L436",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-RISK-CORR-01",
+      "knowledge_type": "project_kb",
+      "title": "Severity vs Remediation Priority, Correlation Hypotheses, and Remediation Boundaries",
+      "content": "ISAE enforces three strict analytical boundaries: (1) Severity vs Remediation Priority — official CVSS/scanner severity reflects technical severity, whereas remediation_priority (immediate, high, medium, low, informational_only — never P1-P5) is an advisory operational ordering requiring an explicit priority_rationale and never mutates effective_severity; (2) Correlation Hypotheses — cross-finding or cross-asset correlation_hypothesis claims require >=2 subject_refs, evidence covering each side, explicit missing_evidence_to_confirm, and hard-locked is_confirmed_attack_path=False (never presented as confirmed attack paths); (3) Remediation Recommendations — must ground advice in SKB/enrichment references, never invent unverified patch version numbers, and mark code snippets as non-executable requiring manual verification.",
+      "source_name": "YemScan Architecture v2.2 & Claim Contracts",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "risk_interpretation",
+        "remediation_priority",
+        "correlation_hypothesis",
+        "remediation_recommendation"
+      ],
+      "limitations": [
+        "Contracts enforce structural constraints today (Phase 3); runtime semantic/relational enforcement occurs in Phase 10 (VG-01..VG-15)."
+      ],
+      "integrity_hash": "faa0af038f79f636d43bbb1a72e6c30629b013635413d3c4703766c1db0b6e93",
+      "review_status": "approved",
+      "domain": "analysis",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ANALYSIS-CLAIMS-01",
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ENRICH-EPSS-KEV-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/claims.py",
+          "symbol_or_section": "DraftSecurityClaim & RemediationCodeBlock",
+          "line_range": "L1-L260",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 7.2 Claim Matrix",
+          "line_range": "L271-L286",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-TRUST-01",
+      "knowledge_type": "project_kb",
+      "title": "ISAE Five-Tier Information Trust Model",
+      "content": "ISAE classifies all information into five strict trust tiers (InformationTrustCategory): (1) OBSERVED_FACT — concrete scanner outputs, assets, tool execution summaries, and evidence; (2) ENRICHED_FACT — official reference security metadata (CVE, CWE, CVSS, EPSS, KEV, OWASP) from the Security Enrichment Engine; (3) COMPUTED_FACT — deterministic system counts, coverage manifests, and statistics; (4) KNOWLEDGE_FACT — reviewed PKB/SKB reference entries; (5) AI_INFERENCE — advisory analytical conclusions emitted by the AI model. AI_INFERENCE remains advisory even after validation acceptance and can NEVER overwrite authoritative facts or auto-promote into confirmed ground truth.",
+      "source_name": "YemScan Architecture v2.2 & ISAE Enums",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "all_analyses",
+        "anti_hallucination",
+        "trust_model"
+      ],
+      "limitations": [
+        "Trust tier contracts exist in Phase 3; runtime enforcement across VG-01..VG-15 is PLANNED for Phase 10."
+      ],
+      "integrity_hash": "d47468657fdbab7fc5cbe79adb1894db039c3b5861ac133ac9eb54567d86fb55",
+      "review_status": "approved",
+      "domain": "analysis",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ANALYSIS-CLAIMS-01",
+        "PKB-EVID-INTERPRETATION-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "InformationTrustCategory",
+          "line_range": "L17-L25",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 6 Information Trust Model",
+          "line_range": "L257-L261",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}

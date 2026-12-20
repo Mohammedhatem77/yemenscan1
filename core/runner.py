@@ -317,7 +317,6 @@ class ScanCancelledException(Exception):
     """Raised when a scan has been cancelled by the user."""
     pass
 
-
 def _get_scan_session_dir(scan_id: str) -> Optional[str]:
     if not scan_id:
         return None
@@ -625,8 +624,9 @@ def is_scan_cancelled(scan_id: str) -> bool:
         return scan_id in _CANCELLED_SCANS
 
 
+
 def clear_scan_cancelled(scan_id: str) -> None:
-    """Cleans up cancellation flags and process records for a scan session."""
+    """Cleans up cancellation flags, cross-process marker, and process records for a scan session."""
     with _LOCK:
         _CANCELLED_SCANS.discard(scan_id)
         _ACTIVE_PROCS.pop(scan_id, None)

@@ -550,9 +550,16 @@ def test_rel_14_prevent_attempt_output_mixing_and_stale_ai_report(isolated_env):
     )
     lease1.release()
 
-    # Save cached AI report tied to id1
+    # Seed a synthetic historical (legacy) AI report row tied to id1 directly via the ORM
+    # (the legacy save_ai_report writer was removed; historical rows must stay untouched).
     with SessionLocal() as db:
-        db_service.save_ai_report(db, sid, executive_report="# Old AI Report", model_used="gemini-test", report_metadata={"published_attempt_id": id1.attempt_id})
+        db.add(AIReports(
+            scan_id=sid,
+            executive_report="# Old AI Report",
+            model_used="gemini-test",
+            report_metadata={"published_attempt_id": id1.attempt_id},
+        ))
+        db.commit()
     atomic_write_json(os.path.join(sdir, "ai_report_executive.json"), {"published_attempt_id": id1.attempt_id, "model_used": "gemini-test"})
     with open(os.path.join(sdir, "ai_report_executive.md"), "w", encoding="utf-8") as af:
         af.write("# Old AI Report")
@@ -576,17 +583,27 @@ def test_rel_14_prevent_attempt_output_mixing_and_stale_ai_report(isolated_env):
     manifest = ExecutionManifestStore.load(sdir)
     assert manifest["published_attempt_id"] == id2.attempt_id
 
-    # Verify generate_ai_report rejects old cached report for id1 and regenerates/binds id2!
-    from main import generate_ai_report
-    from models.user import User
-    owner = User(id=1, username="u1", role="analyst", is_active=True)
+    # Legacy AI report ingestion is removed: attempt 2 publication must neither re-attribute nor
+    # mutate/delete the historical id1 row, and must not create any new legacy AI report row.
     with SessionLocal() as db:
-        with patch("main._check_scan_read_access"), \
-             patch("main.GEMINI_API_KEY", None), \
-             patch("main.get_gemini_api_key", return_value=None):
-            res = generate_ai_report(scan_id=sid, refresh=False, report_type="executive", db=db, current_user=owner)
-            assert res["cached"] is False
-            assert "# Old AI Report" not in res["ai_report_markdown"]
+        rows = db.query(AIReports).filter(AIReports.scan_id == sid).all()
+        assert len(rows) == 1
+        assert rows[0].executive_report == "# Old AI Report"
+        assert rows[0].report_metadata == {"published_attempt_id": id1.attempt_id}
+        assert rows[0].report_metadata["published_attempt_id"] != id2.attempt_id
+        # Findings are isolated to the latest published attempt (no id1 mixing).
+        # VulnerabilityFindings has no `title` column; the original finding dict is kept in `raw_output`.
+        findings = db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == sid).all()
+        raw_ids = [(f.raw_output or {}).get("id") for f in findings]
+        raw_titles = [(f.raw_output or {}).get("title") for f in findings]
+        assert raw_ids == ["V2"], raw_ids  # positive: exactly the attempt-2 finding is present
+        assert raw_titles == ["New Finding"], raw_titles
+        assert "V1" not in raw_ids and "Old Finding" not in raw_titles  # attempt-1 finding absent
+
+    # Only proves the legacy generator code path was removed from main; it does not verify
+    # ISAE report behaviour (not covered by this test).
+    import main
+    assert not hasattr(main, "generate_ai_report")
 
 
 def test_rel_15_files_and_db_consistency_no_duplicate_findings_or_started_at_clobber(isolated_env):
