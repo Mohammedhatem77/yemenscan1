@@ -1,0 +1,172 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "evidence",
+  "items": [
+    {
+      "knowledge_id": "PKB-EVID-INTERPRETATION-01",
+      "knowledge_type": "project_kb",
+      "title": "Security Observation vs Security Inference and Evidence Sufficiency Rules",
+      "content": "An observed piece of evidence (e.g., an unexpected HTTP 500 response, a missing header, a template match, or a banner string) is an Observed Fact describing what the scanner received — NOT automatic proof of a specific vulnerability class or successful exploitation. Having evidence linked to a finding does NOT mean that evidence supports every claim about impact, root cause, or exploitability. Whenever available evidence is missing, truncated, ambiguous, or insufficient to support a claim, ISAE MUST classify the claim with uncertainty_level='insufficient_evidence' and verification_requirement='manual_verification_required' rather than fabricating certainty.",
+      "source_name": "YemScan ISAE Evidence & Claim Governance",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "finding_analysis",
+        "anti_hallucination"
+      ],
+      "limitations": [
+        "Automated structural checks verify evidence existence and binding, while substantive sufficiency also requires human review."
+      ],
+      "integrity_hash": "fb80d1366d3bf92783af858b7498729a54101a5b643a7d230157ebdb6b3064e6",
+      "review_status": "approved",
+      "domain": "evidence",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-EVID-REGISTRY-01",
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-ANALYSIS-CLAIMS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 6 & Section 7.2 & Section 10.1",
+          "line_range": "L257-L286",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/claims.py",
+          "symbol_or_section": "DraftSecurityClaim & SecurityClaim",
+          "line_range": "L1-L260",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-EVID-REGISTRY-01",
+      "knowledge_type": "project_kb",
+      "title": "Original Evidence vs Sanitized Excerpt, Representation Types, and EvidenceRegistry",
+      "content": "ISAE separates internal EvidenceRecord (holding evidence_id, original_data_location, raw_excerpt_encrypted_ref, and raw integrity_hash — strictly INTERNAL) from the allowlisted ExternalEvidenceView (carrying only ephemeral evidence_alias EV_0001+, finding_alias, asset_alias, evidence_source, evidence_type, sanitized_pseudonymized_excerpt, and excerpt_truncated). EvidenceRepresentationType explicitly tracks five states: ORIGINAL, EXCERPT, TRUNCATED_EXCERPT (requires excerpt_truncated=True), UNAVAILABLE (excerpt must be empty), and INSUFFICIENT_FOR_CLAIM. EvidenceRegistry enforces strict bidirectional binding between findings, assets, and evidence aliases. Synthetic illustrative example (NOT real scan data): an ExternalEvidenceView excerpt such as 'HTTP/1.1 200 OK; matched-at https://SUBDOMAIN_01.TARGET_DOMAIN_1/status; Set-Cookie: [REDACTED_COOKIE]' illustrates redacted, pseudonymized evidence.",
+      "source_name": "YemScan ISAE Evidence Contracts & Registry",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "privacy_boundaries",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Truncated excerpts may omit surrounding HTTP context; claims must disclose truncation and avoid extrapolating unseen bytes.",
+        "The inline excerpt example above is strictly synthetic and illustrative, not real scan data."
+      ],
+      "integrity_hash": "b76ccd83b846c5689fe4dace6f883408d9ed7a00902425f479aa3ea51b4f6fa5",
+      "review_status": "approved",
+      "domain": "evidence",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-EVID-TYPES-01",
+        "PKB-EVID-INTERPRETATION-01",
+        "PKB-GOV-PRIVACY-CORE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/evidence.py",
+          "symbol_or_section": "EvidenceRecord & ExternalEvidenceView",
+          "line_range": "L28-L116",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/evidence_registry.py",
+          "symbol_or_section": "EvidenceRegistry",
+          "line_range": "L1-L307",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "EvidenceRepresentationType",
+          "line_range": "L62-L70",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-EVID-TYPES-01",
+      "knowledge_type": "project_kb",
+      "title": "Security Evidence Types Collected by YemScan Tools and Forensic Packaging",
+      "content": "YemScan collects structured tool-native evidence per scan session and archives raw logs into scans/<scan_id>/raw_evidence/ via package_session_evidence_and_metadata: Subfinder JSONL passive source records (subfinder_raw.jsonl); Naabu JSONL open port records (naabu_raw.jsonl); httpx JSONL HTTP status, headers, titles, TLS/tech records (httpx_raw.jsonl); Kiterunner JSONL API route probe records (kiterunner_raw.jsonl); Nuclei JSONL template match records with matched-at URL and extractors (nuclei_raw.jsonl); Wapiti JSON DAST request/response evidence (wapiti_raw.json); and Stage 0 WAF/Origin headers/DNS records (waf_bypass.json). Each evidence item ties back to its originating tool, finding, and affected asset.",
+      "source_name": "YemScan Pipeline & Evidence Contracts",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "evidence_interpretation",
+        "all_analyses"
+      ],
+      "limitations": [
+        "PKB stores zero real user scan evidence; raw scan evidence remains isolated per owner and scan.",
+        "Evidence shows what a tool observed at scan time; dynamic targets may change after scanning."
+      ],
+      "integrity_hash": "76305b2e1505fa68a8c7b821371970861086e5e35a8c4965b2146e756a0dae50",
+      "review_status": "approved",
+      "domain": "evidence",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-EVID-REGISTRY-01",
+        "PKB-EVID-INTERPRETATION-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "package_session_evidence_and_metadata",
+          "line_range": "L20-L120",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "VulnerabilityFindings.evidence & raw_output",
+          "line_range": "L392-L393",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/evidence.py",
+          "symbol_or_section": "EvidenceRecord",
+          "line_range": "L28-L90",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}

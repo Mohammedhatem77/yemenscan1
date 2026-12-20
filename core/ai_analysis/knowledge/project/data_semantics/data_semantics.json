@@ -1,0 +1,642 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "data_semantics",
+  "items": [
+    {
+      "knowledge_id": "PKB-SEM-AVAILABILITY-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: DataAvailabilityState vs ReferenceQualityFlags",
+      "content": "ISAE strictly separates DataAvailabilityState (whether data was collected or exists: AVAILABLE, UNAVAILABLE, UNKNOWN, NOT_APPLICABLE, NOT_COLLECTED) from ReferenceQualityFlags (is_stale, has_internal_conflict, has_source_divergence, is_disputed). Conflating staleness or cross-source divergence with unavailability is prohibited.",
+      "source_name": "YemScan ISAE Enums & Provenance Contracts",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "enrichment",
+        "limitations_disclosure"
+      ],
+      "limitations": [
+        "Quality flags indicate provenance warnings, not automatic invalidation of official records."
+      ],
+      "integrity_hash": "562c00454c524383c447613f3eb95179552fd0535b2b0a0612b074e2eec22bbb",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SEM-ENRICH-STATUS-01",
+        "PKB-SEM-LIFECYCLE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "DataAvailabilityState",
+          "line_range": "L27-L35",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/provenance.py",
+          "symbol_or_section": "ReferenceQualityFlags",
+          "line_range": "L45-L59",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "DataAvailabilityState & ReferenceQualityFlags",
+        "data_type": "DataAvailabilityState (Enum) + ReferenceQualityFlags (strict bools)",
+        "meaning": "Separates data presence/collection status from freshness, conflict, divergence, and dispute indicators.",
+        "authoritative_source": "ISAE Contracts (core/ai_analysis/enums.py, provenance.py) populated from Enrichment & Input Snapshot",
+        "unit": null,
+        "allowed_values": [
+          "AVAILABLE",
+          "UNAVAILABLE",
+          "UNKNOWN",
+          "NOT_APPLICABLE",
+          "NOT_COLLECTED"
+        ],
+        "missing_value_meaning": "NOT_COLLECTED means YemScan does not collect that attribute (e.g., business criticality); UNAVAILABLE means upstream/source lookup could not obtain it.",
+        "related_fields": [
+          "DataLimitationRecord.availability_state",
+          "EnrichmentReference.quality_flags"
+        ],
+        "valid_analytical_usage": [
+          "Cite NOT_COLLECTED explicitly instead of guessing business impact or internal architecture.",
+          "Report is_stale, has_source_divergence, or is_disputed as explicit caveats."
+        ],
+        "forbidden_interpretations": [
+          "Never infer a default business criticality when availability_state is NOT_COLLECTED.",
+          "Never treat has_source_divergence between NVD and CNA as proof that either score is fake."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-COVERAGE-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: Scan Coverage vs Analysis Coverage and 4-State Zero Findings",
+      "content": "YemScan and ISAE strictly separate Scan Completion/Coverage (which tools ran, succeeded, failed, or were skipped during scanning) from Analysis Completion/Coverage (whether ISAE processed 100% of expected findings, assets, scan stages, and synthesis units in CoverageManifest). When zero findings exist, CoverageStatus differentiates four explicit states: zero_findings_completed_scan, zero_findings_incomplete_scan, zero_findings_failed_scan, and zero_findings_no_vuln_scanner.",
+      "source_name": "YemScan ISAE Coverage Manifest & Enums",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "coverage_observation",
+        "zero_findings",
+        "security_posture"
+      ],
+      "limitations": [
+        "100% Analysis Coverage over a partial or failed scan does NOT mean complete Scan Coverage."
+      ],
+      "integrity_hash": "c8f57c54f5c0714b2e9408ee0af7f2cc73a42d48511806edf6dd063edaa5472a",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SEM-LIFECYCLE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "CoverageStatus & AnalysisUnitType",
+          "line_range": "L128-L148",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/lifecycle.py",
+          "symbol_or_section": "CoverageDetails",
+          "line_range": "L67-L125",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/coverage.py",
+          "symbol_or_section": "CoverageManifest",
+          "line_range": "L1-L120",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "CoverageDetails.coverage_status & ToolExecutionSummary.status",
+        "data_type": "CoverageStatus (Enum) + ToolExecutionSummary.status (Literal)",
+        "meaning": "Tracks completeness of AI analysis units independently of scanner execution completeness, including 4 explicit zero-findings states.",
+        "authoritative_source": "core/ai_analysis/coverage.py (system-computed) & core/pipeline.py (tool_statuses)",
+        "unit": null,
+        "allowed_values": [
+          "not_started",
+          "complete",
+          "incomplete",
+          "zero_findings_completed_scan",
+          "zero_findings_incomplete_scan",
+          "zero_findings_failed_scan",
+          "zero_findings_no_vuln_scanner"
+        ],
+        "missing_value_meaning": "A tool with status 'not_run', 'skipped', 'failed', or 'timeout' represents a genuine scan-coverage blind spot.",
+        "related_fields": [
+          "CoverageDetails.missing_finding_ids",
+          "CoverageDetails.synthesis_completed",
+          "ExecutionMetadata.publishable"
+        ],
+        "valid_analytical_usage": [
+          "Distinguish zero_findings_completed_scan from incomplete, failed, or exploratory-only scans.",
+          "Report every failed, skipped, or timed-out scanner in coverage_observation claims."
+        ],
+        "forbidden_interpretations": [
+          "Never interpret zero findings as proof that a target is secure.",
+          "Never claim complete scan coverage merely because all findings were analyzed."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-CVSS-COV-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: cvss_coverage_percentage and CVSS Verification Counters",
+      "content": "Measures the percentage of actual vulnerability findings (finding_category == 'vulnerability') that have a VERIFIED official CVSS score, alongside explicit counts of vulnerabilities without verified CVSS and vulnerabilities with stale CVSS.",
+      "source_name": "YemScan Normalizer & ComputedStatistics",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "statistics",
+        "enrichment",
+        "security_posture"
+      ],
+      "limitations": [
+        "Low CVSS coverage does not imply low risk; non-CVE DAST findings legitimately lack CVSS."
+      ],
+      "integrity_hash": "cab0eb2e8688ec21c5ac2fd604779a208caa8da79ab1d82bbc13ab3179f96071",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "compute_operational_finding_stats",
+          "line_range": "L1055-L1072",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/inputs.py",
+          "symbol_or_section": "ComputedStatistics",
+          "line_range": "L152-L169",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "cvss_coverage_percentage, vulnerabilities_with_verified_cvss_count, vulnerabilities_without_verified_cvss_count, vulnerabilities_with_stale_cvss_count",
+        "data_type": "float [0.0, 100.0] + non-negative int counters",
+        "meaning": "Ratio and breakdown of actual vulnerabilities backed by VERIFIED official CVSS scores.",
+        "authoritative_source": "core/vuln_normalizer.py:compute_operational_finding_stats (computed deterministically by system)",
+        "unit": "percentage (0.0-100.0) and count",
+        "allowed_values": [
+          "0.0 to 100.0 for percentage; integer >= 0 for counts"
+        ],
+        "missing_value_meaning": "When vulnerability_count == 0, cvss_coverage_percentage is 0.0 (meaning no vulnerabilities to cover, not failed enrichment).",
+        "related_fields": [
+          "ComputedStatistics.vulnerability_count",
+          "EnrichmentReference.cvss_status"
+        ],
+        "valid_analytical_usage": [
+          "Use cvss_coverage_percentage to explain how much of the vulnerability set has official numeric CVSS backing."
+        ],
+        "forbidden_interpretations": [
+          "Never claim verified CVSS counts higher than findings linked to VERIFIED CVSS EnrichmentReference records.",
+          "Never interpret low CVSS coverage as low severity or absence of critical non-CVE flaws."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-ENRICH-STATUS-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: EnrichmentVerificationStatus",
+      "content": "Authoritative status enum indicating the verification outcome of reference enrichment fields (cve_status, cwe_status, cvss_status, epss_status, kev_status, owasp_status, enrichment_status). Strictly separates verified official matches from pending, unmapped, unavailable, rejected, error, and quarantined test states.",
+      "source_name": "YemScan ISAE Enums & Enrichment Service",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "enrichment",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Status applies per enrichment axis; a finding can have VERIFIED CVE with PENDING CVSS or UNAVAILABLE EPSS."
+      ],
+      "integrity_hash": "65677828b27e2967fa7ac9cb2fa6e99befc91cae015528c1df6eeab18ea15a30",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SEM-AVAILABILITY-01",
+        "PKB-ENRICH-LIMITS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/enums.py",
+          "symbol_or_section": "EnrichmentVerificationStatus",
+          "line_range": "L37-L49",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/provenance.py",
+          "symbol_or_section": "EnrichmentReference",
+          "line_range": "L103-L181",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "EnrichmentReference.*_status (cve_status, cwe_status, cvss_status, epss_status, kev_status, owasp_status, enrichment_status)",
+        "data_type": "EnrichmentVerificationStatus (str Enum)",
+        "meaning": "Tracks verification outcome of official security reference lookup for each enrichment dimension.",
+        "authoritative_source": "Security Enrichment Engine (core/enrichment_service.py) -> VulnerabilityCatalog -> EnrichmentReference",
+        "unit": null,
+        "allowed_values": [
+          "VERIFIED",
+          "PARTIAL",
+          "PENDING",
+          "UNMAPPED",
+          "UNAVAILABLE",
+          "NOT_APPLICABLE",
+          "REJECTED",
+          "ERROR",
+          "QUARANTINED_TEST"
+        ],
+        "missing_value_meaning": "Non-nullable on EnrichmentReference; missing upstream data is represented explicitly via UNAVAILABLE, UNMAPPED, PENDING, or NOT_APPLICABLE.",
+        "related_fields": [
+          "EnrichmentReference.availability_state",
+          "EnrichmentReference.quality_flags",
+          "ComputedStatistics.quarantined_test_count"
+        ],
+        "valid_analytical_usage": [
+          "Cite numeric CVSS/EPSS or boolean KEV values only when the corresponding *_status permits and value is non-null.",
+          "Disclose PENDING, UNAVAILABLE, UNMAPPED, REJECTED, or ERROR explicitly in claim limitations."
+        ],
+        "forbidden_interpretations": [
+          "Never treat UNAVAILABLE or PENDING as CVSS 0.0, EPSS 0.0, or safe.",
+          "Never include QUARANTINED_TEST records in authorized analysis payloads."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-FINDING-CAT-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: finding_category",
+      "content": "Classifies each operational scan finding into 'vulnerability', 'technology_detection', or 'informational' so dashboards, statistics, and AI posture assessments never count banners or WAF detections as active vulnerabilities.",
+      "source_name": "YemScan Normalizer & ISAE Input Contracts",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "processing",
+        "finding_analysis",
+        "statistics"
+      ],
+      "limitations": [
+        "Findings in 'technology_detection' or 'informational' still represent legitimate attack-surface observations."
+      ],
+      "integrity_hash": "e7aeb573eef1d0cf7199eb9cbcf1b19c8a74bb18d397853776ad3a46081889bf",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-PROC-CATEGORIES-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/vuln_normalizer.py",
+          "symbol_or_section": "classify_finding_category",
+          "line_range": "L153-L218",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/inputs.py",
+          "symbol_or_section": "_validate_statistics_against_findings",
+          "line_range": "L76-L131",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "finding_category",
+        "data_type": "Literal['vulnerability', 'technology_detection', 'informational']",
+        "meaning": "Deterministic separation between actionable security vulnerabilities, technology/WAF fingerprints, and general informational observations.",
+        "authoritative_source": "core/vuln_normalizer.py:classify_finding_category",
+        "unit": null,
+        "allowed_values": [
+          "vulnerability",
+          "technology_detection",
+          "informational"
+        ],
+        "missing_value_meaning": "Required non-null field on ISAE InternalFindingRecord and ExternalFindingView.",
+        "related_fields": [
+          "ComputedStatistics.vulnerability_count",
+          "ComputedStatistics.technology_detection_count",
+          "ComputedStatistics.informational_count"
+        ],
+        "valid_analytical_usage": [
+          "Count only finding_category=='vulnerability' when stating total vulnerabilities.",
+          "Treat technology_detection items as attack-surface context for asset_analysis or security_observation."
+        ],
+        "forbidden_interpretations": [
+          "Never count technology_detection or informational records as vulnerabilities.",
+          "Never claim a technology_detection proves an exploitable CVE."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-LIFECYCLE-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: Four-Axis Lifecycle, Publishability, and DataLimitationRecord",
+      "content": "ISAE enforces a strict four-axis lifecycle on ExecutionMetadata: (1) ExecutionStatus (pending, preparing, analyzing, validating, completed, rejected, failed, cancelled); (2) ValidationDecision (not_validated, accepted, accepted_with_warnings, review_required, rejected); (3) CoverageStatus; and (4) system-computed boolean publishable. Publishable can be True ONLY when status=='completed', validation_status in {'accepted', 'accepted_with_warnings'}, coverage_status in {'complete', 'zero_findings_completed_scan'}, and content_hash + completed_at are set. review_required ALWAYS keeps publishable=False until human disposition. DataLimitationRecord explicitly discloses missing, withheld, or not-collected scope limitations.",
+      "source_name": "YemScan ISAE Lifecycle & Provenance Contracts",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "lifecycle",
+        "publishability",
+        "limitations_disclosure"
+      ],
+      "limitations": [
+        "Lifecycle FSM and contracts are implemented in Phase 3; live DB3 persistence of ai_analyses is PLANNED for Phase 11."
+      ],
+      "integrity_hash": "d9b461a5343b0f7e01b411294f5029b86603cc59806bda3cd4283e9ef62115d9",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SEM-COVERAGE-01",
+        "PKB-SEM-AVAILABILITY-01",
+        "PKB-ANALYSIS-REPORTS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/lifecycle.py",
+          "symbol_or_section": "ExecutionMetadata & AnalysisOutput",
+          "line_range": "L1-L317",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/lifecycle.py",
+          "symbol_or_section": "AnalysisLifecycleStateMachine",
+          "line_range": "L1-L248",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/provenance.py",
+          "symbol_or_section": "DataLimitationRecord",
+          "line_range": "L242-L255",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "ExecutionMetadata.(status, validation_status, coverage_status, publishable) & DataLimitationRecord",
+        "data_type": "Four-axis Enums + bool + DataLimitationRecord",
+        "meaning": "Separates execution progress, validation approval, coverage completeness, and publication eligibility, plus explicit data limitation disclosures.",
+        "authoritative_source": "System-generated ONLY (Orchestrator & Validation Gateway; NEVER emitted by AI model)",
+        "unit": null,
+        "allowed_values": [
+          "publishable in {True, False}; ExecutionStatus (8 values); ValidationDecision (5 values)"
+        ],
+        "missing_value_meaning": "Any incomplete coverage, failed validation, or review_required state forces publishable=False (Fail-Closed).",
+        "related_fields": [
+          "ValidationReport.overall_decision",
+          "CoverageDetails.coverage_status",
+          "AnalysisOutput.claims"
+        ],
+        "valid_analytical_usage": [
+          "Reports may consume an AI analysis ONLY when publishable==True.",
+          "Incorporate every DataLimitationRecord into uncertainty and coverage disclosures."
+        ],
+        "forbidden_interpretations": [
+          "Never treat status=='completed' or partial coverage as automatically publishable.",
+          "ExecutionMetadata and the publishable flag are exclusively system-computed and forbidden in AI model outputs."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-SEVERITY-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: scanner_severity, effective_severity, and severity_source",
+      "content": "Preserves original tool severity (scanner_severity) independently of reference-backed effective_severity and explicitly identifies which authority produced effective_severity via severity_source.",
+      "source_name": "YemScan CVSS Validator & Findings Model",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "severity_interpretation",
+        "risk_interpretation"
+      ],
+      "limitations": [
+        "Severity levels do not incorporate target business criticality or compensating controls."
+      ],
+      "integrity_hash": "bb88e81618b83ac33b983a05f6f129ff7f6a303dc676472477b4f893eebc0f9e",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/cvss_validator.py",
+          "symbol_or_section": "resolve_effective_severity",
+          "line_range": "L584-L639",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "VulnerabilityFindings",
+          "line_range": "L385-L388",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/inputs.py",
+          "symbol_or_section": "SeverityCounts",
+          "line_range": "L133-L150",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "scanner_severity, effective_severity, severity_source",
+        "data_type": "Severity string labels + provenance string",
+        "meaning": "Separates raw scanner label from resolved display severity and names the authoritative source.",
+        "authoritative_source": "core/cvss_validator.py:resolve_effective_severity & VulnerabilityFindings",
+        "unit": null,
+        "allowed_values": [
+          "critical",
+          "high",
+          "medium",
+          "low",
+          "none",
+          "informational",
+          "unknown"
+        ],
+        "missing_value_meaning": "Unrecognized or absent severity maps to 'unknown' (never silently coerced to 'informational' or 'low').",
+        "related_fields": [
+          "EnrichmentReference.cvss_severity",
+          "SeverityCounts",
+          "SecurityClaim.remediation_priority"
+        ],
+        "valid_analytical_usage": [
+          "Quote effective_severity alongside severity_source and distinguish scanner-only ratings from official CVSS ratings.",
+          "Keep remediation_priority separate from effective_severity."
+        ],
+        "forbidden_interpretations": [
+          "Never mutate effective_severity or invent P1-P5 ratings.",
+          "Never equate scanner_severity with verified NIST NVD CVSS severity when severity_source is a scanner."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SEM-STATS-SCOPE-01",
+      "knowledge_type": "project_kb",
+      "title": "Data Semantics: ComputedStatistics Scope (full_scan vs batch) and batch_statistics",
+      "content": "ExternalAnalysisPayload distinguishes scan-wide computed_statistics (statistics_scope='full_scan') from per-batch batch_statistics (statistics_scope='batch'). For full_scan payloads, computed_statistics matches payload findings exactly; for batch payloads, computed_statistics provides immutable scan-wide context (>= batch counts) while batch_statistics matches the exact findings inside that batch.",
+      "source_name": "YemScan ISAE Input Contracts",
+      "source_url": null,
+      "source_version": "1.1.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "data_semantics",
+        "statistics",
+        "batch_analysis",
+        "security_posture"
+      ],
+      "limitations": [
+        "AI models must never recalculate or contradict system-provided ComputedStatistics."
+      ],
+      "integrity_hash": "6581698330010fbb215a41f58c3fb5bec10c70e90934041f060695c14a990b2f",
+      "review_status": "approved",
+      "domain": "data_semantics",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SEM-FINDING-CAT-01",
+        "PKB-SEM-CVSS-COV-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/inputs.py",
+          "symbol_or_section": "_validate_statistics_against_findings & ComputedStatistics",
+          "line_range": "L76-L169",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/payload_builder.py",
+          "symbol_or_section": "ExternalPayloadBuilder",
+          "line_range": "L58-L160",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": {
+        "field_name": "computed_statistics (statistics_scope='full_scan') & batch_statistics (statistics_scope='batch')",
+        "data_type": "ComputedStatistics (StrictImmutableModel)",
+        "meaning": "Separates authoritative scan-wide statistics from slice-local batch statistics during batched analysis.",
+        "authoritative_source": "System-computed ComputedStatistics inside AnalysisInput and ExternalAnalysisPayload",
+        "unit": "counts and percentages",
+        "allowed_values": [
+          "statistics_scope in {'full_scan', 'batch'}"
+        ],
+        "missing_value_meaning": "batch_statistics is None when payload_scope == 'full_scan' and required when payload_scope == 'batch'.",
+        "related_fields": [
+          "ExternalAnalysisPayload.payload_scope",
+          "SeverityCounts",
+          "ComputedStatistics.total_observations"
+        ],
+        "valid_analytical_usage": [
+          "Use batch_statistics when summarizing findings inside a single batch and computed_statistics for full-scan posture."
+        ],
+        "forbidden_interpretations": [
+          "Never present batch-level counts as full-scan totals or vice versa.",
+          "Never override or recompute system counts inside AI prose."
+        ],
+        "field_status": "IMPLEMENTED"
+      },
+      "conflicts_with_docs": []
+    }
+  ]
+}

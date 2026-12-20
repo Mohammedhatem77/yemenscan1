@@ -4,7 +4,7 @@ import json
 import shutil
 import inspect
 from typing import Dict, Any, List
-from core.session import get_session_dir, update_status
+from core.session import get_session_dir, get_status, update_status
 from core.runner import is_scan_cancelled, clear_scan_cancelled, ScanCancelledException
 from core.stage1_discovery import run_subfinder, run_naabu
 from core.stage2_web_probing import run_httpx, run_kiterunner_or_api_probing
@@ -161,8 +161,10 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
     phase_completed = {"phase1": False, "phase2": False, "phase3": False}
     
     try:
+        if is_scan_cancelled(scan_id):
+            raise ScanCancelledException(f"Scan {scan_id} was cancelled before starting.")
+
         if resume:
-            clear_scan_cancelled(scan_id)
             print(f"[*] [Resume] استئناف فحص النطاق '{domain}' لجلسة الفحص {scan_id} (profile={scan_profile})...\n", flush=True)
             update_status(
                 scan_id,
@@ -172,9 +174,6 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
                 log_message=f"▶️ استئناف فحص النطاق '{domain}' من نقطة التوقف مع فحص المخرجات المسبقة..."
             )
         else:
-            if is_scan_cancelled(scan_id):
-                raise ScanCancelledException(f"Scan {scan_id} was cancelled before starting.")
-
             print(f"[*] بدء عملية الاستطلاع والفحص الأمني الشامل للنطاق: {domain}\n", flush=True)
             update_status(
                 scan_id,
@@ -670,13 +669,16 @@ def run_full_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", res
 
     except ScanCancelledException:
         print(f"[*] [STOPPED] تم إيقاف عملية الفحص للنطاق: {domain} بناءً على طلب المستخدم.\n", flush=True)
+        # Guard against overwriting a newer resumed run if this cancelled worker exited late
+        cur_state = get_status(scan_id) or {}
+        if not is_scan_cancelled(scan_id) and cur_state.get("status") == "running" and not cur_state.get("is_completed"):
+            return
         tool_statuses["cancellation"] = "cancelled"
         update_status(
             scan_id,
             status="stopped",
             stage="stopped",
             tool="none",
-            progress=100,
             is_completed=True,
             tool_status=tool_statuses,
             log_message="🛑 تم إيقاف عملية الفحص بنجاح بناءً على طلب المستخدم."

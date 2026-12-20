@@ -1,0 +1,130 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "secure_configuration",
+  "items": [
+    {
+      "knowledge_id": "SKB-SECCFG-CORE-01",
+      "knowledge_type": "security_kb",
+      "title": "Secure Configuration Baselines: Least Privilege, Secure Defaults, Headers, Sessions, and TLS",
+      "content": "NIST SP 800-53 Rev. 5 (CM-6 Configuration Settings, CM-7 Least Functionality, AC-6 Least Privilege) and OWASP ASVS establish core secure configuration baselines: disable unneeded services, modules, and HTTP methods; enforce Secure Defaults (deny-by-default access and production-hardened error handling); configure browser security headers (HSTS, CSP, nosniff, Referrer-Policy, Frame-Ancestors); protect session cookies with Secure, HttpOnly, and SameSite; and enforce modern TLS (TLS 1.3 and strong TLS 1.2 AEAD suites) with valid CA-signed certificates.",
+      "source_name": "NIST SP 800-53 Rev. 5 & OWASP ASVS",
+      "source_url": "https://owasp.org/www-project-application-security-verification-standard/",
+      "source_version": "OWASP ASVS v5.0.0 (May 30, 2025) & NIST SP 800-53 Rev. 5 (Rel. 5.1.1 / 5.2.0)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "secure_configuration",
+        "hardening_recommendations",
+        "remediation_guidance"
+      ],
+      "limitations": [
+        "Baseline hardening controls must be tested in staging to ensure compatibility with legitimate client integrations."
+      ],
+      "integrity_hash": "30f38723793af1404c4e859609f19d69e7a3859fa46887c9d659b0e653999762",
+      "review_status": "draft",
+      "domain": "secure_configuration",
+      "source_section": "Configuration, Session Management, and TLS Verification Requirements; NIST CM-6/CM-7",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Baseline controls follow OWASP ASVS and NIST SP 800-53 Rev. 5; framing recommendations as context-verified hardening steps avoids breaking production workflows.",
+      "additional_sources": [
+        {
+          "source_name": "NIST SP 800-53 Rev. 5",
+          "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+          "source_version": "Rev. 5",
+          "source_section": "CM-6 (Configuration Settings) & CM-7 (Least Functionality)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-SECCFG-SCOPE-01",
+        "SKB-HTTP-HEADERS-01",
+        "SKB-HTTP-TLS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Core Secure Configuration Baselines",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Tie configuration recommendations directly to observed misconfigurations or missing controls in scan evidence."
+        ],
+        "prohibited_inferences": [
+          "Do not assert that applying HTTP headers or TLS hardening alone resolves underlying application code vulnerabilities such as SQLi or BOLA."
+        ],
+        "remediation_guidance": [
+          "Adopt least functionality, enforce modern TLS and strict security headers, and lock down cookie attributes across all authenticated endpoints."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-SECCFG-SCOPE-01",
+      "knowledge_type": "security_kb",
+      "title": "Access Restrictions, API/Service Hardening, Error Handling, and General vs Product-Specific Guidance",
+      "content": "Hardening recommendations under OWASP ASVS and NIST SP 800-53 span administrative access restriction (moving management portals and databases off public networks), API gateway hardening (strict CORS allowlists, payload/rate quotas, method restriction), safe error handling (suppressing stack traces and verbose banners), and disciplined dependency management (SBOM tracking and timely vendor updates). Analysts must explicitly distinguish General Architectural Guidance (applicable broadly across stacks) from Product-Specific Configuration Directives (which must ONLY be emitted when the exact product is confirmed in inputs and without fabricating syntax or nonexistent directive names).",
+      "source_name": "OWASP ASVS & NIST SP 800-53 Rev. 5",
+      "source_url": "https://owasp.org/www-project-application-security-verification-standard/",
+      "source_version": "OWASP ASVS v5.0.0 (May 30, 2025) & NIST SP 800-53 Rev. 5 (Rel. 5.1.1 / 5.2.0)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "secure_configuration",
+        "remediation_guidance",
+        "api_findings"
+      ],
+      "limitations": [
+        "Specific web-server or reverse-proxy config snippets cannot be guaranteed syntax-valid when exact server product/version is unconfirmed."
+      ],
+      "integrity_hash": "a48d37ddcefd3204a652303b2fa019d59b4586969f09b17be50bb274c5c5fba8",
+      "review_status": "draft",
+      "domain": "secure_configuration",
+      "source_section": "API/Web Service Security, Error Handling, Dependency Management, and NIST SC-7/SI-11",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Controls align with OWASP ASVS and NIST SP 800-53 SI-11/SC-7; separating general vs product-specific guidance prevents hallucinated vendor config directives.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-SECCFG-CORE-01",
+        "SKB-REMED-CONFIG-01",
+        "SKB-MISCFG-EXPOSED-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "General vs Product-Specific Configuration Hardening",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Default to stack-agnostic architectural configuration guidance unless the exact server/framework is confirmed in observed assets."
+        ],
+        "prohibited_inferences": [
+          "Do not emit product-specific configuration syntax for a web server or proxy not confirmed on the asset."
+        ],
+        "remediation_guidance": [
+          "Restrict admin and database services to private networks, harden API gateways with strict allowlists and quotas, and disable verbose error disclosure."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

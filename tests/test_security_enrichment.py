@@ -101,8 +101,6 @@ from core.security import create_access_token, get_password_hash
 from init_db import audit_and_quarantine_legacy_catalog
 import init_db as init_db_mod
 from main import (
-    SYSTEM_PROMPT_EXECUTIVE,
-    SYSTEM_PROMPT_TECHNICAL,
     _serialize_finding_with_catalog,
     app,
 )
@@ -715,25 +713,18 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(ok_resp.status_code, 200)
         self.assertEqual(ok_resp.json()["total_vulnerabilities_found"], 1)
 
-        # Gemini prompts strictly forbid fabricating CVE/CWE/CVSS/EPSS/KEV/OWASP/risk scores
-        self.assertIn("يُمنع منعاً باتاً اختلاق أو تقدير", SYSTEM_PROMPT_EXECUTIVE)
-        self.assertIn("UNAVAILABLE", SYSTEM_PROMPT_EXECUTIVE)
-        self.assertIn("OWASP Top 10:2025", SYSTEM_PROMPT_TECHNICAL)
-        self.assertIn("يُمنع منعاً باتاً اختلاق أو تقدير", SYSTEM_PROMPT_TECHNICAL)
-
-        # AI report stores immutable reference_snapshot and NEVER mutates VulnerabilityCatalog
-        with patch("main.get_gemini_api_key", return_value=None):
-            rep_resp = client.get(
+        # Legacy AI endpoints are permanently REMOVED (404), with zero outbound calls and no stored legacy report
+        with patch("requests.post") as spy_post:
+            for legacy_path in (
                 "/api/scans/scan_owned_a/ai-report?report_type=technical&refresh=true",
-                headers={"Authorization": f"Bearer {t_a}"},
-            )
-        self.assertEqual(rep_resp.status_code, 200)
-        ai_rec = self.db.query(AIReports).filter_by(scan_id="scan_owned_a").one()
-        self.assertIsNotNone(ai_rec.report_metadata)
-        self.assertIn("reference_snapshot", ai_rec.report_metadata)
-        self.assertEqual(ai_rec.report_metadata["reference_snapshot"]["findings_count"], 1)
+                "/api/scans/scan_owned_a/ai-report?report_type=technical&mode=deterministic_offline",
+            ):
+                gone = client.get(legacy_path, headers={"Authorization": f"Bearer {t_a}"})
+                self.assertEqual(gone.status_code, 404)
+            spy_post.assert_not_called()
+        self.assertIsNone(self.db.query(AIReports).filter_by(scan_id="scan_owned_a").first())
         cat_unchanged = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-3400").one()
-        self.assertIsNone(cat_unchanged.cvss_score)  # AI never fabricated or mutated CVSS!
+        self.assertIsNone(cat_unchanged.cvss_score)  # Never fabricated or mutated
 
     # =========================================================================
     # 6. End-to-End Real Raw Scanner Formats (Nuclei JSONL + Wapiti 3.3.2 JSON)
@@ -1009,11 +1000,10 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
           1. Local/private targets remain strictly blocked by default.
           2. Opt-in YEMENSCAN_AUTHORIZED_LOCAL_TARGETS permits ONLY the named lab host while
              unconditionally blocking cloud metadata (169.254.169.254) and non-allowlisted IPs.
-          3. `audit_ai_report_reference_fidelity` catches fabricated CVE/CVSS/CWE and P1-P5 labels.
+          3. (Legacy AI fidelity audit was removed with the legacy engine; ISAE VG gates replace it.)
         """
         import os
         from core.target_validator import TargetValidationError, validate_standalone_target, validate_target_domain
-        from main import audit_ai_report_reference_fidelity
 
         # Default (empty env) blocks all local/private/metadata targets
         with patch.dict(os.environ, {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": ""}, clear=False):
@@ -1046,62 +1036,20 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             self.assertNotIn("-lna", cleaned)
             self.assertNotIn("-delay", cleaned)
 
-        # AI report fidelity check: matched vs mismatched reference claims
-        stored_vulns = [
-            {
-                "id": "v1",
-                "title": "Reflected XSS",
-                "cve_id": None,
-                "cve_ids": [],
-                "cwe_id": "CWE-79",
-                "cwe_ids": ["CWE-79"],
-                "cvss_score": None,
-            },
-            {
-                "id": "v2",
-                "title": "Sample Known CVE",
-                "cve_id": "CVE-2024-3400",
-                "cve_ids": ["CVE-2024-3400"],
-                "cwe_id": "CWE-77",
-                "cwe_ids": ["CWE-77"],
-                "cvss_score": 10.0,
-            },
-        ]
-        good_md = "### Sample Known CVE\n- CVE-2024-3400 (CWE-77) — CVSS v3.1: 10.0\n### Reflected XSS (CWE-79)\n- CVSS: غير متوفر مرجعياً\n"
-        good_audit = audit_ai_report_reference_fidelity(good_md, stored_vulns)
-        self.assertEqual(good_audit["status"], "MATCHED")
-
-        bad_md = "### Reflected XSS\n- CVE-2099-9999 (CWE-999) CVSS 8.8 الأولوية P1\n"
-        bad_audit = audit_ai_report_reference_fidelity(bad_md, stored_vulns)
-        self.assertEqual(bad_audit["status"], "MISMATCH_DETECTED")
-        self.assertEqual(bad_audit["unrecognized_cves"], ["CVE-2099-9999"])
-        self.assertEqual(bad_audit["unrecognized_cwes"], ["CWE-999"])
-        self.assertEqual(bad_audit["unmatched_cvss_scores"], ["8.8"])
-        self.assertEqual(bad_audit["disallowed_priority_labels"], ["P1"])
-
-    def test_15_ai_report_endpoint_fidelity_guard_blocks_gemini_hallucination(self):
-        """
-        Verifies end-to-end `/api/scans/{scan_id}/ai-report` reference fidelity enforcement:
-          1. Accurate Gemini 200 response referencing stored CVE/CVSS/CWE passes with MATCHED.
-          2. Hallucinated Gemini 200 response inventing fake CVE/CVSS/P1 is flagged in
-             `report_metadata['gemini_raw_fidelity_audit']` and replaced with the verified
-             fallback report (`Verified Fallback Guard`), leaving DB findings unchanged.
-        """
+    def test_15_legacy_ai_report_endpoints_removed_and_enrichment_untouched(self):
+        """Legacy AI/report endpoints are permanently removed (404); ISAE (/api/v2/isae) is the only system."""
         from fastapi.testclient import TestClient
 
-        owner = self.db.query(User).filter_by(username="sec_owner").first()
-        if not owner:
-            owner = User(
-                username="ai_guard_owner",
-                email="ai_guard_owner@example.org",
-                hashed_password=get_password_hash("StrongTestPass!99"),
-                role=UserRole.analyst.value,
-                is_active=True,
-            )
-            self.db.add(owner)
-            self.db.commit()
-            self.db.refresh(owner)
-
+        owner = User(
+            username="ai_guard_owner",
+            email="ai_guard_owner@example.org",
+            hashed_password=get_password_hash("StrongTestPass!99"),
+            role=UserRole.analyst.value,
+            is_active=True,
+        )
+        self.db.add(owner)
+        self.db.commit()
+        self.db.refresh(owner)
         token = create_access_token({"sub": owner.username, "user_id": owner.id, "role": owner.role, "email": owner.email})
         headers = {"Authorization": f"Bearer {token}"}
 
@@ -1116,24 +1064,6 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             "cve_id": "CVE-2024-0204",
             "cwe_id": "CWE-425",
         }])
-        cat = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-0204").one()
-        cat.cvss_score = 9.8
-        cat.cvss_version = "3.1"
-        cat.cvss_severity = "CRITICAL"
-        cat.cvss_source = "nvd@nist.gov"
-        cat.cvss_status = "VERIFIED"
-        cat.cwe_id = "CWE-425"
-        cat.cwe_ids = ["CWE-425"]
-        cat.enrichment_status = "VERIFIED"
-        self.db.commit()
-
-        class _FakeResp:
-            def __init__(self, status_code: int, text_body: str):
-                self.status_code = status_code
-                self._body = text_body
-
-            def json(self):
-                return {"candidates": [{"content": {"parts": [{"text": self._body}]}}]}
 
         def _override_get_db():
             yield self.db
@@ -1141,51 +1071,18 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         app.dependency_overrides[get_db] = _override_get_db
         try:
             client = TestClient(app)
-
-            accurate_md = (
-                "## 🚨 2. السجل التفصيلي للثغرات\n"
-                "### GoAnywhere MFT Authentication Bypass - الخطورة الفعّالة: CRITICAL\n"
-                "- المعيار المرجعي الرسمي: CVE-2024-0204 | CWE-425 | CVSS v3.1: 9.8\n"
-                "```bash\n# harden endpoint\n```\n"
-            )
-            with patch("main.get_gemini_api_key", return_value="test-key"), \
-                 patch("requests.post", return_value=_FakeResp(200, accurate_md)):
-                r_ok = client.get(
+            with patch("requests.post") as spy_post:
+                for path in (
                     f"/api/scans/{scan_id}/ai-report",
-                    params={"report_type": "technical", "refresh": "true"},
-                    headers=headers,
-                )
-            self.assertEqual(r_ok.status_code, 200)
-            ok_data = r_ok.json()
-            self.assertEqual(ok_data["model_used"], "gemini-3.6-flash")
-            self.assertEqual(ok_data["reference_fidelity_audit"]["status"], "MATCHED")
-
-            hallucinated_md = (
-                "## 🚨 2. السجل التفصيلي\n"
-                "- CVE-2099-1234 | CWE-89 | CVSS 7.1 | الأولوية P1\n"
-                "```bash\necho test\n```\n"
-            )
-            with patch("main.get_gemini_api_key", return_value="test-key"), \
-                 patch("requests.post", return_value=_FakeResp(200, hallucinated_md)):
-                r_bad = client.get(
-                    f"/api/scans/{scan_id}/ai-report",
-                    params={"report_type": "technical", "refresh": "true"},
-                    headers=headers,
-                )
-            self.assertEqual(r_bad.status_code, 200)
-            bad_data = r_bad.json()
-            self.assertIn("Verified Fallback Guard", bad_data["model_used"])
-            self.assertEqual(bad_data["reference_fidelity_audit"]["status"], "MATCHED")
-            self.assertNotIn("CVE-2099-1234", bad_data["ai_report_markdown"])
-            ai_row = self.db.query(AIReports).filter_by(scan_id=scan_id).one()
-            raw_audit = (ai_row.report_metadata or {}).get("gemini_raw_fidelity_audit", {})
-            self.assertEqual(raw_audit.get("status"), "MISMATCH_DETECTED")
-            self.assertIn("CVE-2099-1234", raw_audit.get("unrecognized_cves", []))
-            self.assertIn("P1", raw_audit.get("disallowed_priority_labels", []))
-
-            # Stored catalog & finding remain untouched
-            self.db.refresh(cat)
-            self.assertEqual(cat.cvss_score, 9.8)
+                    f"/api/scan/{scan_id}/ai-report",
+                    f"/api/scans/{scan_id}/report",
+                    f"/api/scans/{scan_id}/export/markdown",
+                    f"/api/scans/{scan_id}/export/html",
+                ):
+                    self.assertEqual(client.get(path, headers=headers).status_code, 404, path)
+                spy_post.assert_not_called()
+            self.assertIsNone(self.db.query(AIReports).filter_by(scan_id=scan_id).first())
+            cat = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-0204").one()
             self.assertEqual(cat.cve_id, "CVE-2024-0204")
         finally:
             app.dependency_overrides.pop(get_db, None)

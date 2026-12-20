@@ -47,20 +47,6 @@ def _get_cancel_redis_client():
         return None
 
 
-def _cancel_marker_path(scan_id: Optional[str]) -> Optional[str]:
-    """Resolves the shared-volume cancellation marker file inside the scan session directory."""
-    if not scan_id or not isinstance(scan_id, str):
-        return None
-    clean_sid = scan_id.strip()
-    if not clean_sid or "/" in clean_sid or "\\" in clean_sid or ".." in clean_sid:
-        return None
-    try:
-        from core.session import get_session_dir
-        sdir = get_session_dir(clean_sid)
-        return os.path.join(sdir, ".cancelled")
-    except Exception:
-        return None
-
 def get_docker_cmd() -> str:
     """Finds the docker executable path, prioritizing native environment CLI."""
     for p in [
@@ -93,11 +79,59 @@ class ScanCancelledException(Exception):
     """Raised when a scan has been cancelled by the user."""
     pass
 
+def _cancel_marker_path(scan_id: Optional[str]) -> Optional[str]:
+    """Resolves the cross-process cancellation marker path inside an existing scan session directory."""
+    if not scan_id or not isinstance(scan_id, str):
+        return None
+    clean_sid = scan_id.strip()
+    if not clean_sid or "/" in clean_sid or "\\" in clean_sid or ".." in clean_sid:
+        return None
+    try:
+        from core.session import get_session_dir
+        session_dir = get_session_dir(clean_sid)
+    except Exception:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        session_dir = os.path.join(base_dir, "scans", clean_sid)
+    if not session_dir or not os.path.isdir(session_dir):
+        return None
+    return os.path.join(session_dir, ".cancelled")
+
+
+def _remove_scan_containers_by_prefix(scan_id: str) -> None:
+    """Best-effort cross-process removal of Docker containers named ys_<clean_scan_id>_*."""
+    if not scan_id or not is_docker_available():
+        return
+    clean_name = "".join(c if c.isalnum() or c in "_-" else "_" for c in scan_id)
+    if not clean_name:
+        return
+    prefix = f"ys_{clean_name}_"
+    try:
+        res = subprocess.run(
+            [get_docker_cmd(), "ps", "-q", "--filter", f"name=^{prefix}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        cids = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+        if cids:
+            subprocess.run(
+                [get_docker_cmd(), "rm", "-f", *cids],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+    except Exception:
+        pass
+
+
 def mark_scan_cancelled(scan_id: str) -> None:
     """
     Marks a scan session as cancelled across BOTH local process memory and shared
     cross-container channels (shared session_dir `.cancelled` marker + Redis key),
-    and immediately terminates any active local subprocesses or containers.
+    and immediately terminates any active local or cross-process subprocesses/containers.
     """
     global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
     if not scan_id:
@@ -133,7 +167,7 @@ def mark_scan_cancelled(scan_id: str) -> None:
         except Exception:
             pass
 
-    # 4. Remove and stop all active local docker containers belonging to this scan
+    # 4. Remove and stop all active docker containers belonging to this scan (in-process + cross-process)
     for container_name in containers:
         try:
             subprocess.run(
@@ -144,6 +178,9 @@ def mark_scan_cancelled(scan_id: str) -> None:
             )
         except Exception:
             pass
+
+    if not containers:
+        _remove_scan_containers_by_prefix(scan_id)
 
 
 def is_scan_cancelled(scan_id: str) -> bool:
@@ -631,7 +668,14 @@ def run_local_tool(
 
         disable_timeout = os.getenv("DISABLE_TOOL_TIMEOUT", "true").lower() in ("true", "1", "yes")
         effective_timeout = None if (disable_timeout or timeout is None or (isinstance(timeout, (int, float)) and timeout <= 0)) else timeout
-        stdout, stderr = proc.communicate(timeout=effective_timeout)
+        stdout, stderr = _communicate_with_idle_watchdog(
+            proc=proc,
+            cmd=cmd,
+            volume_dir=cwd,
+            hard_timeout=effective_timeout,
+            idle_timeout=None,
+            scan_id=scan_id,
+        )
 
         if scan_id and is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} was cancelled by user.")

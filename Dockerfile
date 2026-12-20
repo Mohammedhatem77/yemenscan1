@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpcap-dev \
     dnsutils \
     musl \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy pre-compiled, official security tool binaries into PATH as safe fallbacks

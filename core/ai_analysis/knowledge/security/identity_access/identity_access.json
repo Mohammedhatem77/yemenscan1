@@ -1,0 +1,154 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "identity_access",
+  "items": [
+    {
+      "knowledge_id": "SKB-IAM-AUTH-01",
+      "knowledge_type": "security_kb",
+      "title": "Authentication, Phishing-Resistant MFA, Session Lifecycle, and JWT Security Semantics",
+      "content": "NIST SP 800-63B-4 (Final, July 31, 2025; superseding SP 800-63B Rev. 3) defines Authentication Assurance Levels (Section 2): AAL1 allows single-factor or MFA; AAL2 requires two distinct factors and requires verifiers to offer at least one phishing-resistant option; AAL3 requires cryptographic authenticators with non-exportable private keys (Section 3.2.13, e.g., hardware TPM/Secure Element) and prohibits syncable authenticators (such as synced passkeys) at AAL3. For passwords/memorized secrets (Section 3.1.1), NIST SP 800-63B-4 mandates a minimum length of 15 characters when used as the sole authenticator (8 characters when combined with MFA), prohibits arbitrary composition rules and routine periodic forced rotation absent compromise evidence, allows full printable ASCII/Unicode and spaces, and requires blocklist screening against compromised/common passwords plus online guessing throttling. Sections 4 and 5 govern authenticator lifecycle (binding, recovery, loss, revocation) and session management (token binding, lifetimes, re-authentication). For JSON Web Tokens (IETF RFC 7519 and BCP 225 / RFC 8725), secure validation requires strict server-side algorithm allowlisting, cryptographic signature verification, and validation of exp, nbf, iss, and aud claims; because standard JWS payloads are Base64URL-encoded rather than encrypted, sensitive secrets must never be placed in unencrypted JWT claims.",
+      "source_name": "NIST SP 800-63B-4 — Digital Identity Guidelines: Authentication and Authenticator Management",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/63/B/4/final",
+      "source_version": "Revision 4 (Final, July 31, 2025 — supersedes SP 800-63B March 2020)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "auth_analysis",
+        "api_findings",
+        "web_findings",
+        "session_findings"
+      ],
+      "limitations": [
+        "Unauthenticated external scans cannot observe MFA assurance levels, password length/blocklist rules, key exportability, password-hash work factors, or server-side JWT key rotation.",
+        "Seeing a Base64URL-encoded JWT payload is normal for JWS and is not a vulnerability unless sensitive secrets are embedded inside it."
+      ],
+      "integrity_hash": "c4e2c3f81827a506b80f47fcf21b3f4374a25818ba6c9843b42c331cedab4285",
+      "review_status": "draft",
+      "domain": "identity_access",
+      "source_section": "Section 2 (AALs & Phishing Resistance), Section 3.1.1 (Passwords), Section 3.2.13 (Key Exportability), Section 4 (Lifecycle), Section 5 (Session Management)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Authentication, AAL1–AAL3 phishing-resistance, password length/blocklist, non-exportable key, lifecycle, and session rules follow NIST SP 800-63B-4 directly; JWT rules follow RFC 7519 and RFC 8725 (BCP 225); external black-box observability limits are ISAE analytical guidance.",
+      "additional_sources": [
+        {
+          "source_name": "IETF RFC 7519 — JSON Web Token (JWT)",
+          "source_url": "https://www.rfc-editor.org/info/rfc7519",
+          "source_version": "RFC 7519 (May 2015)",
+          "source_section": "Section 7 (Creating and Validating JWTs) & Section 11 (Security Considerations)",
+          "source_status": "current",
+          "divergence_note": null
+        },
+        {
+          "source_name": "IETF RFC 8725 (BCP 225) — JSON Web Token Best Current Practices",
+          "source_url": "https://www.rfc-editor.org/info/rfc8725",
+          "source_version": "RFC 8725 / BCP 225 (February 2020)",
+          "source_section": "Section 3 (Best Practices: Algorithm Verification, Signature Validation, Claim Checks)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-WEB-AUTH-CRYPTO-01",
+        "SKB-IAM-AUTHZ-01",
+        "SKB-API-AUTH-RES-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Authentication, Phishing-Resistant MFA, Sessions, and JWT Controls",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Treat JWT visibility in authorized headers as normal JWS format unless secrets are stored in claims or signature validation fails.",
+          "Distinguish authentication weaknesses (identity proof) from authorization weaknesses (access permissions).",
+          "Apply NIST SP 800-63B-4 guidance (length + compromised-password blocklists + phishing-resistant MFA) rather than outdated arbitrary complexity or periodic password rotation advice."
+        ],
+        "prohibited_inferences": [
+          "Do not claim JWTs are vulnerable merely because their payload can be Base64URL-decoded.",
+          "Do not assume weak password hashing, absent MFA, or poor AAL compliance without direct evidence.",
+          "Do not recommend forced periodic 90-day password expiration or arbitrary symbol-complexity rules contrary to NIST SP 800-63B-4."
+        ],
+        "remediation_guidance": [
+          "Offer phishing-resistant MFA (AAL2/AAL3 per NIST SP 800-63B-4) for privileged accounts, enforce minimum password lengths (15+ sole / 8+ with MFA) with compromised-password blocklists and rate limiting, validate JWT signatures per RFC 8725 strict algorithm allowlists, and keep session/token lifetimes bounded."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-IAM-AUTHZ-01",
+      "knowledge_type": "security_kb",
+      "title": "Authorization Models, RBAC, Privilege Escalation, and Black-Box Proof Limits",
+      "content": "Authorization (OWASP Authorization Cheat Sheet; NIST SP 800-53 AC-3/AC-6) determines whether an authenticated or anonymous principal may perform an action on a specific resource. Role-Based Access Control (RBAC) maps permissions to roles, while Attribute/Relationship-Based controls enforce fine-grained resource ownership. Horizontal Privilege Escalation occurs when a user accesses another peer user's resources at the same role level; Vertical Privilege Escalation occurs when a lower-privileged user gains higher-privileged (e.g., administrative) capabilities. Proving authorization failures in black-box testing requires explicit evidence of unauthorized resource access across distinct privilege contexts.",
+      "source_name": "OWASP Authorization Cheat Sheet & NIST SP 800-53 Rev. 5",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html",
+      "source_version": "OWASP Cheat Sheet Series (verified 2026-12-09) / NIST SP 800-53 Rev. 5",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "authorization_analysis",
+        "api_findings",
+        "web_findings"
+      ],
+      "limitations": [
+        "Unauthenticated external scans can only detect publicly exposed restricted resources, not peer-to-peer horizontal escalation."
+      ],
+      "integrity_hash": "709a5b2818a402024af7405e948fd7b551f69602a382dfbe70021142c74ecd5b",
+      "review_status": "draft",
+      "domain": "identity_access",
+      "source_section": "RBAC, ABAC, Deny by Default, and NIST AC-3 (Access Enforcement)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Authorization models follow OWASP Authorization Cheat Sheet and NIST SP 800-53; black-box proof limits prevent unfounded privilege escalation claims.",
+      "additional_sources": [
+        {
+          "source_name": "NIST SP 800-53 Rev. 5",
+          "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+          "source_version": "Rev. 5",
+          "source_section": "AC-3 (Access Enforcement) & AC-6 (Least Privilege)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-API-AUTHZ-01",
+        "SKB-WEB-ACCESS-FILE-01",
+        "SKB-TERM-PAIRS-02"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Authorization and Privilege Escalation Analysis",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Clearly distinguish Authentication (who the caller is) from Authorization (what the caller is permitted to do).",
+          "Require cross-role or cross-tenant proof before asserting Vertical or Horizontal Privilege Escalation."
+        ],
+        "prohibited_inferences": [
+          "Do not assert horizontal or vertical privilege escalation from an unauthenticated scan unless restricted administrative functionality was demonstrably executed without authorization."
+        ],
+        "remediation_guidance": [
+          "Enforce centralized server-side deny-by-default authorization checks combining role validation with strict object-owner verification."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

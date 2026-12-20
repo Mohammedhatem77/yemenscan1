@@ -1,0 +1,779 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "knowledge_type": "project_kb",
+  "kb_version": "pkb-1.0.0",
+  "schema_version": "1.0.0",
+  "project_version": "yemenscan-live-2026.12",
+  "architecture_doc_version": "v2.2",
+  "created_at": "2026-12-09T00:00:00Z",
+  "reviewed_at": "2026-12-09T00:00:00Z",
+  "integrity_hash_notice": "Unkeyed SHA-256 content hashes verify structural integrity and drift detection only; they are not cryptographic signatures proving source authenticity against disk tampering.",
+  "domains": [
+    "concepts",
+    "architecture",
+    "scanning",
+    "tools",
+    "processing",
+    "enrichment",
+    "evidence",
+    "data_semantics",
+    "analysis",
+    "governance"
+  ],
+  "entries": [
+    {
+      "knowledge_id": "PKB-ANALYSIS-CLAIMS-01",
+      "domain": "analysis",
+      "file_path": "analysis/analysis.json",
+      "title": "Atomic Claim Architecture (11 Claim Types), Uncertainty, and Insufficient Evidence",
+      "source_name": "YemScan Architecture v2.2 & Claim Contracts",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "206fd0fa80b43f37d55567ac482e4ddb5da3b52e9a769e65088e3a91d5829ca8",
+      "depends_on": [
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-ANALYSIS-RISK-CORR-01",
+        "PKB-EVID-INTERPRETATION-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-REPORTS-01",
+      "domain": "analysis",
+      "file_path": "analysis/analysis.json",
+      "title": "Security Reports (Executive vs Technical), Deterministic Summary, and Legacy vs Planned Reporting",
+      "source_name": "YemScan Architecture v2.2 (ADR-005) & Hardened main.py",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "9cd48f1199058872f414bf2965fb9f52e25e487393b5ea54205eef88c749eeaa",
+      "depends_on": [
+        "PKB-ARCH-ISAE-BOUNDARY-01",
+        "PKB-SEM-LIFECYCLE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-RISK-CORR-01",
+      "domain": "analysis",
+      "file_path": "analysis/analysis.json",
+      "title": "Severity vs Remediation Priority, Correlation Hypotheses, and Remediation Boundaries",
+      "source_name": "YemScan Architecture v2.2 & Claim Contracts",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "faa0af038f79f636d43bbb1a72e6c30629b013635413d3c4703766c1db0b6e93",
+      "depends_on": [
+        "PKB-ANALYSIS-CLAIMS-01",
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ENRICH-EPSS-KEV-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ANALYSIS-TRUST-01",
+      "domain": "analysis",
+      "file_path": "analysis/analysis.json",
+      "title": "ISAE Five-Tier Information Trust Model",
+      "source_name": "YemScan Architecture v2.2 & ISAE Enums",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "d47468657fdbab7fc5cbe79adb1894db039c3b5861ac133ac9eb54567d86fb55",
+      "depends_on": [
+        "PKB-ANALYSIS-CLAIMS-01",
+        "PKB-EVID-INTERPRETATION-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ARCH-EXECUTION-01",
+      "domain": "architecture",
+      "file_path": "architecture/architecture.json",
+      "title": "Docker Tool Isolation, Celery/Redis Distributed Execution, and Worker Controls",
+      "source_name": "YemScan Execution Infrastructure",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "299a41e2744483153b71c7c3a759f2d66846816c8b52fc5024c8efb9c1bafabe",
+      "depends_on": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SCAN-INDEPENDENT-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ARCH-ISAE-BOUNDARY-01",
+      "domain": "architecture",
+      "file_path": "architecture/architecture.json",
+      "title": "ISAE Responsibility Boundaries and Current Implementation Status (Phases 3-5)",
+      "source_name": "YemScan Architecture v2.2 & core/ai_analysis",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "a3d739e49f3b7c53b941e5743c2c1162e6483bc2a7e85eb8dc611b899d3432f4",
+      "depends_on": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-GOV-ADR007-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ARCH-LAYERS-01",
+      "domain": "architecture",
+      "file_path": "architecture/architecture.json",
+      "title": "YemScan Five-Layer Architecture (Live Implementation vs Target Design)",
+      "source_name": "YemScan Architecture v2.2 & Application Codebase",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "85b9d005288395ac977280e8c70d514e4797537d7680ec57107ac4c4ec5c35d4",
+      "depends_on": [
+        "PKB-ARCH-STORAGE-01",
+        "PKB-ARCH-EXECUTION-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ARCH-STORAGE-01",
+      "domain": "architecture",
+      "file_path": "architecture/architecture.json",
+      "title": "PostgreSQL vs Filesystem Storage and Live Schema vs DB3 Target Schema",
+      "source_name": "YemScan DB3 Migration Plan & ORM Models",
+      "review_status": "approved",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "sensitivity_class": "internal",
+      "allow_external_use": false,
+      "integrity_hash": "2227c3a502bbcfd4f0c651955a8a4cc2b1a878d27fc380cfa0a2e5fd1c410cd6",
+      "depends_on": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-CONCEPT-OUT-OF-SCOPE-01",
+      "domain": "concepts",
+      "file_path": "concepts/concepts.json",
+      "title": "Explicit Out-of-Scope Boundaries and Non-Assumed Target Access",
+      "source_name": "YemScan Scope Policy & Capability Matrix",
+      "review_status": "approved",
+      "implementation_status": "OUT_OF_SCOPE",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "0cb7a0f6a7a6b033708c7c96b2d7e9222ed0cee77293823ec161572019590afe",
+      "depends_on": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SEM-COVERAGE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-CONCEPT-OVERVIEW-01",
+      "domain": "concepts",
+      "file_path": "concepts/concepts.json",
+      "title": "YemScan Platform Overview, Objectives, and Problem Statement",
+      "source_name": "YemScan Architecture v2.2 & Core Codebase",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "eb42e5d0fdf317fc18e6fcb6e9ba763194ce564fdba7923fb65035080fbf1d91",
+      "depends_on": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01",
+        "PKB-ARCH-LAYERS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-CONCEPT-SCOPE-01",
+      "domain": "concepts",
+      "file_path": "concepts/concepts.json",
+      "title": "Authorized External Attack Surface Management and Black-Box Testing Scope",
+      "source_name": "YemScan Pipeline & Target Validation Codebase",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "cc88ae10e4ab7b944ee008660be9da7c8e716a7e7290ca6f73e3ad3c21fa61ae",
+      "depends_on": [
+        "PKB-CONCEPT-OUT-OF-SCOPE-01",
+        "PKB-SCAN-ASSETS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-CVE-CVSS-01",
+      "domain": "enrichment",
+      "file_path": "enrichment/enrichment.json",
+      "title": "CVE (NIST NVD v2.0 / MITRE CVE v5) and Multi-Assessment Official CVSS Policy",
+      "source_name": "NIST NVD v2.0 & YemScan CVSS Validator",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "94e5ef1df1b0b929914bd07109bf6a5dc10c462c8f9d278fcad7044b90b28cbd",
+      "depends_on": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01",
+        "PKB-SEM-CVSS-COV-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-CWE-OWASP-01",
+      "domain": "enrichment",
+      "file_path": "enrichment/enrichment.json",
+      "title": "MITRE CWE v4.21 and Context-Aware OWASP (2025, 2021, API 2023) Mapping",
+      "source_name": "MITRE CWE Official & YemScan CWE/OWASP Knowledge Module",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "07f6e74070ea9d49757336167a6eee0313d933d8c9605cb491c474d33e1166fe",
+      "depends_on": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-EPSS-KEV-01",
+      "domain": "enrichment",
+      "file_path": "enrichment/enrichment.json",
+      "title": "FIRST.org EPSS Daily Sync and CISA KEV Atomic Tri-State Mirror",
+      "source_name": "CISA KEV & FIRST.org EPSS via YemScan Enrichment",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "2f671ec754c86061ba0f7d037eda742c31e36e424678fc4bcc8927dc7b9c5fb7",
+      "depends_on": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-LIMITS-01",
+      "domain": "enrichment",
+      "file_path": "enrichment/enrichment.json",
+      "title": "Mandatory Epistemic Rules for Missing, Stale, Conflicting, or Disputed Enrichment",
+      "source_name": "YemScan ISAE v2.2 & Enrichment Provenance Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "1b06716dd60465cb7a8bb9a0bcbe28d5922a22097b496f6691e2338ae29f6b75",
+      "depends_on": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-SEM-ENRICH-STATUS-01",
+        "PKB-SEM-AVAILABILITY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-POLICY-01",
+      "domain": "enrichment",
+      "file_path": "enrichment/enrichment.json",
+      "title": "Official Reference Data First Policy and Security Enrichment Architecture",
+      "source_name": "YemScan Security Enrichment Engine",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "db9105d54cd58540c5ac833c5204e15bd005c55a956961828d2aabbd3e5309d1",
+      "depends_on": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-ENRICH-CWE-OWASP-01",
+        "PKB-ENRICH-EPSS-KEV-01",
+        "PKB-ENRICH-LIMITS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-EVID-INTERPRETATION-01",
+      "domain": "evidence",
+      "file_path": "evidence/evidence.json",
+      "title": "Security Observation vs Security Inference and Evidence Sufficiency Rules",
+      "source_name": "YemScan ISAE Evidence & Claim Governance",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "fb80d1366d3bf92783af858b7498729a54101a5b643a7d230157ebdb6b3064e6",
+      "depends_on": [
+        "PKB-EVID-REGISTRY-01",
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-ANALYSIS-CLAIMS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-EVID-REGISTRY-01",
+      "domain": "evidence",
+      "file_path": "evidence/evidence.json",
+      "title": "Original Evidence vs Sanitized Excerpt, Representation Types, and EvidenceRegistry",
+      "source_name": "YemScan ISAE Evidence Contracts & Registry",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "b76ccd83b846c5689fe4dace6f883408d9ed7a00902425f479aa3ea51b4f6fa5",
+      "depends_on": [
+        "PKB-EVID-TYPES-01",
+        "PKB-EVID-INTERPRETATION-01",
+        "PKB-GOV-PRIVACY-CORE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-EVID-TYPES-01",
+      "domain": "evidence",
+      "file_path": "evidence/evidence.json",
+      "title": "Security Evidence Types Collected by YemScan Tools and Forensic Packaging",
+      "source_name": "YemScan Pipeline & Evidence Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "76305b2e1505fa68a8c7b821371970861086e5e35a8c4965b2146e756a0dae50",
+      "depends_on": [
+        "PKB-EVID-REGISTRY-01",
+        "PKB-EVID-INTERPRETATION-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-GOV-ADR007-01",
+      "domain": "governance",
+      "file_path": "governance/governance.json",
+      "title": "ADR-007 Separation: Data-at-Rest Encryption vs In-Transit HTTPS/TLS vs Privacy Gate",
+      "source_name": "YemScan Architecture v2.2 ADR-007",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "2e36ef0fd5532606237d4be38b69463bdb135157312db796063c9c43752199eb",
+      "depends_on": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-GOV-AUTH-ISOLATION-01",
+      "domain": "governance",
+      "file_path": "governance/governance.json",
+      "title": "Authentication, RBAC, Strict Ownership Isolation, and Administrator Boundaries",
+      "source_name": "YemScan Security, Dependencies & Scan Access Modules",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "cf696a71e5881035e55157ced489d40fadf1eb9363cdb81dab70be5d727d1d40",
+      "depends_on": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-STORAGE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-GOV-PRIVACY-CORE-01",
+      "domain": "governance",
+      "file_path": "governance/governance.json",
+      "title": "ISAE External Data Privacy Core, Final Privacy Policy Gate, and Free-Tier Prohibition",
+      "source_name": "YemScan ISAE Phase 4 Privacy & Security Core",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "44b36492d798d33e0050468b4c2257590f24ecb11eaaf7d679c4e9e058e6facd",
+      "depends_on": [
+        "PKB-GOV-ADR007-01",
+        "PKB-GOV-UNTRUSTED-KB-01",
+        "PKB-EVID-REGISTRY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-GOV-UNTRUSTED-KB-01",
+      "domain": "governance",
+      "file_path": "governance/governance.json",
+      "title": "Untrusted Content Limits, Knowledge Poisoning Defenses, PKB/SKB Separation, and PKB Versioning",
+      "source_name": "YemScan ISAE Phase 4-5 Security & Knowledge Governance",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "3b02886dee1aceeb3c398f1a4ee8c4732c4b82c20cd0990d44bb8d4e69b5fac6",
+      "depends_on": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-PROC-CATEGORIES-01",
+      "domain": "processing",
+      "file_path": "processing/processing.json",
+      "title": "Three-Category Observation Classification and QUARANTINED_TEST Exclusion",
+      "source_name": "YemScan Normalizer & ISAE Input Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "c0b0885007a23af29fa946ae660405eeb71b9a1d44c9b3c64f882b0f331e1752",
+      "depends_on": [
+        "PKB-PROC-NORMALIZATION-01",
+        "PKB-SEM-FINDING-CAT-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-PROC-NORMALIZATION-01",
+      "domain": "processing",
+      "file_path": "processing/processing.json",
+      "title": "Finding Normalization, Structured Extraction, Fingerprinting, and Deduplication",
+      "source_name": "YemScan Vulnerability Normalizer",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "d2104b54a4f436c74b3b9ae2acff006183ae163986e4105ed166a402dd822651",
+      "depends_on": [
+        "PKB-PROC-CATEGORIES-01",
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ENRICH-POLICY-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-PROC-SEVERITY-01",
+      "domain": "processing",
+      "file_path": "processing/processing.json",
+      "title": "Separation of Scanner Severity, Official Effective Severity, and Missing Severity",
+      "source_name": "YemScan CVSS Validator & Normalizer",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "4a06539b418ae2a28c853100eb6feb2b3dfb8ccf6d278c2355dc1e220f8f2d73",
+      "depends_on": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-SEM-SEVERITY-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SCAN-ASSETS-01",
+      "domain": "scanning",
+      "file_path": "scanning/scanning.json",
+      "title": "Attack Surface Asset Discovery Lifecycle and Scope Classification",
+      "source_name": "YemScan Scope Classifier & Asset Pipeline",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "c995242e9e21931ca399aa5034c29e4da4559ac6b319a6b6ed3aed9685c2f66a",
+      "depends_on": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-TOOL-SUBFINDER-01",
+        "PKB-TOOL-HTTPX-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SCAN-GUARDS-01",
+      "domain": "scanning",
+      "file_path": "scanning/scanning.json",
+      "title": "Zero-Target Guard, Partial Completion, Failure Handling, and Cancellation",
+      "source_name": "YemScan Pipeline Guards",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "1d6fe8cf35363350c78201a32ec55853cc1b76ea129dac3e757cf52879f8e135",
+      "depends_on": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SEM-COVERAGE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SCAN-INDEPENDENT-01",
+      "domain": "scanning",
+      "file_path": "scanning/scanning.json",
+      "title": "Independent Scanning Mode: Single-Tool Execution and Nuclei Catalog Selection",
+      "source_name": "YemScan Standalone Tools & Nuclei Catalog Routers",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "440dccc29e336c0e8b870a3e031bc5b7edf6bc4aea58cad546f3f9ab9aa65f79",
+      "depends_on": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-SEM-COVERAGE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SCAN-SEQUENTIAL-01",
+      "domain": "scanning",
+      "file_path": "scanning/scanning.json",
+      "title": "Sequential Scanning Pipeline: Stages 0-3, Data Flow, Profiles, and Resumption",
+      "source_name": "YemScan Sequential Pipeline",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "6cf0b264f99b30c93b40bc9030eb3f054a8c828ac595b45278a3a940a668e1da",
+      "depends_on": [
+        "PKB-SCAN-INDEPENDENT-01",
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SCAN-ASSETS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-AVAILABILITY-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: DataAvailabilityState vs ReferenceQualityFlags",
+      "source_name": "YemScan ISAE Enums & Provenance Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "562c00454c524383c447613f3eb95179552fd0535b2b0a0612b074e2eec22bbb",
+      "depends_on": [
+        "PKB-SEM-ENRICH-STATUS-01",
+        "PKB-SEM-LIFECYCLE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-COVERAGE-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: Scan Coverage vs Analysis Coverage and 4-State Zero Findings",
+      "source_name": "YemScan ISAE Coverage Manifest & Enums",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "c8f57c54f5c0714b2e9408ee0af7f2cc73a42d48511806edf6dd063edaa5472a",
+      "depends_on": [
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SEM-LIFECYCLE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-CVSS-COV-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: cvss_coverage_percentage and CVSS Verification Counters",
+      "source_name": "YemScan Normalizer & ComputedStatistics",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "cab0eb2e8688ec21c5ac2fd604779a208caa8da79ab1d82bbc13ab3179f96071",
+      "depends_on": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-ENRICH-STATUS-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: EnrichmentVerificationStatus",
+      "source_name": "YemScan ISAE Enums & Enrichment Service",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "65677828b27e2967fa7ac9cb2fa6e99befc91cae015528c1df6eeab18ea15a30",
+      "depends_on": [
+        "PKB-SEM-AVAILABILITY-01",
+        "PKB-ENRICH-LIMITS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-FINDING-CAT-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: finding_category",
+      "source_name": "YemScan Normalizer & ISAE Input Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "e7aeb573eef1d0cf7199eb9cbcf1b19c8a74bb18d397853776ad3a46081889bf",
+      "depends_on": [
+        "PKB-PROC-CATEGORIES-01",
+        "PKB-SEM-STATS-SCOPE-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-LIFECYCLE-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: Four-Axis Lifecycle, Publishability, and DataLimitationRecord",
+      "source_name": "YemScan ISAE Lifecycle & Provenance Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "d9b461a5343b0f7e01b411294f5029b86603cc59806bda3cd4283e9ef62115d9",
+      "depends_on": [
+        "PKB-SEM-COVERAGE-01",
+        "PKB-SEM-AVAILABILITY-01",
+        "PKB-ANALYSIS-REPORTS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-SEVERITY-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: scanner_severity, effective_severity, and severity_source",
+      "source_name": "YemScan CVSS Validator & Findings Model",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "bb88e81618b83ac33b983a05f6f129ff7f6a303dc676472477b4f893eebc0f9e",
+      "depends_on": [
+        "PKB-PROC-SEVERITY-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-SEM-STATS-SCOPE-01",
+      "domain": "data_semantics",
+      "file_path": "data_semantics/data_semantics.json",
+      "title": "Data Semantics: ComputedStatistics Scope (full_scan vs batch) and batch_statistics",
+      "source_name": "YemScan ISAE Input Contracts",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "6581698330010fbb215a41f58c3fb5bec10c70e90934041f060695c14a990b2f",
+      "depends_on": [
+        "PKB-SEM-FINDING-CAT-01",
+        "PKB-SEM-CVSS-COV-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-HTTPX-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "httpx: Live Web Service Probing and Technology Fingerprinting (v1.12.0)",
+      "source_name": "ProjectDiscovery httpx Docs & YemScan Stage 2",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "3d4384537fdf555a9c6a2a18fb388392f9680f8a1f9b73b4f72f9aff1abe0a61",
+      "depends_on": [
+        "PKB-TOOL-NAABU-01",
+        "PKB-TOOL-KITERUNNER-01",
+        "PKB-SCAN-ASSETS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-KITERUNNER-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Kiterunner: Content-Aware API Route Discovery (v1.0.2-yemscan1)",
+      "source_name": "Assetnote Kiterunner Docs & YemScan Stage 2",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "fb8d42a3604cba7a33dbf8b4880c470f89bf5c9fbbe8827e85f6f05bff9da5b9",
+      "depends_on": [
+        "PKB-TOOL-HTTPX-01",
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-ENRICH-CWE-OWASP-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-NAABU-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Naabu: Network Port Discovery (v2.6.1)",
+      "source_name": "ProjectDiscovery Naabu Docs & YemScan Stage 1",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "c86625803ed94da97d0a2a2dc7b850ba07d286b6f17f5a19e436ddefd7a24d62",
+      "depends_on": [
+        "PKB-TOOL-SUBFINDER-01",
+        "PKB-TOOL-HTTPX-01",
+        "PKB-SCAN-GUARDS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-NUCLEI-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Nuclei: Template-Based Vulnerability Scanning and Shared Template Catalog (v3.11.1)",
+      "source_name": "ProjectDiscovery Nuclei Docs & YemScan Stage 3 / Shared Infrastructure",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "10da2f71379a6ff43f802ea962227e643a2053e3e7b16c72c1408666b3f0b0b8",
+      "depends_on": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SCAN-INDEPENDENT-01",
+        "PKB-TOOL-WAPITI-01",
+        "PKB-PROC-NORMALIZATION-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-ORIGIN-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Origin Recon and WAF/CDN Detection Module (Stage 0 / Standalone origin)",
+      "source_name": "YemScan Origin Recon Module",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "dd6582a4b6337365b0bbafd5adf69de94fcadb7b7115df6b5f1ffae72d28704a",
+      "depends_on": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NAABU-01",
+        "PKB-TOOL-HTTPX-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-SUBFINDER-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Subfinder: Passive Subdomain Enumeration (v2.17.0)",
+      "source_name": "ProjectDiscovery Subfinder Docs & YemScan Stage 1",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "77e0c834a86ff02fa5ada703f5fa5fce888bb0a66b23508521acd8528829f932",
+      "depends_on": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NAABU-01",
+        "PKB-SCAN-ASSETS-01"
+      ]
+    },
+    {
+      "knowledge_id": "PKB-TOOL-WAPITI-01",
+      "domain": "tools",
+      "file_path": "tools/tools.json",
+      "title": "Wapiti: Dynamic Application Security Testing / DAST (v3.3.2)",
+      "source_name": "Wapiti Official Docs & YemScan Stage 3",
+      "review_status": "approved",
+      "implementation_status": "IMPLEMENTED",
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "integrity_hash": "9cf6d1183721f2a49c58f84af36b85fd22ad2b0914642e6131b1cfd3824d28f2",
+      "depends_on": [
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-PROC-NORMALIZATION-01"
+      ]
+    }
+  ],
+  "bundle_fingerprint": "c6b4beab6760c80232077e8214f28e530b9e2651062714feb57f53975b1d412c"
+}

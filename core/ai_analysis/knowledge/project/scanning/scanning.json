@@ -1,0 +1,234 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "scanning",
+  "items": [
+    {
+      "knowledge_id": "PKB-SCAN-ASSETS-01",
+      "knowledge_type": "project_kb",
+      "title": "Attack Surface Asset Discovery Lifecycle and Scope Classification",
+      "content": "YemScan distinguishes five progressive asset lifecycle stages: (1) Discovery (root domain, passive subdomains, candidate origin IPs, open ports); (2) Liveness Verification (httpx HTTP/HTTPS probing and response inspection); (3) Scope Classification (core/scope_classifier.py classifies assets using CNAME/ASN/hosting-panel/redirect signatures into first-party in-scope, cloud_cdn reverse proxy, cloud_paas first-party hosting, or third_party_saas such as Google Workspace, Microsoft 365, Shopify, Zendesk, MoodleCloud); (4) Active Probing and Scanning (Kiterunner, Nuclei, Wapiti run strictly on in-scope assets; third_party_saas and external redirects follow a strict Zero-Touch Policy and are inventoried only); (5) Finding Association (vulnerabilities and observations link to specific assets or, in DB3 target design, a Root Target Asset).",
+      "source_name": "YemScan Scope Classifier & Asset Pipeline",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "asset_analysis",
+        "scope_interpretation",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Discovered subdomains or third-party CNAMEs are NOT automatically authorized for active scanning.",
+        "Detecting an asset, port, service, or technology is an attack-surface observation, not proof of a vulnerability."
+      ],
+      "integrity_hash": "c995242e9e21931ca399aa5034c29e4da4559ac6b319a6b6ed3aed9685c2f66a",
+      "review_status": "approved",
+      "domain": "scanning",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-CONCEPT-SCOPE-01",
+        "PKB-TOOL-SUBFINDER-01",
+        "PKB-TOOL-HTTPX-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/scope_classifier.py",
+          "symbol_or_section": "KNOWN_PROVIDERS & classify_scope & load_scoped_urls",
+          "line_range": "L12-L584",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "Scope Guard Enforcement",
+          "line_range": "L454-L582",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "Assets ORM Model",
+          "line_range": "L120-L145",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SCAN-GUARDS-01",
+      "knowledge_type": "project_kb",
+      "title": "Zero-Target Guard, Partial Completion, Failure Handling, and Cancellation",
+      "content": "In core/pipeline.py, if Phase 1 and Phase 2 yield zero open ports and zero live web URLs, the Zero-Target Guard skips Kiterunner, Nuclei, and Wapiti and ends the scan with final_status='blocked_no_targets' (has_error=True) rather than falsely declaring a clean completed scan. If open ports exist without live HTTP/HTTPS services, web tools are skipped and final_status='partial'. If some tools fail while others succeed, final_status='partial'; if all tools fail, final_status='failed'; if cancelled by the user, final_status='stopped'. Analysts and AI must inspect tool_statuses and final_status before interpreting zero findings.",
+      "source_name": "YemScan Pipeline Guards",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "sequential_scan",
+        "coverage_observation",
+        "zero_findings"
+      ],
+      "limitations": [
+        "blocked_no_targets may reflect WAF blocking, firewall drops, DNS failure, or offline hosts — it does not prove target safety."
+      ],
+      "integrity_hash": "1d6fe8cf35363350c78201a32ec55853cc1b76ea129dac3e757cf52879f8e135",
+      "review_status": "approved",
+      "domain": "scanning",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SEM-COVERAGE-01",
+        "PKB-CONCEPT-OUT-OF-SCOPE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "Zero-Target Guard & Final Status Resolution",
+          "line_range": "L387-L453",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "Tool Outcome Aggregation",
+          "line_range": "L630-L697",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SCAN-INDEPENDENT-01",
+      "knowledge_type": "project_kb",
+      "title": "Independent Scanning Mode: Single-Tool Execution and Nuclei Catalog Selection",
+      "content": "Independent Scanning allows authenticated analyst/admin users to execute a single security tool on demand without running prior discovery stages. Supported standalone tools in core/tasks.py (ALLOWED_STANDALONE_TOOLS) are: subfinder (domain input), naabu (host/IP with optional ports), httpx (one or more host/URL targets), kiterunner (live target URL), nuclei (target URL with severity/category/tags or PostgreSQL catalog template selection via routers/standalone_nuclei.py), wapiti (target URL with modules and profile), and origin (domain WAF/origin recon). Each tool validates targets via core/target_validator.py and writes isolated session results.json. Because independent runs execute only one tool, they do NOT provide full attack-surface or multi-stage vulnerability coverage.",
+      "source_name": "YemScan Standalone Tools & Nuclei Catalog Routers",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "independent_scan",
+        "coverage_observation",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Exploratory standalone scans (subfinder, naabu, httpx, kiterunner, origin) never run vulnerability scanners; zero findings must map to zero_findings_no_vuln_scanner.",
+        "Independent Nuclei catalog execution requires an activated template repository version (staging versions cannot execute scans)."
+      ],
+      "integrity_hash": "440dccc29e336c0e8b870a3e031bc5b7edf6bc4aea58cad546f3f9ab9aa65f79",
+      "review_status": "approved",
+      "domain": "scanning",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-TOOL-NUCLEI-01",
+        "PKB-SEM-COVERAGE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/tasks.py",
+          "symbol_or_section": "ALLOWED_STANDALONE_TOOLS & celery_run_standalone_tool",
+          "line_range": "L33-L220",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "routers/standalone_tools.py",
+          "symbol_or_section": "Standalone Tools Router Facade",
+          "line_range": "L1-L40",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "routers/standalone_nuclei.py",
+          "symbol_or_section": "Independent Nuclei Catalog API",
+          "line_range": "L49-L150",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-SCAN-SEQUENTIAL-01",
+      "knowledge_type": "project_kb",
+      "title": "Sequential Scanning Pipeline: Stages 0-3, Data Flow, Profiles, and Resumption",
+      "content": "Live sequential scanning in core/pipeline.py (run_full_pipeline) executes four ordered phases on a target domain: Stage 0 (Origin Recon & WAF/CDN detection via origin_recon.py -> waf_bypass.json); Phase 1 Discovery (Subfinder passive subdomains -> subdomains.txt; Naabu port scan on root domain + subdomains + verified safe Origin IP -> ports.txt); Phase 2 Web & API Probing (httpx live HTTP/HTTPS and tech detection on ports.txt -> active_urls.json/txt; Scope Guard filtering via scope_classifier.py to exclude third-party SaaS; Kiterunner API route probing on in-scope URLs -> api_endpoints.json/txt); Phase 3 Vulnerability Scanning (Nuclei on in-scope prepared targets -> nuclei_findings.json; Wapiti DAST on in-scope URLs -> wapiti_findings.json; unify_and_save_vulnerabilities -> unified_vulnerabilities.json; package_session_evidence_and_metadata -> scan_metadata.json and raw_evidence/). Live code supports three profiles ('safe', 'dast_light', 'deep') governing port scope, timeouts, concurrency, and Wapiti form/injection modules, plus artifact-aware resumption (resume=True) skipping tools with completed metadata.",
+      "source_name": "YemScan Sequential Pipeline",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "sequential_scan",
+        "coverage_observation",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Stage outputs feed downstream stages: empty or failed upstream discovery directly restricts downstream scanning coverage.",
+        "Execution order is conditioned by Zero-Target Guard, Scope Guard, cancellation signals, and resume checkpoints."
+      ],
+      "integrity_hash": "6cf0b264f99b30c93b40bc9030eb3f054a8c828ac595b45278a3a940a668e1da",
+      "review_status": "approved",
+      "domain": "scanning",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-SCAN-INDEPENDENT-01",
+        "PKB-SCAN-GUARDS-01",
+        "PKB-SCAN-ASSETS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/pipeline.py",
+          "symbol_or_section": "run_full_pipeline & package_session_evidence_and_metadata",
+          "line_range": "L20-L697",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "config",
+          "artifact_name": "scan_capability_matrix.json",
+          "symbol_or_section": "scan_profiles",
+          "line_range": "L9-L84",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "docs/DB3_MIGRATION_PLAN.md",
+          "symbol_or_section": "Section 1.3 Unified Sequential Mode",
+          "line_range": "L24",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "Live core/pipeline.py (L156) and scan_capability_matrix.json still use 3 profiles ('safe', 'dast_light', 'deep'), whereas docs/DB3_MIGRATION_PLAN.md (L24) records a target DB.3 decision to replace Safe/Deep with a single unified Sequential Scanning mode."
+      ]
+    }
+  ]
+}

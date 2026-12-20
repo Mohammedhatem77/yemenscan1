@@ -1,0 +1,312 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "enrichment",
+  "items": [
+    {
+      "knowledge_id": "PKB-ENRICH-CVE-CVSS-01",
+      "knowledge_type": "project_kb",
+      "title": "CVE (NIST NVD v2.0 / MITRE CVE v5) and Multi-Assessment Official CVSS Policy",
+      "content": "CVE records are fetched from NIST NVD API v2.0 (with rolling 30s rate limits via Redis or local lock; TTL 7 days for analyzed CVEs and 24 hours for incomplete NVD statuses such as Awaiting/Undergoing Analysis) and MITRE CVE Services v5. Published CVSS assessments (v2.0, v3.0, v3.1, v4.0) are validated syntactically against official FIRST metric domains without recomputing scores, and ALL assessments (NVD Primary/Secondary, CNA, ADP) are retained verbatim in cvss_assessments. For primary display ONLY, YemScan applies its deterministic Project Display Policy: (1) NVD Primary (v4.0 > v3.1 > v3.0 > v2.0), (2) Official CNA/ADP, (3) NVD Secondary. Divergence between NVD and CNA is preserved as legitimate independent assessment variance (has_source_divergence), NEVER averaged or chosen by maximum.",
+      "source_name": "NIST NVD v2.0 & YemScan CVSS Validator",
+      "source_url": "https://nvd.nist.gov/developers/vulnerabilities",
+      "source_version": "NVD-v2.0 / FIRST-CVSS-2.0-4.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "enrichment",
+        "cve_analysis",
+        "cvss_interpretation",
+        "risk_interpretation"
+      ],
+      "limitations": [
+        "YemScan's display preference order is a project policy, NOT an official FIRST/NIST authority-ranking standard.",
+        "CVSS 0.0 maps to qualitative severity 'NONE' (v3.x/v4.0), distinct from 'INFORMATIONAL' or 'UNAVAILABLE'."
+      ],
+      "integrity_hash": "94e5ef1df1b0b929914bd07109bf6a5dc10c462c8f9d278fcad7044b90b28cbd",
+      "review_status": "approved",
+      "domain": "enrichment",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01",
+        "PKB-SEM-CVSS-COV-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/cvss_validator.py",
+          "symbol_or_section": "CVSS_SELECTION_POLICY & select_preferred_cvss_assessment",
+          "line_range": "L79-L530",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/enrichment_service.py",
+          "symbol_or_section": "NVD TTL & enrich_cve_batch",
+          "line_range": "L68-L78",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/threat_intel_client.py",
+          "symbol_or_section": "fetch_nvd_cve & fetch_mitre_cve",
+          "line_range": "L286-L680",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "NIST NVD",
+          "symbol_or_section": "NVD Vulnerability API v2.0",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-CWE-OWASP-01",
+      "knowledge_type": "project_kb",
+      "title": "MITRE CWE v4.21 and Context-Aware OWASP (2025, 2021, API 2023) Mapping",
+      "content": "CWE definitions are seeded and synced from official MITRE CWE v4.21 records (core/data/mitre_cwe_owasp_official.json and MITRE CWE REST API v1) into cwe_definitions, preserving Status and MappingNotes.Usage. NVD non-weakness placeholders (NVD-CWE-noinfo, NVD-CWE-Other) are separated into nvd_cwe_placeholders and NEVER stored as CWE IDs. Forced parent-child CWE traversal for OWASP mapping is prohibited. OWASP Top 10:2025 is the primary web taxonomy alongside historical OWASP Top 10:2021; OWASP API Security Top 10:2023 is applied ONLY when API context is verified (is_api_context via assess_api_context). Being mapped to a CWE or OWASP category describes weakness taxonomy only, NOT proof of exploitability.",
+      "source_name": "MITRE CWE Official & YemScan CWE/OWASP Knowledge Module",
+      "source_url": "https://cwe.mitre.org/",
+      "source_version": "CWE-v4.21 / OWASP-2025-2021-API2023",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "enrichment",
+        "cwe_owasp_interpretation",
+        "api_context"
+      ],
+      "limitations": [
+        "Non-API web findings must not receive OWASP API Top 10:2023 categories.",
+        "CWE/OWASP taxonomy classification alone never proves target exploitability."
+      ],
+      "integrity_hash": "07f6e74070ea9d49757336167a6eee0313d933d8c9605cb491c474d33e1166fe",
+      "review_status": "approved",
+      "domain": "enrichment",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/cwe_owasp_kb.py",
+          "symbol_or_section": "evaluate_cwe_mapping_policy, resolve_owasp_for_cwes, assess_api_context",
+          "line_range": "L300-L1795",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/threat_intel_client.py",
+          "symbol_or_section": "_extract_valid_cwes_and_placeholders & fetch_mitre_cwe",
+          "line_range": "L176-L185",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "CWEDefinition",
+          "line_range": "L275-L306",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "MITRE CWE",
+          "symbol_or_section": "CWE Official Portal",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-EPSS-KEV-01",
+      "knowledge_type": "project_kb",
+      "title": "FIRST.org EPSS Daily Sync and CISA KEV Atomic Tri-State Mirror",
+      "content": "FIRST.org EPSS scores (epss_score in [0, 1], epss_percentile in [0, 1], epss_date) are fetched in batches from api.first.org with 24-hour TTL and monotonic date protection so older snapshots never overwrite newer official EPSS dates. CISA KEV is synchronized as an atomic full PostgreSQL mirror (cisa_kev_entries) with schema and record-count verification, tracking withdrawn CVEs via is_active/removed_at. KEV membership on catalog rows is strictly tri-state: True (verified present in active KEV mirror), False (verified absent in synced mirror), or None (mirror unavailable, stale, or not applicable — never coerced to False).",
+      "source_name": "CISA KEV & FIRST.org EPSS via YemScan Enrichment",
+      "source_url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+      "source_version": "CISA-KEV / FIRST-EPSS-v1",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "enrichment",
+        "risk_interpretation",
+        "remediation_priority"
+      ],
+      "limitations": [
+        "EPSS is a statistical probability estimate of in-the-wild exploitation over 30 days, NOT proof of target exploitation.",
+        "Absence from CISA KEV (is_cisa_kev=False) does NOT prove a CVE is unexploited or safe."
+      ],
+      "integrity_hash": "2f671ec754c86061ba0f7d037eda742c31e36e424678fc4bcc8927dc7b9c5fb7",
+      "review_status": "approved",
+      "domain": "enrichment",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-ENRICH-LIMITS-01",
+        "PKB-ANALYSIS-RISK-CORR-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/enrichment_service.py",
+          "symbol_or_section": "sync_cisa_kev_to_db & sync_epss_for_catalog",
+          "line_range": "L739-L1089",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/threat_intel_client.py",
+          "symbol_or_section": "fetch_cisa_kev_feed & fetch_epss_batch",
+          "line_range": "L201-L758",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "CISAKEVEntry & VulnerabilityCatalog KEV/EPSS columns",
+          "line_range": "L198-L336",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "external_official_doc",
+          "artifact_name": "CISA",
+          "symbol_or_section": "Known Exploited Vulnerabilities Catalog",
+          "line_range": null,
+          "verified_scope": "official_tool_doc"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-LIMITS-01",
+      "knowledge_type": "project_kb",
+      "title": "Mandatory Epistemic Rules for Missing, Stale, Conflicting, or Disputed Enrichment",
+      "content": "When interpreting enriched findings, ISAE MUST obey six non-negotiable epistemic rules: (1) Absence of a CVE ID does NOT mean absence of a vulnerability (custom web/DAST flaws frequently lack CVEs); (2) Absence of a CVSS score (None/UNAVAILABLE/PENDING) NEVER means score 0.0 or low severity; (3) Absence of EPSS does NOT mean zero exploitation probability; (4) Absence from CISA KEV does NOT prove non-exploitation; (5) Detecting a software version or technology alone does NOT prove all associated CVEs apply to the target; (6) Quality flags (is_stale, has_internal_conflict, has_source_divergence, is_disputed) must be disclosed explicitly in claim limitations without silently choosing or altering upstream numbers.",
+      "source_name": "YemScan ISAE v2.2 & Enrichment Provenance Contracts",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "enrichment",
+        "all_analyses",
+        "anti_hallucination",
+        "limitations_disclosure"
+      ],
+      "limitations": [
+        "Official references describe global vulnerability properties and never independently confirm target exploitability."
+      ],
+      "integrity_hash": "1b06716dd60465cb7a8bb9a0bcbe28d5922a22097b496f6691e2338ae29f6b75",
+      "review_status": "approved",
+      "domain": "enrichment",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-POLICY-01",
+        "PKB-SEM-ENRICH-STATUS-01",
+        "PKB-SEM-AVAILABILITY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "contract",
+          "artifact_name": "core/ai_analysis/contracts/provenance.py",
+          "symbol_or_section": "ReferenceQualityFlags & EnrichmentReference",
+          "line_range": "L45-L181",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 9.2 & Section 10.2",
+          "line_range": "L1062-L1082",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ENRICH-POLICY-01",
+      "knowledge_type": "project_kb",
+      "title": "Official Reference Data First Policy and Security Enrichment Architecture",
+      "content": "YemScan's Security Enrichment Engine (core/enrichment_service.py, core/threat_intel_client.py, core/cvss_validator.py, core/cwe_owasp_kb.py) enforces 'Official Reference Data First': ZERO local CVSS base score calculation, ZERO default CVSS scores, ZERO custom P1-P5 risk formulas, ZERO hardcoded offline KEV fallbacks, and ZERO prose-regex CWE guessing. Outbound enrichment requests transmit ONLY validated CVE-YYYY-NNNN or CWE-NNN identifiers and NEVER target domains, IPs, URLs, or scan evidence. Per-source sync metadata, versions, timestamps, and errors are tracked in PostgreSQL (enrichment_sync_metadata). ISAE and Gemini have ZERO authority to assign, modify, or fabricate CVE, CWE, CVSS, EPSS, KEV, or OWASP values.",
+      "source_name": "YemScan Security Enrichment Engine",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "enrichment",
+        "all_analyses",
+        "anti_hallucination"
+      ],
+      "limitations": [
+        "PKB explains enrichment semantics only; PKB never replaces the live Security Enrichment Engine."
+      ],
+      "integrity_hash": "db9105d54cd58540c5ac833c5204e15bd005c55a956961828d2aabbd3e5309d1",
+      "review_status": "approved",
+      "domain": "enrichment",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ENRICH-CVE-CVSS-01",
+        "PKB-ENRICH-CWE-OWASP-01",
+        "PKB-ENRICH-EPSS-KEV-01",
+        "PKB-ENRICH-LIMITS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/enrichment_service.py",
+          "symbol_or_section": "Module Policy & Pipeline",
+          "line_range": "L1-L78",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/threat_intel_client.py",
+          "symbol_or_section": "Official Endpoints & Zero-Target-Leakage",
+          "line_range": "L1-L75",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "EnrichmentSyncMetadata",
+          "line_range": "L339-L360",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}

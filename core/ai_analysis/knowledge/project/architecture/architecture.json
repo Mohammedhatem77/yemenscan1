@@ -1,0 +1,235 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "architecture",
+  "items": [
+    {
+      "knowledge_id": "PKB-ARCH-EXECUTION-01",
+      "knowledge_type": "project_kb",
+      "title": "Docker Tool Isolation, Celery/Redis Distributed Execution, and Worker Controls",
+      "content": "YemScan runs external security scanners inside pinned Docker containers invoked via core/runner.py (with volume mounts scoped to the scan session directory, explicit timeouts, and real-time cancellation support). Asynchronous jobs are dispatched through Celery workers backed by Redis (core/celery_app.py and core/tasks.py), with Celery Beat for scheduled tasks and Flower for operational monitoring. When Redis/Celery is unavailable in local test contexts, task dispatch supports controlled in-process execution. Celery worker tasks re-validate standalone targets via core/target_validator.py before container execution.",
+      "source_name": "YemScan Execution Infrastructure",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "architecture",
+        "scanning",
+        "tool_execution"
+      ],
+      "limitations": [
+        "Container execution relies on Docker socket availability in web/worker services.",
+        "ISAE modules do NOT execute scanners or spawn Docker containers."
+      ],
+      "integrity_hash": "299a41e2744483153b71c7c3a759f2d66846816c8b52fc5024c8efb9c1bafabe",
+      "review_status": "approved",
+      "domain": "architecture",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-SCAN-SEQUENTIAL-01",
+        "PKB-SCAN-INDEPENDENT-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/tasks.py",
+          "symbol_or_section": "celery_run_full_pipeline & celery_run_standalone_tool",
+          "line_range": "L42-L220",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "config",
+          "artifact_name": "docker-compose.yml",
+          "symbol_or_section": "web, worker, beat, flower services",
+          "line_range": "L36-L162",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ARCH-ISAE-BOUNDARY-01",
+      "knowledge_type": "project_kb",
+      "title": "ISAE Responsibility Boundaries and Current Implementation Status (Phases 3-5)",
+      "content": "The Intelligent Security Analysis Engine (ISAE) in core/ai_analysis/ is strictly decoupled from scanning, normalization, security enrichment, PostgreSQL, Redis, Celery, FastAPI, and any specific AI model SDK. ISAE consumes read-only snapshots of observed, enriched, and computed facts to produce advisory analytical claims without modifying scan findings or reference metrics. Currently IMPLEMENTED inside core/ai_analysis/: Phase 3 (12 Pydantic v2 contracts, canonical serialization, deep immutable snapshot, evidence registry, coverage manifest, lifecycle FSM, repository protocols), Phase 4 (external data privacy core, redaction, strict pseudonymization, in-memory PseudonymizationMap, FinalPrivacyPolicyGate, HMAC PrivacyAttestation, safe logging, untrusted content guard), and Phase 5 (this PKB). Currently PLANNED (not yet implemented): SKB (Phase 6), Context Builder (Phase 7), Gemini Provider Adapter & HTTPS/TLS (Phase 8), Analysis Orchestrator (Phase 9), Validation Gateway VG-01..VG-15 (Phase 10), DB3 Persistence & Centralized Data Protection integration (Phase 11), and new Reporting/UI integration (Phase 12).",
+      "source_name": "YemScan Architecture v2.2 & core/ai_analysis",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "architecture",
+        "all_analyses",
+        "isae_governance"
+      ],
+      "limitations": [
+        "ISAE is NOT yet integrated with Gemini API or DB3 in live production.",
+        "Model switching (e.g., Gemini 3.8 Flash to a future compatible Gemini model) is an architectural contract verified in Phase 8."
+      ],
+      "integrity_hash": "a3d739e49f3b7c53b941e5743c2c1162e6483bc2a7e85eb8dc611b899d3432f4",
+      "review_status": "approved",
+      "domain": "architecture",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-ANALYSIS-TRUST-01",
+        "PKB-GOV-ADR007-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 4 & Section 6",
+          "line_range": "L89-L110",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/__init__.py",
+          "symbol_or_section": "ISAE Package Exports",
+          "line_range": "L1-L337",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/gate.py",
+          "symbol_or_section": "FinalPrivacyPolicyGate",
+          "line_range": "L184-L470",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-ARCH-LAYERS-01",
+      "knowledge_type": "project_kb",
+      "title": "YemScan Five-Layer Architecture (Live Implementation vs Target Design)",
+      "content": "YemScan is organized into five architectural layers: (1) User Interface Layer — React + TypeScript modern UI (frontend/src/App.tsx and modular pages under frontend/src/pages/ compiled to frontend/dist/index.html) is the sole active web interface served on both GET / and GET /react per main.py:270-290 and ADR-006 (legacy templates/index.html and monolithic Dashboard.tsx have been retired); (2) Application Layer — FastAPI application (main.py) with modular auth and standalone tool routers, JWT + Argon2id authentication, RBAC, and strict scan ownership; (3) Security Execution Engine — sequential pipeline and standalone tool runners executing pinned Docker tool containers via Celery/Redis; (4) Data Management Layer — PostgreSQL 15 for relational records plus per-scan filesystem artifacts under scans/; (5) AI and Reporting Layer — legacy external AI disabled by default, while ISAE (core/ai_analysis/) has completed Phases 3-5 only and is NOT yet wired into FastAPI routes, Celery workers, DB3, or Gemini.",
+      "source_name": "YemScan Architecture v2.2 & Application Codebase",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "architecture",
+        "all_analyses",
+        "system_boundaries"
+      ],
+      "limitations": [
+        "ISAE Phases 6-12 (SKB, Context Builder, Gemini Adapter, Orchestrator, VG-01..VG-15, DB3 persistence, new Reporting Engine) are PLANNED and not yet live."
+      ],
+      "integrity_hash": "85b9d005288395ac977280e8c70d514e4797537d7680ec57107ac4c4ec5c35d4",
+      "review_status": "approved",
+      "domain": "architecture",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ARCH-STORAGE-01",
+        "PKB-ARCH-EXECUTION-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 2 ADR-006 & Section 5",
+          "line_range": "L57-L61",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "main.py",
+          "symbol_or_section": "FastAPI Application & Root React UI Routes",
+          "line_range": "L270-L290",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "config",
+          "artifact_name": "docker-compose.yml",
+          "symbol_or_section": "services (db, redis, web, worker, beat, flower)",
+          "line_range": "L3-L162",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "Architecture doc v2.2 Sections 3/16/17 reference templates/index.html at GET / and frontend/src/components/Dashboard.tsx, whereas the current live worktree retired templates/index.html and Dashboard.tsx in favor of modular React pages (frontend/src/App.tsx, frontend/src/pages/) served on both GET / and GET /react (main.py:270-290)."
+      ]
+    },
+    {
+      "knowledge_id": "PKB-ARCH-STORAGE-01",
+      "knowledge_type": "project_kb",
+      "title": "PostgreSQL vs Filesystem Storage and Live Schema vs DB3 Target Schema",
+      "content": "In live runtime, YemScan persists structured relational state in PostgreSQL 15 using legacy ORM models in models/scan.py (targets, scan_sessions, assets, vulnerability_catalog, finding_cve_links, vulnerability_findings, cwe_definitions, cisa_kev_entries, enrichment_sync_metadata, ai_reports, system_settings) and models/user.py (users with email, hashed_password, is_active, role), plus Nuclei template catalog tables (template_repository_versions, nuclei_templates). Per-scan raw tool outputs, JSONL evidence, metadata JSON, and packaged raw_evidence/ live on the filesystem under scans/. Separately, models/target_schema.py defines the isolated 14-entity DB.2 target schema (scan_jobs, scan_stages, scan_artifacts, assets, asset_relationships, findings, finding_sources, security_references, finding_references, ai_analyses, reports, TargetUser). DB.3 Alembic migration has NOT been executed yet; ORM existence in target_schema.py does NOT mean those tables are active in production.",
+      "source_name": "YemScan DB3 Migration Plan & ORM Models",
+      "source_url": null,
+      "source_version": "DB.2-isolated",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "architecture",
+        "data_persistence",
+        "internal_governance"
+      ],
+      "limitations": [
+        "Restricted to INTERNAL knowledge because it details live vs target DB schema layout and migration status.",
+        "Do not assume ai_analyses or reports DB3 tables exist in live PostgreSQL until DB.3 cutover completes."
+      ],
+      "integrity_hash": "2227c3a502bbcfd4f0c651955a8a4cc2b1a878d27fc380cfa0a2e5fd1c410cd6",
+      "review_status": "approved",
+      "domain": "architecture",
+      "implementation_status": "PARTIALLY_IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-ARCH-LAYERS-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ],
+      "sensitivity_class": "internal",
+      "allow_external_use": false,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "models/scan.py",
+          "symbol_or_section": "Live ORM Models",
+          "line_range": "L38-L452",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "models/target_schema.py",
+          "symbol_or_section": "Isolated DB.2 Target ORM Schema",
+          "line_range": "L66-L851",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "doc",
+          "artifact_name": "docs/DB3_MIGRATION_PLAN.md",
+          "symbol_or_section": "Section 1-3 DB.1-DB.3 Plan",
+          "line_range": "L1-L67",
+          "verified_scope": "target_design"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": [
+        "models/target_schema.py defines TargetUser without an email column and TargetReport with analysis_id NOT NULL, whereas live auth uses models/user.py (with email) and ADR-005 proposes nullable reports.analysis_id in DB3 Revision 2."
+      ]
+    }
+  ]
+}

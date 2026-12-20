@@ -1,0 +1,26 @@
+{
+  "prompt_id": "PROMPT-TASK-COVERAGE-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "scan_coverage_assessment",
+  "title": "Scan Coverage and Testing Limitations Assessment",
+  "instruction_text": "Emit atomic coverage_observation claims summarizing tool execution status, scan mode, blind spots, and data limitations. Strictly distinguish Scan Coverage from Analysis Coverage, and NEVER conclude that Zero Findings proves the target is secure or free of vulnerabilities.",
+  "required_context_sections": [
+    "scan_coverage",
+    "computed_facts",
+    "data_availability",
+    "data_limitations",
+    "project_knowledge",
+    "security_knowledge",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "PKB-SEM-COVERAGE-01",
+    "SKB-LIMIT-SCANNER-01",
+    "SKB-LIMIT-COVERAGE-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "0ccc07403b0a7ad158614f6a817da19bc5274682759a766701a4faee02484abd"
+}

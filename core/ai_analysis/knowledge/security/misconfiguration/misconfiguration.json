@@ -1,0 +1,143 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "misconfiguration",
+  "items": [
+    {
+      "knowledge_id": "SKB-MISCFG-EXPOSED-01",
+      "knowledge_type": "security_kb",
+      "title": "Exposed Admin Interfaces, Directory Listing, Debug Mode, Verbose Errors, and Sensitive Files",
+      "content": "Security Misconfiguration (OWASP Top 10:2025 A02; formerly A05:2021) arises from insecure defaults, incomplete hardening, or operational oversights such as publicly reachable administrative consoles, enabled web-server directory indexing (CWE-548), active framework debug pages, verbose error stack traces (CWE-209), default credentials, or exposed backup/repository/environment files (.git, .env, config backups). Impact varies widely: an exposed unauthenticated configuration file containing secrets is severe, whereas an exposed login screen to an admin portal protected by MFA is primarily an attack-surface hardening concern.",
+      "source_name": "OWASP Top 10:2025 — A02 Security Misconfiguration",
+      "source_url": "https://top10.owasp.org/2025/",
+      "source_version": "2025",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "misconfiguration_analysis",
+        "nuclei_findings",
+        "web_findings"
+      ],
+      "limitations": [
+        "A match on a sensitive path (e.g., /.env or /admin) must be verified against soft-404/catch-all HTML responses."
+      ],
+      "integrity_hash": "ff98672e36e7deef900bb77cf146453328f580d5ead7d98b5927a78c2412bee7",
+      "review_status": "draft",
+      "domain": "misconfiguration",
+      "source_section": "A02:2025 Security Misconfiguration (reclassified from A05:2021)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Misconfiguration scope follows OWASP Top 10:2025 A02; context-sensitive severity differentiation and soft-404 verification checks are ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Error Handling Cheat Sheet",
+          "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html",
+          "source_version": "Cheat Sheet Series (verified 2026-12-09)",
+          "source_section": "Disabling Verbose Error Details and Debug Pages in Production",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [
+        "OWASP Top 10:2025 moved Security Misconfiguration to A02:2025 (up from A05:2021)."
+      ],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-MISCFG-HEADERS-01",
+        "SKB-EVID-DAST-01",
+        "SKB-REMED-CONFIG-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Operational Security Misconfigurations",
+        "preconditions": [
+          "Target serves actual administrative, debug, directory-index, or sensitive-file content rather than a generic 404/SPA fallback page."
+        ],
+        "supporting_evidence_types": [
+          "Response excerpt displaying authentic directory listing, debug stack trace, or sensitive configuration syntax."
+        ],
+        "insufficient_evidence_examples": [
+          "HTTP 200 on /.env whose body is the site's generic HTML homepage.",
+          "An admin login page returning HTTP 200 login form without evidence of default credentials or auth bypass."
+        ],
+        "potential_impacts": [
+          "Ranges from reconnaissance information leakage to credential/configuration exposure depending on the verified content."
+        ],
+        "interpretation_rules": [
+          "Distinguish exposed authenticated admin login portals (hardening/surface reduction) from unauthenticated admin consoles or leaked secrets."
+        ],
+        "prohibited_inferences": [
+          "Do not assume default credentials work on a discovered admin login page without evidence.",
+          "Do not claim secret leakage from a path match without verifying actual file content in evidence."
+        ],
+        "remediation_guidance": [
+          "Disable directory listing and debug modes in production, block web access to hidden repository/environment files, and restrict administrative portals to internal/VPN access."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-MISCFG-HEADERS-01",
+      "knowledge_type": "security_kb",
+      "title": "Permissive CORS, Weak TLS, Missing Hardening Controls, and Best-Practice Deviation",
+      "content": "Configuration weaknesses also include overly permissive Cross-Origin Resource Sharing (CORS) policies (specifically reflecting arbitrary untrusted Origins together with Access-Control-Allow-Credentials: true), legacy TLS protocol support, and missing browser security headers (OWASP Top 10:2025 A02; OWASP HTTP Headers Cheat Sheet). Crucially, a deviation from defense-in-depth best practices (such as missing Referrer-Policy, Permissions-Policy, or HSTS preload) is a hardening observation—it is NOT automatically an exploitable vulnerability without an enabling threat vector and sensitive endpoint context.",
+      "source_name": "OWASP Top 10:2025 & HTTP Headers Cheat Sheet",
+      "source_url": "https://cheatsheetseries.owasp.org/cheatsheets/HTTP_Headers_Cheat_Sheet.html",
+      "source_version": "OWASP Top 10:2025 / Cheat Sheet Series (verified 2026-12-09)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "misconfiguration_analysis",
+        "http_analysis",
+        "api_findings"
+      ],
+      "limitations": [
+        "Best-practice header baselines vary by endpoint type (HTML UI vs public JSON API vs static asset CDN)."
+      ],
+      "integrity_hash": "ab311606f673cb3562a9bde509819fb94a60df80ecdd5c14f8d747ff0eb89c3a",
+      "review_status": "draft",
+      "domain": "misconfiguration",
+      "source_section": "A02:2025 Security Misconfiguration & CORS/Header Hardening",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Derived from OWASP Top 10:2025 and HTTP Headers Cheat Sheet; distinguishing best-practice deviations from exploitable vulnerabilities prevents severity inflation.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-HTTP-HEADERS-01",
+        "SKB-HTTP-TLS-01",
+        "SKB-SECCFG-CORE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Hardening Deviations vs Exploitable Misconfigurations",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Classify standalone missing hardening headers as Defense-in-Depth / Configuration Hardening observations.",
+          "Escalate CORS misconfiguration concern only when untrusted Origin reflection is combined with credentialed access on sensitive endpoints."
+        ],
+        "prohibited_inferences": [
+          "Do not classify every deviation from HTTP header best practices as a confirmed high-risk vulnerability."
+        ],
+        "remediation_guidance": [
+          "Apply explicit CORS origin allowlists, disable deprecated TLS protocols, and deploy context-appropriate HTTP security headers."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

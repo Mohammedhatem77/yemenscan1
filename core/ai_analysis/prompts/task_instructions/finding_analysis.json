@@ -1,0 +1,27 @@
+{
+  "prompt_id": "PROMPT-TASK-FINDING-01",
+  "prompt_kind": "task_instruction",
+  "prompt_version": "prompt-1.0.0",
+  "task_type": "finding_analysis",
+  "title": "Finding-Level Defensive Security Analysis",
+  "instruction_text": "Analyze each finding_alias in the current batch independently using atomic finding_analysis claims. Preserve tool_name, finding_category, tool_severity, and all authoritative enrichment references untouched. Distinguish scanner observations from confirmed vulnerabilities, state applicable vs unknown preconditions, and report insufficient_evidence transparently when supporting evidence excerpts are absent or truncated.",
+  "required_context_sections": [
+    "observed_facts",
+    "enriched_facts",
+    "finding_context",
+    "evidence_context",
+    "project_knowledge",
+    "security_knowledge",
+    "data_limitations",
+    "output_contract"
+  ],
+  "required_knowledge_ids": [
+    "PKB-ANALYSIS-TRUST-01",
+    "SKB-VULN-TAXONOMY-01",
+    "SKB-PRECOND-EVAL-01"
+  ],
+  "output_contract_name": "AIAnalysisPayload",
+  "output_contract_version": "1.1.0",
+  "directive_limitation_notice": "Prompt directives guide model behavior only and do not guarantee prevention of hallucination or prompt injection; Phase 10 Validation Gateway enforces deterministic checks.",
+  "integrity_hash": "d28b237bbf616f8ad3367b908822b6542cf998625e1b145ee68fcd98dcc56a1e"
+}

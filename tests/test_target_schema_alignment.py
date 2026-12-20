@@ -41,7 +41,8 @@ from models.target_schema import (
 )
 
 
-EXPECTED_ENTITY_COUNTS = {
+# DB3 Revision 1 (DB.1–DB.2) baseline counts — preserved verbatim for revision traceability
+EXPECTED_REV1_ENTITY_COUNTS = {
     "users": 9,
     "scan_jobs": 15,
     "scan_stages": 13,
@@ -57,6 +58,21 @@ EXPECTED_ENTITY_COUNTS = {
     "ai_analyses": 8,
     "reports": 10,
 }
+
+# DB3 Revision 2 (Phase 11 ISAE) entity counts:
+# - All 12 non-AI/non-report baseline entities remain 100% unchanged (112 attributes)
+# - `ai_analyses` upgraded 8 -> 26 attributes; `reports` upgraded 10 -> 12 attributes
+# - 4 ISAE supporting entities added (55 attributes) => 18 entities, 205 attributes total
+EXPECTED_REV2_ENTITY_COUNTS = {
+    **EXPECTED_REV1_ENTITY_COUNTS,
+    "ai_analyses": 26,
+    "reports": 12,
+    "ai_analysis_checkpoints": 20,
+    "ai_analysis_repair_budgets": 10,
+    "ai_human_reviews": 20,
+    "ai_privacy_attestation_uses": 5,
+}
+EXPECTED_ENTITY_COUNTS = EXPECTED_REV2_ENTITY_COUNTS
 
 VALID_HASH_A = "a" * 64
 VALID_HASH_B = "b" * 64
@@ -110,9 +126,11 @@ def db(isolated_engine):
         # Truncate synthetic rows cleanly between tests without touching schema
         session.execute(
             text(
-                "TRUNCATE TABLE reports, ai_analyses, finding_references, security_references, "
-                "finding_sources, findings, asset_relationships, assets, scan_artifacts, "
-                "scan_stages, scan_jobs, nuclei_templates, template_repository_versions, users "
+                "TRUNCATE TABLE reports, ai_privacy_attestation_uses, ai_human_reviews, "
+                "ai_analysis_repair_budgets, ai_analysis_checkpoints, ai_analyses, "
+                "finding_references, security_references, finding_sources, findings, "
+                "asset_relationships, assets, scan_artifacts, scan_stages, scan_jobs, "
+                "nuclei_templates, template_repository_versions, users "
                 "RESTART IDENTITY CASCADE;"
             )
         )
@@ -235,7 +253,9 @@ def test_01_live_models_import_and_metadata_isolation():
     import models
 
     assert target_metadata is not database.Base.metadata
-    assert len(target_metadata.tables) == 14
+    # DB3 Revision 2: 18 entities total (14 Rev 1 entities + 4 ISAE supporting entities)
+    assert len(target_metadata.tables) == len(EXPECTED_REV2_ENTITY_COUNTS)
+    assert set(EXPECTED_REV1_ENTITY_COUNTS.keys()).issubset(set(target_metadata.tables.keys()))
 
     expected_live = {
         "users",
@@ -267,10 +287,11 @@ def test_01_live_models_import_and_metadata_isolation():
 
 
 def test_02_schema_creation_14_entities_130_attributes_and_exact_types(isolated_engine):
-    """Target schema creates all 14 entities and 130 attributes with exact FK type alignment and zero duplicate indexes."""
+    """Target schema creates all 18 DB3 Rev 2 entities (205 attrs), preserving all 12 Rev 1 baseline entities verbatim."""
     inspector = inspect(isolated_engine)
     tables = set(inspector.get_table_names(schema="public"))
-    assert tables == set(EXPECTED_ENTITY_COUNTS.keys())
+    assert tables == set(EXPECTED_REV2_ENTITY_COUNTS.keys())
+    assert set(EXPECTED_REV1_ENTITY_COUNTS.keys()).issubset(tables)
 
     with isolated_engine.connect() as conn:
         col_rows = conn.execute(
@@ -283,15 +304,24 @@ def test_02_schema_creation_14_entities_130_attributes_and_exact_types(isolated_
         ).fetchall()
 
         total_cols = len(col_rows)
-        assert total_cols == 130, f"Expected 130 attributes total, got {total_cols}"
+        assert total_cols == sum(EXPECTED_REV2_ENTITY_COUNTS.values()), (
+            f"Expected {sum(EXPECTED_REV2_ENTITY_COUNTS.values())} attributes total, got {total_cols}"
+        )
 
         by_table = {}
         for tname, cname, dtype, udt, maxlen, nullable in col_rows:
             by_table.setdefault(tname, {})[cname] = (dtype, udt, maxlen, nullable)
 
-        for tname, expected_cnt in EXPECTED_ENTITY_COUNTS.items():
+        # Verify all 12 unchanged Rev 1 baseline entities kept EXACT original column counts
+        for tname, rev1_cnt in EXPECTED_REV1_ENTITY_COUNTS.items():
+            if tname not in ("ai_analyses", "reports"):
+                assert len(by_table[tname]) == rev1_cnt, (
+                    f"Rev 1 unchanged entity '{tname}' expected {rev1_cnt} fields, got {len(by_table[tname])}"
+                )
+
+        for tname, expected_cnt in EXPECTED_REV2_ENTITY_COUNTS.items():
             assert len(by_table[tname]) == expected_cnt, (
-                f"Entity '{tname}' expected {expected_cnt} fields, got {len(by_table[tname])}"
+                f"Rev 2 entity '{tname}' expected {expected_cnt} fields, got {len(by_table[tname])}"
             )
 
         # Decision 1: Preserved PKs vs UUID new PKs & matching FKs
@@ -626,6 +656,8 @@ def test_05_cross_scan_integrity_and_not_null_asset_enforcement(db):
         id=uuid.uuid4(),
         scan_id=scan_b.id,
         model_name="gemini-1.5-flash",
+        input_fingerprint=VALID_HASH_A,
+        effective_config_hash=VALID_HASH_B,
         analysis_result={"summary": "B"},
         status="completed",
         completed_at=datetime.now(timezone.utc),
@@ -655,6 +687,8 @@ def test_06_reports_lifecycle_checks_and_multi_reports_per_analysis(db):
         id=uuid.uuid4(),
         scan_id=scan.id,
         model_name="gemini-1.5-flash",
+        input_fingerprint=VALID_HASH_A,
+        effective_config_hash=VALID_HASH_B,
         analysis_result={"exec": "ok", "tech": "ok"},
         status="completed",
         completed_at=datetime.now(timezone.utc),
@@ -915,6 +949,8 @@ def test_08_on_delete_policies_and_full_scan_cascade(db):
         id=uuid.uuid4(),
         scan_id=scan.id,
         model_name="gemini-1.5-flash",
+        input_fingerprint=VALID_HASH_A,
+        effective_config_hash=VALID_HASH_B,
         status="completed",
         completed_at=datetime.now(timezone.utc),
     )

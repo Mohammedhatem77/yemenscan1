@@ -1,0 +1,461 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Eye,
+  FileCode2,
+  Lock,
+  Play,
+  RefreshCw,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  AiAnalysisItem,
+  ArtifactItem,
+  AssetItem,
+  FindingItem,
+  ReportItem,
+  ScanJobItem,
+} from '../types/yemscan';
+import { ScanStatusBadge } from '../components/common/Badges';
+import { AssetsPage } from './AssetsPage';
+import { FindingsPage } from './FindingsPage';
+
+interface ScanDetailsPageProps {
+  scan: ScanJobItem;
+  assets: AssetItem[];
+  findings: FindingItem[];
+  artifacts: ArtifactItem[];
+  analyses: AiAnalysisItem[];
+  reports: ReportItem[];
+  onBackToScans: () => void;
+  onRefresh: () => void;
+  onCancelScan: (scanId: string) => Promise<void> | void;
+  onResumeScan?: (scanId: string) => Promise<void> | void;
+  onNavigateToAi: () => void;
+  onNavigateToReports: () => void;
+}
+
+export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
+  scan,
+  assets,
+  findings,
+  artifacts,
+  analyses,
+  reports,
+  onBackToScans,
+  onRefresh,
+  onCancelScan,
+  onResumeScan,
+  onNavigateToAi,
+  onNavigateToReports,
+}) => {
+  const [tab, setTab] = useState<'overview' | 'assets' | 'findings' | 'artifacts' | 'ai' | 'reports'>('overview');
+  const [expandedStageId, setExpandedStageId] = useState<string | null>(null);
+  const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const scanAssets = assets.filter((a) => a.scanId === scan.scanId);
+  const scanFindings = findings.filter((f) => f.scanId === scan.scanId);
+  const scanArtifacts = artifacts.filter((a) => a.scanId === scan.scanId);
+  const scanAnalyses = analyses.filter((a) => a.scanId === scan.scanId);
+  const scanReports = reports.filter((r) => r.scanId === scan.scanId);
+
+  const canCancel = ['Created', 'Scheduled', 'Running'].includes(scan.status);
+  const canResume =
+    Boolean(onResumeScan) &&
+    scan.mode === 'sequential' &&
+    ['Cancelled', 'Failed', 'Partially Completed', 'Scheduling Failed'].includes(scan.status);
+
+  return (
+    <div className="space-y-4">
+      {/* Scan Header */}
+      <div className="enterprise-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="tabular-tech text-base font-bold text-[#0F1E36]">{scan.scanId}</span>
+            <ScanStatusBadge status={scan.status} />
+            {scan.nucleiVersion && (
+              <span className="tabular-tech text-[11px] px-2 py-0.5 bg-slate-100 border border-[#E2E8F0] rounded-[4px]">
+                Nuclei {scan.nucleiVersion}
+              </span>
+            )}
+          </div>
+          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-3">
+            <span>
+              Target: <strong className="tabular-tech text-[#2563EB]">{scan.target}</strong>
+            </span>
+            <span>Mode: <strong className="capitalize text-[#0F1E36]">{scan.mode}</strong></span>
+            {scan.tool && <span>Tool: <strong className="tabular-tech">{scan.tool}</strong></span>}
+            <span>Created: <span className="tabular-tech">{scan.createdAt}</span></span>
+          </div>
+          {scan.reason && (
+            <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-[4px] inline-block mt-1">
+              {scan.reason}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onBackToScans}
+            className="px-3 py-1.5 text-xs font-medium border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to My Scans</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="px-3 py-1.5 text-xs font-medium border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          {canResume && onResumeScan && (
+            <button
+              type="button"
+              disabled={resuming}
+              onClick={async () => {
+                setResuming(true);
+                try {
+                  await onResumeScan(scan.scanId);
+                } finally {
+                  setResuming(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-[4px] flex items-center gap-1"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{resuming ? 'Resuming...' : 'Resume Scan'}</span>
+            </button>
+          )}
+          {canCancel && (
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={async () => {
+                setCancelling(true);
+                try {
+                  await onCancelScan(scan.scanId);
+                } finally {
+                  setCancelling(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-[#DC2626] hover:bg-red-700 disabled:opacity-60 rounded-[4px] flex items-center gap-1"
+            >
+              <XCircle className="w-3.5 h-3.5" />
+              <span>{cancelling ? 'Cancelling...' : 'Cancel Scan'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2">
+        {(
+          [
+            { id: 'overview', label: 'Overview' },
+            { id: 'assets', label: `Assets (${scanAssets.length})` },
+            { id: 'findings', label: `Findings (${scanFindings.length})` },
+            { id: 'artifacts', label: `Artifacts (${scanArtifacts.length})` },
+            { id: 'ai', label: `AI Analysis (${scanAnalyses.length})` },
+            { id: 'reports', label: `Reports (${scanReports.length})` },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
+              tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* OVERVIEW TAB */}
+      {tab === 'overview' && (
+        <div className="space-y-4">
+          {/* Progress */}
+          <div className="enterprise-card p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-bold text-[#0F1E36]">
+              <span>Execution Progress</span>
+              <span className="tabular-tech text-[#2563EB]">
+                {scan.progressPercentage !== undefined
+                  ? `${scan.progressPercentage}%`
+                  : `${scan.stages.filter((s) => s.status === 'Completed').length} / ${scan.stages.length} stages`}
+              </span>
+            </div>
+            <div className="w-full h-2.5 bg-slate-100 rounded-[4px] overflow-hidden border border-[#E2E8F0]">
+              <div
+                className="h-full bg-[#2563EB] transition-all duration-300"
+                style={{ width: `${scan.progressPercentage ?? 0}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Results Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="enterprise-card p-3.5">
+              <div className="text-slate-500">Total Assets</div>
+              <div className="tabular-tech text-2xl font-bold text-[#0F1E36] mt-1">{scan.assetsCount}</div>
+            </div>
+            <div className="enterprise-card p-3.5">
+              <div className="text-slate-500">Total Findings</div>
+              <div className="tabular-tech text-2xl font-bold text-[#DC2626] mt-1">{scan.findingsCount}</div>
+            </div>
+            <div className="enterprise-card p-3.5">
+              <div className="text-slate-500">Completed Stages</div>
+              <div className="tabular-tech text-2xl font-bold text-[#16A34A] mt-1">
+                {scan.stages.filter((s) => s.status === 'Completed').length}
+              </div>
+            </div>
+            <div className="enterprise-card p-3.5">
+              <div className="text-slate-500">Evidence Status</div>
+              <div className="mt-1.5 font-semibold text-[#0F1E36]">
+                {scan.status === 'Partially Completed' || scan.status === 'Cancelled' ? (
+                  <span className="text-amber-700 flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Incomplete Evidence
+                  </span>
+                ) : (
+                  'Verified'
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Stage Timeline */}
+          <div className="enterprise-card p-4 space-y-2.5">
+            <h3 className="text-sm font-bold text-[#0F1E36]">Stage Timeline</h3>
+            <div className="space-y-2">
+              {scan.stages.map((st) => {
+                const isExpanded = expandedStageId === st.id;
+                return (
+                  <div key={st.id} className="border border-[#E2E8F0] rounded-[6px] overflow-hidden">
+                    <div className="p-3 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2.5">
+                        <ScanStatusBadge status={st.status} />
+                        <span className="font-bold text-[#0F1E36]">{st.name}</span>
+                        <span className="tabular-tech px-2 py-0.5 text-[10px] font-bold bg-[#0F1E36] text-sky-300 rounded-[4px]">
+                          {st.tool}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        <span className="tabular-tech text-slate-500">
+                          Outputs: <strong className="text-[#0F1E36]">{st.outputCount}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedStageId(isExpanded ? null : st.id)}
+                          className="px-2 py-1 text-[11px] font-medium border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+                        >
+                          <span>Expand Details</span>
+                          {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                        </button>
+                      </div>
+                    </div>
+                    {isExpanded && (
+                      <div className="px-3.5 py-2.5 bg-slate-50 border-t border-[#E2E8F0] text-xs space-y-1 text-slate-600">
+                        <div>
+                          Attempt Count: <span className="tabular-tech font-semibold">{st.attemptCount}</span> •
+                          Started: <span className="tabular-tech">{st.startedAt || '—'}</span> •
+                          Finished: <span className="tabular-tech">{st.finishedAt || '—'}</span>
+                        </div>
+                        <div>Safe Summary: {st.outputSummary}</div>
+                        {st.reason && <div className="text-amber-700">Reason: {st.reason}</div>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ASSETS TAB (Reused Component Scoped to Scan ID) */}
+      {tab === 'assets' && (
+        <AssetsPage assets={scanAssets} fixedScanId={scan.scanId} onOpenScanDetails={() => {}} />
+      )}
+
+      {/* FINDINGS TAB (Reused Component Scoped to Scan ID) */}
+      {tab === 'findings' && (
+        <FindingsPage findings={scanFindings} fixedScanId={scan.scanId} onOpenScanDetails={() => {}} />
+      )}
+
+      {/* ARTIFACTS TAB */}
+      {tab === 'artifacts' && (
+        <div className="enterprise-card overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#E2E8F0] flex items-center justify-between">
+            <h3 className="text-xs font-bold text-[#0F1E36]">Technical Artifacts</h3>
+            <span className="text-[11px] text-slate-500 flex items-center gap-1">
+              <Lock className="w-3 h-3 text-[#16A34A]" />
+              Authenticated API Access Only (AES-256-GCM Protected)
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                  <th className="py-2.5 px-3">Artifact Type</th>
+                  <th className="py-2.5 px-3">Tool / Stage</th>
+                  <th className="py-2.5 px-3">Format</th>
+                  <th className="py-2.5 px-3">Size</th>
+                  <th className="py-2.5 px-3">Protection</th>
+                  <th className="py-2.5 px-3">Content Hash</th>
+                  <th className="py-2.5 px-3 text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                {scanArtifacts.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-6 text-center text-slate-500">
+                      No Artifacts available for this scan yet.
+                    </td>
+                  </tr>
+                ) : (
+                  scanArtifacts.map((art) => (
+                    <tr key={art.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{art.artifactType}</td>
+                      <td className="py-2.5 px-3 tabular-tech">{art.toolStage}</td>
+                      <td className="py-2.5 px-3 tabular-tech">{art.fileFormat}</td>
+                      <td className="py-2.5 px-3 tabular-tech">{art.size}</td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-semibold rounded-[4px] border ${
+                            art.protectionStatus === 'Unavailable'
+                              ? 'bg-red-50 text-[#DC2626] border-red-200'
+                              : 'bg-green-50 text-[#16A34A] border-green-200'
+                          }`}
+                        >
+                          {art.protectionStatus}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 tabular-tech text-[11px] text-slate-500">
+                        {art.contentHash}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={art.protectionStatus === 'Unavailable'}
+                            onClick={() => setPreviewArtifact(art)}
+                            className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-40"
+                            title="Preview"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-[#2563EB]" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={art.protectionStatus === 'Unavailable'}
+                            onClick={() => {
+                              const blob = new Blob([art.previewText || '{}'], { type: 'text/plain' });
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = `${art.scanId}-${art.toolStage.toLowerCase()}.${art.fileFormat.toLowerCase()}`;
+                              a.click();
+                              URL.revokeObjectURL(url);
+                            }}
+                            className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-40"
+                            title="Download"
+                          >
+                            <Download className="w-3.5 h-3.5 text-[#0F1E36]" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* AI TAB */}
+      {tab === 'ai' && (
+        <div className="enterprise-card p-5 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-[#0F1E36]">Scan AI Analysis</h3>
+            <button
+              type="button"
+              onClick={onNavigateToAi}
+              className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px]"
+            >
+              Open AI Analysis Center
+            </button>
+          </div>
+          {scanAnalyses.length === 0 ? (
+            <p className="text-slate-500">No AI Analysis has been requested for this scan.</p>
+          ) : (
+            scanAnalyses.map((an) => (
+              <div key={an.id} className="p-3 border border-[#E2E8F0] rounded-[6px] space-y-1">
+                <div className="font-bold text-[#0F1E36]">
+                  {an.modelName} — {an.status}
+                </div>
+                {an.summary && <p className="text-slate-600">{an.summary}</p>}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* REPORTS TAB */}
+      {tab === 'reports' && (
+        <div className="enterprise-card p-5 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold text-[#0F1E36]">Scan Reports</h3>
+            <button
+              type="button"
+              onClick={onNavigateToReports}
+              className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px]"
+            >
+              Open Reports Center
+            </button>
+          </div>
+          {scanReports.length === 0 ? (
+            <p className="text-slate-500">No Reports generated for this scan yet.</p>
+          ) : (
+            scanReports.map((r) => (
+              <div key={r.id} className="p-3 border border-[#E2E8F0] rounded-[6px] flex items-center justify-between">
+                <span className="tabular-tech font-semibold">{r.reportId} ({r.type})</span>
+                <span>{r.status}</span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* Artifact Preview Modal */}
+      {previewArtifact && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-[#E2E8F0] flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0F1E36]">
+                <FileCode2 className="w-4 h-4 text-[#2563EB]" />
+                <span>{previewArtifact.artifactType} — {previewArtifact.toolStage}</span>
+              </div>
+              <button type="button" onClick={() => setPreviewArtifact(null)}>
+                <X className="w-4 h-4 text-slate-500" />
+              </button>
+            </div>
+            <pre className="p-4 bg-[#0A1526] text-emerald-300 tabular-tech text-xs max-h-80 overflow-auto">
+              {previewArtifact.previewText || 'No safe preview available.'}
+            </pre>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

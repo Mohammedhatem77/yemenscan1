@@ -1,0 +1,131 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "risk",
+  "items": [
+    {
+      "knowledge_id": "SKB-RISK-LIMITS-01",
+      "knowledge_type": "security_kb",
+      "title": "Prohibited Risk Fabrications (No Custom Scores, Confidence %, P1–P5, or Invented Business Criticality)",
+      "content": "To preserve analytical honesty under NIST SP 800-30 Rev. 1 and ISAE evidence contracts, qualitative risk interpretation must never invent pseudo-precise numbers or organizational metadata not present in inputs. Specifically, security analysis must NEVER fabricate: (1) custom numeric risk scores (e.g., 'Risk Score: 87/100' or '4.6/5'), (2) arbitrary AI confidence percentages (e.g., '92% certain'), (3) unapproved priority codes such as P0/P1–P5 or SLA deadlines not defined by policy, or (4) assumed business criticality (e.g., claiming a scanned host processes regulated financial or healthcare data when no such metadata exists).",
+      "source_name": "NIST SP 800-30 Rev. 1 — Guide for Conducting Risk Assessments",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "Rev. 1 (September 2012)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "risk_interpretation",
+        "prioritization_analysis",
+        "epistemic_safety"
+      ],
+      "limitations": [
+        "Quantitative risk scoring requires calibrated organizational loss models and asset valuations outside scan scope."
+      ],
+      "integrity_hash": "85c8a4df19e85fedd46e0f7dfec95ef6b9e6c00c6d4b9ffccbd46b222e7b4bc4",
+      "review_status": "draft",
+      "domain": "risk",
+      "source_section": "Section 2.4 (Assessment Approaches — Qualitative vs Quantitative Rigor & Uncertainty)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Qualitative-vs-quantitative rigor derives from NIST SP 800-30 Rev. 1; the explicit bans on invented numeric scores, confidence %, P1–P5 codes, and fabricated business criticality enforce ISAE v2.2.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-RISK-MODEL-01",
+        "SKB-IMPACT-EVIDENCE-01",
+        "SKB-UNCERT-EXPRESS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Prohibited Risk and Priority Fabrications",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Use qualitative, evidence-backed priority rationales tied to observable exposure, threat signals, and uncertainty.",
+          "Declare business criticality explicitly as Unknown when absent from scan inputs."
+        ],
+        "prohibited_inferences": [
+          "Do not invent custom numeric risk scores, CVSS replacements, or percentage confidence values.",
+          "Do not assign arbitrary P1–P5 priority tiers or SLA deadlines absent from policy contracts.",
+          "Do not invent asset business criticality, revenue impact, or compliance scope."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-RISK-MODEL-01",
+      "knowledge_type": "security_kb",
+      "title": "Distinguishing Reference Severity, Contextual Risk, and Remediation Priority",
+      "content": "NIST SP 800-30 Rev. 1 and FIRST CVSS distinguish three concepts that must never be collapsed: (1) Reference Severity is the intrinsic technical rating of a flaw or alert (e.g., CVSS Base Score or scanner severity label); (2) Contextual Risk combines likelihood and adverse impact within the target's actual deployment context (exposure, reachability, preconditions, threat intelligence like KEV/EPSS, compensating controls, evidence confidence, and business criticality); and (3) Remediation Priority is the actionable ordering of fixes balancing contextual risk against verification status and operational effort. A medium-severity confirmed exposed misconfiguration can legitimately outrank a high-CVSS unverified banner finding.",
+      "source_name": "NIST SP 800-30 Rev. 1 — Guide for Conducting Risk Assessments",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/30/r1/final",
+      "source_version": "Rev. 1 (September 2012)",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "risk_interpretation",
+        "prioritization_analysis",
+        "all_security_analysis"
+      ],
+      "limitations": [
+        "Asset business criticality and internal compensating controls are generally unknown to external scans unless supplied by the asset owner."
+      ],
+      "integrity_hash": "59403509eb74e4eb9e60c51dc5882926d7d7892955fc3c25698597f0756591a9",
+      "review_status": "draft",
+      "domain": "risk",
+      "source_section": "Section 2.3 (Risk Model — Likelihood, Impact, and Predisposing Conditions)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Risk factors derive from NIST SP 800-30 Rev. 1 and FIRST CVSS; decoupling Reference Severity from Remediation Priority is a core architectural requirement of ISAE v2.2.",
+      "additional_sources": [
+        {
+          "source_name": "FIRST CVSS v4.0 Specification",
+          "source_url": "https://www.first.org/cvss/v4.0/specification-document",
+          "source_version": "v4.0 (November 2023)",
+          "source_section": "Section 1.2 (Distinction Between Severity and Risk)",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-RISK-LIMITS-01",
+        "SKB-STD-CVSS-01",
+        "SKB-STD-KEV-01",
+        "SKB-TERM-PAIRS-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Severity vs Risk vs Remediation Priority",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Always keep Reference Severity (enrichment/tool fact) strictly separate from Remediation Priority (evidence-backed analytical recommendation).",
+          "Weight evidence strength, exposure, KEV/EPSS context, and precondition status when explaining priority rationale."
+        ],
+        "prohibited_inferences": [
+          "Do not equate CVSS Base Score or scanner severity directly with organizational risk or final remediation priority."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

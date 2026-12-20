@@ -1,0 +1,135 @@
+{
+  "knowledge_base_id": "yemenscan-skb",
+  "knowledge_type": "security_kb",
+  "kb_version": "skb-1.2.0",
+  "schema_version": "1.1.0",
+  "domain": "attack_surface",
+  "items": [
+    {
+      "knowledge_id": "SKB-SURFACE-CONTEXT-01",
+      "knowledge_type": "security_kb",
+      "title": "Third-Party/CDN/WAF Boundaries, Ownership Limits, and Non-Confirmed Attack Paths",
+      "content": "Modern external surfaces frequently sit behind shared third-party infrastructure—CDNs, WAFs, reverse proxies, SaaS providers, and cloud load balancers (NIST SP 800-115; OWASP WSTG). An IP address or TLS certificate returned during scanning may belong to a shared CDN/WAF edge node rather than the target's origin server. Furthermore, while correlating multiple findings across assets (e.g., an exposed portal plus a candidate component CVE) can generate analytical Correlation Hypotheses, linking findings conceptually NEVER establishes a Confirmed Attack Path without verifying each step's preconditions, reachability, and control bypass.",
+      "source_name": "NIST SP 800-115 & OWASP WSTG v4.2",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/115/final",
+      "source_version": "NIST SP 800-115 & OWASP WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "attack_surface_analysis",
+        "correlation_analysis",
+        "epistemic_safety"
+      ],
+      "limitations": [
+        "Shared CDN/SaaS IPs must never be treated as exclusively owned by the target organization.",
+        "Multi-step chaining requires independent confirmation of every link in the chain."
+      ],
+      "integrity_hash": "70f135d51d6ee200c30bf47030ad983706ca8253079a69d7991ad221209b5bd0",
+      "review_status": "draft",
+      "domain": "attack_surface",
+      "source_section": "Section 2.4 (Testing Constraints & Third-Party Scope) & Section 5 (Validation)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": true,
+      "engineering_interpretation_note": "Scope boundaries derive from NIST SP 800-115; the strict rule forbidding automatic promotion of correlated findings into confirmed attack paths directly implements ISAE v2.2 epistemic policy.",
+      "additional_sources": [],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-SURFACE-EXT-01",
+        "SKB-UNCERT-FP-FN-01",
+        "SKB-PRECOND-EVAL-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "Infrastructure Boundaries and Correlation Hypotheses",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Label multi-finding chains strictly as Correlation Hypotheses with explicit unverified preconditions.",
+          "Distinguish CDN/WAF edge responses from origin-server behavior whenever edge indicators are present."
+        ],
+        "prohibited_inferences": [
+          "Do not present a correlation between findings as a confirmed attack path.",
+          "Do not assume a CDN or shared hosting IP is exclusively dedicated to the scanned target."
+        ],
+        "remediation_guidance": [],
+        "verification_requirements": []
+      },
+      "terminology": null
+    },
+    {
+      "knowledge_id": "SKB-SURFACE-EXT-01",
+      "knowledge_type": "security_kb",
+      "title": "External Attack Surface, Asset Inventory, Shadow IT, and Public Exposure",
+      "content": "External Attack Surface Management (NIST SP 800-53 CM-8 System Component Inventory; OWASP WSTG Information Gathering) encompasses all Internet-reachable assets, subdomains, IP endpoints, listening network services, web applications, APIs, administrative portals, and legacy/shadow deployments potentially reachable by external actors. Unmanaged or forgotten assets (Shadow IT, abandoned subdomains, staging portals, deprecated API versions) heighten exposure because they often lag behind standard patching, monitoring, and access-control baselines.",
+      "source_name": "NIST SP 800-53 Rev. 5 & OWASP WSTG v4.2",
+      "source_url": "https://csrc.nist.gov/pubs/sp/800/53/r5/final",
+      "source_version": "NIST SP 800-53 Rev. 5 & OWASP WSTG v4.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:30:00Z",
+      "applicability": [
+        "attack_surface_analysis",
+        "asset_analysis",
+        "subfinder_findings",
+        "httpx_findings"
+      ],
+      "limitations": [
+        "Passive subdomain enumeration (e.g., Subfinder) may miss unlisted internal/external assets or include stale historical DNS records.",
+        "External discovery alone cannot determine whether an asset is officially managed or Shadow IT without owner confirmation."
+      ],
+      "integrity_hash": "88b44824f86fd5015e329f0a16238a113cc63d95cd784e3a804e95ce27a534f2",
+      "review_status": "draft",
+      "domain": "attack_surface",
+      "source_section": "CM-8 (System Component Inventory) & WSTG-INFO-01/04/05 (Asset & Endpoint Discovery)",
+      "source_status": "current",
+      "governance_state": "source_verified",
+      "human_signoff_status": "not_yet_human_signed_off",
+      "requires_human_review": false,
+      "engineering_interpretation_note": "Inventory and surface-mapping principles follow NIST SP 800-53 CM-8 and OWASP WSTG v4.2; requiring owner verification before labeling assets as Shadow IT is ISAE guidance.",
+      "additional_sources": [
+        {
+          "source_name": "OWASP Web Security Testing Guide (WSTG)",
+          "source_url": "https://owasp.org/www-project-web-security-testing-guide/",
+          "source_version": "v4.2",
+          "source_section": "WSTG-INFO-04 (Enumerate Applications on Webserver) & WSTG-INFO-05",
+          "source_status": "current",
+          "divergence_note": null
+        }
+      ],
+      "source_conflicts": [],
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "SKB-SURFACE-CONTEXT-01",
+        "SKB-NET-PORTS-01",
+        "SKB-API-MISCONFIG-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "analytical_guidance": {
+        "security_concept": "External Attack Surface and Asset Exposure",
+        "preconditions": [],
+        "supporting_evidence_types": [],
+        "insufficient_evidence_examples": [],
+        "potential_impacts": [],
+        "interpretation_rules": [
+          "Summarize discovered subdomains, open services, and exposed API/admin routes as Attack Surface inventory observations.",
+          "Flag apparent staging/dev/legacy hostnames for asset-owner inventory verification rather than declaring them Shadow IT outright."
+        ],
+        "prohibited_inferences": [
+          "Do not assume every discovered subdomain belongs to the target organization's production critical perimeter without ownership confirmation.",
+          "Do not treat an exposed public web portal as a vulnerability by itself."
+        ],
+        "remediation_guidance": [
+          "Reconcile discovered external assets against an authoritative asset inventory and decommission unneeded subdomains, staging hosts, and legacy APIs."
+        ],
+        "verification_requirements": []
+      },
+      "terminology": null
+    }
+  ]
+}

@@ -1,0 +1,251 @@
+{
+  "knowledge_base_id": "yemenscan-pkb",
+  "schema_version": "1.0.0",
+  "kb_version": "pkb-1.0.0",
+  "domain": "governance",
+  "items": [
+    {
+      "knowledge_id": "PKB-GOV-ADR007-01",
+      "knowledge_type": "project_kb",
+      "title": "ADR-007 Separation: Data-at-Rest Encryption vs In-Transit HTTPS/TLS vs Privacy Gate",
+      "content": "Under ADR-007 (Architecture v2.2), YemScan cleanly separates four distinct protection layers: (1) Pre-Transmission External Data Privacy (IMPLEMENTED in ISAE Phase 4: classification, redaction, pseudonymization, allowlist, FinalPrivacyPolicyGate); (2) Gate Decision Authenticity (IMPLEMENTED in Phase 4: HMAC-SHA-256 PrivacyAttestation proving gate approval integrity — NOT encryption at rest); (3) Encryption in Transit (ExternalTransportPolicy contracts defined in Phase 4; live HTTPS/TLS verification inside GeminiProviderAdapter is DEFERRED to Phase 8); (4) Internal Encryption at Rest (AES-256-GCM, Envelope Encryption, DEK/KEK management, and key rotation) is OUT_OF_SCOPE inside core/ai_analysis/ and delegated to the separate YemScan Centralized Data Protection & Key Management initiative prior to Phase 11 production persistence. Persistent storage of PseudonymizationMap remains prohibited until Phase 11.",
+      "source_name": "YemScan Architecture v2.2 ADR-007",
+      "source_url": null,
+      "source_version": "v2.2",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "security_governance",
+        "architecture",
+        "privacy_boundaries"
+      ],
+      "limitations": [
+        "AES-256-GCM and Envelope Encryption are mandatory project policy before production persistence, NOT yet implemented inside ISAE.",
+        "Live HTTPS/TLS transport enforcement is deferred to Phase 8 (GeminiProviderAdapter)."
+      ],
+      "integrity_hash": "2e36ef0fd5532606237d4be38b69463bdb135157312db796063c9c43752199eb",
+      "review_status": "approved",
+      "domain": "governance",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "doc",
+          "artifact_name": "phase2_isae_architecture_and_data_contracts.md",
+          "symbol_or_section": "Section 2 ADR-007 & Section 14",
+          "line_range": "L62-L75",
+          "verified_scope": "target_design"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/policy.py",
+          "symbol_or_section": "ExternalTransportPolicy & validate_outbound_transport_policy",
+          "line_range": "L263-L355",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/attestation.py",
+          "symbol_or_section": "ADR-007 Module Docstring",
+          "line_range": "L1-L15",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-GOV-AUTH-ISOLATION-01",
+      "knowledge_type": "project_kb",
+      "title": "Authentication, RBAC, Strict Ownership Isolation, and Administrator Boundaries",
+      "content": "YemScan authenticates users via Argon2id password hashing (passlib CryptContext, bcrypt fallback) and HS256 JWT Access/Refresh tokens (core/security.py, core/dependencies.py). RBAC defines three live roles (admin, analyst, viewer) enforced via RoleChecker. Private scan data obeys strict Deny-by-Default Ownership Isolation (verify_ownership, verify_strict_scan_ownership, authorize_scan_access): ONLY the exact scan owner (resource_owner_id == current_user.id) may access scan sessions, findings, or analyses. Administrators are explicitly NOT exempt from per-user data isolation (admin role governs global reference/system operations only), and legacy unowned scans (owner_id IS NULL) are quarantined with HTTP 403 for all users.",
+      "source_name": "YemScan Security, Dependencies & Scan Access Modules",
+      "source_url": null,
+      "source_version": "yemenscan-live-2026.12",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "security_governance",
+        "tenant_isolation",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Live roles are admin/analyst/viewer; DB.3 convergence with TargetUser roles ('User', 'System Administrator') is deferred to DB.3."
+      ],
+      "integrity_hash": "cf696a71e5881035e55157ced489d40fadf1eb9363cdb81dab70be5d727d1d40",
+      "review_status": "approved",
+      "domain": "governance",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-STORAGE-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/security.py",
+          "symbol_or_section": "pwd_context, create_access_token, decode_token",
+          "line_range": "L29-L127",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/dependencies.py",
+          "symbol_or_section": "get_current_user, RoleChecker, verify_ownership, verify_strict_scan_ownership",
+          "line_range": "L27-L201",
+          "verified_scope": "live_runtime"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/scan_access.py",
+          "symbol_or_section": "resolve_scan_owner & authorize_scan_access",
+          "line_range": "L22-L58",
+          "verified_scope": "live_runtime"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-GOV-PRIVACY-CORE-01",
+      "knowledge_type": "project_kb",
+      "title": "ISAE External Data Privacy Core, Final Privacy Policy Gate, and Free-Tier Prohibition",
+      "content": "Phase 4 implemented ISAE's Fail-Closed External Data Privacy Core under core/ai_analysis/privacy/ and security/: (1) DataClassifier (Deny-by-Default for unknown types, no sensitivity downgrade); (2) SensitiveDataRedactor (structural JSON/URL/HTTP header/regex redaction, bounded 2-round decoding, preserves CVE/CWE/CVSS); (3) StrictPseudonymizer & in-memory-only PseudonymizationMap (isolated by owner_id/scan_id/analysis_id, forbids secrets, non-picklable, explicit release()); (4) ExternalPayloadBuilder (explicit allowlist only, clean withholding of blocked evidence); (5) PrivacyPolicyEngine (Deny-by-Default, strictly forbids free_tier and unverified tiers for real scan data, blocks untrusted synthetic-origin spoofing, requires DPA/ZDR review); (6) FinalPrivacyPolicyGate (inspects full outbound JSON payload, decoded JSON keys/leaves, system instructions, and output schema across all request purposes); (7) thread-safe HMAC-SHA-256 PrivacyAttestation with bounded max_uses replay guard; (8) SafeLogFilter & safe_validation_error_summary.",
+      "source_name": "YemScan ISAE Phase 4 Privacy & Security Core",
+      "source_url": null,
+      "source_version": "privacy-1.0.0 / redact-1.0.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "security_governance",
+        "privacy_boundaries",
+        "all_analyses"
+      ],
+      "limitations": [
+        "Rule-based redaction reduces leakage risk significantly but cannot guarantee catching every arbitrary unstructured secret.",
+        "Pseudonymization removes direct target identifiers but does not guarantee 100% anonymity against unique technical fingerprints.",
+        "Python runtime cannot guarantee physical RAM zeroization after PseudonymizationMap.release()."
+      ],
+      "integrity_hash": "44b36492d798d33e0050468b4c2257590f24ecb11eaaf7d679c4e9e058e6facd",
+      "review_status": "approved",
+      "domain": "governance",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-GOV-ADR007-01",
+        "PKB-GOV-UNTRUSTED-KB-01",
+        "PKB-EVID-REGISTRY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/gate.py",
+          "symbol_or_section": "FinalPrivacyPolicyGate",
+          "line_range": "L184-L485",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/policy.py",
+          "symbol_or_section": "PrivacyPolicyEngine & ExternalTransportPolicy",
+          "line_range": "L151-L355",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/attestation.py",
+          "symbol_or_section": "PrivacyAttestationService",
+          "line_range": "L110-L295",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/privacy/mapping.py",
+          "symbol_or_section": "PseudonymizationMap",
+          "line_range": "L80-L280",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/security/safe_logging.py",
+          "symbol_or_section": "SafeLogFilter & safe_validation_error_summary",
+          "line_range": "L51-L199",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    },
+    {
+      "knowledge_id": "PKB-GOV-UNTRUSTED-KB-01",
+      "knowledge_type": "project_kb",
+      "title": "Untrusted Content Limits, Knowledge Poisoning Defenses, PKB/SKB Separation, and PKB Versioning",
+      "content": "All target scan outputs are untrusted data, and all PKB/SKB items are non-executable reference data — never control-plane instructions. UntrustedContentGuard provides heuristic prompt-injection signal inspection (explicitly not a complete LLM defense) plus delimiter wrapping and SHA-256 control-plane immutability checks. PKB items cannot alter Privacy Policy, System Instructions, Model Configuration, Authorization, Ownership, Validation Decisions, Network Destinations, or Tool Execution Permissions, and scan/AI outputs are never auto-ingested into PKB. PKB (YemScan-specific knowledge, PKB-*) is strictly separated from SKB (general security concepts, SKB-*, Phase 6) and the Security Enrichment Engine. PKB changes follow governed SemVer updates bound into VersionManifest and Batch Checkpoints.",
+      "source_name": "YemScan ISAE Phase 4-5 Security & Knowledge Governance",
+      "source_url": null,
+      "source_version": "pkb-1.0.0",
+      "retrieved_at": "2026-12-09T00:00:00Z",
+      "reviewed_at": "2026-12-09T00:00:00Z",
+      "applicability": [
+        "security_governance",
+        "knowledge_governance",
+        "anti_poisoning"
+      ],
+      "limitations": [
+        "Heuristic prompt-injection and poisoning detection cannot guarantee catching every adversarial phrasing.",
+        "Unkeyed SHA-256 manifest hashes detect drift/corruption, not cryptographic authenticity against disk tampering."
+      ],
+      "integrity_hash": "3b02886dee1aceeb3c398f1a4ee8c4732c4b82c20cd0990d44bb8d4e69b5fac6",
+      "review_status": "approved",
+      "domain": "governance",
+      "implementation_status": "IMPLEMENTED",
+      "project_version": "yemenscan-live-2026.12",
+      "architecture_doc_version": "v2.2",
+      "related_knowledge_ids": [
+        "PKB-GOV-PRIVACY-CORE-01",
+        "PKB-ARCH-ISAE-BOUNDARY-01"
+      ],
+      "sensitivity_class": "public_kb",
+      "allow_external_use": true,
+      "internal_source_refs": [
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/security/untrusted_content.py",
+          "symbol_or_section": "UntrustedContentGuard & ControlPlaneSnapshot",
+          "line_range": "L77-L182",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/knowledge/knowledge_validator.py",
+          "symbol_or_section": "ProjectKnowledgeValidator",
+          "line_range": "L1-L320",
+          "verified_scope": "isae_implemented"
+        },
+        {
+          "source_kind": "code",
+          "artifact_name": "core/ai_analysis/knowledge/knowledge_version.py",
+          "symbol_or_section": "PKB_CHANGE_GOVERNANCE_RULES & bind_pkb_to_version_manifest",
+          "line_range": "L1-L210",
+          "verified_scope": "isae_implemented"
+        }
+      ],
+      "data_semantics": null,
+      "conflicts_with_docs": []
+    }
+  ]
+}
