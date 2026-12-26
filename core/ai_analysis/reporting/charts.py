@@ -39,6 +39,7 @@ def build_charts_bundle(
     tool_executions: Sequence[ToolExecutionSummary],
     coverage_details: Optional[CoverageDetails],
     language: ReportLanguage = "ar",
+    scan_mode: str = "sequential",
 ) -> ReportChartsBundle:
     """Computes all 6 required deterministic chart datasets from authoritative facts."""
     is_ar = language == "ar"
@@ -209,6 +210,7 @@ def build_charts_bundle(
     t_failed = sum(1 for t in tool_executions if t.status in ("failed", "timeout"))
     t_skipped = sum(1 for t in tool_executions if t.status in ("skipped", "not_run"))
     recorded_names = ", ".join(t.tool_name for t in tool_executions)
+    is_independent = (scan_mode or "").strip().lower() == "independent"
     partial_tool_note: Optional[str] = None
     if tool_denom == 0:
         partial_tool_note = (
@@ -217,18 +219,37 @@ def build_charts_bundle(
             else "Tool execution summaries unavailable in snapshot."
         )
     elif tool_denom == 1:
-        partial_tool_note = (
-            f"ملاحظة تغطية: سجّل الفحص أداة واحدة فقط في سجل التنفيذ ({recorded_names})؛ النسبة المئوية تخص الأدوات المسجلة فقط ولا تعني اكتمال بقية أدوات السلسلة غير المسجلة."
-            if is_ar
-            else f"Coverage note: Only 1 tool ({recorded_names}) is recorded in tool_executions; percentages reflect recorded tools only and do not verify unrecorded upstream pipeline tools."
-        )
+        if is_independent:
+            partial_tool_note = (
+                f"نطاق الفحص المستقل: تم تنفيذ أداة واحدة مستقلة ({recorded_names}) حسب طلب المستخدم؛ النسبة المئوية تعكس تنفيذ هذه الأداة فقط ولا تمثل سلسلة فحص متسلسل متعددة المراحل."
+                if is_ar
+                else f"Independent scan scope: Executed single standalone tool ({recorded_names}) by design; percentages reflect this standalone tool only and not a multi-stage sequential pipeline."
+            )
+        else:
+            partial_tool_note = (
+                f"ملاحظة تغطية: سجّل الفحص أداة واحدة فقط في سجل التنفيذ ({recorded_names})؛ النسبة المئوية تخص الأدوات المسجلة فقط ولا تعني اكتمال بقية أدوات السلسلة غير المسجلة."
+                if is_ar
+                else f"Coverage note: Only 1 tool ({recorded_names}) is recorded in tool_executions; percentages reflect recorded tools only and do not verify unrecorded upstream pipeline tools."
+            )
     scan_cov_chart = ReportChartDataset(
         chart_id="scan_coverage",
-        title="تغطية أدوات الفحص المسجلة" if is_ar else "Recorded Scan Tool Coverage",
+        title=(
+            ("تغطية الأداة المستقلة" if is_ar else "Independent Tool Execution Coverage")
+            if is_independent
+            else ("تغطية أدوات الفحص المسجلة" if is_ar else "Recorded Scan Tool Coverage")
+        ),
         subtitle=(
-            "حالة تنفيذ الأدوات المسجلة فعليًا في سجل تنفيذ جلسة الفحص."
-            if is_ar
-            else "Execution status of tools explicitly recorded in this scan session."
+            (
+                "حالة تنفيذ الأداة المستقلة المسجلة فعليًا في جلسة الفحص المستقل."
+                if is_ar
+                else "Execution status of the standalone tool recorded in this independent scan session."
+            )
+            if is_independent
+            else (
+                "حالة تنفيذ الأدوات المسجلة فعليًا في سجل تنفيذ جلسة الفحص."
+                if is_ar
+                else "Execution status of tools explicitly recorded in this scan session."
+            )
         ),
         total_denominator=tool_denom,
         data_available=tool_denom > 0,
@@ -352,40 +373,51 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
     Renders a deterministic, zero-JS, zero-external-resource inline horizontal bar chart SVG.
     - ZERO silent label truncation (word-wraps long labels cleanly with `<tspan>`).
     - Full RTL layout for Arabic (`language == 'ar'`) and LTR layout for English.
+      Note: In SVG/CSS `direction="rtl"`, `text-anchor="start"` anchors the RIGHT edge of RTL text,
+      while numeric LTR counters explicitly set `direction="ltr" unicode-bidi="isolate"` with `text-anchor="end"`.
     - Every text value is strictly HTML-escaped via `html.escape(..., quote=True)`.
     """
     is_ar = language == "ar"
+    svg_dir = "rtl" if is_ar else "ltr"
     svg_w = 720
     esc_title = html.escape(chart.title, quote=True)
-    esc_sub = html.escape(chart.subtitle, quote=True)
 
     if not chart.bars or not chart.data_available:
         note = chart.availability_note or ("البيانات غير متوفرة" if is_ar else "Data unavailable")
-        esc_note = html.escape(note, quote=True)
+        empty_note_lines = _wrap_svg_label(note, max_chars=86)
+        empty_h = max(86, 48 + len(empty_note_lines) * 16 + 14)
+        note_els = "".join(
+            f'<text x="{svg_w // 2}" y="{54 + idx * 16}" direction="{svg_dir}" text-anchor="middle" '
+            f'font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="11.5" fill="#64748b">'
+            f"{html.escape(nln, quote=True)}</text>"
+            for idx, nln in enumerate(empty_note_lines)
+        )
         return (
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} 84" '
-            f'role="img" aria-label="{esc_title}" style="width:100%;max-width:{svg_w}px;height:auto;display:block;">'
-            f'<rect x="1" y="1" width="{svg_w - 2}" height="82" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>'
-            f'<text x="{svg_w // 2}" y="34" text-anchor="middle" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">{esc_title}</text>'
-            f'<text x="{svg_w // 2}" y="58" text-anchor="middle" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="11.5" fill="#64748b">{esc_note}</text>'
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {empty_h}" direction="{svg_dir}" '
+            f'role="img" aria-label="{esc_title}" style="width:100%;max-width:{svg_w}px;height:auto;display:block;direction:{svg_dir};">'
+            f'<rect x="1" y="1" width="{svg_w - 2}" height="{empty_h - 2}" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>'
+            f'<text x="{svg_w // 2}" y="30" direction="{svg_dir}" text-anchor="middle" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">{esc_title}</text>'
+            f"{note_els}"
             f"</svg>"
         )
 
+    sub_lines = _wrap_svg_label(chart.subtitle, max_chars=94)
     wrapped_bars = [(bar, _wrap_svg_label(bar.label, max_chars=36)) for bar in chart.bars]
     row_heights = [max(30, 14 * len(lines) + 14) for _, lines in wrapped_bars]
-    note_lines = _wrap_svg_label(chart.availability_note, max_chars=92) if chart.availability_note else []
+    note_lines = _wrap_svg_label(chart.availability_note, max_chars=90) if chart.availability_note else []
     note_h = (len(note_lines) * 15 + 10) if note_lines else 0
-    top_pad = 50
+    top_pad = 36 + len(sub_lines) * 14 + 8
     height = top_pad + sum(row_heights) + note_h + 14
     max_val = max((b.count for b in chart.bars), default=1)
     if max_val <= 0:
         max_val = 1
 
-    # Layout columns: generous 260px label column + 320px bar + 100px value -> ZERO clipping!
+    # Layout columns: generous 260px label column + 310px bar + 100px value -> ZERO clipping!
+    # In `direction="rtl"`, `text-anchor="start"` places the RIGHT edge at x = svg_w - 18.
     bar_max_w = 310
     if is_ar:
-        title_x, title_anchor = svg_w - 18, "end"
-        lbl_x, lbl_anchor = svg_w - 18, "end"
+        title_x, title_anchor = svg_w - 18, "start"
+        lbl_x, lbl_anchor = svg_w - 18, "start"
         bar_x = 122
         val_x, val_anchor = 110, "end"
     else:
@@ -395,12 +427,15 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
         val_x, val_anchor = bar_x + bar_max_w + 12, "start"
 
     parts: List[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {height}" '
-        f'role="img" aria-label="{esc_title}" style="width:100%;max-width:{svg_w}px;height:auto;display:block;">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {height}" direction="{svg_dir}" '
+        f'role="img" aria-label="{esc_title}" style="width:100%;max-width:{svg_w}px;height:auto;display:block;direction:{svg_dir};">',
         f'<rect x="1" y="1" width="{svg_w - 2}" height="{height - 2}" rx="8" fill="#ffffff" stroke="#e2e8f0"/>',
-        f'<text x="{title_x}" y="24" text-anchor="{title_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">{esc_title}</text>',
-        f'<text x="{title_x}" y="40" text-anchor="{title_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="10.5" fill="#64748b">{esc_sub}</text>',
+        f'<text x="{title_x}" y="24" direction="{svg_dir}" text-anchor="{title_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">{esc_title}</text>',
     ]
+    for s_idx, sln in enumerate(sub_lines):
+        parts.append(
+            f'<text x="{title_x}" y="{40 + s_idx * 14}" direction="{svg_dir}" text-anchor="{title_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="10.5" fill="#64748b">{html.escape(sln, quote=True)}</text>'
+        )
     cur_y = top_pad
     for (bar, lines), rh in zip(wrapped_bars, row_heights):
         fill_w = max(3, int((bar.count / max_val) * bar_max_w)) if bar.count > 0 else 0
@@ -411,7 +446,7 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
         # Render full wrapped label with zero truncation
         if len(lines) == 1:
             parts.append(
-                f'<text x="{lbl_x}" y="{cur_y + 16}" text-anchor="{lbl_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="11.5" fill="#334155">{html.escape(lines[0], quote=True)}</text>'
+                f'<text x="{lbl_x}" y="{cur_y + 16}" direction="{svg_dir}" text-anchor="{lbl_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="11.5" fill="#334155">{html.escape(lines[0], quote=True)}</text>'
             )
         else:
             tspans = "".join(
@@ -419,7 +454,7 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
                 for i, ln in enumerate(lines)
             )
             parts.append(
-                f'<text x="{lbl_x}" y="{cur_y + 13}" text-anchor="{lbl_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="11" fill="#334155">{tspans}</text>'
+                f'<text x="{lbl_x}" y="{cur_y + 13}" direction="{svg_dir}" text-anchor="{lbl_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="11" fill="#334155">{tspans}</text>'
             )
 
         bar_y = cur_y + (rh - 14) // 2
@@ -432,7 +467,7 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
                 f'<rect x="{fx}" y="{bar_y}" width="{fill_w}" height="14" rx="4" fill="{col}"/>'
             )
         parts.append(
-            f'<text x="{val_x}" y="{bar_y + 11}" text-anchor="{val_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">{val_txt}</text>'
+            f'<text x="{val_x}" y="{bar_y + 11}" direction="ltr" unicode-bidi="isolate" text-anchor="{val_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">{val_txt}</text>'
         )
         cur_y += rh
 
@@ -440,7 +475,7 @@ def render_chart_svg(chart: ReportChartDataset, *, language: ReportLanguage = "a
         ny = cur_y + 14
         for nln in note_lines:
             parts.append(
-                f'<text x="{title_x}" y="{ny}" text-anchor="{title_anchor}" font-family="system-ui,Tahoma,Arial,sans-serif" font-size="10.5" fill="#b45309">{html.escape(nln, quote=True)}</text>'
+                f'<text x="{title_x}" y="{ny}" direction="{svg_dir}" text-anchor="{title_anchor}" font-family="\'Segoe UI\',Tahoma,system-ui,Arial,sans-serif" font-size="10.5" fill="#b45309">{html.escape(nln, quote=True)}</text>'
             )
             ny += 15
     parts.append("</svg>")

@@ -252,12 +252,10 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
       })
         .then((res) => {
           if (!active) return;
-          if (res.items.length > 0 || res.total_available > 0) {
-            setBackendTemplates(res.items);
-            setBackendTotalMatching(res.total_matching);
-            if (res.total_available > 0) {
-              setBackendTotalAvailable(res.total_available);
-            }
+          setBackendTemplates(res.items);
+          setBackendTotalMatching(res.total_matching);
+          if (typeof res.total_available === 'number' && res.total_available > 0) {
+            setBackendTotalAvailable(res.total_available);
           }
         })
         .catch(() => {
@@ -484,6 +482,13 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             <button
               type="button"
               onClick={() => {
+                setSelectedCache((prev) => {
+                  const next = { ...prev };
+                  for (const m of matchingTemplates) {
+                    next[m.templateId] = m;
+                  }
+                  return next;
+                });
                 const merged = new Set([...selectedIds, ...matchingTemplates.map((m) => m.templateId)]);
                 onChangeSelected(Array.from(merged));
                 setReadinessChecked(false);
@@ -565,7 +570,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
         <div className="space-y-3">
           <div className="flex items-center justify-between text-xs">
             <span className="font-semibold text-[#0F1E36]">
-              Selected Templates ({selectedTemplates.length}) — Repository {repositoryVersion}
+              Selected Templates ({selectedTemplates.length}) — Repository {liveRepoVersion}
             </span>
             <button
               type="button"

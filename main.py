@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import shutil
 import uuid
 from typing import Optional, List, Dict, Any, Set, Final
 from urllib.parse import urlparse, urlsplit
@@ -27,10 +28,17 @@ from models import (
 from core.dependencies import (
     RoleChecker,
     get_current_user,
+    require_authenticated_user,
+    require_admin,
     filter_by_ownership,
     verify_strict_scan_ownership,
 )
-from core.scan_access import authorize_scan_access
+from core.scan_access import (
+    authorize_scan_access,
+    get_latest_owned_scan_session,
+    resolve_owned_scan_session,
+)
+from core.log_sanitizer import redact_target_ref, sanitize_log_text
 from core.db_service import (
     create_target_and_session,
     save_discovered_assets,
@@ -72,7 +80,7 @@ from core.standalone_tools.common import get_tools_readiness_status
 tags_metadata = [
     {
         "name": "0. المصادقة وإدارة الصلاحيات (Authentication & RBAC)",
-        "description": "تسجيل الحسابات، تسجيل الدخول الآمن، استخراج التوكنات (JWT)، والتحقق من صلاحيات المستخدمين وعزل البيانات."
+        "description": "تسجيل الحسابات، تسجيل الدخول والخروج عبر الجلسات المركزية (Redis Server-Side Sessions) وHttpOnly Cookies، الحماية من CSRF، والتحقق من صلاحيات المستخدمين وعزل البيانات."
     },
     {
         "name": "1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)",
@@ -89,6 +97,10 @@ tags_metadata = [
 ]
 
 from routers.auth import router as auth_router
+from routers.admin_users import router as admin_users_router
+from routers.admin_ops import router as admin_ops_router
+from core.audit_service import record_audit_event
+from core.platform_settings import WorkerConcurrencyLimitError, enforce_worker_concurrency_limit
 from routers.ai_analysis import router as ai_analysis_router
 from routers.ai_reports import router as ai_reports_router
 from routers.standalone_nuclei import router as standalone_nuclei_router
@@ -115,14 +127,18 @@ _cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "")
 _allowed_origins = [o.strip() for o in _cors_origins_env.split(",") if o.strip()] if _cors_origins_env else [
     "http://localhost:8000",
     "http://127.0.0.1:8000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
-    "http://localhost:5555",
-    "http://127.0.0.1:5555",
 ]
 
 # Register Authentication & RBAC Router
 app.include_router(auth_router, prefix="/api/auth")
+
+# Register Admin User Management & Operations Routers
+app.include_router(admin_users_router)
+app.include_router(admin_ops_router)
 
 # Register Independent Nuclei Scanning Router (mounted before legacy router)
 app.include_router(standalone_nuclei_router)
@@ -136,13 +152,101 @@ app.include_router(ai_analysis_router)
 # Register Phase 12 ISAE Reporting Router (production-blocked by default)
 app.include_router(ai_reports_router)
 
+
+@app.exception_handler(WorkerConcurrencyLimitError)
+async def worker_concurrency_limit_exception_handler(request, exc: WorkerConcurrencyLimitError):
+    del request
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "error_code": "WORKER_CONCURRENCY_LIMIT_REACHED",
+            "active_scans": exc.active_count,
+            "max_concurrency": exc.limit,
+        },
+    )
+
+_CSRF_EXEMPT_PATHS = frozenset({"/api/auth/login", "/api/auth/register"})
+_UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@app.middleware("http")
+async def csrf_and_origin_protection_middleware(request, call_next):
+    """
+    IAM.3.4 CSRF Protection Middleware (Fail-Closed):
+    - Enforces `X-CSRF-Token` verification against the server-side Redis session's bound
+      CSRF token (and matching double-submit cookie when present) on all state-changing
+      requests authenticated via session cookie.
+    - Rejects cross-origin state-changing requests whose `Origin` header is not in `_allowed_origins`.
+    - Fails closed (`503`) if Redis cannot validate the session.
+    """
+    if request.method.upper() in _UNSAFE_HTTP_METHODS and request.url.path.startswith("/api/"):
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and origin not in _allowed_origins:
+            record_audit_event(
+                category="Security Events",
+                event_type="CSRF_DENIED",
+                severity="Warning",
+                component="CSRFMiddleware",
+                outcome="Denied",
+                summary=f"Blocked cross-origin {request.method.upper()} request to {request.url.path}.",
+                details={"reason": "disallowed_origin"},
+            )
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Cross-origin state-changing request denied."},
+            )
+
+        if request.url.path not in _CSRF_EXEMPT_PATHS:
+            from core.session_store import (
+                CSRF_COOKIE_NAME,
+                CSRF_HEADER_NAME,
+                SESSION_COOKIE_NAME,
+                SessionStoreUnavailableError,
+                get_session,
+                verify_csrf_token,
+            )
+
+            sid = request.cookies.get(SESSION_COOKIE_NAME)
+            if sid:
+                try:
+                    sess = get_session(sid, touch=False)
+                except SessionStoreUnavailableError:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"detail": "Session validation service is temporarily unavailable."},
+                    )
+                if sess is not None:
+                    hdr_token = request.headers.get(CSRF_HEADER_NAME)
+                    cookie_token = request.cookies.get(CSRF_COOKIE_NAME)
+                    if not verify_csrf_token(sess, hdr_token, cookie_token=cookie_token):
+                        record_audit_event(
+                            category="Security Events",
+                            event_type="CSRF_DENIED",
+                            severity="Warning",
+                            actor_user_id=sess.get("user_id"),
+                            actor_username=sess.get("username"),
+                            actor_role=sess.get("role"),
+                            component="CSRFMiddleware",
+                            outcome="Denied",
+                            summary=f"Blocked {request.method.upper()} request to {request.url.path} with invalid CSRF token.",
+                            details={"reason": "invalid_csrf_token"},
+                        )
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "CSRF token missing or invalid."},
+                        )
+
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "Accept", "X-Requested-With"],
+    expose_headers=["X-CSRF-Token", "Content-Disposition", "X-YemScan-Report-Hash", "X-YemScan-Report-Origin"],
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -311,6 +415,14 @@ def on_startup():
         Base.metadata.create_all(bind=engine)
         try:
             with SessionLocal() as db:
+                updated_roles = (
+                    db.query(User)
+                    .filter(~User.role.in_(("admin", "user")))
+                    .update({User.role: "user"}, synchronize_session=False)
+                )
+                if updated_roles:
+                    db.commit()
+                    print(f"[*] Normalized {updated_roles} legacy user role(s) to 'user'.", flush=True)
                 if db.query(CWEDefinition).count() == 0:
                     from core.enrichment_service import seed_cwe_definitions_to_db
                     seed_cwe_definitions_to_db(db)
@@ -319,7 +431,7 @@ def on_startup():
         _reconcile_orphaned_scans_on_startup()
         print("[*] Database tables verified/created successfully.", flush=True)
     except Exception as e:
-        print(f"[!] Warning: Database connection error on startup: {e}", flush=True)
+        print(f"[!] Warning: Database connection error on startup: {sanitize_log_text(e)}", flush=True)
 
 
 def run_scan_pipeline_and_ingest(domain: str, scan_id: str):
@@ -352,8 +464,10 @@ class TargetValidationRequest(BaseModel):
 def validate_target_endpoint(
     domain: Optional[str] = Query(None),
     target: Optional[str] = Query(None),
-    request: Optional[TargetValidationRequest] = None
+    request: Optional[TargetValidationRequest] = None,
+    current_user: User = Depends(require_authenticated_user),
 ):
+    del current_user
     """
     Pre-flight validation endpoint to verify domain syntax, public TLD,
     and active DNS resolution (A/AAAA records) BEFORE initiating a scan.
@@ -425,17 +539,6 @@ def get_system_health(db: Session = Depends(get_db)):
     }
 
 
-def _owned_disk_scans(current_user: User) -> List[Dict[str, Any]]:
-    """Disk scan summaries strictly owned by current_user (legacy/unowned never returned)."""
-    try:
-        return [
-            s for s in list_all_scans()
-            if s.get("owner_id") is not None and s.get("owner_id") == current_user.id
-        ]
-    except Exception:
-        return []
-
-
 @app.post("/api/scans/start", tags=["1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)"])
 @app.post("/api/scan/start", include_in_schema=False)
 def start_scan(
@@ -444,7 +547,7 @@ def start_scan(
     scan_profile: Optional[str] = Query(None),
     request: Optional[ScanRequest] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     Starts an end-to-end security assessment across Phase 1, Phase 2, and Phase 3.
@@ -486,15 +589,41 @@ def start_scan(
     except TargetValidationError as ve:
         raise HTTPException(status_code=ve.status_code, detail=ve.message)
 
-    # 2. Initialize Scan Session & Database Tracking
+    # 2. Initialize Scan Session & Authoritative PostgreSQL Ownership BEFORE Scheduling (IAM.2.3)
+    # Note: Queuing remains enabled at HTTP dispatch; worker_queue_concurrency is atomically gated in worker.
     scan_id = create_scan_session(clean_domain, owner_id=current_user.id)
 
     try:
-        create_target_and_session(db, clean_domain, scan_id, owner_id=current_user.id)
+        create_target_and_session(
+            db,
+            clean_domain,
+            scan_id,
+            owner_id=current_user.id,
+            initial_status="queued",
+            current_stage="queued",
+            stats_summary={
+                "_exec_spec": {
+                    "mode": "sequential",
+                    "scan_profile": effective_profile,
+                }
+            },
+        )
     except Exception as e:
-        print(f"[!] Warning: Could not register scan session in DB: {e}", flush=True)
+        try:
+            shutil.rmtree(get_session_dir(scan_id), ignore_errors=True)
+        except Exception:
+            pass
+        print(f"[!] Error: Could not register scan session in PostgreSQL: {sanitize_log_text(e)}", flush=True)
+        raise HTTPException(
+            status_code=500,
+            detail="تعذر تسجيل جلسة الفحص وملكيتها في قاعدة البيانات قبل الجدولة.",
+        )
 
-    print(f"\n[*] تم التحقق بنجاح من النطاق ({clean_domain} -> {resolved_ips}). تشغيل أدوات الفحص في الخلفية (profile={effective_profile})...", flush=True)
+    print(
+        f"\n[*] تم التحقق بنجاح من النطاق ({redact_target_ref(clean_domain)}, ips={len(resolved_ips)}). "
+        f"تشغيل أدوات الفحص في الخلفية (profile={effective_profile})...",
+        flush=True,
+    )
     
     # 3. Pass to distributed execution (Celery worker with BackgroundTasks fallback)
     dispatch_scan_pipeline(clean_domain, scan_id, scan_profile=effective_profile, background_tasks=background_tasks)
@@ -520,20 +649,15 @@ def start_scan(
 def stop_scan_endpoint(
     scan_id: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     إيقاف عملية الفحص الجارية فوراً وإنهاء كافة العمليات والأدوات والحاويات التابعة لها.
     """
     if not scan_id:
-        all_scans = _owned_disk_scans(current_user)
-        if all_scans:
-            # Prefer stopping an actively running scan
-            running_scans = [s for s in all_scans if not s.get("is_completed") and s.get("current_stage") != "stopped"]
-            if running_scans:
-                scan_id = running_scans[0]["scan_id"]
-            else:
-                scan_id = all_scans[0]["scan_id"]
+        latest = get_latest_owned_scan_session(db, current_user, exclude_terminal=True)
+        if latest is not None:
+            scan_id = latest.scan_id
         else:
             raise HTTPException(status_code=404, detail="لا توجد عمليات فحص مسجلة.")
 
@@ -564,20 +688,19 @@ def resume_scan_endpoint(
     background_tasks: BackgroundTasks,
     scan_id: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     استئناف عملية فحص متوقفة أو مقاطعة من نقطة التوقف مباشرة دون إعادة تنفيذ الأدوات المكتملة مسبقاً.
     """
     if not scan_id:
-        all_scans = _owned_disk_scans(current_user)
-        if all_scans:
-            # Prefer stopped or interrupted scans
-            stopped_scans = [s for s in all_scans if s.get("status") in ("stopped", "cancelled", "partial", "failed") or s.get("current_stage") == "stopped"]
-            if stopped_scans:
-                scan_id = stopped_scans[0]["scan_id"]
-            else:
-                scan_id = all_scans[0]["scan_id"]
+        latest = get_latest_owned_scan_session(
+            db,
+            current_user,
+            preferred_statuses=("stopped", "cancelled", "partial", "failed"),
+        )
+        if latest is not None:
+            scan_id = latest.scan_id
         else:
             raise HTTPException(status_code=404, detail="لا توجد عمليات فحص مسجلة.")
 
@@ -588,7 +711,7 @@ def resume_scan_endpoint(
 
     if status.get("session_type") == "standalone" or str(scan_id).startswith("standalone_"):
         raise HTTPException(
-            status_code=400,
+            status_code=409,
             detail="لا يمكن استئناف فحص أداة مستقلة؛ الاستئناف متاح للفحص المتسلسل فقط.",
         )
 
@@ -600,7 +723,7 @@ def resume_scan_endpoint(
             "message": "عملية الفحص قيد التشغيل بالفعل."
         }
     if current_status == "completed":
-        raise HTTPException(status_code=400, detail="عملية الفحص مكتملة بالفعل ولا تحتاج إلى استئناف.")
+        raise HTTPException(status_code=409, detail="عملية الفحص مكتملة بالفعل ولا تحتاج إلى استئناف.")
 
     target_domain = status.get("target_domain")
     if not target_domain:
@@ -653,16 +776,20 @@ def resume_scan_endpoint(
 def delete_scan_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
-    """حذف جلسة فحص وكافة بياناتها وأصولها المكتشفة وثغراتها من قاعدة البيانات (للمالك فقط)."""
-    authorize_scan_access(db, scan_id, current_user)
-    session = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
-    if not session:
-        raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
+    """حذف جلسة فحص وكافة بياناتها وأصولها المكتشفة وثغراتها وملفاتها المرتبطة (للمالك فقط)."""
+    session = resolve_owned_scan_session(db, scan_id, current_user)
 
     db.delete(session)
     db.commit()
+
+    try:
+        sess_dir = get_session_dir(scan_id)
+        if os.path.isdir(sess_dir):
+            shutil.rmtree(sess_dir, ignore_errors=True)
+    except Exception:
+        pass
 
     return {
         "status": "success",
@@ -677,7 +804,7 @@ def run_stage1_endpoint(
     background_tasks: BackgroundTasks,
     req: Optional[Stage1RunRequest] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تشغيل المرحلة الأولى فقط (Subfinder + Naabu) لجلسة الفحص المحددة."""
     authorize_scan_access(db, scan_id, current_user)
@@ -704,7 +831,7 @@ def run_stage2_endpoint(
     scan_id: str,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تشغيل المرحلة الثانية فقط (HTTPX + Kiterunner) لجلسة الفحص المحددة."""
     authorize_scan_access(db, scan_id, current_user)
@@ -727,7 +854,7 @@ def run_stage3_endpoint(
     background_tasks: BackgroundTasks,
     scan_profile: Optional[str] = Query("safe", description="'safe' | 'dast_light' | 'deep'"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تشغيل المرحلة الثالثة فقط (Nuclei + Wapiti) لجلسة الفحص المحددة.
     
@@ -762,7 +889,7 @@ def run_session_tool_endpoint(
     background_tasks: BackgroundTasks,
     req: Optional[SessionToolRunRequest] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تشغيل أداة محددة داخل جلسة الفحص (subfinder, naabu, httpx, kiterunner, nuclei, wapiti)."""
     authorize_scan_access(db, scan_id, current_user)
@@ -790,43 +917,42 @@ def run_session_tool_endpoint(
 @app.get("/api/scans", tags=["1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)"])
 def get_all_scans(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
-    """Returns ONLY the authenticated user's own scan sessions (legacy unowned sessions are isolated)."""
+    """
+    Returns ONLY the authenticated user's own scan sessions using PostgreSQL
+    as the sole official authority (IAM.2.1). Untracked filesystem directories
+    are never listed or revived.
+    """
     from sqlalchemy import func, case
     from sqlalchemy.orm import joinedload
 
-    # Read disk scan statuses once to avoid duplicate filesystem scans
-    disk_scans: List[Dict[str, Any]] = []
-    disk_by_id: Dict[str, Dict[str, Any]] = {}
-    try:
-        disk_scans = _owned_disk_scans(current_user)
-        disk_by_id = {ds["scan_id"]: ds for ds in disk_scans if ds.get("scan_id")}
-    except Exception as disk_err:
-        print(f"[!] Warning: failed to list disk scans: {disk_err}", flush=True)
-
     scans_list = []
-    try:
-        db_sessions = (
-            filter_by_ownership(
-                db.query(ScanSessions)
-                .options(joinedload(ScanSessions.target))
-                .join(Targets, ScanSessions.target_id == Targets.id),
-                ScanSessions,
-                current_user,
-            )
-            .order_by(ScanSessions.started_at.desc())
-            .all()
+    db_sessions = (
+        filter_by_ownership(
+            db.query(ScanSessions)
+            .options(joinedload(ScanSessions.target))
+            .join(Targets, ScanSessions.target_id == Targets.id),
+            ScanSessions,
+            current_user,
         )
+        .order_by(ScanSessions.started_at.desc())
+        .all()
+    )
 
-        # Pre-aggregate findings and assets in 2 SQL queries (avoids N+1 lazy loading)
-        vuln_counts: Dict[str, Dict[str, int]] = {}
+    owned_scan_ids = [s.scan_id for s in db_sessions]
+
+    # Pre-aggregate findings and assets strictly for owned scan_ids in 2 SQL queries
+    vuln_counts: Dict[str, Dict[str, int]] = {}
+    asset_counts: Dict[str, Dict[str, int]] = {}
+    if owned_scan_ids:
         for scan_id_val, sev_val, cnt in (
             db.query(
                 VulnerabilityFindings.scan_id,
                 func.lower(func.coalesce(VulnerabilityFindings.severity, "info")),
                 func.count(VulnerabilityFindings.id),
             )
+            .filter(VulnerabilityFindings.scan_id.in_(owned_scan_ids))
             .group_by(VulnerabilityFindings.scan_id, func.lower(func.coalesce(VulnerabilityFindings.severity, "info")))
             .all()
         ):
@@ -837,13 +963,13 @@ def get_all_scans(
             if sev_val in bucket:
                 bucket[sev_val] += cnt
 
-        asset_counts: Dict[str, Dict[str, int]] = {}
         for scan_id_val, live_cnt, api_cnt in (
             db.query(
                 Assets.scan_id,
                 func.sum(case((Assets.is_api == False, 1), else_=0)),
                 func.sum(case((Assets.is_api == True, 1), else_=0)),
             )
+            .filter(Assets.scan_id.in_(owned_scan_ids))
             .group_by(Assets.scan_id)
             .all()
         ):
@@ -852,72 +978,68 @@ def get_all_scans(
                 "api_endpoints_count": int(api_cnt or 0),
             }
 
-        for s in db_sessions:
-            disk_info = disk_by_id.get(s.scan_id) or {}
-            resolved_status = disk_info.get("status") or s.status or disk_info.get("current_stage") or s.current_stage
-            is_completed = (
-                bool(disk_info.get("is_completed", False))
-                if disk_info
-                else (str(s.status or "").lower() in _TERMINAL_SCAN_STATUSES)
-            )
-            current_stage = disk_info.get("current_stage") or s.current_stage or resolved_status
-            progress = disk_info.get(
-                "progress",
-                s.progress if s.progress is not None else (100 if s.status == "completed" else (0 if s.status == "pending" else 50)),
-            )
+    for s in db_sessions:
+        disk_info = get_status(s.scan_id) or {}
+        resolved_status = disk_info.get("status") or s.status or disk_info.get("current_stage") or s.current_stage
+        is_completed = (
+            bool(disk_info.get("is_completed", False))
+            if disk_info
+            else (str(s.status or "").lower() in _TERMINAL_SCAN_STATUSES)
+        )
+        current_stage = disk_info.get("current_stage") or s.current_stage or resolved_status
+        progress = disk_info.get(
+            "progress_percentage",
+            s.progress if s.progress is not None else (100 if s.status == "completed" else (0 if s.status == "pending" else 50)),
+        )
 
-            is_standalone_scan = (
-                disk_info.get("mode") == "independent"
-                or disk_info.get("session_type") == "standalone"
-                or str(s.scan_id or "").startswith("standalone_")
-            )
-            inferred_tool = disk_info.get("tool")
-            if not inferred_tool and str(s.scan_id or "").startswith("standalone_"):
-                parts = str(s.scan_id).split("_")
-                if len(parts) >= 2 and parts[1]:
-                    inferred_tool = parts[1]
+        exec_spec = (s.stats_summary.get("_exec_spec") if isinstance(s.stats_summary, dict) else None) or {}
+        is_standalone_scan = (
+            exec_spec.get("mode") == "standalone"
+            or disk_info.get("session_type") == "standalone"
+            or str(s.scan_id or "").startswith("standalone_")
+        )
+        inferred_tool = exec_spec.get("tool") or disk_info.get("tool")
+        if not inferred_tool and str(s.scan_id or "").startswith("standalone_"):
+            parts = str(s.scan_id).split("_")
+            if len(parts) >= 2 and parts[1]:
+                inferred_tool = parts[1]
 
-            stats = disk_info.get("stats") or (s.stats_summary if isinstance(s.stats_summary, dict) else None)
-            if not stats or not stats.get("vulnerabilities_count"):
-                vc = vuln_counts.get(s.scan_id, {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "_total": 0})
-                ac = asset_counts.get(s.scan_id, {"live_urls_count": 0, "api_endpoints_count": 0})
-                base_stats = stats if isinstance(stats, dict) else {}
-                stats = {
-                    "subdomains_count": base_stats.get("subdomains_count", 0),
-                    "open_ports_count": base_stats.get("open_ports_count", 0),
-                    "live_urls_count": base_stats.get("live_urls_count", ac["live_urls_count"]),
-                    "api_endpoints_count": base_stats.get("api_endpoints_count", ac["api_endpoints_count"]),
-                    "vulnerabilities_count": vc["_total"],
-                    "vuln_by_severity": {
-                        "critical": vc["critical"],
-                        "high": vc["high"],
-                        "medium": vc["medium"],
-                        "low": vc["low"],
-                        "info": vc["info"],
-                    },
-                }
+        raw_db_stats = {
+            k: v for k, v in (s.stats_summary or {}).items() if k != "_exec_spec"
+        } if isinstance(s.stats_summary, dict) else None
+        stats = disk_info.get("stats") or raw_db_stats
+        if not stats or not stats.get("vulnerabilities_count"):
+            vc = vuln_counts.get(s.scan_id, {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "_total": 0})
+            ac = asset_counts.get(s.scan_id, {"live_urls_count": 0, "api_endpoints_count": 0})
+            base_stats = stats if isinstance(stats, dict) else {}
+            stats = {
+                "subdomains_count": base_stats.get("subdomains_count", 0),
+                "open_ports_count": base_stats.get("open_ports_count", 0),
+                "live_urls_count": base_stats.get("live_urls_count", ac["live_urls_count"]),
+                "api_endpoints_count": base_stats.get("api_endpoints_count", ac["api_endpoints_count"]),
+                "vulnerabilities_count": vc["_total"],
+                "vuln_by_severity": {
+                    "critical": vc["critical"],
+                    "high": vc["high"],
+                    "medium": vc["medium"],
+                    "low": vc["low"],
+                    "info": vc["info"],
+                },
+            }
 
-            scans_list.append({
-                "scan_id": s.scan_id,
-                "target_domain": s.target.domain_name if s.target else "unknown",
-                "mode": "independent" if is_standalone_scan else "sequential",
-                "tool": inferred_tool,
-                "created_at": s.started_at.isoformat() if s.started_at else disk_info.get("created_at", ""),
-                "status": resolved_status,
-                "current_stage": current_stage,
-                "progress": progress,
-                "is_completed": is_completed,
-                "has_error": disk_info.get("has_error", resolved_status in ("failed", "partial")),
-                "stats": stats,
-            })
-    except Exception as e:
-        print(f"[!] Warning: failed to retrieve scans from DB: {e}", flush=True)
-
-    # Merge any scans on disk not yet in the DB
-    existing_ids = {s["scan_id"] for s in scans_list}
-    for ds in disk_scans:
-        if ds["scan_id"] not in existing_ids:
-            scans_list.append(ds)
+        scans_list.append({
+            "scan_id": s.scan_id,
+            "target_domain": s.target.domain_name if s.target else "unknown",
+            "mode": "independent" if is_standalone_scan else "sequential",
+            "tool": inferred_tool,
+            "created_at": s.started_at.isoformat() if s.started_at else disk_info.get("created_at", ""),
+            "status": resolved_status,
+            "current_stage": current_stage,
+            "progress": progress,
+            "is_completed": is_completed,
+            "has_error": disk_info.get("has_error", resolved_status in ("failed", "partial")),
+            "stats": stats,
+        })
 
     return {
         "status": "success",
@@ -930,27 +1052,15 @@ def get_all_scans(
 def get_scan_status(
     scan_id: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """Retrieves real-time execution progress, current tool, and metrics (owner only)."""
     if not scan_id:
-        try:
-            latest_session = (
-                filter_by_ownership(db.query(ScanSessions), ScanSessions, current_user)
-                .order_by(ScanSessions.started_at.desc())
-                .first()
-            )
-            if latest_session:
-                scan_id = latest_session.scan_id
-        except Exception:
-            pass
-
-        if not scan_id:
-            all_scans = _owned_disk_scans(current_user)
-            if all_scans:
-                scan_id = all_scans[0]["scan_id"]
-            else:
-                raise HTTPException(status_code=404, detail="لا توجد عمليات فحص مسجلة حتى الآن.")
+        latest_session = get_latest_owned_scan_session(db, current_user)
+        if latest_session is not None:
+            scan_id = latest_session.scan_id
+        else:
+            raise HTTPException(status_code=404, detail="لا توجد عمليات فحص مسجلة حتى الآن.")
 
     authorize_scan_access(db, scan_id, current_user)
 
@@ -1005,7 +1115,7 @@ def get_scan_status(
 def get_scan_results(
     scan_id: Optional[str] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     Returns live web URLs (HTTPX) isolated strictly by scan session (owner only).
@@ -1022,9 +1132,9 @@ def get_scan_results(
         if os.path.exists(cand):
             file_path = cand
     else:
-        all_scans = _owned_disk_scans(current_user)
-        if all_scans:
-            active_scan_id = all_scans[0]["scan_id"]
+        latest = get_latest_owned_scan_session(db, current_user)
+        if latest is not None:
+            active_scan_id = latest.scan_id
             cand = os.path.join(get_session_dir(active_scan_id), "active_urls.json")
             if os.path.exists(cand):
                 file_path = cand
@@ -1564,7 +1674,7 @@ def get_vulnerabilities(
     sort_by: Optional[str] = Query(None, description="Sort by: cvss_score, epss_score, is_cisa_kev, effective_severity, discovered_at"),
     sort_order: str = Query("desc", description="'desc' or 'asc'"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     Unified Vulnerability Findings (Nuclei + Wapiti) queried DB-first from PostgreSQL
@@ -1574,21 +1684,9 @@ def get_vulnerabilities(
     """
     active_scan_id = scan_id
     if not active_scan_id:
-        try:
-            latest = (
-                filter_by_ownership(db.query(ScanSessions), ScanSessions, current_user)
-                .order_by(ScanSessions.started_at.desc())
-                .first()
-            )
-            if latest:
-                active_scan_id = latest.scan_id
-        except Exception:
-            pass
-
-        if not active_scan_id:
-            owned_disk = _owned_disk_scans(current_user)
-            if owned_disk:
-                active_scan_id = owned_disk[0]["scan_id"]
+        latest = get_latest_owned_scan_session(db, current_user)
+        if latest is not None:
+            active_scan_id = latest.scan_id
 
     if not active_scan_id:
         return {
@@ -1694,7 +1792,7 @@ def get_vulnerabilities(
 def get_discovery_results(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """Phase 1 results: Subdomains and Open Ports queried directly from Assets table (owner only)."""
     authorize_scan_access(db, scan_id, current_user)
@@ -1756,7 +1854,7 @@ def get_discovery_results(
 def get_endpoints_results(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """Phase 2 results: Active Web URLs, Tech Stack, and Discovered API Routes from Assets (owner only)."""
     authorize_scan_access(db, scan_id, current_user)
@@ -1771,6 +1869,7 @@ def get_endpoints_results(
                 if a.is_api:
                     api_endpoints.append({
                         "url": a.url,
+                        "method": ts.get("method"),
                         "status_code": ts.get("status_code", 200),
                         "path": ts.get("path", urlparse(a.url).path),
                         "content_type": ts.get("content_type", "application/json"),
@@ -1876,8 +1975,11 @@ def get_endpoints_results(
 
 
 @app.get("/api/nuclei/info", include_in_schema=False)
-def get_nuclei_info():
+def get_nuclei_info(
+    current_user: User = Depends(require_authenticated_user),
+):
     """Returns Nuclei engine status and installed templates breakdown."""
+    del current_user
     from core.runner import is_docker_available
     from core.stage3_vulnerabilities import get_nuclei_templates_info
     from core.template_updater import count_templates
@@ -1900,7 +2002,7 @@ def get_nuclei_info():
 @app.post("/api/vulnerabilities/normalize", include_in_schema=False)
 def normalize_vulnerability_endpoint(
     vuln_payload: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     Enterprise-grade Vulnerability Normalization & Enrichment endpoint.
@@ -1940,7 +2042,7 @@ def normalize_vulnerability_endpoint(
 @app.post("/api/nuclei/scan", include_in_schema=False)
 def scan_nuclei_endpoint(
     req: NucleiScanRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """Executes an on-demand targeted Nuclei scan on a URL or endpoint via Celery."""
     if not req.target or len(req.target.strip()) < 3:
@@ -1967,8 +2069,11 @@ def scan_nuclei_endpoint(
 
 
 @app.get("/api/templates/status", tags=["4. إدارة وتحديث القوالب (Template Management)"])
-def get_templates_status_endpoint():
+def get_templates_status_endpoint(
+    current_user: User = Depends(require_authenticated_user),
+):
     """عرض إحصائيات وحالة قوالب Nuclei المتاحة وتاريخ آخر تحديث."""
+    del current_user
     from core.template_updater import get_template_status
     return get_template_status()
 
@@ -1976,11 +2081,26 @@ def get_templates_status_endpoint():
 @app.post("/api/templates/update", tags=["4. إدارة وتحديث القوالب (Template Management)"])
 def update_templates_endpoint(
     background_tasks: BackgroundTasks,
-    current_user: User = Depends(RoleChecker(["admin"])),
+    current_user: User = Depends(require_admin),
 ):
     """إطلاق مهمة تحديث القوالب في الخلفية عبر سيليري مع بيئة التحقق والفرز."""
     from core.tasks import dispatch_template_update
-    return dispatch_template_update(background_tasks=background_tasks)
+    result = dispatch_template_update(background_tasks=background_tasks)
+    record_audit_event(
+        category="Administrative Actions",
+        event_type="TEMPLATE_UPDATE_TRIGGERED",
+        severity="Info",
+        actor_user_id=int(current_user.id),
+        actor_username=current_user.username,
+        actor_role=current_user.role,
+        target_type="nuclei_repository",
+        target_id="templates_sync",
+        component="TemplateRepository",
+        outcome="Success",
+        summary=f"Administrator '@{current_user.username}' triggered Nuclei template update via /api/templates/update.",
+        details={"dispatch_mode": result.get("mode"), "status": result.get("status")},
+    )
+    return result
 
 
 
@@ -2002,7 +2122,7 @@ def export_scan_json(
     scan_id: str,
     report_type: Optional[str] = Query(None, description="Optional filter: 'executive' or 'technical'"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تصدير شامل لكافة بيانات التقييم الأمني والتقارير التنفيذية والتقنية بصيغة JSON مهيكلة."""
     _check_scan_read_access(db, scan_id, current_user)
@@ -2029,21 +2149,23 @@ def export_scan_json(
                     for p in str(a.open_ports).split(","):
                         if p.strip():
                             port_set.add(p.strip())
-                ts = a.tech_stack or {}
+                raw_ts = a.tech_stack
+                ts = raw_ts if isinstance(raw_ts, dict) else {}
+                tech_list = ts.get("tech", []) if isinstance(raw_ts, dict) else (raw_ts if isinstance(raw_ts, list) else [])
                 if a.is_api:
                     api_endpoints.append({
                         "url": a.url,
-                        "status_code": ts.get("status_code", 200),
+                        "status_code": ts.get("status_code", a.status_code or 200),
                         "path": ts.get("path", urlparse(a.url).path),
                         "content_type": ts.get("content_type", "application/json"),
                     })
                 else:
                     active_urls.append({
                         "url": a.url,
-                        "status_code": ts.get("status_code", 200),
+                        "status_code": ts.get("status_code", a.status_code or 200),
                         "title": ts.get("title", ""),
                         "webserver": ts.get("webserver", ""),
-                        "tech": ts.get("tech", []),
+                        "tech": tech_list,
                     })
             subdomains = sorted(list(sub_set))
             ports = sorted(list(port_set))
@@ -2184,7 +2306,7 @@ def export_scan_json(
 @app.get("/api/enrichment/status", tags=["2. نتائج واستخراج الأصول والثغرات (Findings & Assets)"])
 def get_enrichment_status(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     Returns operational telemetry for the Reference Security Enrichment subsystem:
@@ -2266,7 +2388,7 @@ def get_enrichment_status(
 def sync_cisa_kev_endpoint(
     async_mode: bool = Query(False, description="Run synchronization asynchronously in Celery"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker(["admin"])),
+    current_user: User = Depends(require_admin),
 ):
     """
     [Admin Only] Atomically synchronizes official MITRE CWE definitions and the
@@ -2278,6 +2400,20 @@ def sync_cisa_kev_endpoint(
 
     if async_mode and is_celery_broker_reachable():
         task = celery_sync_cisa_kev.apply_async(ignore_result=True)
+        record_audit_event(
+            category="Administrative Actions",
+            event_type="ENRICHMENT_SYNC_TRIGGERED",
+            severity="Info",
+            actor_user_id=int(current_user.id),
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_type="reference_enrichment",
+            target_id="cisa_kev",
+            component="ReferenceEnrichment",
+            outcome="Success",
+            summary=f"Administrator '@{current_user.username}' scheduled CISA KEV reference synchronization.",
+            details={"mode": "celery"},
+        )
         return {
             "status": "scheduled",
             "mode": "celery",
@@ -2291,6 +2427,20 @@ def sync_cisa_kev_endpoint(
     try:
         cwe_seeded = seed_cwe_definitions_to_db(db)
         kev_result = sync_cisa_kev_to_db(db)
+        record_audit_event(
+            category="Administrative Actions",
+            event_type="ENRICHMENT_SYNC_TRIGGERED",
+            severity="Info",
+            actor_user_id=int(current_user.id),
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_type="reference_enrichment",
+            target_id="cisa_kev",
+            component="ReferenceEnrichment",
+            outcome="Success",
+            summary=f"Administrator '@{current_user.username}' synchronized CISA KEV & CWE reference catalog.",
+            details={"mode": "synchronous"},
+        )
         return {
             "status": "success",
             "mode": "synchronous",
@@ -2306,7 +2456,7 @@ def sync_cisa_kev_endpoint(
 def sync_first_epss_endpoint(
     async_mode: bool = Query(False, description="Run FIRST EPSS sync asynchronously in Celery"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker(["admin"])),
+    current_user: User = Depends(require_admin),
 ):
     """
     [Admin Only] Independently synchronizes FIRST.org EPSS scores/percentiles
@@ -2317,6 +2467,20 @@ def sync_first_epss_endpoint(
 
     if async_mode and is_celery_broker_reachable():
         task = celery_sync_first_epss.apply_async(ignore_result=True)
+        record_audit_event(
+            category="Administrative Actions",
+            event_type="ENRICHMENT_SYNC_TRIGGERED",
+            severity="Info",
+            actor_user_id=int(current_user.id),
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_type="reference_enrichment",
+            target_id="first_epss",
+            component="ReferenceEnrichment",
+            outcome="Success",
+            summary=f"Administrator '@{current_user.username}' scheduled FIRST EPSS synchronization.",
+            details={"mode": "celery"},
+        )
         return {
             "status": "scheduled",
             "mode": "celery",
@@ -2341,7 +2505,7 @@ def sync_first_epss_endpoint(
 @app.post("/api/enrichment/check-cwe-version", tags=["2. نتائج واستخراج الأصول والثغرات (Findings & Assets)"])
 def check_cwe_version_endpoint(
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker(["admin"])),
+    current_user: User = Depends(require_admin),
 ):
     """[Admin Only] Checks upstream MITRE CWE REST API version against local reference dataset."""
     from core.enrichment_service import check_mitre_cwe_release_version
@@ -2356,7 +2520,7 @@ def check_cwe_version_endpoint(
 def sync_cwe_owasp_endpoint(
     async_mode: bool = Query(False, description="Run CWE/OWASP atomic sync asynchronously in Celery"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(RoleChecker(["admin"])),
+    current_user: User = Depends(require_admin),
 ):
     """
     [Admin Only] Safely validates and atomically updates the official MITRE CWE & OWASP
@@ -2368,6 +2532,20 @@ def sync_cwe_owasp_endpoint(
 
     if async_mode and is_celery_broker_reachable():
         task = celery_sync_cwe_owasp.apply_async(ignore_result=True)
+        record_audit_event(
+            category="Administrative Actions",
+            event_type="ENRICHMENT_SYNC_TRIGGERED",
+            severity="Info",
+            actor_user_id=int(current_user.id),
+            actor_username=current_user.username,
+            actor_role=current_user.role,
+            target_type="reference_enrichment",
+            target_id="cwe_owasp",
+            component="ReferenceEnrichment",
+            outcome="Success",
+            summary=f"Administrator '@{current_user.username}' scheduled MITRE CWE/OWASP synchronization.",
+            details={"mode": "celery"},
+        )
         return {
             "status": "scheduled",
             "mode": "celery",
@@ -2395,7 +2573,7 @@ def enrich_scan_cves_endpoint(
     force_refresh: bool = Query(False),
     async_mode: bool = Query(True),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """
     [Authenticated Owner Only] Enriches all CVE records associated with `scan_id`
@@ -2404,11 +2582,7 @@ def enrich_scan_cves_endpoint(
     Strictly enforces per-user ownership isolation (an admin cannot access or enrich
     another user's owned scan).
     """
-    session_rec = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
-    if session_rec is None:
-        raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة في قاعدة البيانات.")
-
-    verify_strict_scan_ownership(session_rec.owner_id, current_user)
+    resolve_owned_scan_session(db, scan_id, current_user)
 
     rows = (
         db.query(VulnerabilityFindings, VulnerabilityCatalog)

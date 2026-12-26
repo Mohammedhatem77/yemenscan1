@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import { AssetItem, AssetType, ScopeStatus } from '../types/yemscan';
 import { ScopeBadge } from '../components/common/Badges';
@@ -6,6 +6,7 @@ import { ScopeBadge } from '../components/common/Badges';
 interface AssetsPageProps {
   assets: AssetItem[];
   fixedScanId?: string;
+  initialTab?: 'all' | AssetType;
   onOpenScanDetails: (scanId: string) => void;
   onRefresh?: () => void;
 }
@@ -13,13 +14,20 @@ interface AssetsPageProps {
 export const AssetsPage: React.FC<AssetsPageProps> = ({
   assets,
   fixedScanId,
+  initialTab,
   onOpenScanDetails,
   onRefresh,
 }) => {
-  const [tab, setTab] = useState<'all' | AssetType>('all');
+  const [tab, setTab] = useState<'all' | AssetType>(initialTab || 'all');
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | ScopeStatus>('all');
   const [drawerAsset, setDrawerAsset] = useState<AssetItem | null>(null);
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
 
   const scopedAssets = useMemo(
     () => (fixedScanId ? assets.filter((a) => a.scanId === fixedScanId) : assets),
@@ -42,34 +50,47 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     <div className="space-y-4">
       {/* Summary Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Total Asset Observations</div>
-          <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{scopedAssets.length}</div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Subdomains</div>
-          <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'domain').length}
-          </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Open Ports</div>
-          <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'host_port').length}
-          </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Web Services</div>
-          <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'web_service').length}
-          </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">API Endpoints</div>
-          <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
-          </div>
-        </div>
+        {(
+          [
+            { id: 'all', label: 'Total Asset Observations', count: scopedAssets.length, color: 'text-[#0F1E36]' },
+            {
+              id: 'domain',
+              label: 'Subdomains',
+              count: scopedAssets.filter((a) => a.type === 'domain').length,
+              color: 'text-[#2563EB]',
+            },
+            {
+              id: 'host_port',
+              label: 'Open Ports',
+              count: scopedAssets.filter((a) => a.type === 'host_port').length,
+              color: 'text-[#0F1E36]',
+            },
+            {
+              id: 'web_service',
+              label: 'Web Services',
+              count: scopedAssets.filter((a) => a.type === 'web_service').length,
+              color: 'text-[#16A34A]',
+            },
+            {
+              id: 'api_endpoint',
+              label: 'API Endpoints',
+              count: scopedAssets.filter((a) => a.type === 'api_endpoint').length,
+              color: 'text-[#EA580C]',
+            },
+          ] as const
+        ).map((card) => (
+          <button
+            key={card.id}
+            type="button"
+            onClick={() => setTab(card.id)}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              tab === card.id ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
+            <div className="text-slate-500">{card.label}</div>
+            <div className={`tabular-tech text-xl font-bold mt-0.5 ${card.color}`}>{card.count}</div>
+          </button>
+        ))}
       </div>
 
       {/* Tabs */}

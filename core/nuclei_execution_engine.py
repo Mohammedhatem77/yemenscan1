@@ -2513,10 +2513,15 @@ class RuntimeEnvironmentManager:
         if not batch.requires_headless:
             nuclei_args.extend(["-no-stdin", "-duc", "-nc"])
 
+        cli_protocols = sorted({
+            ("tcp" if str(p).strip().lower() == "network" else str(p).strip().lower())
+            for p in batch.protocols
+            if str(p).strip()
+        })
         nuclei_args.extend([
             "-l", c_targets,
             "-t", c_tpl_list,
-            "-pt", ",".join(batch.protocols),
+            "-pt", ",".join(cli_protocols),
             "-etags", ",".join(sorted(OPERATIONAL_RESTRICTED_TAGS)),
             "-ni",
             "-iv", "4",

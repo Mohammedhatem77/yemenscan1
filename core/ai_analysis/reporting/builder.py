@@ -262,7 +262,9 @@ def _to_report_evidence(
     display_truncated = len(display_excerpt) > 4000
     final_excerpt = display_excerpt[:4000]
     parsed_items = _parse_structured_evidence(final_excerpt)
-    collection_truncated = ev.representation_type == EvidenceRepresentationType.TRUNCATED_EXCERPT
+    collection_truncated = bool(ev.excerpt_truncated) or (
+        ev.representation_type == EvidenceRepresentationType.TRUNCATED_EXCERPT
+    )
     return ReportEvidenceEntry(
         evidence_alias=ev.evidence_alias,
         evidence_source=ev.evidence_source,
@@ -284,22 +286,21 @@ def _to_report_claim(
     language: ReportLanguage = "en",
     depseudo_pairs: Tuple[Tuple[str, str], ...] = (),
     finding_to_asset: Optional[Dict[str, str]] = None,
+    redactor: Optional[SensitiveDataRedactor] = None,
 ) -> ReportClaimEntry:
+    def _clean_text(val: str) -> str:
+        safe_txt = redactor.redact_text(val).redacted_text if redactor is not None else val
+        return _apply_local_depseudo(safe_txt, depseudo_pairs) if depseudo_pairs else safe_txt
+
     prio = (
         c.remediation_priority.value
         if hasattr(c.remediation_priority, "value")
         else str(c.remediation_priority)
     ) if c.remediation_priority is not None else None
 
-    raw_stmt = _apply_local_depseudo(c.statement, depseudo_pairs) if depseudo_pairs else c.statement
-    raw_rat = (
-        (_apply_local_depseudo(c.priority_rationale, depseudo_pairs) if depseudo_pairs else c.priority_rationale)
-        if c.priority_rationale
-        else None
-    )
-    raw_steps = tuple(
-        (_apply_local_depseudo(s, depseudo_pairs) if depseudo_pairs else s) for s in c.remediation_steps
-    )
+    raw_stmt = _clean_text(c.statement)[:4000]
+    raw_rat = _clean_text(c.priority_rationale)[:1500] if c.priority_rationale else None
+    raw_steps = tuple(_clean_text(s) for s in c.remediation_steps)
     affected_assets = tuple(
         dict.fromkeys(
             [s for s in c.subject_refs if s.startswith("A_")]
@@ -318,13 +319,17 @@ def _to_report_claim(
         lang=language,
     )
     loc_lims = tuple(
-        dict.fromkeys(classify_and_localize_limitation(x, language)[2] for x in c.limitations if x.strip())
+        dict.fromkeys(
+            classify_and_localize_limitation(_clean_text(x), language)[2]
+            for x in c.limitations
+            if x and x.strip()
+        )
     )
     return ReportClaimEntry(
         claim_id=c.claim_id,
         claim_type=c.claim_type.value,
         subject_refs=tuple(c.subject_refs),
-        statement=loc_stmt,
+        statement=loc_stmt[:4000],
         evidence_refs=tuple(c.evidence_refs),
         enrichment_refs=tuple(c.enrichment_refs),
         knowledge_refs=tuple(c.knowledge_refs),
@@ -333,7 +338,7 @@ def _to_report_claim(
         claim_validation_status=c.claim_validation_status.value,
         limitations=loc_lims,
         remediation_priority=prio,
-        priority_rationale=loc_rat,
+        priority_rationale=loc_rat[:1500] if loc_rat else None,
         remediation_steps=loc_steps,
         merged_claim_ids=(c.claim_id,),
         affected_asset_aliases=affected_assets,
@@ -378,7 +383,8 @@ def _merge_step_variants(steps: Sequence[str]) -> Tuple[str, ...]:
         if len(urls) > 1:
             first_urls = re.findall(r"https?://[^\s,;)']+", base)
             if first_urls:
-                base = base.replace(first_urls[0], ", ".join(urls), 1)
+                shown_urls = ", ".join(urls[:8]) + (f" (+{len(urls) - 8} more)" if len(urls) > 8 else "")
+                base = base.replace(first_urls[0], shown_urls, 1)
         out.append(base)
     return tuple(out)
 
@@ -413,8 +419,9 @@ def _merge_statement_refs(group: Sequence[ReportClaimEntry], all_subjects: Seque
         first_urls = re.findall(r"https?://[^\s,;)']+", first.statement)
         if first_urls and first_urls[0] in stmt:
             joiner = "، " if language == "ar" else ", "
-            stmt = stmt.replace(first_urls[0], joiner.join(urls), 1)
-    return stmt
+            extra_lbl = f" (+{len(urls) - 8} روابط إضافية)" if (language == "ar" and len(urls) > 8) else (f" (+{len(urls) - 8} more)" if len(urls) > 8 else "")
+            stmt = stmt.replace(first_urls[0], joiner.join(urls[:8]) + extra_lbl, 1)
+    return stmt[:4000]
 
 
 def _deduplicate_claims(
@@ -474,8 +481,8 @@ def _deduplicate_claims(
         merged_out.append(
             first.model_copy(
                 update={
-                    "statement": merged_stmt,
-                    "priority_rationale": merged_rat,
+                    "statement": merged_stmt[:4000],
+                    "priority_rationale": merged_rat[:1500] if merged_rat else None,
                     "subject_refs": all_subjects,
                     "affected_asset_aliases": all_assets,
                     "evidence_refs": all_ev,
@@ -525,6 +532,8 @@ def _build_local_depseudonymize_map(inp: AnalysisInput) -> Tuple[Tuple[str, str]
     from urllib.parse import urlsplit
 
     pairs: Dict[str, str] = {}
+    if inp.scan_id:
+        pairs["SCAN_01"] = inp.scan_id
     if inp.target_domain_alias and inp.target_domain_real:
         pairs[inp.target_domain_alias] = inp.target_domain_real
     for a in inp.assets:
@@ -735,6 +744,7 @@ class ReportDataBuilder:
                 language=language,
                 depseudo_pairs=depseudo_pairs,
                 finding_to_asset=finding_to_asset,
+                redactor=self._redactor,
             )
             all_report_claims.append(rc)
             attached_to_finding = False
@@ -801,8 +811,8 @@ class ReportDataBuilder:
                     finding_alias=f.finding_alias,
                     asset_alias=f.asset_alias,
                     finding_category=f.finding_category,
-                    title=localize_text(_disp(f.title_sanitized), language),
-                    description=localize_text(_disp(f.description_sanitized), language) if f.description_sanitized else None,
+                    title=localize_text(_disp(f.title_sanitized), language)[:512] or f.finding_alias,
+                    description=(localize_text(_disp(f.description_sanitized), language)[:4000] or None) if f.description_sanitized else None,
                     source_tool=f.source_tool,
                     source_rule=(f.source_rule or f.source_tool or "unspecified"),
                     affected_location=(f.real_affected_url if de_pseudonymize_for_owner else f.pseudonymized_affected_url),
@@ -862,6 +872,7 @@ class ReportDataBuilder:
             tool_executions=inp.tool_executions,
             coverage_details=cov,
             language=language,
+            scan_mode=inp.scan_mode,
         )
 
         # Clean, fluent, localized Executive Summary built strictly from verified snapshot facts
@@ -903,17 +914,28 @@ class ReportDataBuilder:
                 for tag in (*er.owasp_2025_categories, *er.owasp_2021_categories)
             )
         )
-        exec_points: List[str] = [
-            (
-                f"شمل فحص الهدف ({target_disp}) اكتشاف {len(inp.assets)} أصول ضمن النطاق، ارتبطت نتائج أمنية بـ {assets_with_findings} منها فقط، "
+        is_independent = inp.scan_mode == "independent"
+        if is_independent:
+            exec_opening = (
+                f"شمل الفحص المستقل (الأداة: {recorded_tools}) للهدف ({target_disp}) اكتشاف {len(inp.assets)} أصول ضمن النطاق، ارتبطت نتائج أمنية بـ {assets_with_findings} منها فقط، "
                 f"بإجمالي {len(inp.findings)} نتيجة أمنية فريدة تنتمي إلى {distinct_issue_types} نوع مشكلة أمنية مميز "
                 f"(ثغرات: {stats.vulnerability_count}، اكتشافات تقنية: {stats.technology_detection_count}، معلوماتية: {stats.informational_count})."
                 if is_ar
-                else f"Assessment of {target_disp} discovered {len(inp.assets)} in-scope asset(s), with security findings observed on {assets_with_findings} asset(s): "
+                else f"Independent single-tool assessment ({recorded_tools}) of {target_disp} observed {len(inp.assets)} in-scope asset(s), with security findings on {assets_with_findings} asset(s): "
                 f"{len(inp.findings)} unique finding instance(s) across {distinct_issue_types} distinct issue type(s) "
                 f"(vulnerabilities: {stats.vulnerability_count}, technology detections: {stats.technology_detection_count}, informational: {stats.informational_count})."
-            ),
-        ]
+            )
+        else:
+            exec_opening = (
+                f"شمل الفحص المتسلسل للهدف ({target_disp}) اكتشاف {len(inp.assets)} أصول ضمن النطاق، ارتبطت نتائج أمنية بـ {assets_with_findings} منها فقط، "
+                f"بإجمالي {len(inp.findings)} نتيجة أمنية فريدة تنتمي إلى {distinct_issue_types} نوع مشكلة أمنية مميز "
+                f"(ثغرات: {stats.vulnerability_count}، اكتشافات تقنية: {stats.technology_detection_count}، معلوماتية: {stats.informational_count})."
+                if is_ar
+                else f"Sequential assessment of {target_disp} discovered {len(inp.assets)} in-scope asset(s), with security findings observed on {assets_with_findings} asset(s): "
+                f"{len(inp.findings)} unique finding instance(s) across {distinct_issue_types} distinct issue type(s) "
+                f"(vulnerabilities: {stats.vulnerability_count}, technology detections: {stats.technology_detection_count}, informational: {stats.informational_count})."
+            )
+        exec_points: List[str] = [exec_opening]
         if sev_parts_ar and top_titles:
             exec_points.append(
                 (
@@ -944,7 +966,22 @@ class ReportDataBuilder:
             )
 
         tool_coverage_disclosure: Optional[str] = None
-        if len(inp.tool_executions) == 1:
+        if not inp.tool_executions:
+            tool_coverage_disclosure = (
+                "لم تتوفر سجلات تنفيذ أدوات في لقطة الفحص للتحقق من تغطية الأدوات."
+                if is_ar
+                else "No tool execution records were present in the scan snapshot to verify tool coverage."
+            )
+        elif is_independent:
+            tool_coverage_disclosure = (
+                f"نطاق الفحص المستقل: نُفّذ هذا الفحص في وضع مستقل لأداة واحدة ({recorded_tools}) دون تشغيل مراحل الاستطلاع أو أدوات السلسلة المتسلسلة الأخرى؛ "
+                "لذا تقتصر التغطية الأمنية المثبتة في هذا التقرير على نطاق هذه الأداة فقط."
+                if is_ar
+                else f"Independent scan scope: This session executed in independent single-tool mode ({recorded_tools}) without running sequential multi-stage discovery or other scanners; "
+                "verified security coverage in this report is intentionally bounded to this standalone tool only."
+            )
+            exec_points.append(tool_coverage_disclosure)
+        elif len(inp.tool_executions) == 1:
             tool_coverage_disclosure = (
                 f"سجل تنفيذ الأدوات في لقطة الفحص يوثّق تشغيل أداة واحدة فقط ({recorded_tools})، ولا تتوفر سجلات تنفيذ لأدوات المراحل الأخرى في سلسلة الفحص؛ "
                 "لذا تقتصر تغطية الفحص المثبتة في هذا التقرير على الأداة المسجلة فقط."
@@ -953,12 +990,6 @@ class ReportDataBuilder:
                 "so verified tool coverage is strictly limited to the recorded tool(s)."
             )
             exec_points.append(tool_coverage_disclosure)
-        elif not inp.tool_executions:
-            tool_coverage_disclosure = (
-                "لم تتوفر سجلات تنفيذ أدوات في لقطة الفحص للتحقق من تغطية الأدوات."
-                if is_ar
-                else "No tool execution records were present in the scan snapshot to verify tool coverage."
-            )
 
         # Honest translation disclosure if any displayed claim could not be deterministically localized offline
         displayed_claims = (
@@ -1041,12 +1072,15 @@ class ReportDataBuilder:
         batch_scoped_map: Dict[str, str] = {}
         batch_assets_collected: List[str] = []
 
-        def _ingest_lim(raw_text: str) -> None:
+        def _ingest_lim(raw_text: str, *, from_finding_claim: bool = False) -> None:
             if not raw_text or not raw_text.strip():
                 return
-            scope, key, loc_msg = classify_and_localize_limitation(raw_text, language)
+            clean_text = _disp(raw_text)
+            scope, key, loc_msg = classify_and_localize_limitation(clean_text, language)
+            if scope == "scan_wide" and from_finding_claim and key.startswith("other:"):
+                scope = "finding_specific"
             if scope == "batch_scoped":
-                for a_tok in re.findall(r"\bA_\d{4,}\b", raw_text):
+                for a_tok in re.findall(r"\bA_\d{4,}\b", clean_text):
                     if a_tok not in batch_assets_collected:
                         batch_assets_collected.append(a_tok)
                 batch_scoped_map.setdefault(key, loc_msg)
@@ -1055,6 +1089,8 @@ class ReportDataBuilder:
             else:
                 scan_wide_map.setdefault(key, loc_msg)
 
+        for dl in inp.data_limitations:
+            _ingest_lim(dl.detail)
         for raw_lim in analysis_output.analysis_limitations:
             _ingest_lim(raw_lim)
         for raw_unc in analysis_output.uncertainties_summary:
@@ -1062,8 +1098,9 @@ class ReportDataBuilder:
         for raw_miss in analysis_output.missing_information:
             _ingest_lim(raw_miss)
         for c in analysis_output.claims:
+            is_finding_claim = any(s.startswith("F_") for s in c.subject_refs)
             for c_lim in c.limitations:
-                _ingest_lim(c_lim)
+                _ingest_lim(c_lim, from_finding_claim=is_finding_claim)
 
         # Consolidate all batch-scoped asset evidence notes into a single clear note listing every referenced asset
         if "batch_scoped_no_evidence_for_assets" in batch_scoped_map and batch_assets_collected:
@@ -1084,13 +1121,25 @@ class ReportDataBuilder:
         batch_notes = tuple(batch_scoped_map.values())
 
         localized_data_lims = tuple(
-            dl.model_copy(update={"detail": classify_and_localize_limitation(dl.detail, language)[2]})
+            dl.model_copy(update={"detail": classify_and_localize_limitation(_disp(dl.detail), language)[2]})
             for dl in inp.data_limitations
         )
 
         # Preserve deduplicated legacy tuple fields for JSON/test compatibility
-        dedup_unc = tuple(dict.fromkeys(classify_and_localize_limitation(u, language)[2] for u in analysis_output.uncertainties_summary if u.strip()))
-        dedup_miss = tuple(dict.fromkeys(classify_and_localize_limitation(m, language)[2] for m in analysis_output.missing_information if m.strip()))
+        dedup_unc = tuple(
+            dict.fromkeys(
+                classify_and_localize_limitation(_disp(u), language)[2]
+                for u in analysis_output.uncertainties_summary
+                if u and u.strip()
+            )
+        )
+        dedup_miss = tuple(
+            dict.fromkeys(
+                classify_and_localize_limitation(_disp(m), language)[2]
+                for m in analysis_output.missing_information
+                if m and m.strip()
+            )
+        )
 
         return ReportDocument(
             report_id=report_id or str(uuid.uuid4()),
@@ -1205,8 +1254,8 @@ class ReportDataBuilder:
                 finding_alias=f.finding_alias,
                 asset_alias=f.asset_alias,
                 finding_category=f.finding_category,
-                title=localize_text(_disp(f.title_sanitized), language),
-                description=localize_text(_disp(f.description_sanitized), language) if f.description_sanitized else None,
+                title=localize_text(_disp(f.title_sanitized), language)[:512] or f.finding_alias,
+                description=(localize_text(_disp(f.description_sanitized), language)[:4000] or None) if f.description_sanitized else None,
                 source_tool=f.source_tool,
                 source_rule=(f.source_rule or f.source_tool or "unspecified"),
                 affected_location=(f.real_affected_url if de_pseudonymize_for_owner else f.pseudonymized_affected_url),
@@ -1236,18 +1285,36 @@ class ReportDataBuilder:
             tool_executions=det.tool_executions,
             coverage_details=None,
             language=language,
+            scan_mode=inp.scan_mode,
         )
         is_ar = language == "ar"
+        is_det_independent = inp.scan_mode == "independent"
+        det_tools_label = ", ".join(t.tool_name for t in det.tool_executions) or ("—" if is_ar else "None")
         stats = det.computed_statistics
+        det_mode_line = (
+            (
+                f"وضع الفحص: فحص مستقل لأداة واحدة ({det_tools_label})؛ تقتصر التغطية على نطاق هذه الأداة فقط دون مراحل السلسلة المتسلسلة."
+                if is_det_independent
+                else "وضع الفحص: فحص متسلسل متعدد المراحل (Sequential Pipeline)."
+            )
+            if is_ar
+            else (
+                f"Scan mode: Independent single-tool scan ({det_tools_label}); coverage is intentionally bounded to this standalone tool rather than a multi-stage sequential pipeline."
+                if is_det_independent
+                else "Scan mode: Multi-stage Sequential Pipeline."
+            )
+        )
         exec_points = (
             (
                 "تقرير حتمي غير مدعوم بالذكاء الاصطناعي (Non-AI — deterministic_rule_engine): يعرض الحقائق المرصودة والإثراء المرجعي والإحصائيات النظامية فقط.",
+                det_mode_line,
                 f"إجمالي الأصول المكتشفة: {det.total_assets_observed} | إجمالي النتائج الفريدة: {det.unique_finding_count} "
                 f"(ثغرات: {stats.vulnerability_count}، اكتشافات تقنية: {stats.technology_detection_count}، معلوماتية: {stats.informational_count}).",
             )
             if is_ar
             else (
                 "Non-AI Deterministic Security Report (deterministic_rule_engine): presents observed facts, verified references, and system-computed statistics only.",
+                det_mode_line,
                 f"Total discovered assets: {det.total_assets_observed} | Unique findings: {det.unique_finding_count} "
                 f"(vulnerabilities: {stats.vulnerability_count}, technology detections: {stats.technology_detection_count}, informational: {stats.informational_count}).",
             )
@@ -1316,12 +1383,20 @@ class ReportDataBuilder:
             tool_executions=det.tool_executions,
             tool_coverage_disclosure=(
                 (
-                    f"سجل تنفيذ الأدوات في اللقطة يوثّق {len(det.tool_executions)} أداة فقط."
+                    f"نطاق الفحص المستقل: تم تنفيذ أداة مستقلة واحدة ({det_tools_label}) دون تشغيل مراحل سلسلة الفحص المتسلسل."
                     if is_ar
-                    else f"Snapshot records execution telemetry for {len(det.tool_executions)} tool(s) only."
+                    else f"Independent scan scope: Executed single standalone tool ({det_tools_label}) without sequential pipeline stages."
                 )
-                if len(det.tool_executions) <= 1
-                else None
+                if (is_det_independent and len(det.tool_executions) >= 1)
+                else (
+                    (
+                        f"سجل تنفيذ الأدوات في اللقطة يوثّق {len(det.tool_executions)} أداة فقط."
+                        if is_ar
+                        else f"Snapshot records execution telemetry for {len(det.tool_executions)} tool(s) only."
+                    )
+                    if len(det.tool_executions) <= 1
+                    else None
+                )
             ),
             charts=charts,
             assets=report_assets,
@@ -1333,7 +1408,10 @@ class ReportDataBuilder:
             remediation_priorities=(),
             key_recommendations=(),
             knowledge_citations=(),
-            data_limitations=det.data_limitations,
+            data_limitations=tuple(
+                dl.model_copy(update={"detail": classify_and_localize_limitation(_disp(dl.detail), language)[2]})
+                for dl in det.data_limitations
+            ),
             scan_wide_limitations=(
                 ("يعتمد هذا التقرير الحتمي على الحقائق المرصودة والإثراء المرجعي فقط دون استنتاجات ذكاء اصطناعي.",)
                 if is_ar

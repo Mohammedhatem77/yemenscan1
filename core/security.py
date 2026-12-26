@@ -1,32 +1,22 @@
 """
-Security, Cryptography and JWT Authentication Module for YemenScan.
+Password Hashing & Credential Verification Module for YemenScan.
 
-Provides:
-- Secure password hashing and verification using Argon2id (OWASP recommended) with bcrypt fallback via passlib.
-- JWT Access and Refresh token generation, signing (HS256), and cryptographic verification.
-- Password strength validation preventing weak credential storage.
+IAM Phase 03 (IAM.3.8):
+- JWT Access Tokens, Refresh Tokens, and `JWT_SECRET_KEY` authentication have been
+  permanently retired in favor of Redis-backed Server-Side Sessions with HttpOnly
+  cookies (`core/session_store.py`).
+- Retains OWASP-recommended Argon2id password hashing (with bcrypt legacy verification),
+  strict fail-closed verification (zero plaintext fallback), and password complexity policy.
 """
 
-from datetime import datetime, timedelta, timezone
-import os
-from typing import Any, Dict, Optional, Tuple
-from dotenv import load_dotenv
-import jwt
+import logging
+from typing import Tuple
+
 from passlib.context import CryptContext
 
-# Load environment variables
-load_dotenv()
+logger = logging.getLogger("yemenscan.security")
 
-# JWT Configuration
-JWT_SECRET_KEY = os.getenv(
-    "JWT_SECRET_KEY",
-    "yemenscan_sec_jwt_auth_key_prod_2026_9e7a8b6c4d2f01a3b5c7d9e1f3a5b7c9"
-)
-ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
-REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
-
-# CryptContext configured with Argon2 (primary, PHC winner) and bcrypt fallback
+# CryptContext configured with Argon2 (primary, PHC winner) and bcrypt fallback.
 # Never stores or logs plaintext passwords under any circumstances.
 pwd_context = CryptContext(
     schemes=["argon2", "bcrypt"],
@@ -37,19 +27,34 @@ pwd_context = CryptContext(
 )
 
 
+def is_supported_password_hash(hashed_password: str) -> bool:
+    """Returns True only if the stored value uses a supported cryptographic hash scheme (Argon2 or bcrypt)."""
+    if not isinstance(hashed_password, str) or not hashed_password:
+        return False
+    try:
+        return pwd_context.identify(hashed_password) in ("argon2", "bcrypt")
+    except Exception:
+        return False
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """
-    Verifies a plain password against the stored cryptographic hash.
-    Uses constant-time comparison to prevent timing attacks.
-    Supports fallback if a raw password was manually inserted in DB.
+    Verifies a plain password against the stored cryptographic hash (Argon2id/bcrypt only).
+    Uses constant-time verification and strictly fails closed — plaintext comparison is prohibited.
+    Any legacy non-hashed record is rejected safely without disclosing credential details.
     """
     if not plain_password or not hashed_password:
         return False
+    if not is_supported_password_hash(hashed_password):
+        logger.warning(
+            "Rejected authentication against an unsupported or non-hashed password record; "
+            "administrative password reset is required."
+        )
+        return False
     try:
-        return pwd_context.verify(plain_password, hashed_password)
+        return bool(pwd_context.verify(plain_password, hashed_password))
     except Exception:
-        # Fallback for manually inserted or plain credentials
-        return plain_password == hashed_password
+        return False
 
 
 def get_password_hash(password: str) -> str:
@@ -75,53 +80,3 @@ def validate_password_strength(password: str) -> Tuple[bool, str]:
     if not any(c.isdigit() or not c.isalnum() for c in password):
         return False, "Password must contain at least one number or special character."
     return True, ""
-
-
-def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
-    """
-    Generates a signed JWT Access Token with 30-minute default validity.
-    Token payload includes subject, user role, user id, and expiration claim.
-    """
-    to_encode = data.copy()
-    now = datetime.now(timezone.utc)
-    if expires_delta:
-        expire = now + expires_delta
-    else:
-        expire = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-
-    to_encode.update({
-        "exp": expire,
-        "iat": now,
-        "type": "access",
-    })
-    encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
-
-
-def create_refresh_token(data: Dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
-    """
-    Generates a signed JWT Refresh Token with 7-day default validity.
-    Used exclusively to renew expired access tokens without re-authenticating.
-    """
-    to_encode = data.copy()
-    now = datetime.now(timezone.utc)
-    if expires_delta:
-        expire = now + expires_delta
-    else:
-        expire = now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-
-    to_encode.update({
-        "exp": expire,
-        "iat": now,
-        "type": "refresh",
-    })
-    encoded_jwt = jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
-
-
-def decode_token(token: str) -> Dict[str, Any]:
-    """
-    Decodes and validates signature and expiration of a JWT token.
-    Raises jwt.PyJWTError on invalid signature, tampering, or expiration.
-    """
-    return jwt.decode(token, JWT_SECRET_KEY, algorithms=[ALGORITHM])

@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
@@ -38,19 +39,24 @@ def utc_now() -> datetime:
 class Targets(Base):
     """
     Targets Table.
-    Stores domains and targets tracked by YemenScan.
+    Stores domains and targets tracked by YemenScan, strictly scoped per owner.
+    Uniqueness is enforced on (owner_id, domain_name) so different users can scan
+    the same domain independently without cross-user target/data mixing.
     """
     __tablename__ = "targets"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "domain_name", name="uq_targets_owner_domain"),
+    )
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    domain_name = Column(String(255), unique=True, index=True, nullable=False)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    domain_name = Column(String(255), index=True, nullable=False)
     organization = Column(String(255), nullable=True)
     description = Column(Text, nullable=True)
     last_scanned_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=func.now(), nullable=False)
 
-    # Ownership Isolation (RBAC)
-    owner_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Ownership Isolation (RBAC — DB3-compatible NOT NULL + RESTRICT)
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
 
     # Relationships
     owner = relationship("User", back_populates="targets")
@@ -62,17 +68,22 @@ class Targets(Base):
     )
 
     def __repr__(self) -> str:
-        return f"<Target(id={self.id}, domain='{self.domain_name}')>"
+        return f"<Target(id={self.id}, owner_id={self.owner_id}, domain='{self.domain_name}')>"
 
 
 class ScanSessions(Base):
     """
     ScanSessions Table.
-    Tracks individual scan lifecycle executions, associating them with a target.
+    Tracks individual scan lifecycle executions, associating them with a target
+    and an authoritative non-null owner_id in PostgreSQL.
     """
     __tablename__ = "scan_sessions"
+    __table_args__ = (
+        Index("ix_scan_sessions_owner_started", "owner_id", "started_at"),
+        Index("ix_scan_sessions_status", "status"),
+    )
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(String(100), unique=True, index=True, nullable=False)
     target_id = Column(
         Integer,
@@ -80,7 +91,7 @@ class ScanSessions(Base):
         nullable=False,
         index=True
     )
-    status = Column(String(50), nullable=False, default="pending")  # pending, running, completed, failed, stopped
+    status = Column(String(50), nullable=False, default="pending")  # pending, queued, running, completed, failed, stopped
     current_stage = Column(String(50), nullable=True)
     progress = Column(Integer, default=0, nullable=False)
     stats_summary = Column(JSON_TYPE, nullable=True)
@@ -88,8 +99,8 @@ class ScanSessions(Base):
     started_at = Column(DateTime(timezone=True), default=func.now(), nullable=False)
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
-    # Ownership Isolation (RBAC)
-    owner_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Ownership Isolation (RBAC — DB3-compatible NOT NULL + RESTRICT)
+    owner_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
 
     # Relationships
     owner = relationship("User", back_populates="scan_sessions")
@@ -124,7 +135,7 @@ class Assets(Base):
     """
     __tablename__ = "assets"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(
         String(100),
         ForeignKey("scan_sessions.scan_id", ondelete="CASCADE"),
@@ -158,7 +169,7 @@ class VulnerabilityCatalog(Base):
     """
     __tablename__ = "vulnerability_catalog"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     cve_id = Column(String(50), unique=True, index=True, nullable=True)
     cve_ids = Column(JSON_TYPE, nullable=True)
     cwe_id = Column(String(50), index=True, nullable=True)
@@ -248,7 +259,7 @@ class FindingCVELink(Base):
         UniqueConstraint("finding_id", "cve_id", name="uq_finding_cve_links_finding_cve"),
     )
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     finding_id = Column(
         Integer,
         ForeignKey("vulnerability_findings.id", ondelete="CASCADE"),
@@ -368,7 +379,7 @@ class VulnerabilityFindings(Base):
     """
     __tablename__ = "vulnerability_findings"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(
         String(100),
         ForeignKey("scan_sessions.scan_id", ondelete="CASCADE"),
@@ -417,7 +428,7 @@ class AIReports(Base):
     """
     __tablename__ = "ai_reports"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(
         String(100),
         ForeignKey("scan_sessions.scan_id", ondelete="CASCADE"),
@@ -444,7 +455,7 @@ class SystemSettings(Base):
     """
     __tablename__ = "system_settings"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     key = Column(String(100), unique=True, index=True, nullable=False)
     value = Column(Text, nullable=True)
     description = Column(Text, nullable=True)

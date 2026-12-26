@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import {
-  AdminLogRecord,
   AdminUserRecord,
   AiAnalysisItem,
   ArtifactItem,
@@ -20,6 +19,7 @@ import {
   clearAuthSession,
   deleteBackendScan,
   fetchAllBackendScans,
+  fetchBackendAdminUsers,
   fetchBackendAssets,
   fetchBackendFindings,
   fetchBackendNucleiScanResults,
@@ -28,18 +28,19 @@ import {
   fetchCurrentUser,
   fetchStandaloneToolResults,
   fetchStandaloneToolStatus,
-  getAuthToken,
+  logoutAllSessionsWithBackend,
+  logoutWithBackend,
   mapBackendScanStatus,
   mapBackendUserToAuthUser,
-  persistAuthUser,
-  readStoredAuthUser,
-  refreshAuthToken,
+  mapStandaloneResultsToData,
   resumeBackendScan,
   runBackendIndependentTool,
   startBackendNucleiScan,
   startBackendScan,
   stopBackendNucleiScan,
   stopBackendScan,
+  updateBackendUserRole,
+  updateBackendUserStatus,
 } from './services/yemscanApi';
 import { Sidebar } from './components/layout/Sidebar';
 import { Topbar } from './components/layout/Topbar';
@@ -86,22 +87,158 @@ function buildInitialStages(): ScanStageItem[] {
   }));
 }
 
-function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
+function buildIndependentStage(
+  tool: ToolId,
+  scanStatus: ScanJobItem['status'],
+  outputCount: number,
+  outputSummary: string,
+  reason?: string
+): ScanStageItem[] {
+  let stageStatus: ScanStageItem['status'] = 'Running';
+  if (scanStatus === 'Completed' || scanStatus === 'Partially Completed') stageStatus = 'Completed';
+  else if (scanStatus === 'Failed' || scanStatus === 'Scheduling Failed') stageStatus = 'Failed';
+  else if (scanStatus === 'Blocked — No Targets') stageStatus = 'Blocked';
+  else if (scanStatus === 'Cancelled') stageStatus = 'Cancelled';
+  else if (scanStatus === 'Created' || scanStatus === 'Scheduled') stageStatus = 'Pending';
+
+  const toolLabel = tool.charAt(0).toUpperCase() + tool.slice(1);
+  return [
+    {
+      id: 'st-indep-1',
+      name: `Independent ${toolLabel} Execution`,
+      tool,
+      status: stageStatus,
+      attemptCount: stageStatus === 'Pending' ? 0 : 1,
+      outputSummary,
+      outputCount,
+      reason,
+    },
+  ];
+}
+
+function mapStatusToStages(
+  data: BackendScanStatusData,
+  scanAssets?: AssetItem[],
+  scanFindings?: FindingItem[]
+): ScanStageItem[] {
   const toolStatuses = data.tool_statuses || {};
   const currentTool = (data.current_tool || '').toLowerCase();
+  const currentStage = (data.current_stage || '').toLowerCase();
   const rawScanStatus = String(data.status || '').toLowerCase().trim();
   const isCompletedCleanly = rawScanStatus === 'completed';
+  const isPartialScan = rawScanStatus === 'partial' || rawScanStatus === 'partially_completed';
   const isCancelledScan = rawScanStatus === 'stopped' || rawScanStatus === 'cancelled' || rawScanStatus === 'canceled';
+  const isBlockedScan = rawScanStatus === 'blocked' || rawScanStatus === 'blocked_no_targets';
+  const isFailedScan = rawScanStatus === 'failed' || rawScanStatus === 'error' || rawScanStatus === 'timeout';
   const doneSet = new Set(['success', 'empty', 'completed']);
+  const finishedSet = new Set(['success', 'empty', 'completed', 'failed', 'skipped']);
+
+  const subfinderStat = (toolStatuses.subfinder || '').toLowerCase();
+  const naabuStat = (toolStatuses.naabu || '').toLowerCase();
+  const httpxStat = (toolStatuses.httpx || '').toLowerCase();
+  const kiterunnerStat = (toolStatuses.kiterunner || '').toLowerCase();
+  const nucleiStat = (toolStatuses.nuclei || '').toLowerCase();
+  const wapitiStat = (toolStatuses.wapiti || '').toLowerCase();
+  const anyToolProgressed = Boolean(
+    subfinderStat || naabuStat || httpxStat || kiterunnerStat || nucleiStat || wapitiStat || currentTool
+  );
+
+  const subCount =
+    data.stats?.subdomains_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'domain').length : 0);
+  const portCount =
+    data.stats?.open_ports_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'host_port').length : 0);
+  const webCount =
+    data.stats?.live_urls_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'web_service').length : 0);
+  const apiCount =
+    data.stats?.api_endpoints_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'api_endpoint').length : 0);
+  const totalVulns =
+    scanFindings && scanFindings.length > 0 ? scanFindings.length : (data.stats?.vulnerabilities_count ?? 0);
+  const nucleiVulns = scanFindings
+    ? scanFindings.filter((f) => f.sources.some((s) => s.toLowerCase().includes('nuclei'))).length
+    : !wapitiStat || wapitiStat === 'skipped' || wapitiStat === 'pending'
+    ? totalVulns
+    : 0;
+  const wapitiVulns = scanFindings
+    ? scanFindings.filter((f) => f.sources.some((s) => s.toLowerCase().includes('wapiti'))).length
+    : 0;
 
   return SEQUENTIAL_STAGES_TEMPLATE.map((tpl) => {
     const tStat = (toolStatuses[tpl.key] || '').toLowerCase();
     let status: ScanStageItem['status'] = 'Pending';
-    if (isCompletedCleanly || doneSet.has(tStat)) status = 'Completed';
-    else if (tStat === 'failed') status = 'Failed';
-    else if (tStat === 'skipped') status = 'Skipped';
-    else if (isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Cancelled';
-    else if (!isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Running';
+
+    if (tpl.key === 'assessment') {
+      if (isCompletedCleanly || anyToolProgressed || (data.progress_percentage ?? 0) > 0) status = 'Completed';
+      else if (isBlockedScan) status = 'Blocked';
+      else if (isFailedScan) status = 'Failed';
+      else if (isCancelledScan) status = 'Cancelled';
+      else if (rawScanStatus === 'running') status = 'Running';
+    } else if (tpl.key === 'scope') {
+      if (isCompletedCleanly || doneSet.has(httpxStat) || Boolean(kiterunnerStat || nucleiStat || wapitiStat)) {
+        status = 'Completed';
+      } else if (httpxStat === 'failed' || httpxStat === 'skipped') {
+        status = 'Skipped';
+      } else if (isCancelledScan && currentStage.includes('scope')) {
+        status = 'Cancelled';
+      }
+    } else if (tpl.key === 'normalizer') {
+      if (
+        isCompletedCleanly ||
+        (isPartialScan && finishedSet.has(nucleiStat) && finishedSet.has(wapitiStat))
+      ) {
+        status = 'Completed';
+      } else if (currentStage.includes('normaliz') || currentStage.includes('process')) {
+        status = isCancelledScan ? 'Cancelled' : 'Running';
+      }
+    } else {
+      if (isCompletedCleanly || doneSet.has(tStat)) status = 'Completed';
+      else if (tStat === 'failed') status = 'Failed';
+      else if (tStat === 'skipped') status = 'Skipped';
+      else if (isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Cancelled';
+      else if (!isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Running';
+    }
+
+    let outputCount = 0;
+    let completedSummary = 'Stage completed';
+    switch (tpl.key) {
+      case 'assessment':
+        outputCount = status === 'Completed' ? 1 : 0;
+        completedSummary = 'Target authorization & DNS safety validated';
+        break;
+      case 'subfinder':
+        outputCount = subCount;
+        completedSummary = `Discovered ${subCount} subdomain(s)`;
+        break;
+      case 'naabu':
+        outputCount = portCount;
+        completedSummary = `Identified ${portCount} open port(s)`;
+        break;
+      case 'httpx':
+        outputCount = webCount;
+        completedSummary = `Probed ${webCount} live web service(s)`;
+        break;
+      case 'scope':
+        outputCount = webCount;
+        completedSummary = `Classified ${webCount} web target(s) by scope`;
+        break;
+      case 'kiterunner':
+        outputCount = apiCount;
+        completedSummary = `Discovered ${apiCount} API endpoint(s)`;
+        break;
+      case 'nuclei':
+        outputCount = nucleiVulns;
+        completedSummary = `Detected ${nucleiVulns} Nuclei finding(s)`;
+        break;
+      case 'wapiti':
+        outputCount = wapitiVulns;
+        completedSummary = `Detected ${wapitiVulns} Wapiti finding(s)`;
+        break;
+      case 'normalizer':
+        outputCount = totalVulns;
+        completedSummary = `Normalized ${totalVulns} total finding(s)`;
+        break;
+      default:
+        break;
+    }
 
     return {
       id: tpl.id,
@@ -111,17 +248,23 @@ function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
       attemptCount: status === 'Pending' ? 0 : 1,
       outputSummary:
         status === 'Completed'
-          ? 'Stage completed'
+          ? completedSummary
           : status === 'Running'
           ? 'Executing...'
           : status === 'Cancelled'
           ? 'Cancelled by user'
+          : status === 'Blocked'
+          ? 'Blocked by target safety policy'
           : status === 'Failed'
           ? 'Stage failed'
           : status === 'Skipped'
           ? 'Skipped'
           : 'Pending',
-      outputCount: 0,
+      outputCount,
+      reason:
+        (status === 'Failed' || status === 'Blocked') && data.error_message
+          ? String(data.error_message)
+          : undefined,
     };
   });
 }
@@ -144,10 +287,8 @@ const PAGE_TITLES: Record<PageId, { title: string; crumbs: string[] }> = {
 };
 
 export function App() {
-  const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
-    const token = getAuthToken();
-    return token ? readStoredAuthUser() : null;
-  });
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [authScreen, setAuthScreen] = useState<AuthScreen>('login');
   const [activePage, setActivePage] = useState<PageId>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -164,52 +305,24 @@ export function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [pendingReportScanId, setPendingReportScanId] = useState<string | null>(null);
 
-  const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([
-    {
-      userId: 'usr-001',
-      fullName: 'System Administrator',
-      username: 'admin',
-      role: 'admin',
-      status: 'Active',
-      createdAt: '2026-12-01 08:00',
-      updatedAt: '2026-12-01 08:00',
-    },
-  ]);
+  const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
 
-  const [adminLogs, setAdminLogs] = useState<AdminLogRecord[]>([]);
+  const loadAdminUsers = async () => {
+    try {
+      const list = await fetchBackendAdminUsers();
+      setAdminUsers(list);
+    } catch {
+      // ignore if user is not admin or backend is unreachable
+    }
+  };
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
     window.setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 3500);
   };
 
-  const appendAdminLog = (
-    category: AdminLogRecord['category'],
-    eventType: string,
-    actor: string,
-    outcome: AdminLogRecord['outcome'],
-    summary: string
-  ) => {
-    setAdminLogs((prev) => [
-      {
-        eventId: `EVT-${Date.now()}`,
-        timestamp: new Date().toISOString().slice(0, 19).replace('T', ' '),
-        category,
-        eventType,
-        severity: outcome === 'Denied' ? 'Warning' : 'Info',
-        actor,
-        component: 'WebUI',
-        outcome,
-        summary,
-      },
-      ...prev,
-    ]);
-  };
-
-  // Restore persisted JWT session across page reloads (with automatic /api/auth/refresh fallback)
+  // Hydrate server-side Redis cookie session on mount via GET /api/auth/me (no localStorage tokens)
   useEffect(() => {
-    const token = getAuthToken();
-    if (!token) return;
     let cancelled = false;
 
     const hydrateSession = async () => {
@@ -217,27 +330,19 @@ export function App() {
         const dto = await fetchCurrentUser();
         if (cancelled) return;
         const mapped = mapBackendUserToAuthUser(dto);
-        persistAuthUser(mapped);
         setAuthUser(mapped);
         await loadWorkspaceData();
-      } catch {
-        const refreshed = await refreshAuthToken().catch(() => null);
-        if (cancelled) return;
-        if (refreshed) {
-          try {
-            const dto = await fetchCurrentUser();
-            if (cancelled) return;
-            const mapped = mapBackendUserToAuthUser(dto);
-            persistAuthUser(mapped);
-            setAuthUser(mapped);
-            await loadWorkspaceData();
-            return;
-          } catch {
-            // fall through to clear invalid session
-          }
+        if (mapped.role === 'admin') {
+          await loadAdminUsers();
         }
+      } catch {
+        if (cancelled) return;
         clearAuthSession();
         setAuthUser(null);
+      } finally {
+        if (!cancelled) {
+          setAuthChecking(false);
+        }
       }
     };
 
@@ -263,6 +368,18 @@ export function App() {
             const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
             const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
             const pct = Number(nData.progress_percentage ?? (nextStatus === 'Completed' ? 100 : rs.progressPercentage ?? 50));
+            const lifecycle =
+              nData.template_lifecycle && typeof nData.template_lifecycle === 'object'
+                ? (nData.template_lifecycle as Record<string, unknown>)
+                : null;
+            const statusFindingsCount = Number(
+              nData.total_findings ?? lifecycle?.with_findings ?? rs.findingsCount ?? 0
+            );
+            const reason =
+              typeof nData.error_message === 'string' && nData.error_message.trim()
+                ? nData.error_message.trim()
+                : undefined;
+
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
@@ -270,7 +387,21 @@ export function App() {
                       ...item,
                       status: nextStatus,
                       progressPercentage: nextStatus === 'Completed' ? 100 : pct,
-                      findingsCount: Number(nData.total_findings ?? item.findingsCount),
+                      findingsCount: statusFindingsCount,
+                      reason,
+                      stages: buildIndependentStage(
+                        'nuclei',
+                        nextStatus,
+                        statusFindingsCount,
+                        isDoneOk
+                          ? `Completed with ${statusFindingsCount} finding(s)`
+                          : nextStatus === 'Failed'
+                          ? reason || 'Nuclei execution failed'
+                          : nextStatus === 'Cancelled'
+                          ? 'Cancelled by user'
+                          : 'Executing Nuclei templates...',
+                        reason
+                      ),
                       finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                     }
                   : item
@@ -281,7 +412,19 @@ export function App() {
               setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
               setScans((prev) =>
                 prev.map((item) =>
-                  item.scanId === rs.scanId ? { ...item, findingsCount: realFindings.length } : item
+                  item.scanId === rs.scanId
+                    ? {
+                        ...item,
+                        findingsCount: realFindings.length,
+                        stages: buildIndependentStage(
+                          'nuclei',
+                          nextStatus,
+                          realFindings.length,
+                          `Completed with ${realFindings.length} finding(s)`,
+                          reason
+                        ),
+                      }
+                    : item
                 )
               );
               if (isDoneOk) {
@@ -296,6 +439,10 @@ export function App() {
             const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
             const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
             const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
+            const reason =
+              typeof tData.error_message === 'string' && tData.error_message.trim()
+                ? tData.error_message.trim()
+                : undefined;
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
@@ -306,6 +453,18 @@ export function App() {
                         nextStatus === 'Completed'
                           ? 100
                           : Number(tData.progress_percentage ?? item.progressPercentage ?? 50),
+                      reason,
+                      stages: buildIndependentStage(
+                        rs.tool!,
+                        nextStatus,
+                        item.assetsCount + item.findingsCount,
+                        nextStatus === 'Failed'
+                          ? reason || 'Tool execution failed'
+                          : nextStatus === 'Cancelled'
+                          ? 'Cancelled by user'
+                          : 'Executing in background worker...',
+                        reason
+                      ),
                       finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                     }
                   : item
@@ -313,12 +472,32 @@ export function App() {
             );
             if (isDoneOk) {
               const resData = await fetchStandaloneToolResults(rs.scanId);
-              const fCount = Array.isArray(resData.findings)
-                ? resData.findings.length
-                : Number(resData.total_findings ?? 0);
+              const mapped = mapStandaloneResultsToData(rs.scanId, rs.tool, rs.target, resData);
+              if (mapped.assets.length > 0) {
+                setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...mapped.assets]);
+              }
+              if (mapped.findings.length > 0) {
+                setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...mapped.findings]);
+              }
+              const totalOutputs = mapped.assetsCount + mapped.findingsCount;
               setScans((prev) =>
                 prev.map((item) =>
-                  item.scanId === rs.scanId ? { ...item, findingsCount: fCount } : item
+                  item.scanId === rs.scanId
+                    ? {
+                        ...item,
+                        assetsCount: mapped.assetsCount,
+                        findingsCount: mapped.findingsCount,
+                        stages: buildIndependentStage(
+                          rs.tool!,
+                          nextStatus,
+                          totalOutputs,
+                          mapped.findingsCount > 0
+                            ? `Detected ${mapped.findingsCount} finding(s)`
+                            : `Discovered ${mapped.assetsCount} asset(s)`,
+                          reason
+                        ),
+                      }
+                    : item
                 )
               );
               setArtifacts((prev) => [
@@ -332,7 +511,7 @@ export function App() {
                   createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
                   attempt: 1,
                   contentHash: 'sha256:verified',
-                  protectionStatus: 'Original Raw (AES-256-GCM)',
+                  protectionStatus: 'Server-Side (Encryption Pending)',
                   previewText: JSON.stringify(resData, null, 2),
                 },
                 ...prev.filter((a) => a.scanId !== rs.scanId),
@@ -346,6 +525,11 @@ export function App() {
           const nextStatus = mapBackendScanStatus(data.status, Boolean(data.is_completed), Boolean(data.has_error));
           const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
           const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
+          const statsAssetsCount =
+            (data.stats?.subdomains_count ?? 0) +
+            (data.stats?.open_ports_count ?? 0) +
+            (data.stats?.live_urls_count ?? 0) +
+            (data.stats?.api_endpoints_count ?? 0);
 
           setScans((prev) =>
             prev.map((item) =>
@@ -354,11 +538,9 @@ export function App() {
                     ...item,
                     status: nextStatus,
                     progressPercentage: nextStatus === 'Completed' ? 100 : data.progress_percentage,
-                    assetsCount:
-                      (data.stats?.subdomains_count ?? 0) +
-                      (data.stats?.open_ports_count ?? 0) +
-                      (data.stats?.live_urls_count ?? 0),
+                    assetsCount: statsAssetsCount,
                     findingsCount: data.stats?.vulnerabilities_count ?? item.findingsCount,
+                    reason: data.error_message || undefined,
                     stages: mapStatusToStages(data),
                     finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                   }
@@ -368,11 +550,23 @@ export function App() {
 
           if (isTerminal) {
             const [realAssets, realFindings] = await Promise.all([
-              fetchBackendAssets(rs.scanId, rs.target),
-              fetchBackendFindings(rs.scanId),
+              fetchBackendAssets(rs.scanId, rs.target).catch(() => []),
+              fetchBackendFindings(rs.scanId).catch(() => []),
             ]);
             setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...realAssets]);
             setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
+            setScans((prev) =>
+              prev.map((item) =>
+                item.scanId === rs.scanId
+                  ? {
+                      ...item,
+                      assetsCount: realAssets.length || statsAssetsCount || item.assetsCount,
+                      findingsCount: realFindings.length || data.stats?.vulnerabilities_count || item.findingsCount,
+                      stages: mapStatusToStages(data, realAssets, realFindings),
+                    }
+                  : item
+              )
+            );
             if (isDoneOk) {
               showToast(`Scan ${rs.scanId} completed with ${realFindings.length} finding(s).`);
             }
@@ -393,15 +587,88 @@ export function App() {
       const completedSeq = loadedScans
         .filter((s) => s.mode === 'sequential' && (s.status === 'Completed' || s.status === 'Partially Completed'))
         .slice(0, 5);
+      const completedIndep = loadedScans
+        .filter((s) => s.mode === 'independent' && s.tool && (s.status === 'Completed' || s.status === 'Partially Completed'))
+        .slice(0, 5);
+
+      const allAssets: AssetItem[] = [];
+      const allFindings: FindingItem[] = [];
+      const allArtifacts: ArtifactItem[] = [];
+      const scanUpdates = new Map<string, Partial<ScanJobItem>>();
+
       if (completedSeq.length > 0) {
-        const assetBatches = await Promise.all(
-          completedSeq.map((s) => fetchBackendAssets(s.scanId, s.target).catch(() => []))
+        const [assetBatches, findingBatches] = await Promise.all([
+          Promise.all(completedSeq.map((s) => fetchBackendAssets(s.scanId, s.target).catch(() => []))),
+          Promise.all(completedSeq.map((s) => fetchBackendFindings(s.scanId).catch(() => []))),
+        ]);
+        allAssets.push(...assetBatches.flat());
+        allFindings.push(...findingBatches.flat());
+      }
+
+      if (completedIndep.length > 0) {
+        await Promise.all(
+          completedIndep.map(async (s) => {
+            if (s.tool === 'nuclei') {
+              const nFindings = await fetchBackendNucleiScanResults(s.scanId).catch(() => []);
+              allFindings.push(...nFindings);
+              scanUpdates.set(s.scanId, {
+                findingsCount: nFindings.length || s.findingsCount,
+                stages: buildIndependentStage(
+                  'nuclei',
+                  s.status,
+                  nFindings.length || s.findingsCount,
+                  `Completed with ${nFindings.length || s.findingsCount} finding(s)`
+                ),
+              });
+            } else if (s.tool) {
+              const resData = await fetchStandaloneToolResults(s.scanId).catch(() => null);
+              if (!resData) return;
+              const mapped = mapStandaloneResultsToData(s.scanId, s.tool, s.target, resData);
+              allAssets.push(...mapped.assets);
+              allFindings.push(...mapped.findings);
+              allArtifacts.push({
+                id: `art-${s.scanId}`,
+                scanId: s.scanId,
+                artifactType: 'Raw Output',
+                toolStage: s.tool,
+                fileFormat: 'JSON',
+                size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
+                createdAt: s.createdAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
+                attempt: 1,
+                contentHash: 'sha256:verified',
+                protectionStatus: 'Server-Side (Encryption Pending)',
+                previewText: JSON.stringify(resData, null, 2),
+              });
+              const totalOutputs = mapped.assetsCount + mapped.findingsCount;
+              scanUpdates.set(s.scanId, {
+                assetsCount: mapped.assetsCount,
+                findingsCount: mapped.findingsCount,
+                stages: buildIndependentStage(
+                  s.tool,
+                  s.status,
+                  totalOutputs,
+                  mapped.findingsCount > 0
+                    ? `Detected ${mapped.findingsCount} finding(s)`
+                    : `Discovered ${mapped.assetsCount} asset(s)`
+                ),
+              });
+            }
+          })
         );
-        const findingBatches = await Promise.all(
-          completedSeq.map((s) => fetchBackendFindings(s.scanId).catch(() => []))
+      }
+
+      setAssets(allAssets);
+      setFindings(allFindings);
+      if (allArtifacts.length > 0) {
+        setArtifacts((prev) => {
+          const newIds = new Set(allArtifacts.map((a) => a.scanId));
+          return [...allArtifacts, ...prev.filter((a) => !newIds.has(a.scanId))];
+        });
+      }
+      if (scanUpdates.size > 0) {
+        setScans((prev) =>
+          prev.map((s) => (scanUpdates.has(s.scanId) ? { ...s, ...scanUpdates.get(s.scanId) } : s))
         );
-        setAssets(assetBatches.flat());
-        setFindings(findingBatches.flat());
       }
     }
   };
@@ -409,8 +676,20 @@ export function App() {
   const refreshScanDetails = async (targetScan: ScanJobItem) => {
     if (targetScan.mode === 'independent' && targetScan.tool === 'nuclei') {
       const nData = await fetchBackendNucleiScanStatus(targetScan.scanId);
-      const realFindings = await fetchBackendNucleiScanResults(targetScan.scanId);
       const nextStatus = mapBackendScanStatus(nData.status, Boolean(nData.is_completed), Boolean(nData.has_error));
+      const shouldFetchResults =
+        nextStatus === 'Completed' || nextStatus === 'Partially Completed' || nextStatus === 'Cancelled';
+      const realFindings = shouldFetchResults ? await fetchBackendNucleiScanResults(targetScan.scanId) : [];
+      const lifecycle =
+        nData.template_lifecycle && typeof nData.template_lifecycle === 'object'
+          ? (nData.template_lifecycle as Record<string, unknown>)
+          : null;
+      const finalFindingsCount =
+        realFindings.length || Number(nData.total_findings ?? lifecycle?.with_findings ?? targetScan.findingsCount);
+      const reason =
+        typeof nData.error_message === 'string' && nData.error_message.trim()
+          ? nData.error_message.trim()
+          : undefined;
       setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
       setScans((prev) =>
         prev.map((s) =>
@@ -420,7 +699,21 @@ export function App() {
                 status: nextStatus,
                 progressPercentage:
                   nextStatus === 'Completed' ? 100 : Number(nData.progress_percentage ?? s.progressPercentage),
-                findingsCount: realFindings.length || Number(nData.total_findings ?? s.findingsCount),
+                findingsCount: finalFindingsCount,
+                reason,
+                stages: buildIndependentStage(
+                  'nuclei',
+                  nextStatus,
+                  finalFindingsCount,
+                  nextStatus === 'Completed' || nextStatus === 'Partially Completed'
+                    ? `Completed with ${finalFindingsCount} finding(s)`
+                    : nextStatus === 'Failed'
+                    ? reason || 'Nuclei execution failed'
+                    : nextStatus === 'Cancelled'
+                    ? 'Cancelled by user'
+                    : 'Executing Nuclei templates...',
+                  reason
+                ),
               }
             : s
         )
@@ -431,13 +724,48 @@ export function App() {
     if (targetScan.mode === 'independent' && targetScan.tool) {
       const tData = await fetchStandaloneToolStatus(targetScan.scanId);
       const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
-      let fCount: number | undefined;
+      const reason =
+        typeof tData.error_message === 'string' && tData.error_message.trim()
+          ? tData.error_message.trim()
+          : undefined;
+      let nextAssetsCount = targetScan.assetsCount;
+      let nextFindingsCount = targetScan.findingsCount;
+      let summary =
+        nextStatus === 'Failed'
+          ? reason || 'Tool execution failed'
+          : nextStatus === 'Cancelled'
+          ? 'Cancelled by user'
+          : 'Executing in background worker...';
+
       if (nextStatus === 'Completed' || nextStatus === 'Partially Completed') {
         const resData = await fetchStandaloneToolResults(targetScan.scanId);
-        fCount = Array.isArray(resData.findings)
-          ? resData.findings.length
-          : Number(resData.total_findings ?? 0);
+        const mapped = mapStandaloneResultsToData(targetScan.scanId, targetScan.tool, targetScan.target, resData);
+        nextAssetsCount = mapped.assetsCount;
+        nextFindingsCount = mapped.findingsCount;
+        summary =
+          mapped.findingsCount > 0
+            ? `Detected ${mapped.findingsCount} finding(s)`
+            : `Discovered ${mapped.assetsCount} asset(s)`;
+        setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...mapped.assets]);
+        setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...mapped.findings]);
+        setArtifacts((prev) => [
+          {
+            id: `art-${targetScan.scanId}`,
+            scanId: targetScan.scanId,
+            artifactType: 'Raw Output',
+            toolStage: targetScan.tool || 'tool',
+            fileFormat: 'JSON',
+            size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
+            createdAt: targetScan.createdAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
+            attempt: 1,
+            contentHash: 'sha256:verified',
+            protectionStatus: 'Server-Side (Encryption Pending)',
+            previewText: JSON.stringify(resData, null, 2),
+          },
+          ...prev.filter((a) => a.scanId !== targetScan.scanId),
+        ]);
       }
+
       setScans((prev) =>
         prev.map((s) =>
           s.scanId === targetScan.scanId
@@ -446,7 +774,16 @@ export function App() {
                 status: nextStatus,
                 progressPercentage:
                   nextStatus === 'Completed' ? 100 : Number(tData.progress_percentage ?? s.progressPercentage),
-                findingsCount: fCount !== undefined ? fCount : s.findingsCount,
+                assetsCount: nextAssetsCount,
+                findingsCount: nextFindingsCount,
+                reason,
+                stages: buildIndependentStage(
+                  targetScan.tool!,
+                  nextStatus,
+                  nextAssetsCount + nextFindingsCount,
+                  summary,
+                  reason
+                ),
               }
             : s
         )
@@ -460,6 +797,11 @@ export function App() {
       fetchBackendFindings(targetScan.scanId).catch(() => []),
     ]);
     const nextStatus = mapBackendScanStatus(statusData.status, Boolean(statusData.is_completed), Boolean(statusData.has_error));
+    const statsAssetsCount =
+      (statusData.stats?.subdomains_count ?? 0) +
+      (statusData.stats?.open_ports_count ?? 0) +
+      (statusData.stats?.live_urls_count ?? 0) +
+      (statusData.stats?.api_endpoints_count ?? 0);
     setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...realAssets]);
     setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
     setScans((prev) =>
@@ -469,9 +811,10 @@ export function App() {
               ...s,
               status: nextStatus,
               progressPercentage: nextStatus === 'Completed' ? 100 : statusData.progress_percentage,
-              assetsCount: realAssets.length || s.assetsCount,
-              findingsCount: realFindings.length || s.findingsCount,
-              stages: mapStatusToStages(statusData),
+              assetsCount: realAssets.length || statsAssetsCount || s.assetsCount,
+              findingsCount: realFindings.length || statusData.stats?.vulnerabilities_count || s.findingsCount,
+              reason: statusData.error_message || undefined,
+              stages: mapStatusToStages(statusData, realAssets, realFindings),
             }
           : s
       )
@@ -520,14 +863,12 @@ export function App() {
   const handleLoginSuccess = (authenticatedUser: AuthUser) => {
     setAuthUser(authenticatedUser);
     setActivePage('dashboard');
-    appendAdminLog(
-      'Security Events',
-      'AUTH_LOGIN',
-      authenticatedUser.username,
-      'Success',
-      'User authenticated via JWT /api/auth/login.'
-    );
     void loadWorkspaceData();
+    if (authenticatedUser.role === 'admin') {
+      void loadAdminUsers();
+    } else {
+      setAdminUsers([]);
+    }
   };
 
   const handleStartSequential = async (domain: string) => {
@@ -592,6 +933,9 @@ export function App() {
     const resp = await runBackendIndependentTool(tool, targetInput, options);
     const scanId = typeof resp.scan_id === 'string' && resp.scan_id ? resp.scan_id : `indep_${tool}_${Date.now()}`;
     const isAsync = typeof resp.scan_id === 'string' && resp.scan_id.length > 0 && resp.is_completed !== true;
+    const syncMapped = !isAsync ? mapStandaloneResultsToData(scanId, tool, targetInput, resp) : null;
+    const syncAssetsCount = syncMapped ? syncMapped.assetsCount : 0;
+    const syncFindingsCount = syncMapped ? syncMapped.findingsCount : Number(resp.total_findings || 0);
     const newScan: ScanJobItem = {
       scanId,
       target: targetInput,
@@ -602,37 +946,42 @@ export function App() {
       createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       startedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       finishedAt: isAsync ? undefined : new Date().toISOString().slice(0, 16).replace('T', ' '),
-      assetsCount: 0,
-      findingsCount: Number(resp.total_findings || 0),
-      stages: [
-        {
-          id: 'st-indep-1',
-          name: `Independent ${tool} Execution`,
-          tool,
-          status: isAsync ? 'Running' : 'Completed',
-          attemptCount: 1,
-          outputSummary: isAsync ? 'Executing in background worker' : 'Completed independent tool run',
-          outputCount: Number(resp.total_findings || 0),
-        },
-      ],
+      assetsCount: syncAssetsCount,
+      findingsCount: syncFindingsCount,
+      stages: buildIndependentStage(
+        tool,
+        isAsync ? 'Running' : 'Completed',
+        syncAssetsCount + syncFindingsCount,
+        isAsync
+          ? 'Executing in background worker'
+          : syncFindingsCount > 0
+          ? `Detected ${syncFindingsCount} finding(s)`
+          : `Discovered ${syncAssetsCount} asset(s)`
+      ),
     };
     setScans((prev) => [newScan, ...prev]);
     if (!isAsync) {
+      if (syncMapped && syncMapped.assets.length > 0) {
+        setAssets((prev) => [...prev.filter((a) => a.scanId !== scanId), ...syncMapped.assets]);
+      }
+      if (syncMapped && syncMapped.findings.length > 0) {
+        setFindings((prev) => [...prev.filter((f) => f.scanId !== scanId), ...syncMapped.findings]);
+      }
       setArtifacts((prev) => [
         {
-          id: `art-${Date.now()}`,
+          id: `art-${scanId}`,
           scanId,
           artifactType: 'Raw Output',
           toolStage: tool,
           fileFormat: 'JSON',
-          size: '2.4 KB',
+          size: `${(JSON.stringify(resp).length / 1024).toFixed(1)} KB`,
           createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
           attempt: 1,
           contentHash: 'sha256:verified',
-          protectionStatus: 'Original Raw (AES-256-GCM)',
+          protectionStatus: 'Server-Side (Encryption Pending)',
           previewText: JSON.stringify(resp, null, 2),
         },
-        ...prev,
+        ...prev.filter((a) => a.scanId !== scanId),
       ]);
     }
     setSelectedScanId(scanId);
@@ -640,27 +989,20 @@ export function App() {
     showToast(isAsync ? `Independent ${tool} scan ${scanId} started.` : `Independent ${tool} scan completed.`);
   };
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#0B111E] text-slate-300 text-sm">
+        Verifying session...
+      </div>
+    );
+  }
+
   if (!authUser) {
     if (authScreen === 'register') {
       return (
         <RegisterPage
           onGoToLogin={() => setAuthScreen('login')}
-          onAccountCreated={(fullName, username) => {
-            const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
-            setAdminUsers((prev) => [
-              ...prev,
-              {
-                userId: `usr-${Date.now()}`,
-                fullName,
-                username,
-                role: 'user',
-                status: 'Active',
-                createdAt: now,
-                updatedAt: now,
-              },
-            ]);
-            appendAdminLog('Security Events', 'AUTH_REGISTER', username, 'Success', 'New User account registered.');
-          }}
+          onAccountCreated={() => {}}
         />
       );
     }
@@ -675,17 +1017,22 @@ export function App() {
   const pageMeta = PAGE_TITLES[activePage];
   const activeScanDetail = scans.find((s) => s.scanId === selectedScanId) || scans[0] || null;
 
+  const handleNavigate = (p: PageId) => {
+    if (p.startsWith('admin') && authUser.role !== 'admin') {
+      showToast('403 Forbidden: System Administrator role required.');
+      return;
+    }
+    if ((p === 'adminUsers' || p === 'adminOverview') && authUser.role === 'admin') {
+      void loadAdminUsers();
+    }
+    setActivePage(p);
+  };
+
   return (
     <div className="min-h-screen flex bg-[#F4F7FA] text-[#0F172A]">
       <Sidebar
         activePage={activePage}
-        onNavigate={(p) => {
-          if (p.startsWith('admin') && authUser.role !== 'admin') {
-            showToast('403 Forbidden: System Administrator role required.');
-            return;
-          }
-          setActivePage(p);
-        }}
+        onNavigate={handleNavigate}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         role={authUser.role}
@@ -699,9 +1046,13 @@ export function App() {
           onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
           onNavigate={setActivePage}
           onLogout={() => {
-            appendAdminLog('Security Events', 'AUTH_LOGOUT', authUser.username, 'Success', 'User logged out.');
-            clearAuthSession();
-            setAuthUser(null);
+            void logoutWithBackend().finally(() => {
+              setAdminUsers([]);
+              setScans([]);
+              setAssets([]);
+              setFindings([]);
+              setAuthUser(null);
+            });
           }}
         />
 
@@ -817,60 +1168,76 @@ export function App() {
           {activePage === 'accountSettings' && (
             <AccountSettingsPage
               user={authUser}
-              onUpdateFullName={(name) => {
-                setAuthUser((u) => {
-                  const updated = u ? { ...u, fullName: name } : null;
-                  persistAuthUser(updated);
-                  return updated;
-                });
+              onProfileUpdated={(updated) => {
+                setAuthUser(updated);
+                setAdminUsers((prev) =>
+                  prev.map((u) =>
+                    u.userId === updated.id
+                      ? { ...u, fullName: updated.fullName, email: updated.email, updatedAt: updated.updatedAt || u.updatedAt }
+                      : u
+                  )
+                );
+                showToast('Profile saved successfully.');
+              }}
+              onPasswordChanged={(msg) => {
+                setAdminUsers([]);
+                setScans([]);
+                setAssets([]);
+                setFindings([]);
+                setAuthUser(null);
+                setAuthScreen('login');
+                showToast(msg);
               }}
               onLogout={() => {
-                clearAuthSession();
-                setAuthUser(null);
+                void logoutWithBackend().finally(() => {
+                  setAdminUsers([]);
+                  setScans([]);
+                  setAssets([]);
+                  setFindings([]);
+                  setAuthUser(null);
+                });
+              }}
+              onLogoutAll={() => {
+                void logoutAllSessionsWithBackend().finally(() => {
+                  setAdminUsers([]);
+                  setScans([]);
+                  setAssets([]);
+                  setFindings([]);
+                  setAuthUser(null);
+                  showToast('All active sessions across all devices have been revoked.');
+                });
               }}
             />
           )}
 
           {activePage === 'adminOverview' && authUser.role === 'admin' && (
-            <AdminOverviewPage users={adminUsers} onNavigate={setActivePage} />
+            <AdminOverviewPage onNavigate={handleNavigate} />
           )}
 
           {activePage === 'adminUsers' && authUser.role === 'admin' && (
             <AdminUsersPage
               users={adminUsers}
               currentUserId={authUser.id}
-              onChangeRole={(uid, nextRole) => {
-                setAdminUsers((prev) =>
-                  prev.map((u) =>
-                    u.userId === uid
-                      ? { ...u, role: nextRole, updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') }
-                      : u
-                  )
-                );
-                appendAdminLog('Administrative Actions', 'ROLE_CHANGED', authUser.username, 'Success', `Updated role for ${uid} to ${nextRole}.`);
+              onRefreshUsers={loadAdminUsers}
+              onChangeRole={async (uid, nextRole) => {
+                const updated = await updateBackendUserRole(uid, nextRole);
+                setAdminUsers((prev) => prev.map((u) => (u.userId === uid ? updated : u)));
+                showToast(`Updated role for @${updated.username} to ${updated.role === 'admin' ? 'System Administrator' : 'User'}.`);
               }}
-              onToggleStatus={(uid) => {
-                setAdminUsers((prev) =>
-                  prev.map((u) =>
-                    u.userId === uid
-                      ? {
-                          ...u,
-                          status: u.status === 'Active' ? 'Disabled' : 'Active',
-                          updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                        }
-                      : u
-                  )
-                );
-                appendAdminLog('Administrative Actions', 'ACCOUNT_STATUS_CHANGED', authUser.username, 'Success', `Toggled status for ${uid}.`);
+              onToggleStatus={async (uid) => {
+                const target = adminUsers.find((u) => u.userId === uid);
+                if (!target) return;
+                const nextActive = target.status !== 'Active';
+                const updated = await updateBackendUserStatus(uid, nextActive);
+                setAdminUsers((prev) => prev.map((u) => (u.userId === uid ? updated : u)));
+                showToast(`Account @${updated.username} is now ${updated.status}.`);
               }}
             />
           )}
 
           {activePage === 'adminSettings' && authUser.role === 'admin' && <AdminSettingsPage />}
 
-          {activePage === 'adminLogs' && authUser.role === 'admin' && (
-            <AdminLogsPage logs={adminLogs} />
-          )}
+          {activePage === 'adminLogs' && authUser.role === 'admin' && <AdminLogsPage />}
 
           {activePage === 'adminRepo' && authUser.role === 'admin' && <AdminTemplateRepoPage />}
         </main>

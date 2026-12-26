@@ -35,7 +35,7 @@ class TestUnifiedAsyncIndependentScanning(unittest.TestCase):
     def setUp(self):
         from core.dependencies import get_current_user
         from models.user import User as _User
-        self._owner = _User(id=987654, username="async_owner", role="analyst", is_active=True)
+        self._owner = _User(id=987654, username="async_owner", role="user", is_active=True)
         app.dependency_overrides[get_current_user] = lambda: self._owner
         self.client = TestClient(app)
 

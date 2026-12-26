@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from core.nuclei_shared import (
+    BASE_DIR,
     NUCLEI_DOCKER_IMAGE,
     NUCLEI_RUNTIME_TEMPLATES_DIR,
     NUCLEI_TEMPLATES_OFFICIAL_DIR,
@@ -30,7 +31,11 @@ from core.runner import ScanCancelledException, is_scan_cancelled, run_docker_to
 from core.session import get_session_dir, update_status
 
 
-_SAFE_PROTOCOL_SET = {"http", "dns", "ssl", "network", "tcp", "websocket", "whois", "headless"}
+# Nuclei v3 CLI `-pt` uses `tcp` rather than the catalog's canonical `network` label.
+_PROTOCOL_CLI_MAP: Dict[str, str] = {
+    "network": "tcp",
+}
+_SAFE_PROTOCOL_SET = {"http", "dns", "ssl", "tcp", "websocket", "whois", "headless"}
 
 
 def verify_and_stage_template_bundle(
@@ -122,11 +127,17 @@ def build_catalog_nuclei_args(
     """
     bounded_rl = max(1, min(300, int(rate_limit or 150)))
     bounded_c = max(1, min(50, int(concurrency or 25)))
+    # IAM.5.5 / IAM.6.5: Enforce admin-managed platform Nuclei ceilings
+    try:
+        from core.platform_settings import apply_nuclei_platform_ceilings
+        bounded_rl, bounded_c = apply_nuclei_platform_ceilings(bounded_rl, bounded_c)
+    except Exception:
+        pass
 
     clean_protos = sorted({
-        str(p).strip().lower()
+        _PROTOCOL_CLI_MAP.get(str(p).strip().lower(), str(p).strip().lower())
         for p in (protocols or [])
-        if str(p).strip().lower() in _SAFE_PROTOCOL_SET
+        if _PROTOCOL_CLI_MAP.get(str(p).strip().lower(), str(p).strip().lower()) in _SAFE_PROTOCOL_SET
     })
 
     args: List[str] = [
@@ -517,9 +528,20 @@ def run_catalog_nuclei_scan(
 
         # Resolve physical template source (repository_path or session_dir/nuclei_bundle)
         staged_session_bundle = os.path.join(session_dir, "nuclei_bundle")
+        resolved_repo_path = ""
+        if v_info.repository_path:
+            cand_repo = (
+                v_info.repository_path
+                if os.path.isabs(v_info.repository_path)
+                else os.path.join(BASE_DIR, v_info.repository_path)
+            )
+            if os.path.isdir(cand_repo):
+                resolved_repo_path = cand_repo
+            elif os.path.isdir(v_info.repository_path):
+                resolved_repo_path = v_info.repository_path
         source_dir = (
-            v_info.repository_path
-            if v_info.repository_path and os.path.isdir(v_info.repository_path)
+            resolved_repo_path
+            if resolved_repo_path
             else (staged_session_bundle if os.path.isdir(staged_session_bundle) else "")
         )
         if not source_dir:
@@ -582,12 +604,32 @@ def run_catalog_nuclei_scan(
             if os.path.isfile(raw_exec_file):
                 shutil.copy2(raw_exec_file, persisted_raw_file)
 
+            raw_target_file = persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file
+            raw_map = _read_raw_jsonl_records(raw_target_file)
+
+            # For network/tcp/ssl templates, Nuclei may match non-80/443 ports on the exact target host
+            # (e.g. target:21, target:22). Allow those exact-host origins without weakening host provenance.
+            if proto_set & {"network", "tcp", "ssl"}:
+                target_host = (
+                    (urlparse(clean_target).hostname or "").lower().rstrip(".")
+                    if "://" in clean_target
+                    else clean_target.split("/")[0].split(":")[0].strip().lower().rstrip(".")
+                )
+                if target_host:
+                    for raw_rec in raw_map.values():
+                        rec_type = str(raw_rec.get("type") or "").strip().lower()
+                        if rec_type not in ("tcp", "network", "ssl"):
+                            continue
+                        rec_mat = str(raw_rec.get("matched-at") or raw_rec.get("matched_at") or raw_rec.get("host") or "").strip()
+                        rec_origin = normalize_target_origin(rec_mat)
+                        if rec_origin:
+                            rec_host = (urlparse(rec_origin).hostname or "").lower().rstrip(".")
+                            if rec_host == target_host:
+                                valid_origins.add(rec_origin)
+
             parsed_findings, raw_counts = parse_nuclei_json_output(
-                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file,
+                raw_target_file,
                 valid_target_origins=valid_origins,
-            )
-            raw_map = _read_raw_jsonl_records(
-                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file
             )
             enriched_findings = _enrich_catalog_findings(
                 findings=parsed_findings,
@@ -795,8 +837,6 @@ def run_standalone_nuclei(
 
         selected_t_arg = "/opt/nuclei-templates"
         additional_tags = []
-        if tags and tags.strip():
-            additional_tags.append(tags.strip())
 
         if category and category.lower() not in ("all", "", "*", "none"):
             clean_cat = category.strip().lower()

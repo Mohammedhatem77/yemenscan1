@@ -146,21 +146,21 @@ def api_env():
             username=f"nuc_analyst_a_{run_tag}",
             email=f"nuc_a_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         analyst_b = User(
             username=f"nuc_analyst_b_{run_tag}",
             email=f"nuc_b_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         viewer_c = User(
             username=f"nuc_viewer_{run_tag}",
             email=f"nuc_v_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.viewer.value,
+            role="invalid_role",
             is_active=True,
         )
         admin_u = User(

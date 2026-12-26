@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 from core.ai_analysis.contracts.validation import ValidationIssue
 from core.ai_analysis.enums import ClaimType, EnrichmentVerificationStatus
@@ -77,7 +78,7 @@ _KNOWN_TECH_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("django", re.compile(r"\bdjango(?:\s+(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
     ("fastapi", re.compile(r"\bfastapi(?:\s+(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
     ("express", re.compile(r"\bexpress(?:\.js)?(?:\s+(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
-    ("spring", re.compile(r"\bspring\s+boot(?:\s+(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
+    ("spring", re.compile(r"\bspring[\s-]?boot(?:\s+(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
     ("graphql", re.compile(r"\bgraphql\b", re.IGNORECASE)),
     ("kubernetes", re.compile(r"\bkubernetes\b", re.IGNORECASE)),
     ("tomcat", re.compile(r"\btomcat(?:/(\d+(?:\.\d+)+))?\b", re.IGNORECASE)),
@@ -532,6 +533,62 @@ class AssetServiceTechAttributionGate(ValidationGate):
                 for er in c.evidence_refs
                 if er in idx.evidence_by_alias
             )
+            allowed_ev = idx.resolve_allowed_evidence_for_subjects(c.subject_refs)
+            ev_aliases_for_tech = (
+                allowed_ev
+                if any(s in idx.asset_records or s in idx.valid_scan_scope_refs for s in c.subject_refs)
+                else (er for er in c.evidence_refs if er in allowed_ev)
+            )
+            tech_sources: List[str] = [
+                idx.evidence_by_alias[er].sanitized_pseudonymized_excerpt
+                for er in ev_aliases_for_tech
+                if er in idx.evidence_by_alias
+            ]
+            subject_finding_recs = []
+            seen_faliases: Set[str] = set()
+            for sref in c.subject_refs:
+                if sref in idx.finding_records:
+                    if sref not in seen_faliases:
+                        seen_faliases.add(sref)
+                        subject_finding_recs.append(idx.finding_records[sref])
+                elif sref in idx.asset_records:
+                    for fa in idx.asset_records[sref].finding_aliases:
+                        if fa not in seen_faliases and fa in idx.finding_records:
+                            seen_faliases.add(fa)
+                            subject_finding_recs.append(idx.finding_records[fa])
+                elif sref in idx.valid_scan_scope_refs:
+                    for fa, fr in idx.finding_records.items():
+                        if fa not in seen_faliases:
+                            seen_faliases.add(fa)
+                            subject_finding_recs.append(fr)
+
+            url_port_sources: List[str] = list(allowed_urls)
+            for f_rec in subject_finding_recs:
+                if f_rec.finding.pseudonymized_affected_url:
+                    url_port_sources.append(f_rec.finding.pseudonymized_affected_url)
+                for ft in (f_rec.finding.title_sanitized, f_rec.finding.description_sanitized or ""):
+                    url_port_sources.extend(_URL_MENTION_RE.findall(ft))
+                    if ft:
+                        tech_sources.append(ft)
+                for meta_ft in (f_rec.finding.source_rule, f_rec.finding.template_id):
+                    if meta_ft:
+                        tech_sources.append(meta_ft)
+            for ex in bound_excerpts:
+                url_port_sources.extend(_URL_MENTION_RE.findall(ex))
+            for src_txt in tech_sources:
+                for tech_name, pat in _KNOWN_TECH_PATTERNS:
+                    for tm in pat.finditer(src_txt):
+                        allowed_tech_names.add(tech_name)
+                        allowed_tech_full.add(tm.group(0).lower())
+            for u in url_port_sources:
+                try:
+                    u_port = urlsplit(u).port
+                except ValueError:
+                    pm_fb = re.search(r":(\d{1,5})(?:[/?#]|$)", u)
+                    u_port = int(pm_fb.group(1)) if pm_fb else None
+                if u_port is not None and 1 <= u_port <= 65535:
+                    allowed_ports.add(u_port)
+
             stmt = mask_verified_evidence_quotes(c.statement, bound_excerpts)
 
             # 1. Port / service attribution check (valid port on Asset B cannot be attributed to Asset A!)
@@ -606,13 +663,11 @@ class AssetServiceTechAttributionGate(ValidationGate):
                 for u in r.official_source_urls
             }
             subject_documented_urls: Set[str] = set(allowed_urls)
-            for sref in c.subject_refs:
-                f_rec = idx.finding_records.get(sref)
-                if f_rec is not None:
-                    subject_documented_urls.add(f_rec.finding.pseudonymized_affected_url.lower())
-                    for src_txt in (f_rec.finding.title_sanitized, f_rec.finding.description_sanitized or ""):
-                        for doc_um in _URL_MENTION_RE.finditer(src_txt):
-                            subject_documented_urls.add(doc_um.group(0).rstrip(".,;:)]}").lower())
+            for f_rec in subject_finding_recs:
+                subject_documented_urls.add(f_rec.finding.pseudonymized_affected_url.lower())
+                for src_txt in (f_rec.finding.title_sanitized, f_rec.finding.description_sanitized or ""):
+                    for doc_um in _URL_MENTION_RE.finditer(src_txt):
+                        subject_documented_urls.add(doc_um.group(0).rstrip(".,;:)]}").lower())
             for ex_txt in bound_excerpts:
                 for ex_um in _URL_MENTION_RE.finditer(ex_txt):
                     subject_documented_urls.add(ex_um.group(0).rstrip(".,;:)]}").lower())

@@ -1259,9 +1259,16 @@ def run_nuclei(
         raw_filename = f"nuclei_raw_{profile_id}.jsonl"
         effective_severity = (severity or os.getenv("NUCLEI_SEVERITY", "info,low,medium,high,critical")).strip()
 
-        # Profile-driven Nuclei parameters (from scan_capability_matrix.json)
-        _nuclei_rate_limit   = str(profile_cfg.get("nuclei_rate_limit", 10))
-        _nuclei_concurrency  = str(profile_cfg.get("nuclei_concurrency", 5))
+        # Profile-driven Nuclei parameters capped by admin-managed platform settings (IAM.5.5 / IAM.6.5)
+        _raw_rl = int(profile_cfg.get("nuclei_rate_limit", 10))
+        _raw_c = int(profile_cfg.get("nuclei_concurrency", 5))
+        try:
+            from core.platform_settings import apply_nuclei_platform_ceilings
+            _eff_rl, _eff_c = apply_nuclei_platform_ceilings(_raw_rl, _raw_c)
+        except Exception:
+            _eff_rl, _eff_c = _raw_rl, _raw_c
+        _nuclei_rate_limit   = str(_eff_rl)
+        _nuclei_concurrency  = str(_eff_c)
         _nuclei_timeout      = str(profile_cfg.get("nuclei_timeout", 5))
         _nuclei_retries      = str(profile_cfg.get("nuclei_retries", 0))
         _nuclei_exclude_tags = ",".join(

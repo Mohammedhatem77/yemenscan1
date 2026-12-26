@@ -19,10 +19,17 @@ from core.session import (
     get_status,
     update_status,
 )
-from core.db_service import ingest_scan_from_directory, complete_scan_session
+from core.db_service import (
+    complete_scan_session,
+    create_target_and_session,
+    ingest_scan_from_directory,
+    persist_standalone_results_to_db,
+)
+from core.log_sanitizer import install_operational_log_sanitizer, redact_target_ref, sanitize_log_text
 from database import SessionLocal
 
 logger = logging.getLogger("yemenscan.tasks")
+install_operational_log_sanitizer(logger)
 
 
 class BrokerConnectionError(Exception):
@@ -35,48 +42,185 @@ ALLOWED_STANDALONE_OPTIONS = {"ports", "severity", "category", "tags", "modules"
 
 
 
+def _extract_db_domain(raw_target: Any) -> str:
+    from urllib.parse import urlparse as _urlparse
+
+    if isinstance(raw_target, list):
+        sample = str(raw_target[0]) if raw_target else "standalone-target"
+    else:
+        sample = str(raw_target or "standalone-target")
+    dom = sample.strip().lower()
+    if "://" in dom:
+        dom = _urlparse(dom).netloc or dom
+    dom = dom.split("/")[0].split(":")[0].rstrip(".")
+    return dom or "standalone-target"
+
+
+def _load_scan_execution_context(scan_id: str) -> Dict[str, Any]:
+    """
+    Loads authoritative ownership, owner active status (IAM.4.5), and execution
+    parameters for `scan_id` from PostgreSQL (IAM.2.1 & IAM.2.7), refusing execution
+    if the scan is missing or has no authoritative owner_id.
+    Note: Checks PostgreSQL `users.is_active` ONLY — never ties background execution
+    to browser Redis sessions (logout/expiry never cancels running scans).
+    """
+    from models.scan import ScanSessions
+    from models.user import User
+
+    with SessionLocal() as db:
+        row = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+        if row is None:
+            raise LookupError(f"ScanSession {scan_id!r} is not registered in PostgreSQL.")
+        if row.owner_id is None or int(row.owner_id) <= 0:
+            raise PermissionError(f"ScanSession {scan_id!r} has no authoritative owner_id.")
+        owner_row = db.query(User.is_active).filter(User.id == int(row.owner_id)).first()
+        owner_is_active = bool(owner_row is not None and owner_row[0] is True)
+        stats = row.stats_summary if isinstance(row.stats_summary, dict) else {}
+        exec_spec = stats.get("_exec_spec") if isinstance(stats.get("_exec_spec"), dict) else {}
+        domain_name = row.target.domain_name if row.target is not None else None
+        return {
+            "scan_id": row.scan_id,
+            "owner_id": int(row.owner_id),
+            "owner_is_active": owner_is_active,
+            "domain": domain_name,
+            "exec_spec": dict(exec_spec),
+        }
+
+
+def _abort_task_for_disabled_owner(scan_id: str, *, tool_name: Optional[str] = None) -> Dict[str, Any]:
+    """IAM.4.5: Safely halts a queued task whose owning account was disabled before start."""
+    from core.account_lifecycle import mark_scan_stopped_owner_disabled
+
+    logger.info(
+        "[Celery Worker] Refusing to start queued task for scan %s because owner account is disabled.",
+        scan_id,
+    )
+    try:
+        with SessionLocal() as db:
+            mark_scan_stopped_owner_disabled(
+                db,
+                scan_id,
+                reason="owner_account_disabled_before_start",
+                tool_name=tool_name,
+            )
+            db.commit()
+    except Exception as exc:
+        logger.warning("[Celery Worker] Could not update stopped status for %s: %s", scan_id, exc)
+    result: Dict[str, Any] = {
+        "status": "stopped",
+        "reason": "owner_account_disabled",
+        "scan_id": scan_id,
+    }
+    if tool_name:
+        result["tool"] = tool_name
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Celery Asynchronous Tasks
 # ---------------------------------------------------------------------------
 
 @celery_app.task(bind=True, name="yemenscan.tasks.full_scan_pipeline",
                  soft_time_limit=1800, time_limit=2400)
-def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
-    """Executes the full pipeline via Celery worker and ingests into DB."""
+def celery_run_full_pipeline(
+    self,
+    domain: Optional[str] = None,
+    scan_id: Optional[str] = None,
+    scan_profile: str = "safe",
+    resume: bool = False,
+):
+    """
+    Executes the full sequential pipeline via Celery worker and ingests into PostgreSQL.
+    IAM.2.7: Supports scan_id-only invocation (loading target domain and authoritative
+    owner_id from PostgreSQL) so raw targets are not exposed in Celery broker args.
+    """
     from core.pipeline import run_full_pipeline
-    logger.info("[Celery Worker] Starting full scan (resume=%s) for %s (Scan ID: %s, Profile: %s)", resume, domain, scan_id, scan_profile)
+
+    # Support both new scan_id-only calls and legacy positional (domain, scan_id) calls
+    resolved_scan_id = scan_id
+    resolved_domain = domain
+    if not resolved_scan_id and domain and str(domain).startswith("scan_"):
+        resolved_scan_id = str(domain)
+        resolved_domain = None
+    if not resolved_scan_id:
+        raise ValueError("scan_id is required to execute full_scan_pipeline.")
+
+    ctx = _load_scan_execution_context(resolved_scan_id)
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(resolved_scan_id)
+
+    # IAM.5.5 / IAM.6.5: Atomically acquire a worker execution slot without disabling queuing.
+    from core.platform_settings import try_acquire_worker_execution_slot
+    slot = try_acquire_worker_execution_slot(
+        resolved_scan_id,
+        target_status=("resuming" if resume else "running"),
+    )
+    if not slot.acquired:
+        logger.info(
+            "[Celery Worker] Worker concurrency limit reached (%s/%s running); keeping scan %s queued for retry.",
+            slot.active_running,
+            slot.max_concurrency,
+            resolved_scan_id,
+        )
+        raise self.retry(countdown=5, max_retries=None)
+
+    owner_id = ctx["owner_id"]
+    resolved_domain = ctx["domain"] or resolved_domain
+    if not resolved_domain:
+        raise ValueError(f"Could not resolve target domain for scan_id={resolved_scan_id!r}.")
+    if not scan_profile and ctx["exec_spec"].get("scan_profile"):
+        scan_profile = str(ctx["exec_spec"]["scan_profile"])
+
+    logger.info(
+        "[Celery Worker] Starting full scan (resume=%s, %s, Scan ID: %s, Profile: %s)",
+        resume,
+        redact_target_ref(resolved_domain),
+        resolved_scan_id,
+        scan_profile,
+    )
     try:
-        run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
-        cur_st = get_status(scan_id) or {}
+        run_full_pipeline(resolved_domain, resolved_scan_id, scan_profile=scan_profile, resume=resume)
+        cur_st = get_status(resolved_scan_id) or {}
         if cur_st.get("status") == "running" and not cur_st.get("is_completed"):
-            return {"status": "superseded", "scan_id": scan_id, "domain": domain, "scan_profile": scan_profile, "resume": resume}
+            return {"status": "superseded", "scan_id": resolved_scan_id, "scan_profile": scan_profile, "resume": resume}
         try:
             with SessionLocal() as db:
-                ingest_scan_from_directory(db, scan_id, domain=domain)
+                ingest_scan_from_directory(db, resolved_scan_id, domain=resolved_domain, owner_id=owner_id)
         except Exception as db_err:
-            logger.error("[Celery Worker] DB ingestion error for %s: %s", scan_id, db_err)
-        return {"status": "success", "scan_id": scan_id, "domain": domain, "scan_profile": scan_profile, "resume": resume}
+            logger.error("[Celery Worker] DB ingestion error for %s: %s", resolved_scan_id, db_err)
+        return {"status": "success", "scan_id": resolved_scan_id, "scan_profile": scan_profile, "resume": resume}
     except Exception as e:
-        logger.error("[Celery Worker] Error in full scan %s: %s", scan_id, e)
+        logger.error("[Celery Worker] Error in full scan %s: %s", resolved_scan_id, e)
         try:
             with SessionLocal() as db:
-                complete_scan_session(db, scan_id, status="failed")
+                complete_scan_session(db, resolved_scan_id, status="failed")
         except Exception:
             pass
         raise e
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
-def celery_run_stage1(self, scan_id: str, domain: str):
-    """Executes stage 1 (Discovery) via Celery worker."""
+def celery_run_stage1(self, scan_id: str, domain: Optional[str] = None):
+    """Executes stage 1 (Discovery) via Celery worker, resolving domain from PostgreSQL."""
     from core.execution_engine import run_stage1_pipeline
-    return run_stage1_pipeline(scan_id, domain)
+
+    ctx = _load_scan_execution_context(scan_id)
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(scan_id)
+    resolved_domain = ctx["domain"] or domain
+    if not resolved_domain:
+        raise ValueError(f"Could not resolve target domain for stage1 scan_id={scan_id!r}.")
+    return run_stage1_pipeline(scan_id, resolved_domain)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage2_web_probing")
 def celery_run_stage2(self, scan_id: str):
     """Executes stage 2 (Web Probing) via Celery worker."""
     from core.execution_engine import run_stage2_pipeline
+
+    ctx = _load_scan_execution_context(scan_id)
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(scan_id)
     return run_stage2_pipeline(scan_id)
 
 
@@ -92,6 +236,10 @@ def celery_run_stage3(self, scan_id: str, scan_profile: str = "safe"):
                       at dispatch time via apply_async(kwargs).
     """
     from core.execution_engine import run_stage3_pipeline
+
+    ctx = _load_scan_execution_context(scan_id)
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(scan_id)
     return run_stage3_pipeline(scan_id, scan_profile=scan_profile)
 
 
@@ -99,6 +247,10 @@ def celery_run_stage3(self, scan_id: str, scan_profile: str = "safe"):
 def celery_run_tool(self, scan_id: str, tool_name: str, options: Dict[str, Any]):
     """Executes an individual tool in a session via Celery worker."""
     from core.execution_engine import run_tool_in_session
+
+    ctx = _load_scan_execution_context(scan_id)
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(scan_id, tool_name=tool_name)
     return run_tool_in_session(scan_id, tool_name, options)
 
 
@@ -118,15 +270,48 @@ def celery_update_nuclei_templates(self):
 def celery_run_standalone_tool(
     self,
     scan_id: str,
-    tool_name: str,
-    target: Any,
+    tool_name: Optional[str] = None,
+    target: Any = None,
     options: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
-    Executes an independent security tool (Subfinder, Naabu, HTTPX, Kiterunner, Nuclei, Wapiti)
-    asynchronously inside a Celery worker, updating status and persisting results.
+    Executes an independent security tool asynchronously inside a Celery worker.
+    IAM.2.1 / IAM.2.6 / IAM.2.7:
+    - Loads authoritative owner_id, tool_name, target, and options from PostgreSQL
+      (`ScanSessions.stats_summary['_exec_spec']`) so Celery broker args carry ONLY `scan_id`.
+    - Refuses execution for any session not registered with a valid `owner_id` in PostgreSQL.
+    - Persists verified results into PostgreSQL under the authoritative owner.
     """
-    tool_clean = str(tool_name or "").strip().lower()
+    ctx = _load_scan_execution_context(scan_id)
+    owner_id: int = ctx["owner_id"]
+    exec_spec = ctx.get("exec_spec") or {}
+
+    resolved_tool = tool_name or exec_spec.get("tool")
+    if not ctx["owner_is_active"]:
+        return _abort_task_for_disabled_owner(
+            scan_id,
+            tool_name=(str(resolved_tool).strip().lower() if resolved_tool else None),
+        )
+    resolved_target = target if target is not None else exec_spec.get("target")
+    resolved_opts = options if options is not None else (exec_spec.get("options") or {})
+
+    # Fallback to server-side frozen Nuclei manifest if needed
+    if not resolved_target and resolved_tool == "nuclei":
+        try:
+            frozen_path = os.path.join(get_session_dir(scan_id), "nuclei_frozen_selection.json")
+            if os.path.exists(frozen_path):
+                with open(frozen_path, "r", encoding="utf-8") as fh:
+                    f_data = json.load(fh)
+                resolved_target = f_data.get("target")
+                if not resolved_opts:
+                    resolved_opts = {
+                        "profile": "independent_catalog",
+                        "targets": f_data.get("frozen_ready_ids") or [],
+                    }
+        except Exception:
+            pass
+
+    tool_clean = str(resolved_tool or "").strip().lower()
     if tool_clean not in ALLOWED_STANDALONE_TOOLS:
         err = f"Tool '{tool_clean}' is not in allowed standalone tools list."
         logger.error("[Celery Worker] %s", err)
@@ -136,7 +321,7 @@ def celery_run_standalone_tool(
     # Defense-in-depth: re-verify target safety inside Celery Worker before Docker execution
     from core.target_validator import validate_standalone_target, TargetValidationError
     try:
-        clean_target = validate_standalone_target(tool_clean, target)
+        clean_target = validate_standalone_target(tool_clean, resolved_target)
     except TargetValidationError as ve:
         err = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
         logger.error("[Celery Worker] %s", err)
@@ -163,9 +348,27 @@ def celery_run_standalone_tool(
             pass
         return {"tool": tool_clean, "status": "stopped", "scan_id": scan_id}
 
+    # IAM.5.5 / IAM.6.5: Atomically acquire a worker execution slot without disabling queuing.
+    from core.platform_settings import try_acquire_worker_execution_slot
+    slot = try_acquire_worker_execution_slot(scan_id, target_status="running")
+    if not slot.acquired:
+        logger.info(
+            "[Celery Worker] Worker concurrency limit reached (%s/%s running); keeping standalone %s (%s) queued for retry.",
+            slot.active_running,
+            slot.max_concurrency,
+            tool_clean,
+            scan_id,
+        )
+        raise self.retry(countdown=5, max_retries=None)
+
     session_dir = get_session_dir(scan_id)
-    opts = options or {}
-    logger.info("[Celery Worker] Starting standalone tool %s for scan %s (target=%s)", tool_clean, scan_id, clean_target)
+    opts = resolved_opts or {}
+    logger.info(
+        "[Celery Worker] Starting standalone tool %s for scan %s (%s)",
+        tool_clean,
+        scan_id,
+        redact_target_ref(clean_target),
+    )
 
     update_status(
         scan_id,
@@ -269,42 +472,19 @@ def celery_run_standalone_tool(
         except Exception:
             pass
 
-        # Persist findings and final session state in PostgreSQL for catalog-driven Nuclei scans
-        if tool_clean == "nuclei" and opts.get("profile") == "independent_catalog":
-            try:
-                from core.db_service import ingest_vulnerabilities
-                with SessionLocal() as db:
-                    findings_list = res.get("findings") or []
-                    if findings_list:
-                        ingest_vulnerabilities(db, scan_id, findings_list)
-                    complete_scan_session(db, scan_id, status=final_status)
-            except Exception as db_err:
-                logger.warning("[Celery Worker] DB ingestion warning for standalone nuclei %s: %s", scan_id, db_err)
-
-        # Persist findings of independent Wapiti / legacy-profile Nuclei into PostgreSQL under the
-        # authenticated owner so they flow through the same reference-only normalization/enrichment.
-        if (
-            (tool_clean == "wapiti" or (tool_clean == "nuclei" and opts.get("profile") != "independent_catalog"))
-            and isinstance(res.get("findings"), list)
-        ):
-            try:
-                from core.db_service import create_target_and_session, ingest_vulnerabilities
-                from urllib.parse import urlparse as _urlparse
-
-                owner_raw = None
-                if os.path.exists(status_file):
-                    with open(status_file, "r", encoding="utf-8") as _sf:
-                        owner_raw = json.load(_sf).get("owner_id")
-                owner_val = int(owner_raw) if owner_raw is not None else None
-                host_part = _urlparse(str(clean_target)).netloc or str(clean_target)
-                host_part = host_part.split(":")[0].rstrip(".") or "standalone-target"
-                with SessionLocal() as db:
-                    create_target_and_session(db, host_part, scan_id, owner_id=owner_val)
-                    if res["findings"]:
-                        ingest_vulnerabilities(db, scan_id, res["findings"])
-                    complete_scan_session(db, scan_id, status=final_status)
-            except Exception as db_err:
-                logger.warning("[Celery Worker] DB ingestion warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
+        # Persist standalone results atomically into PostgreSQL under the authoritative DB owner (IAM.2.6)
+        try:
+            with SessionLocal() as db:
+                persist_standalone_results_to_db(
+                    db,
+                    scan_id=scan_id,
+                    owner_id=owner_id,
+                    tool_name=tool_clean,
+                    results=res if isinstance(res, dict) else {},
+                    final_status=final_status,
+                )
+        except Exception as db_err:
+            logger.warning("[Celery Worker] DB persistence warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
 
         status_msg_map = {
             "completed": f"اكتمل تنفيذ أداة {tool_clean} بنجاح.",
@@ -324,7 +504,14 @@ def celery_run_standalone_tool(
             tool_status={tool_clean: res_status},
             log_message=status_msg_map.get(final_status, ""),
         )
-        return res
+        # IAM.2.7: Return minimal non-sensitive status metadata to Celery result backend
+        # (full scan findings/assets remain safely stored in server-side session storage + PostgreSQL).
+        return {
+            "status": res_status,
+            "final_status": final_status,
+            "scan_id": scan_id,
+            "tool": tool_clean,
+        }
     except ScanCancelledException:
         logger.info("[Celery Worker] Standalone tool %s for %s stopped by user.", tool_clean, scan_id)
         update_status(
@@ -420,8 +607,9 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
 
     if is_celery_broker_reachable():
         try:
+            # IAM.2.7: Pass ONLY scan_id & non-sensitive profile/resume flags (NO raw target domain in Celery args)
             celery_run_full_pipeline.apply_async(
-                args=[domain, scan_id, scan_profile, resume],
+                kwargs={"scan_id": scan_id, "scan_profile": scan_profile, "resume": resume},
                 soft_time_limit=soft_tl,
                 time_limit=hard_tl,
                 ignore_result=True
@@ -429,7 +617,7 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
             print(f"[+] Scan {scan_id} (resume={resume}) dispatched to Celery worker (profile={scan_profile}, soft_limit={soft_tl}s, hard_limit={hard_tl}s).", flush=True)
             return "celery"
         except Exception as ex:
-            print(f"[!] Warning: Celery dispatch failed ({ex}), falling back to background tasks.", flush=True)
+            print(f"[!] Warning: Celery dispatch failed ({sanitize_log_text(ex)}), falling back to background tasks.", flush=True)
 
     # Fallback to local background tasks
     if background_tasks:
@@ -442,7 +630,8 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
 def dispatch_stage1(scan_id: str, domain: str, background_tasks=None) -> str:
     if is_celery_broker_reachable():
         try:
-            celery_run_stage1.apply_async(args=[scan_id, domain], ignore_result=True)
+            # IAM.2.7: Pass ONLY scan_id (worker loads target domain from PostgreSQL)
+            celery_run_stage1.apply_async(args=[scan_id], ignore_result=True)
             print(f"[+] Stage 1 for {scan_id} dispatched to Celery worker.", flush=True)
             return "celery"
         except Exception:
@@ -533,6 +722,10 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
 def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
     """In-process execution of full scan with DB ingestion."""
     try:
+        ctx = _load_scan_execution_context(scan_id)
+        if not ctx["owner_is_active"]:
+            _abort_task_for_disabled_owner(scan_id)
+            return
         from core.pipeline import run_full_pipeline
         run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
         cur_st = get_status(scan_id) or {}
@@ -576,11 +769,13 @@ def dispatch_standalone_tool(
     options: Optional[Dict[str, Any]] = None,
     scan_id: Optional[str] = None,
     owner_id: Optional[int] = None,
+    db=None,
 ) -> Dict[str, Any]:
     """
-    Validates tool and inputs, registers a standalone scan session, and dispatches
-    the task strictly to Celery. If Redis broker is unreachable, records failure and
-    raises BrokerConnectionError. Strictly prohibits direct in-process tool execution.
+    Validates tool, inputs, and authenticated `owner_id`, registers the standalone
+    scan session and ownership in PostgreSQL BEFORE scheduling (IAM.2.3), and
+    dispatches ONLY `scan_id` to Celery (IAM.2.7). Strictly prohibits unowned
+    scans and direct in-process tool execution.
     """
     tool_clean = str(tool_name or "").strip().lower()
     if tool_clean not in ALLOWED_STANDALONE_TOOLS:
@@ -604,9 +799,59 @@ def dispatch_standalone_tool(
     if disallowed_keys:
         raise ValueError(f"خيارات تشغيل غير مصرح بها: {', '.join(sorted(disallowed_keys))}")
 
-    # Create tracked session
+    # IAM.2.3: Require a valid authenticated owner_id before creating/scheduling any scan
+    if owner_id is None:
+        raise ValueError("معرف المالك المصادق عليه (owner_id) مطلوب لتسجيل وتشغيل الفحص المستقل.")
+    try:
+        owner_id_int = int(owner_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("معرف المالك (owner_id) غير صالح.") from exc
+    if owner_id_int <= 0:
+        raise ValueError("معرف المالك (owner_id) يجب أن يكون رقماً موجباً.")
+
+    # Create tracked disk session (task queuing remains enabled; concurrency is enforced atomically in worker)
     if not scan_id:
-        scan_id = create_standalone_session(tool_clean, clean_target, opts, owner_id=owner_id)
+        scan_id = create_standalone_session(tool_clean, clean_target, opts, owner_id=owner_id_int)
+
+    # IAM.2.3: Register Target + ScanSession + _exec_spec in PostgreSQL BEFORE Celery dispatch
+    db_domain = _extract_db_domain(clean_target)
+    exec_spec = {
+        "mode": "standalone",
+        "tool": tool_clean,
+        "target": clean_target,
+        "options": opts,
+    }
+    if db is not None:
+        create_target_and_session(
+            db,
+            db_domain,
+            scan_id,
+            owner_id=owner_id_int,
+            initial_status="queued",
+            current_stage=f"queued_{tool_clean}",
+            stats_summary={"_exec_spec": exec_spec},
+        )
+    else:
+        with SessionLocal() as own_db:
+            create_target_and_session(
+                own_db,
+                db_domain,
+                scan_id,
+                owner_id=owner_id_int,
+                initial_status="queued",
+                current_stage=f"queued_{tool_clean}",
+                stats_summary={"_exec_spec": exec_spec},
+            )
+
+    def _mark_db_scheduling_failed() -> None:
+        try:
+            if db is not None:
+                complete_scan_session(db, scan_id, status="scheduling_failed", current_stage="scheduling_failed")
+            else:
+                with SessionLocal() as own_db:
+                    complete_scan_session(own_db, scan_id, status="scheduling_failed", current_stage="scheduling_failed")
+        except Exception:
+            pass
 
     # Check broker reachability
     if not is_celery_broker_reachable():
@@ -621,12 +866,13 @@ def dispatch_standalone_tool(
             error=err_msg,
             log_message="تعذر إرسال المهمة إلى وسيط الرسائل (Redis). تم إيقاف الفحص بأمان دون تشغيل محلي."
         )
+        _mark_db_scheduling_failed()
         raise BrokerConnectionError(err_msg)
 
-    # Dispatch to Celery with deterministic task ID to avoid duplicate submission
+    # IAM.2.7: Dispatch ONLY scan_id to Celery (target/options loaded from PostgreSQL inside worker)
     try:
         task = celery_run_standalone_tool.apply_async(
-            args=[scan_id, tool_clean, clean_target, opts],
+            args=[scan_id],
             task_id=f"standalone_{scan_id}"
         )
         print(f"[+] Standalone tool {tool_clean} for {scan_id} dispatched to Celery worker (task_id={task.id}).", flush=True)
@@ -652,6 +898,7 @@ def dispatch_standalone_tool(
             error=err_msg,
             log_message=f"فشل إرسال المهمة إلى Celery: {str(ex)}"
         )
+        _mark_db_scheduling_failed()
         raise BrokerConnectionError(err_msg)
 
 

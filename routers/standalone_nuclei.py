@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from core.dependencies import RoleChecker, get_current_user
+from core.dependencies import require_authenticated_user
 from core.standalone_nuclei_service import (
     StandaloneNucleiApiError,
     build_paginated_preview,
@@ -48,7 +48,7 @@ from models.user import User
 
 router = APIRouter(prefix="/api/tools/nuclei", tags=["3B. فحص Nuclei المستقل (كتالوج القوالب)"])
 
-_analyst_or_admin = RoleChecker(["admin", "analyst"])
+_user_or_admin = require_authenticated_user
 
 
 def _raise_api_error(err: StandaloneNucleiApiError) -> None:
@@ -202,7 +202,7 @@ def _execute_template_query(
 @router.get("/versions")
 def get_nuclei_versions_endpoint(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع معلومات إصدارات مستودع القوالب ديناميكياً وحالتها (staging/active)."""
     try:
@@ -215,7 +215,7 @@ def get_nuclei_versions_endpoint(
 def get_nuclei_filters_endpoint(
     version_id: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع قيم الفلاتر الستة المتاحة وإجمالي القوالب المؤهلة ديناميكياً."""
     try:
@@ -246,7 +246,7 @@ def search_nuclei_tags_endpoint(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=100, ge=1, le=MAX_PAGE_SIZE),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """البحث والترقيم الصفحي عبر جميع الوسوم المتاحة في الكتالوج (وليس أول 50 وسماً فقط)."""
     try:
@@ -280,7 +280,7 @@ def search_nuclei_tags_endpoint(
 def query_nuclei_templates_endpoint(
     payload: TemplateQueryPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """بحث وفلترة القوالب المؤهلة عبر الفلاتر الستة (OR داخل الفلتر، AND بين الفلاتر) مع ترقيم صفحي."""
     try:
@@ -305,7 +305,7 @@ def browse_nuclei_templates_get_endpoint(
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     sort_by: Optional[str] = Query(default="severity"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """نقطة GET مكافئة لاستعراض وبحث القوالب المؤهلة بالترقيم الصفحي."""
     try:
@@ -334,7 +334,7 @@ def get_single_nuclei_template_endpoint(
     template_id: str,
     version_id: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع البيانات الوصفية الكاملة لقالب واحد داخل إصدار محدد."""
     try:
@@ -356,7 +356,7 @@ def get_single_nuclei_template_endpoint(
 def get_nuclei_selection_stats_endpoint(
     payload: TemplateFilterPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع إحصائيات القوالب المطابقة للفلاتر الحالية بدون جلب كل السجلات."""
     try:
@@ -394,7 +394,7 @@ def get_nuclei_selection_stats_endpoint(
 def get_matching_template_ids_endpoint(
     payload: TemplateFilterPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع كافة معرفات القوالب المطابقة للفلاتر عبر الكتالوج بالكامل (ليس الصفحة الحالية فقط)."""
     try:
@@ -431,7 +431,7 @@ def get_matching_template_ids_endpoint(
 def manage_nuclei_selection_endpoint(
     payload: SelectionManagePayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_analyst_or_admin),
+    current_user: User = Depends(_user_or_admin),
 ):
     """إدارة اختيارات المستخدم مع منع التكرار، منع غير المؤهلين، ومنع خلط إصدارات المستودع."""
     try:
@@ -476,7 +476,7 @@ def get_nuclei_selection_endpoint(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع حالة الاختيار المحفوظة لمالكها فقط مع ترقيم صفحي للمعرفات."""
     try:
@@ -504,7 +504,7 @@ def get_nuclei_selection_endpoint(
 def validate_nuclei_selection_endpoint(
     payload: SelectionValidatePayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """التحقق من صلاحية قائمة قوالب وإصدار المستودع وفق عقد ValidationResponse."""
     try:
@@ -532,7 +532,7 @@ def validate_nuclei_selection_endpoint(
 def preview_nuclei_scan_endpoint(
     payload: PreviewPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """معاينة شاملة للاختيارات قبل الفحص (التوزيعات، المتطلبات، التوافق، وحالة staging)."""
     try:
@@ -557,7 +557,7 @@ def preview_nuclei_scan_endpoint(
 def evaluate_nuclei_target_readiness_endpoint(
     payload: EvaluateReadinessPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تقييم التوافق مع الهدف وجاهزية البيئة مع الفصل التام بين المفاهيم الخمسة."""
     try:
@@ -587,7 +587,7 @@ def evaluate_nuclei_target_readiness_endpoint(
 def start_independent_nuclei_scan_endpoint(
     payload: IndependentNucleiScanStartPayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_analyst_or_admin),
+    current_user: User = Depends(_user_or_admin),
 ):
     """طلب بدء فحص Nuclei المستقل: يمنع staging، يتحقق من الهدف والأهلية والجاهزية، ويجمد القوالب."""
     try:
@@ -614,7 +614,7 @@ def start_independent_nuclei_scan_endpoint(
 @router.get("/scans")
 def list_nuclei_scans_endpoint(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """قائمة جلسات فحص Nuclei المستقل المملوكة للمستخدم الحالي (أو الكل لمدير النظام)."""
     try:
@@ -627,7 +627,7 @@ def list_nuclei_scans_endpoint(
 def get_nuclei_scan_status_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """متابعة حالة فحص Nuclei المستقل مع التحقق من الملكية والحالات السبع للقوالب."""
     try:
@@ -640,7 +640,7 @@ def get_nuclei_scan_status_endpoint(
 def get_nuclei_scan_results_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع نتائج فحص Nuclei المستقل بعد التحقق من الملكية وربط الإصدار والقوالب."""
     try:
@@ -653,7 +653,7 @@ def get_nuclei_scan_results_endpoint(
 def stop_nuclei_scan_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(_analyst_or_admin),
+    current_user: User = Depends(_user_or_admin),
 ):
     """إيقاف جلسة فحص Nuclei المستقل بعد التحقق من الملكية والصلاحيات."""
     try:

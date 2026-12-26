@@ -13,6 +13,7 @@ Design rules:
 
 import os
 from typing import Generator
+from core.log_sanitizer import sanitize_log_text
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
@@ -37,7 +38,7 @@ def _resolve_database_engine():
 
     if db_url.lower().startswith("sqlite"):
         raise RuntimeError(
-            f"[!] Database Error: Unsupported database URL '{db_url}'. "
+            f"[!] Database Error: Unsupported database URL '{sanitize_log_text(db_url)}'. "
             "YemenScan requires PostgreSQL exclusively."
         )
 
@@ -90,7 +91,8 @@ def _resolve_database_engine():
         return eng
     except Exception as err:
         raise RuntimeError(
-            f"[!] Database Error: Cannot connect to PostgreSQL at '{db_url}': {err}. "
+            f"[!] Database Error: Cannot connect to PostgreSQL at '{sanitize_log_text(db_url)}': "
+            f"{sanitize_log_text(err)}. "
             "PostgreSQL is required for YemenScan. "
             "Check Docker container status and DATABASE_URL configuration."
         ) from err

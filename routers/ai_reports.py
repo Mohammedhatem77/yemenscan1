@@ -4,7 +4,7 @@ FastAPI Router for YemScan ISAE Reporting Engine (Phase 12 — Section 11).
 Security & Governance Guarantees:
 - Mounted under `/api/v2/isae/scans/{scan_id}/reports` (leaves legacy report endpoints & React UI untouched!).
 - Disabled in production by default (`ISAE_REPORT_API_PRODUCTION_ENABLED = False` -> HTTP 503).
-- Enforces JWT authentication (`get_current_user`), RBAC (`admin`/`analyst` for generation),
+- Enforces JWT authentication (`get_current_user`), RBAC (`admin`/`user` for generation),
   and strict per-user Data Ownership Isolation (System Administrators receive ZERO access to other users' reports!).
 - Rejects cross-scan `report_id` lookups cleanly (404/403).
 - Rejects Access Tokens in query strings (`?token=` / `?access_token=`) with HTTP 400.
@@ -17,6 +17,7 @@ Security & Governance Guarantees:
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -44,7 +45,7 @@ from core.ai_analysis.reporting.contracts import (
 from core.ai_analysis.reporting.eligibility import ReportEligibilityError
 from core.ai_analysis.reporting.renderers import ISAE_REPORT_HTML_CSP_HEADER
 from core.ai_analysis.repositories import AccessContext
-from core.dependencies import RoleChecker, get_current_user
+from core.dependencies import RoleChecker, require_authenticated_user
 from models.user import User
 
 ISAE_REPORT_API_PRODUCTION_ENABLED: bool = True
@@ -54,7 +55,7 @@ router = APIRouter(
     tags=["ISAE Security Reporting"],
 )
 
-_ANALYST_OR_ADMIN = RoleChecker(["admin", "analyst"])
+_USER_OR_ADMIN: RoleChecker = require_authenticated_user
 
 
 class CreateISAEReportRequest(BaseModel):
@@ -72,6 +73,10 @@ class CreateISAEReportRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_origin_params(self) -> "CreateISAEReportRequest":
+        if self.language == "ar" and self.report_format != "html":
+            raise ValueError(
+                "Arabic language ('ar') is supported only for 'html' report_format; other formats support 'en' only."
+            )
         if self.report_origin == "deterministic_rule_engine":
             if self.analysis_id is not None:
                 raise ValueError("analysis_id must be omitted when report_origin='deterministic_rule_engine'.")
@@ -106,9 +111,11 @@ def _translate_report_error(exc: Exception) -> HTTPException:
     if isinstance(exc, (ProductionModeBlockedError, DataProtectionUnavailableError)):
         return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     if isinstance(exc, CrossTenantViolationError):
+        # IAM.4.8: Return 404 Not Found for private resources outside the caller's ownership
+        # (prevents cross-user scan/report ID enumeration, identical to RepositoryAccessError).
         return HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Cross-user report access is strictly prohibited.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Requested scan or report was not found.",
         )
     if isinstance(exc, ReportEligibilityError):
         return HTTPException(
@@ -131,7 +138,7 @@ def _translate_report_error(exc: Exception) -> HTTPException:
 def create_isae_report(
     scan_id: str,
     body: CreateISAEReportRequest,
-    current_user: User = Depends(_ANALYST_OR_ADMIN),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedReportService = Depends(get_isae_report_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -162,7 +169,7 @@ def create_isae_report(
 @router.get("/scans/{scan_id}/reports")
 def list_isae_scan_reports(
     scan_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedReportService = Depends(get_isae_report_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -182,7 +189,7 @@ def list_isae_scan_reports(
 def get_isae_report_metadata(
     scan_id: str,
     report_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedReportService = Depends(get_isae_report_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -197,7 +204,7 @@ def download_isae_report(
     scan_id: str,
     report_id: str,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedReportService = Depends(get_isae_report_service),
 ):
     _reject_token_in_query(request)
@@ -205,7 +212,8 @@ def download_isae_report(
     try:
         meta, raw_bytes = service.download_report(access=access, report_id=report_id)
         media_type = str(meta.get("media_type") or "application/octet-stream")
-        filename = str(meta.get("filename") or f"yemenscan_report_{report_id[:12]}.bin")
+        raw_filename = str(meta.get("filename") or f"yemenscan_report_{report_id[:12]}.bin")
+        filename = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_filename).strip("._")[:180] or f"yemenscan_report_{report_id[:12]}.bin"
         headers = {
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",

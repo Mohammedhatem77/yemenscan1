@@ -336,6 +336,11 @@ _SECURITY_CONCEPT_SYNONYMS: Tuple[Tuple[str, ...], ...] = (
     ("xss", "cross-site", "script", "cwe-79", "برمجة", "مواقع"),
     ("csrf", "cwe-352", "تزوير", "طلب"),
     ("tls", "ssl", "certificate", "https", "شهادة", "تشفير"),
+    ("unencrypted", "cleartext", "plaintext", "https_redirect", "intercept", "eavesdrop", "encryption", "غير مشفر", "تشفير", "اعتراض"),
+    ("clickjacking", "x-frame-options", "frame-ancestors", "framing", "embeddable", "iframe", "نقر", "إطار", "تضمين"),
+    ("content-security-policy", "content security policy", "csp", "script-src", "defense-in-depth", "injectable", "inline script", "سياسة أمان المحتوى"),
+    ("x-content-type-options", "nosniff", "mime", "content-type", "sniffing", "نوع المحتوى"),
+    ("robots.txt", "robot", "crawler", "crawling", "indexing", "search engine", "زحف", "روبوت", "فهرسة"),
     ("port", "منفذ", "منافذ", "443", "8443", "80", "22", "service", "خدمة"),
     ("cdn", "cloudflare", "third-party", "طرف", "ثالث", "edge"),
     ("kiterunner", "nuclei", "wapiti", "httpx", "naabu", "subfinder", "coverage", "تغطية", "أداة", "أدوات"),
@@ -545,6 +550,11 @@ def _extract_grounding_tokens(text: str) -> Set[str]:
         cleaned = raw.strip(".,:/-_()[]{}")
         if len(cleaned) >= 3 and cleaned not in _GROUNDING_STOPWORDS:
             tokens.add(cleaned)
+        if any(sep in cleaned for sep in ("-", "_", "/", ":", ".")):
+            for part in re.split(r"[_.:/-]+", cleaned):
+                sub = part.strip("()[]{}")
+                if len(sub) >= 3 and sub not in _GROUNDING_STOPWORDS:
+                    tokens.add(sub)
     return tokens
 
 

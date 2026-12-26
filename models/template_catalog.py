@@ -153,9 +153,9 @@ class NucleiTemplate(Base):
             name="ck_nuclei_templates_security_status",
         ),
 
-        # Check constraint on SHA-256 format (64 characters)
+        # Check constraint on SHA-256 format (64 hex characters)
         CheckConstraint(
-            "length(content_hash) = 64",
+            "length(content_hash) = 64 AND content_hash ~ '^[0-9a-fA-F]{64}$'",
             name="ck_nuclei_templates_content_hash",
         ),
 

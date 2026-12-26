@@ -9,7 +9,7 @@ Specifically guarantees:
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Literal, Optional, Sequence, Tuple
 
 _VALID_TOOL_NAMES: Tuple[str, ...] = (
     "origin_recon",
@@ -143,6 +143,37 @@ def _normalize_tool_name(raw_tool: Optional[str]) -> Optional[str]:
     return None
 
 
+def _resolve_live_scan_mode_and_tool(
+    scan_id: str,
+    stats_summary: Any = None,
+) -> Tuple[Literal["sequential", "independent"], Optional[str]]:
+    """
+    Deterministically classifies a live ScanSessions row as 'sequential' or 'independent'
+    and resolves the canonical standalone tool name when running in independent mode.
+    Matches main.py / core/tasks.py / core/standalone_nuclei_service.py metadata conventions.
+    """
+    summary_dict = stats_summary if isinstance(stats_summary, dict) else {}
+    exec_spec = summary_dict.get("_exec_spec") if isinstance(summary_dict.get("_exec_spec"), dict) else {}
+
+    raw_mode = str(exec_spec.get("mode") or summary_dict.get("session_type") or "").strip().lower()
+    scan_id_low = str(scan_id or "").strip().lower()
+
+    is_independent = (
+        raw_mode in ("standalone", "independent")
+        or scan_id_low.startswith(("standalone_", "indep_", "tool_"))
+    )
+    if not is_independent:
+        return "sequential", None
+
+    raw_tool = exec_spec.get("tool") or summary_dict.get("tool")
+    if not raw_tool and scan_id_low.startswith(("standalone_", "indep_", "tool_")):
+        parts = scan_id_low.split("_")
+        if len(parts) >= 2 and parts[1]:
+            raw_tool = parts[1]
+    normalized_tool = _normalize_tool_name(str(raw_tool)) if raw_tool else None
+    return "independent", normalized_tool
+
+
 def _safe_http_urls(links: Sequence[Any]) -> Tuple[str, ...]:
     out: List[str] = []
     for item in links:
@@ -163,5 +194,6 @@ __all__ = [
     "_extract_tech_and_webserver",
     "_safe_parse_tech_stack",
     "_normalize_tool_name",
+    "_resolve_live_scan_mode_and_tool",
     "_safe_http_urls",
 ]

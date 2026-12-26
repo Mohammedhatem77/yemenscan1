@@ -676,8 +676,8 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
     def test_10_rbac_strict_scan_ownership_and_ai_guardrails(self):
         # Create Admin, Analyst A (owner), Analyst B (other user)
         admin_u = User(username="admin_ref", email="admin_ref@yemscan.ye", hashed_password=get_password_hash("AdminP@ss2026!"), role=UserRole.admin.value, is_active=True)
-        analyst_a = User(username="analyst_a", email="a@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
-        analyst_b = User(username="analyst_b", email="b@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        analyst_a = User(username="analyst_a", email="a@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
+        analyst_b = User(username="analyst_b", email="b@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add_all([admin_u, analyst_a, analyst_b])
         self.db.commit()
 
@@ -787,7 +787,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             unified = unify_and_save_vulnerabilities(self.tmp_dir, "scan_e2e_ref", nuc_findings, wap_findings)
 
-        e2e_owner = User(username="e2e_owner", email="e2e_owner@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        e2e_owner = User(username="e2e_owner", email="e2e_owner@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add(e2e_owner)
         self.db.commit()
         e2e_headers = {"Authorization": "Bearer " + create_access_token({"sub": e2e_owner.username, "role": e2e_owner.role})}
@@ -1044,7 +1044,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             username="ai_guard_owner",
             email="ai_guard_owner@example.org",
             hashed_password=get_password_hash("StrongTestPass!99"),
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         self.db.add(owner)

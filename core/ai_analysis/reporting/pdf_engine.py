@@ -328,13 +328,20 @@ class TrueTypeFontData:
         # Check Arabic Presentation Forms-B support
         self.supports_arabic: bool = all(cp in self.cmap for cp in (0xFE8E, 0xFE91, 0xFEDF, 0xFEFB))
 
-    def gid_for_char(self, ch: str) -> int:
+    def gid_and_cp_for_char(self, ch: str) -> Tuple[int, int]:
         cp = ord(ch)
         gid = self.cmap.get(cp)
-        if gid is not None:
-            return gid
-        # Fallback to space or '?' if missing glyph
-        return self.cmap.get(0x3F, self.cmap.get(0x20, 0))
+        if gid is not None and cp <= 0xFFFF:
+            return gid, cp
+        # Fallback to '?' or space while keeping valid BMP ToUnicode mapping
+        if 0x3F in self.cmap:
+            return self.cmap[0x3F], 0x3F
+        if 0x20 in self.cmap:
+            return self.cmap[0x20], 0x20
+        return 0, 0x20
+
+    def gid_for_char(self, ch: str) -> int:
+        return self.gid_and_cp_for_char(ch)[0]
 
     def measure_text(self, text: str, font_size: float) -> float:
         total = 0
@@ -406,7 +413,17 @@ def _hex_to_rgb_norm(hex_color: str) -> Tuple[float, float, float]:
 
 
 def _pdf_escape_ascii(text: str) -> str:
-    ascii_safe = text.encode("ascii", "replace").decode("ascii")
+    normalized = (
+        text.replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\u2022", "*")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2026", "...")
+    )
+    ascii_safe = normalized.encode("ascii", "replace").decode("ascii")
     return ascii_safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
@@ -467,8 +484,8 @@ class _RichPdfBuilder:
         used_map = self.used_gids_bold if bold else self.used_gids_reg
         hex_parts: List[str] = []
         for ch in visual_text:
-            gid = f.gid_for_char(ch)
-            used_map.setdefault(gid, ord(ch))
+            gid, mapped_cp = f.gid_and_cp_for_char(ch)
+            used_map.setdefault(gid, mapped_cp)
             hex_parts.append(f"{gid:04X}")
         return f"<{''.join(hex_parts)}> Tj"
 
@@ -991,7 +1008,7 @@ class _RichPdfBuilder:
             page_num = f"صفحة {idx} من {total}" if self.is_ar else f"Page {idx} of {total}"
             self.draw_text_line(
                 self.running_footer,
-                x=MARGIN_X,
+                x=(MARGIN_X + 95.0 if self.is_ar else MARGIN_X),
                 y=21.0,
                 size=7.6,
                 color="#64748b",
@@ -1233,7 +1250,11 @@ def render_unified_pdf_report(doc: ReportDocument) -> bytes:
         if is_ar
         else ("Executive Decision-Maker Summary Built on Validated Evidence" if doc.audience == "executive" else "Comprehensive Technical Report of Findings, Bound Evidence, References & Analysis")
     )
-    pdf.draw_text_line(subtitle, x=MARGIN_X, y=PAGE_H - 190.0, size=11.0, color="#cbd5e1", max_width=CONTENT_W)
+    sub_lines = pdf.wrap_text(subtitle, CONTENT_W, 11.0)
+    sy = PAGE_H - 182.0 if len(sub_lines) > 1 else PAGE_H - 190.0
+    for sl in sub_lines[:2]:
+        pdf.draw_text_line(sl, x=MARGIN_X, y=sy, size=11.0, color="#cbd5e1", max_width=CONTENT_W)
+        sy -= 14.5
 
     # Cover Metadata Card
     pdf.y = PAGE_H - 255.0
@@ -1256,6 +1277,7 @@ def render_unified_pdf_report(doc: ReportDocument) -> bytes:
 
     # Cover KPI Strip
     pdf.y -= 10.0
+    pdf.ensure_space(66.0)
     cvss_val = (
         f"{st.cvss_coverage_percentage:.1f}% ({st.vulnerabilities_with_verified_cvss_count}/{st.vulnerability_count})"
         if st.vulnerability_count > 0
@@ -1274,7 +1296,11 @@ def render_unified_pdf_report(doc: ReportDocument) -> bytes:
     for lbl, val in kpis:
         pdf.rect(kx, card_top - 52.0, card_w, 52.0, fill="#f8fafc", stroke="#cbd5e1", line_w=0.6)
         pdf.draw_text_line(lbl, x=kx + 5.0, y=card_top - 16.0, size=7.6, color="#64748b", max_width=card_w - 10.0, align="center")
-        pdf.draw_text_line(val, x=kx + 5.0, y=card_top - 36.0, size=11.5, bold=True, color="#0f172a", max_width=card_w - 10.0, align="center", force_ltr=True)
+        val_size = 11.5
+        avail_kpi_w = card_w - 10.0
+        while val_size > 7.5 and pdf.measure(val, val_size, bold=True) > avail_kpi_w:
+            val_size -= 0.5
+        pdf.draw_text_line(val, x=kx + 5.0, y=card_top - 36.0, size=val_size, bold=True, color="#0f172a", max_width=avail_kpi_w, align="center", force_ltr=True)
         kx += card_w + 6.0
     pdf.y = card_top - 66.0
 
@@ -1453,10 +1479,19 @@ def render_unified_pdf_report(doc: ReportDocument) -> bytes:
             ],
             (0.36, 0.64),
         )
+        is_independent = (doc.scan_mode or "").strip().lower() == "independent"
         pdf.paragraph(
-            "منهجية YemScan المعيارية: فصل الاستطلاع واكتشاف سطح الهجوم وفحص الثغرات عن محرك الإثراء المرجعي وعن محرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع التمييز الصريح بين ملاحظة أداة الفحص والادعاء التحليلي المعتمد والثغرة المؤكدة."
-            if is_ar
-            else "YemScan layered methodology separates recon/vulnerability scanning, authoritative reference enrichment, and VG-01..VG-15 validated security analysis, explicitly distinguishing scanner observations, accepted AI claims, and confirmed vulnerabilities.",
+            (
+                "منهجية الفحص المستقل في YemScan: تشغيل أداة فحص مستقلة واحدة مباشرة على الهدف المحدد دون تنفيذ مراحل سلسلة الاستطلاع المتسلسلة، متبوعًا بمحرك الإثراء المرجعي ومحرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع حصر التغطية في نطاق الأداة المنفَّذة فقط والتمييز الصريح بين ملاحظة الأداة والادعاء التحليلي المعتمد والثغرة المؤكدة."
+                if is_ar
+                else "YemScan Independent Scan methodology executes a single standalone tool directly against the specified target without prior sequential discovery stages, followed by authoritative reference enrichment and VG-01..VG-15 validated security analysis, with coverage explicitly bounded to the executed tool and clear separation between scanner observations, accepted AI claims, and confirmed vulnerabilities."
+            )
+            if is_independent
+            else (
+                "منهجية الفحص المتسلسل المعيارية في YemScan: فصل الاستطلاع واكتشاف سطح الهجوم وفحص الثغرات عبر مراحل متسلسلة عن محرك الإثراء المرجعي وعن محرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع التمييز الصريح بين ملاحظة أداة الفحص والادعاء التحليلي المعتمد والثغرة المؤكدة."
+                if is_ar
+                else "YemScan Sequential layered methodology separates multi-stage recon/attack-surface discovery/vulnerability scanning, authoritative reference enrichment, and VG-01..VG-15 validated security analysis, explicitly distinguishing scanner observations, accepted AI claims, and confirmed vulnerabilities."
+            ),
             size=8.8,
         )
 

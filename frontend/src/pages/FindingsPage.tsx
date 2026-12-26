@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, RefreshCw, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import { FindingItem, SeverityLevel } from '../types/yemscan';
 import { SeverityBadge } from '../components/common/Badges';
@@ -6,6 +6,7 @@ import { SeverityBadge } from '../components/common/Badges';
 interface FindingsPageProps {
   findings: FindingItem[];
   fixedScanId?: string;
+  initialToolFilter?: string;
   onOpenScanDetails: (scanId: string) => void;
   onRefresh?: () => void;
 }
@@ -13,15 +14,22 @@ interface FindingsPageProps {
 export const FindingsPage: React.FC<FindingsPageProps> = ({
   findings,
   fixedScanId,
+  initialToolFilter,
   onOpenScanDetails,
   onRefresh,
 }) => {
   const [search, setSearch] = useState('');
   const [sevFilter, setSevFilter] = useState<'all' | SeverityLevel>('all');
-  const [toolFilter, setToolFilter] = useState('all');
+  const [toolFilter, setToolFilter] = useState(initialToolFilter || 'all');
   const [kevOnly, setKevOnly] = useState(false);
   const [drawerFinding, setDrawerFinding] = useState<FindingItem | null>(null);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'evidence' | 'refs' | 'remediation'>('overview');
+
+  useEffect(() => {
+    if (initialToolFilter) {
+      setToolFilter(initialToolFilter);
+    }
+  }, [initialToolFilter]);
 
   const scopedFindings = useMemo(
     () => (fixedScanId ? findings.filter((f) => f.scanId === fixedScanId) : findings),
@@ -53,17 +61,30 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
     <div className="space-y-4">
       {/* Severity Distribution Summary */}
       <div className="grid grid-cols-2 sm:grid-cols-7 gap-2.5 text-xs">
-        <div className="enterprise-card p-3 bg-[#0F1E36] text-white">
+        <button
+          type="button"
+          onClick={() => setSevFilter('all')}
+          className={`enterprise-card p-3 bg-[#0F1E36] text-white text-left transition-colors cursor-pointer ${
+            sevFilter === 'all' ? 'ring-2 ring-[#2563EB]' : 'hover:opacity-90'
+          }`}
+        >
           <div className="text-slate-300">Total Findings</div>
           <div className="tabular-tech text-xl font-bold mt-0.5">{scopedFindings.length}</div>
-        </div>
+        </button>
         {(['critical', 'high', 'medium', 'low', 'info', 'unknown'] as const).map((sev) => (
-          <div key={sev} className="enterprise-card p-3">
+          <button
+            key={sev}
+            type="button"
+            onClick={() => setSevFilter((cur) => (cur === sev ? 'all' : sev))}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              sevFilter === sev ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="capitalize text-slate-500">{sev}</div>
             <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
               {scopedFindings.filter((f) => f.severity === sev).length}
             </div>
-          </div>
+          </button>
         ))}
       </div>
 

@@ -468,6 +468,7 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
             )
 
         all_findings: List[Dict[str, Any]] = []
+        ok_nuc = True
         # فحص CVE/OWASP على الأصول الداخلية فقط
         if in_scope_urls:
             prepare_nuclei_targets(session_dir)
@@ -476,7 +477,7 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
 
         return {
             "tool": "nuclei",
-            "status": "success",
+            "status": "success" if ok_nuc else "failed",
             "findings": all_findings,
             "count": len(all_findings),
             "scope_guard": {

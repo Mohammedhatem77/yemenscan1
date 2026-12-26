@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -13,51 +13,67 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AdminLogRecord, AdminUserRecord, NucleiTemplateItem, PageId, UserRole } from '../types/yemscan';
-import { NUCLEI_CATALOG_ITEMS } from '../components/modals/NucleiTemplateSelection';
+import { AdminLogRecord, AdminUserRecord, PageId, UserRole } from '../types/yemscan';
 import { SeverityBadge } from '../components/common/Badges';
 import {
-  fetchBackendHealth,
-  fetchBackendTemplatesStatus,
-  fetchBackendTemplateVersions,
-  queryNucleiTemplates,
-  triggerBackendTemplatesUpdate,
+  AdminManagedSettingsDto,
+  AdminNucleiRepoDto,
+  AdminSettingsResponseDto,
+  AdminSystemOverviewDto,
+  fetchAdminAuditLogs,
+  fetchAdminNucleiRepository,
+  fetchAdminSettings,
+  fetchAdminSystemOverview,
+  fetchBackendAdminUserDetail,
+  publishAdminNucleiVersion,
+  triggerAdminNucleiUpdate,
+  updateAdminSettings,
+  verifyAdminNucleiVersion,
 } from '../services/yemscanApi';
 
+const statusBadgeClass = (st: string) => {
+  const norm = st.toLowerCase();
+  if (norm === 'healthy' || norm === 'active' || norm === 'ready' || norm === 'success') {
+    return 'text-[#16A34A] bg-green-50 border-green-200';
+  }
+  if (norm === 'warning' || norm === 'degraded' || norm === 'staging' || norm === 'denied') {
+    return 'text-amber-700 bg-amber-50 border-amber-200';
+  }
+  if (norm === 'unavailable' || norm === 'critical' || norm === 'failed') {
+    return 'text-[#DC2626] bg-red-50 border-red-200';
+  }
+  return 'text-slate-600 bg-slate-100 border-slate-300';
+};
+
 /* -------------------------------------------------------------------------- */
-/* 1. System Overview (/admin/overview)                                       */
+/* 1. System Overview (/admin/overview) — Live Backend Telemetry (IAM.5.4)    */
 /* -------------------------------------------------------------------------- */
 export const AdminOverviewPage: React.FC<{
-  users: AdminUserRecord[];
   onNavigate: (page: PageId) => void;
-}> = ({ users, onNavigate }) => {
+}> = ({ onNavigate }) => {
   const [tab, setTab] = useState<'overview' | 'services' | 'resources'>('overview');
-  const [apiStatus, setApiStatus] = useState<'Healthy' | 'Unavailable' | 'Unknown'>('Unknown');
-  const [dockerStatus, setDockerStatus] = useState<'Healthy' | 'Unavailable' | 'Unknown'>('Unknown');
-  const [lastCheck, setLastCheck] = useState('Not checked');
+  const [data, setData] = useState<AdminSystemOverviewDto | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const refreshHealth = async () => {
+  const refreshOverview = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
     try {
-      const h = await fetchBackendHealth();
-      setApiStatus(h.apiHealthy ? 'Healthy' : 'Unavailable');
-      setDockerStatus(h.dockerAvailable ? 'Healthy' : 'Unavailable');
-    } catch {
-      setApiStatus('Unavailable');
-      setDockerStatus('Unknown');
+      const live = await fetchAdminSystemOverview();
+      setData(live);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load live system telemetry.');
+    } finally {
+      setLoading(false);
     }
-    setLastCheck(new Date().toISOString().slice(0, 19).replace('T', ' '));
-  };
-
-  useEffect(() => {
-    refreshHealth();
   }, []);
 
-  const healthColor = (st: string) =>
-    st === 'Healthy'
-      ? 'text-[#16A34A] bg-green-50 border-green-200'
-      : st === 'Unavailable'
-      ? 'text-[#DC2626] bg-red-50 border-red-200'
-      : 'text-slate-600 bg-slate-100 border-slate-300';
+  useEffect(() => {
+    void refreshOverview();
+  }, [refreshOverview]);
+
+  const lastCheck = data?.checked_at ? data.checked_at.slice(0, 19).replace('T', ' ') : 'Not checked';
 
   return (
     <div className="space-y-4">
@@ -68,34 +84,49 @@ export const AdminOverviewPage: React.FC<{
             <span>System Overview</span>
           </h1>
           <p className="text-xs text-slate-500">
-            Platform operational health only (no access to other users&apos; targets or scan results)
+            Live platform operational telemetry only (strictly excludes other users&apos; targets, scan findings, and secrets)
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <button
             type="button"
-            onClick={refreshHealth}
-            className="px-3 py-1.5 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+            disabled={loading}
+            onClick={() => void refreshOverview()}
+            className="px-3 py-1.5 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>Refresh Health</span>
+            <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+            <span>{loading ? 'Refreshing...' : 'Refresh Telemetry'}</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminUsers')}
             className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
           >
-            View User Management
+            User Management
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminRepo')}
             className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
           >
-            View Template Repository
+            Template Repository
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('adminLogs')}
+            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+          >
+            Audit Logs
           </button>
         </div>
       </div>
+
+      {errorMsg && (
+        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       <div className="flex items-center gap-2 border-b border-[#E2E8F0] pb-2">
         {(['overview', 'services', 'resources'] as const).map((t) => (
@@ -115,74 +146,232 @@ export const AdminOverviewPage: React.FC<{
       {tab === 'overview' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           {[
-            { label: 'API Status', val: apiStatus },
-            { label: 'Docker Runtime', val: dockerStatus },
-            { label: 'Database Status', val: apiStatus === 'Healthy' ? 'Healthy' : 'Unknown' },
-            { label: 'Redis / Worker Queue', val: apiStatus === 'Healthy' ? 'Healthy' : 'Unknown' },
-            { label: 'Storage Availability', val: 'Healthy' },
-            { label: 'Nuclei Repository Status', val: 'Staging (v10.5.1)' },
-            { label: 'Active Accounts', val: String(users.filter((u) => u.status === 'Active').length) },
-            { label: 'Disabled Accounts', val: String(users.filter((u) => u.status === 'Disabled').length) },
+            { label: 'FastAPI Backend', val: data?.api.status || 'Loading...', sub: `Checked ${lastCheck}` },
+            {
+              label: 'PostgreSQL Database',
+              val: data?.database.status || 'Loading...',
+              sub: data?.database.latency_ms != null ? `${data.database.dialect} • ${data.database.latency_ms} ms` : 'Probing...',
+            },
+            {
+              label: 'Redis Session Store',
+              val: data?.redis.status || 'Loading...',
+              sub:
+                data != null
+                  ? `${data.redis.active_sessions_count} active session(s) • ${data.redis.used_memory_human}`
+                  : 'Probing...',
+            },
+            {
+              label: 'Celery Workers',
+              val: data?.celery.status || 'Loading...',
+              sub:
+                data != null
+                  ? `${data.celery.active_workers} worker(s) • queue: ${data.celery.queue_depth ?? 0}`
+                  : 'Probing...',
+            },
+            {
+              label: 'Docker Execution Engine',
+              val: data?.docker.status || 'Loading...',
+              sub:
+                data != null
+                  ? `Tools ready: ${data.tools.ready_count}/${data.tools.total_count}`
+                  : 'Probing...',
+            },
+            {
+              label: 'Storage Availability',
+              val: data?.storage.status || 'Loading...',
+              sub:
+                data?.storage.used_percent != null
+                  ? `${data.storage.free_gb} GB free (${data.storage.used_percent}% used)`
+                  : 'Probing...',
+            },
+            {
+              label: 'Nuclei Repository',
+              val: data?.nuclei_repository.status || 'Loading...',
+              sub:
+                data != null
+                  ? `${data.nuclei_repository.upstream_version || 'None'} • ${data.nuclei_repository.total_indexed} templates`
+                  : 'Probing...',
+            },
+            {
+              label: 'ISAE AI Provider',
+              val: data?.isae.status || 'Loading...',
+              sub:
+                data != null
+                  ? `${data.isae.provider_name} • ${data.isae.api_key_configured ? 'Key Configured' : 'Key Missing'}`
+                  : 'Probing...',
+            },
+            {
+              label: 'Active Accounts',
+              val: data != null ? String(data.database.accounts.active) : '—',
+              sub: data != null ? `${data.database.accounts.admins} admin(s) • ${data.database.accounts.standard_users} user(s)` : '',
+            },
+            {
+              label: 'Disabled Accounts',
+              val: data != null ? String(data.database.accounts.disabled) : '—',
+              sub: data != null ? `Total accounts: ${data.database.accounts.total}` : '',
+            },
+            {
+              label: 'Immutable Audit Events',
+              val: data != null ? String(data.database.audit_events_count) : '—',
+              sub: 'PostgreSQL append-only trail',
+            },
           ].map((item) => (
             <div key={item.label} className="enterprise-card p-3.5">
               <div className="text-slate-500">{item.label}</div>
               <div className="mt-1.5">
-                <span className={`px-2 py-0.5 font-bold rounded-[4px] border ${healthColor(item.val)}`}>
+                <span className={`px-2 py-0.5 font-bold rounded-[4px] border ${statusBadgeClass(item.val)}`}>
                   {item.val}
                 </span>
               </div>
+              {item.sub && <div className="text-[11px] text-slate-500 mt-1.5 tabular-tech">{item.sub}</div>}
             </div>
           ))}
         </div>
       )}
 
       {tab === 'services' && (
-        <div className="enterprise-card overflow-hidden">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
-                <th className="py-2.5 px-3">Service</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3">Last Check</th>
-                <th className="py-2.5 px-3">Operational Message</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {[
-                { name: 'FastAPI Backend', status: apiStatus, msg: 'Serving REST endpoints' },
-                { name: 'Docker Sandbox Daemon', status: dockerStatus, msg: 'Isolated tool execution (DooD)' },
-                { name: 'AI Analysis Service', status: 'Healthy', msg: 'Configured server-side (key hidden)' },
-                { name: 'Headless Runtime', status: 'Unknown', msg: 'Optional runtime indicator' },
-              ].map((svc) => (
-                <tr key={svc.name}>
-                  <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{svc.name}</td>
-                  <td className="py-2.5 px-3">
-                    <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${healthColor(svc.status)}`}>
-                      {svc.status}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-3 tabular-tech text-slate-500">{lastCheck}</td>
-                  <td className="py-2.5 px-3 text-slate-600">{svc.msg}</td>
+        <div className="space-y-4">
+          <div className="enterprise-card overflow-hidden">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                  <th className="py-2.5 px-3">Service</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">Last Check</th>
+                  <th className="py-2.5 px-3">Operational Detail</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                {[
+                  {
+                    name: 'FastAPI Backend',
+                    status: data?.api.status || 'Unknown',
+                    msg: 'Authenticated REST API with Fail-Closed Redis session verification',
+                  },
+                  {
+                    name: 'PostgreSQL Primary',
+                    status: data?.database.status || 'Unknown',
+                    msg:
+                      data?.database.latency_ms != null
+                        ? `Connected (${data.database.dialect}), ping ${data.database.latency_ms} ms`
+                        : 'Database connectivity unavailable',
+                  },
+                  {
+                    name: 'Redis Session & Broker',
+                    status: data?.redis.status || 'Unknown',
+                    msg:
+                      data != null
+                        ? `Ping ${data.redis.latency_ms ?? 'N/A'} ms • ${data.redis.connected_clients} clients • ${data.redis.used_memory_human}`
+                        : 'Redis unreachable',
+                  },
+                  {
+                    name: 'Celery Distributed Workers',
+                    status: data?.celery.status || 'Unknown',
+                    msg:
+                      data != null
+                        ? `${data.celery.active_workers} responsive worker(s), queue depth ${data.celery.queue_depth ?? 0}`
+                        : 'No worker telemetry',
+                  },
+                  {
+                    name: 'Docker Sandbox Engine',
+                    status: data?.docker.status || 'Unknown',
+                    msg: data?.docker.available
+                      ? 'Docker daemon reachable for isolated tool containers'
+                      : 'Docker daemon unavailable',
+                  },
+                  {
+                    name: 'ISAE Security Analysis Engine',
+                    status: data?.isae.status || 'Unknown',
+                    msg:
+                      data != null
+                        ? `Provider: ${data.isae.provider_name} | Key: ${data.isae.api_key_configured ? 'Configured (hidden)' : 'Missing'} | Tier: ${data.isae.account_tier}`
+                        : 'Unknown',
+                  },
+                ].map((svc) => (
+                  <tr key={svc.name}>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{svc.name}</td>
+                    <td className="py-2.5 px-3">
+                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(svc.status)}`}>
+                        {svc.status}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{lastCheck}</td>
+                    <td className="py-2.5 px-3 text-slate-600">{svc.msg}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {data && data.tools.tools.length > 0 && (
+            <div className="enterprise-card overflow-hidden">
+              <div className="px-3 py-2 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+                Security Scanning Tools Readiness ({data.tools.ready_count}/{data.tools.total_count} Ready)
+              </div>
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50/70 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                    <th className="py-2 px-3">Tool</th>
+                    <th className="py-2 px-3">Container Image</th>
+                    <th className="py-2 px-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                  {data.tools.tools.map((t) => (
+                    <tr key={t.id}>
+                      <td className="py-2 px-3 font-semibold text-[#0F1E36]">{t.name}</td>
+                      <td className="py-2 px-3 tabular-tech text-slate-600">{t.image || 'N/A'}</td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(
+                            t.ready ? 'Ready' : 'Unavailable'
+                          )}`}
+                        >
+                          {t.ready ? 'Ready' : 'Unavailable'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
       {tab === 'resources' && (
-        <div className="enterprise-card p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="enterprise-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Queue Depth</div>
-            <div className="tabular-tech text-lg font-bold mt-1">N/A</div>
+            <div className="text-slate-500">Celery Queue Depth</div>
+            <div className="tabular-tech text-lg font-bold mt-1">
+              {data?.celery.queue_depth != null ? data.celery.queue_depth : 'Unavailable'}
+            </div>
           </div>
           <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Storage Utilization</div>
-            <div className="tabular-tech text-lg font-bold mt-1">N/A</div>
+            <div className="text-slate-500">Disk Storage Utilization</div>
+            <div className="tabular-tech text-lg font-bold mt-1">
+              {data?.storage.used_percent != null ? `${data.storage.used_percent}%` : 'Unavailable'}
+            </div>
+            {data?.storage.total_gb != null && (
+              <div className="text-[11px] text-slate-500 tabular-tech mt-0.5">
+                {data.storage.used_gb} GB / {data.storage.total_gb} GB ({data.storage.free_gb} GB free)
+              </div>
+            )}
           </div>
           <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Worker Concurrency</div>
-            <div className="tabular-tech text-lg font-bold mt-1">2</div>
+            <div className="text-slate-500">Configured Concurrency Bound</div>
+            <div className="tabular-tech text-lg font-bold mt-1">
+              {data != null ? data.celery.configured_concurrency_bound : '—'}
+            </div>
+          </div>
+          <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
+            <div className="text-slate-500">Redis Memory Usage</div>
+            <div className="tabular-tech text-lg font-bold mt-1">
+              {data?.redis.used_memory_human || '—'}
+            </div>
+            <div className="text-[11px] text-slate-500 tabular-tech mt-0.5">
+              Active Sessions: {data?.redis.active_sessions_count ?? 0}
+            </div>
           </div>
         </div>
       )}
@@ -191,19 +380,23 @@ export const AdminOverviewPage: React.FC<{
 };
 
 /* -------------------------------------------------------------------------- */
-/* 2. User Management (/admin/users)                                          */
+/* 2. User Management (/admin/users) — Real Backend Account Directory (IAM.5.3)*/
 /* -------------------------------------------------------------------------- */
 export const AdminUsersPage: React.FC<{
   users: AdminUserRecord[];
   currentUserId: string;
-  onChangeRole: (userId: string, nextRole: UserRole) => void;
-  onToggleStatus: (userId: string) => void;
-}> = ({ users, currentUserId, onChangeRole, onToggleStatus }) => {
+  onRefreshUsers: () => Promise<void>;
+  onChangeRole: (userId: string, nextRole: UserRole) => Promise<void> | void;
+  onToggleStatus: (userId: string) => Promise<void> | void;
+}> = ({ users, currentUserId, onRefreshUsers, onChangeRole, onToggleStatus }) => {
   const [tab, setTab] = useState<'all' | 'Active' | 'Disabled'>('all');
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
   const [search, setSearch] = useState('');
   const [selectedUser, setSelectedUser] = useState<AdminUserRecord | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   const activeAdminsCount = users.filter((u) => u.role === 'admin' && u.status === 'Active').length;
 
@@ -212,14 +405,44 @@ export const AdminUsersPage: React.FC<{
     return users.filter((u) => {
       if (tab !== 'all' && u.status !== tab) return false;
       if (roleFilter !== 'all' && u.role !== roleFilter) return false;
-      if (q && !u.fullName.toLowerCase().includes(q) && !u.username.toLowerCase().includes(q)) {
+      if (
+        q &&
+        !u.fullName.toLowerCase().includes(q) &&
+        !u.username.toLowerCase().includes(q) &&
+        !(u.email || '').toLowerCase().includes(q)
+      ) {
         return false;
       }
       return true;
     });
   }, [users, tab, roleFilter, search]);
 
-  const handleSafeRoleChange = (u: AdminUserRecord, nextRole: UserRole) => {
+  const handleOpenDetails = async (u: AdminUserRecord) => {
+    setSelectedUser(u);
+    setLoadingDetail(true);
+    try {
+      const fresh = await fetchBackendAdminUserDetail(u.userId);
+      setSelectedUser(fresh);
+    } catch {
+      // keep existing row metadata if detail refresh fails
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    setErrorMsg(null);
+    try {
+      await onRefreshUsers();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to refresh users.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleSafeRoleChange = async (u: AdminUserRecord, nextRole: UserRole) => {
     if (u.userId === currentUserId) {
       setErrorMsg('Self-escalation / self-demotion is blocked by server policy.');
       return;
@@ -229,10 +452,17 @@ export const AdminUsersPage: React.FC<{
       return;
     }
     setErrorMsg(null);
-    onChangeRole(u.userId, nextRole);
+    setBusyUserId(u.userId);
+    try {
+      await onChangeRole(u.userId, nextRole);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update user role.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
-  const handleSafeToggleStatus = (u: AdminUserRecord) => {
+  const handleSafeToggleStatus = async (u: AdminUserRecord) => {
     if (u.userId === currentUserId) {
       setErrorMsg('You cannot disable your own active administrator account.');
       return;
@@ -242,19 +472,37 @@ export const AdminUsersPage: React.FC<{
       return;
     }
     setErrorMsg(null);
-    onToggleStatus(u.userId);
+    setBusyUserId(u.userId);
+    try {
+      await onToggleStatus(u.userId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update account status.');
+    } finally {
+      setBusyUserId(null);
+    }
   };
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-          <Users className="w-5 h-5 text-[#2563EB]" />
-          <span>User Management</span>
-        </h1>
-        <p className="text-xs text-slate-500">
-          Administrative account directory (no access to user scan targets, findings, or reports)
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
+            <Users className="w-5 h-5 text-[#2563EB]" />
+            <span>User Management</span>
+          </h1>
+          <p className="text-xs text-slate-500">
+            Live PostgreSQL account directory (strictly no access to user scan targets, findings, or reports)
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={() => void handleRefresh()}
+          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${refreshing ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
       </div>
 
       {errorMsg && (
@@ -275,7 +523,7 @@ export const AdminUsersPage: React.FC<{
                 tab === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
               }`}
             >
-              {t === 'all' ? 'All Users' : t}
+              {t === 'all' ? `All Users (${users.length})` : t}
             </button>
           ))}
         </div>
@@ -284,7 +532,7 @@ export const AdminUsersPage: React.FC<{
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search name or username..."
+            placeholder="Search name, username, or email..."
             className="px-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
           />
           <select
@@ -309,58 +557,68 @@ export const AdminUsersPage: React.FC<{
                 <th className="py-2.5 px-3">Username</th>
                 <th className="py-2.5 px-3">Role</th>
                 <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3">Created At</th>
+                <th className="py-2.5 px-3">Updated At</th>
                 <th className="py-2.5 px-3 text-center">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {filtered.map((u) => (
-                <tr key={u.userId} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-3 tabular-tech">{u.userId}</td>
-                  <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{u.fullName}</td>
-                  <td className="py-2.5 px-3 tabular-tech">@{u.username}</td>
-                  <td className="py-2.5 px-3">
-                    {u.role === 'admin' ? 'System Administrator' : 'User'}
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <span
-                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${
-                        u.status === 'Active'
-                          ? 'bg-green-50 text-[#16A34A] border-green-200'
-                          : 'bg-slate-100 text-slate-500 border-slate-300'
-                      }`}
-                    >
-                      {u.status}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-3 tabular-tech text-slate-500">{u.createdAt}</td>
-                  <td className="py-2.5 px-3 text-center">
-                    <div className="flex items-center justify-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedUser(u)}
-                        className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                      >
-                        View Details
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSafeRoleChange(u, u.role === 'admin' ? 'user' : 'admin')}
-                        className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                      >
-                        Change Role
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSafeToggleStatus(u)}
-                        className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                      >
-                        {u.status === 'Active' ? 'Disable' : 'Enable'}
-                      </button>
-                    </div>
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-500">
+                    No matching user accounts found.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                filtered.map((u) => (
+                  <tr key={u.userId} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-3 tabular-tech">{u.userId}</td>
+                    <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{u.fullName}</td>
+                    <td className="py-2.5 px-3 tabular-tech">@{u.username}</td>
+                    <td className="py-2.5 px-3">
+                      {u.role === 'admin' ? 'System Administrator' : 'User'}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${
+                          u.status === 'Active'
+                            ? 'bg-green-50 text-[#16A34A] border-green-200'
+                            : 'bg-slate-100 text-slate-500 border-slate-300'
+                        }`}
+                      >
+                        {u.status}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{u.updatedAt}</td>
+                    <td className="py-2.5 px-3 text-center">
+                      <div className="flex items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenDetails(u)}
+                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
+                        >
+                          View Details
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUserId === u.userId || u.userId === currentUserId}
+                          onClick={() => void handleSafeRoleChange(u, u.role === 'admin' ? 'user' : 'admin')}
+                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          Change Role
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyUserId === u.userId || u.userId === currentUserId}
+                          onClick={() => void handleSafeToggleStatus(u)}
+                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                        >
+                          {u.status === 'Active' ? 'Disable' : 'Enable'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
@@ -379,8 +637,18 @@ export const AdminUsersPage: React.FC<{
               <div><strong>User ID:</strong> <span className="tabular-tech">{selectedUser.userId}</span></div>
               <div><strong>Full Name:</strong> {selectedUser.fullName}</div>
               <div><strong>Username:</strong> <span className="tabular-tech">@{selectedUser.username}</span></div>
+              {selectedUser.email && (
+                <div><strong>Email:</strong> <span className="tabular-tech">{selectedUser.email}</span></div>
+              )}
               <div><strong>Role:</strong> {selectedUser.role === 'admin' ? 'System Administrator' : 'User'}</div>
               <div><strong>Status:</strong> {selectedUser.status}</div>
+              <div>
+                <strong>Active Sessions:</strong>{' '}
+                <span className="tabular-tech">
+                  {loadingDetail ? 'Loading...' : String(selectedUser.activeSessionsCount ?? 0)}
+                </span>
+              </div>
+              <div><strong>Created At:</strong> <span className="tabular-tech">{selectedUser.createdAt}</span></div>
               <div><strong>Updated At:</strong> <span className="tabular-tech">{selectedUser.updatedAt}</span></div>
             </div>
           </div>
@@ -391,22 +659,78 @@ export const AdminUsersPage: React.FC<{
 };
 
 /* -------------------------------------------------------------------------- */
-/* 3. System Settings (/admin/settings)                                       */
+/* 3. System Settings (/admin/settings) — Real Persisted Settings (IAM.5.5)   */
 /* -------------------------------------------------------------------------- */
 export const AdminSettingsPage: React.FC = () => {
-  const [queueConcurrency, setQueueConcurrency] = useState('2');
+  const [serverData, setServerData] = useState<AdminSettingsResponseDto | null>(null);
+  const [form, setForm] = useState<AdminManagedSettingsDto>({
+    self_registration_enabled: true,
+    session_idle_ttl_minutes: 30,
+    worker_queue_concurrency: 2,
+    nuclei_rate_limit: 10,
+    nuclei_concurrency: 5,
+  });
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchAdminSettings();
+      setServerData(res);
+      setForm(res.settings);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load system settings.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMsg(null);
+    setSavedNotice(null);
+    try {
+      const updated = await updateAdminSettings(form);
+      setServerData(updated);
+      setForm(updated.settings);
+      setSavedNotice('System settings saved to PostgreSQL and enforced immediately.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save system settings.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
-    <div className="space-y-4 max-w-3xl">
-      <div>
-        <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-          <Sliders className="w-5 h-5 text-[#2563EB]" />
-          <span>System Settings</span>
-        </h1>
-        <p className="text-xs text-slate-500">
-          Server-approved platform policy &amp; operational bounds (safety/scope/encryption cannot be disabled)
-        </p>
+    <form onSubmit={(e) => void handleSave(e)} className="space-y-4 max-w-3xl">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
+            <Sliders className="w-5 h-5 text-[#2563EB]" />
+            <span>System Settings</span>
+          </h1>
+          <p className="text-xs text-slate-500">
+            Server-approved bounded IAM and execution settings persisted in PostgreSQL (safety guards and secrets are read-only)
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void loadSettings()}
+          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <span>Reload</span>
+        </button>
       </div>
 
       {savedNotice && (
@@ -415,125 +739,262 @@ export const AdminSettingsPage: React.FC = () => {
           <span>{savedNotice}</span>
         </div>
       )}
+      {errorMsg && (
+        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       <div className="enterprise-card p-4 space-y-3 text-xs">
-        <div className="font-bold text-sm text-[#0F1E36]">Execution Policy</div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Scope &amp; SSRF Guard</div>
-            <div className="font-bold text-[#16A34A] mt-0.5">Enforced (Read-Only)</div>
+        <div className="font-bold text-sm text-[#0F1E36]">Identity &amp; Session Policy (Managed)</div>
+        <label className="flex items-center justify-between p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] cursor-pointer">
+          <div>
+            <div className="font-semibold text-[#0F1E36]">Allow Self-Registration (`POST /api/auth/register`)</div>
+            <div className="text-slate-500">New accounts are always assigned standard &apos;user&apos; role; disable to restrict onboarding.</div>
           </div>
-          <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Nuclei Rate Limit / Concurrency</div>
-            <div className="tabular-tech font-bold text-[#0F1E36] mt-0.5">10 req/s • 5 concurrent</div>
-          </div>
-        </div>
+          <input
+            type="checkbox"
+            checked={form.self_registration_enabled}
+            onChange={(e) => setForm((prev) => ({ ...prev, self_registration_enabled: e.target.checked }))}
+            className="w-4 h-4"
+          />
+        </label>
         <div>
-          <label className="block font-semibold mb-1">Worker Queue Concurrency (min: 1, max: 4)</label>
+          <label className="block font-semibold mb-1">
+            Session Idle Timeout in Minutes (min: 15, max: 480; absolute lifetime: 8 hours)
+          </label>
           <input
             type="number"
-            min={1}
-            max={4}
-            value={queueConcurrency}
-            onChange={(e) => setQueueConcurrency(e.target.value)}
-            className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-28"
+            min={15}
+            max={480}
+            value={form.session_idle_ttl_minutes}
+            onChange={(e) =>
+              setForm((prev) => ({ ...prev, session_idle_ttl_minutes: Number(e.target.value) || 15 }))
+            }
+            className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-32"
           />
         </div>
       </div>
 
-      <div className="enterprise-card p-4 space-y-2 text-xs">
-        <div className="font-bold text-sm text-[#0F1E36]">AI &amp; Reporting (Read-Only)</div>
-        <div className="text-slate-600">
-          AI Provider Status: <strong className="text-[#16A34A]">Configured via Server Environment</strong> (API keys are never exposed or accepted here).
+      <div className="enterprise-card p-4 space-y-3 text-xs">
+        <div className="font-bold text-sm text-[#0F1E36]">Execution Policy Bounds (Managed)</div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block font-semibold mb-1">Worker Concurrency (1–4)</label>
+            <input
+              type="number"
+              min={1}
+              max={4}
+              value={form.worker_queue_concurrency}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, worker_queue_concurrency: Number(e.target.value) || 1 }))
+              }
+              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold mb-1">Nuclei Rate Limit req/s (1–50)</label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={form.nuclei_rate_limit}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, nuclei_rate_limit: Number(e.target.value) || 1 }))
+              }
+              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold mb-1">Nuclei Concurrency (1–15)</label>
+            <input
+              type="number"
+              min={1}
+              max={15}
+              value={form.nuclei_concurrency}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, nuclei_concurrency: Number(e.target.value) || 1 }))
+              }
+              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
+            />
+          </div>
         </div>
       </div>
 
       <div className="enterprise-card p-4 space-y-2 text-xs">
         <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-1.5">
           <ShieldCheck className="w-4 h-4 text-[#16A34A]" />
-          <span>Security &amp; Storage</span>
+          <span>Read-Only Security Invariants</span>
         </div>
-        <div className="text-slate-600">
-          Artifact Encryption: <strong className="tabular-tech">AES-256-GCM</strong> • Key management isolated on backend (KEK/DEK never sent to browser).
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-600">
+          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+            <div className="text-slate-500">Scope &amp; SSRF Guard</div>
+            <div className="font-semibold text-[#16A34A]">
+              {serverData?.read_only_invariants.ssrf_scope_guard || 'Enforced (Read-Only)'}
+            </div>
+          </div>
+          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+            <div className="text-slate-500">AI Provider (Key Hidden)</div>
+            <div className="font-semibold text-[#0F1E36]">
+              {serverData?.read_only_invariants.ai_provider_configured
+                ? `Configured (${serverData.read_only_invariants.ai_provider_name})`
+                : 'Not Configured in Server Environment'}
+            </div>
+          </div>
+          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+            <div className="text-slate-500">Audit Log Protection</div>
+            <div className="font-semibold text-[#16A34A]">
+              {serverData?.read_only_invariants.audit_log_immutability || 'Enforced (PostgreSQL Append-Only Triggers)'}
+            </div>
+          </div>
+          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+            <div className="text-slate-500">Artifact Encryption</div>
+            <div className="font-semibold tabular-tech text-[#0F1E36]">
+              {serverData?.read_only_invariants.artifact_encryption_status || 'Pending (ADR-007 Not Yet Active)'}
+            </div>
+          </div>
         </div>
       </div>
 
-      <div className="flex gap-2 text-xs">
+      <div className="flex items-center gap-2 text-xs">
         <button
-          type="button"
-          onClick={() => setSavedNotice('Allowed execution policy settings saved.')}
-          className="px-4 py-2 font-semibold text-white bg-[#2563EB] rounded-[4px]"
+          type="submit"
+          disabled={saving || loading}
+          className="px-4 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
         >
-          Save Changes
+          {saving ? 'Saving...' : 'Save Settings'}
         </button>
         <button
           type="button"
+          disabled={saving || !serverData}
           onClick={() => {
-            setQueueConcurrency('2');
+            if (serverData) setForm(serverData.settings);
             setSavedNotice(null);
+            setErrorMsg(null);
           }}
-          className="px-4 py-2 font-semibold border border-[#E2E8F0] rounded-[4px]"
+          className="px-4 py-2 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
         >
           Reset Unsaved Changes
         </button>
       </div>
-    </div>
+    </form>
   );
 };
 
 /* -------------------------------------------------------------------------- */
-/* 4. Security & Operational Logs (/admin/logs)                               */
+/* 4. Security & Operational Logs (/admin/logs) — Persistent Audit Trail      */
 /* -------------------------------------------------------------------------- */
-export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) => {
-  const [tab, setTab] = useState<AdminLogRecord['category']>('Security Events');
+export const AdminLogsPage: React.FC = () => {
+  const [category, setCategory] = useState<'all' | AdminLogRecord['category']>('all');
+  const [outcome, setOutcome] = useState<'all' | AdminLogRecord['outcome']>('all');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [logs, setLogs] = useState<AdminLogRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<AdminLogRecord | null>(null);
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return logs.filter((l) => {
-      if (l.category !== tab) return false;
-      if (q && !l.summary.toLowerCase().includes(q) && !l.eventId.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [logs, tab, search]);
+  const loadLogs = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchAdminAuditLogs({
+        category,
+        outcome,
+        q: search,
+        page,
+        pageSize: 50,
+      });
+      setLogs(res.items);
+      setTotal(res.total);
+      setTotalPages(res.total_pages);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load persistent audit logs.');
+    } finally {
+      setLoading(false);
+    }
+  }, [category, outcome, search, page]);
+
+  useEffect(() => {
+    void loadLogs();
+  }, [loadLogs]);
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-          <FileText className="w-5 h-5 text-[#2563EB]" />
-          <span>Security &amp; Operational Logs</span>
-        </h1>
-        <p className="text-xs text-slate-500">
-          Redacted administrative &amp; platform audit events (user scan targets/artifacts are excluded)
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
+            <FileText className="w-5 h-5 text-[#2563EB]" />
+            <span>Security &amp; Operational Audit Logs</span>
+          </h1>
+          <p className="text-xs text-slate-500">
+            Immutable PostgreSQL audit trail ({total} record(s); secrets, sessions, and user scan targets are redacted/excluded)
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void loadLogs()}
+          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <span>Refresh</span>
+        </button>
       </div>
 
+      {errorMsg && (
+        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2">
-        <div className="flex items-center gap-1.5">
-          {(['Security Events', 'Administrative Actions', 'Operational Events'] as const).map((t) => (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['all', 'Security Events', 'Administrative Actions', 'Operational Events'] as const).map((t) => (
             <button
               key={t}
               type="button"
-              onClick={() => setTab(t)}
+              onClick={() => {
+                setCategory(t);
+                setPage(1);
+              }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-                tab === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+                category === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
               }`}
             >
-              {t}
+              {t === 'all' ? 'All Categories' : t}
             </button>
           ))}
         </div>
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search redacted summary or Event ID..."
-          className="px-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
-        />
+        <div className="flex items-center gap-2">
+          <select
+            value={outcome}
+            onChange={(e) => {
+              setOutcome(e.target.value as 'all' | AdminLogRecord['outcome']);
+              setPage(1);
+            }}
+            className="px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+          >
+            <option value="all">Outcome: All</option>
+            <option value="Success">Success</option>
+            <option value="Denied">Denied</option>
+            <option value="Failed">Failed</option>
+          </select>
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search event, actor, or summary..."
+            className="px-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+          />
+        </div>
       </div>
 
       <div className="enterprise-card overflow-hidden">
@@ -542,7 +1003,7 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
             <thead>
               <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
                 <th className="py-2.5 px-3">Event ID</th>
-                <th className="py-2.5 px-3">Timestamp</th>
+                <th className="py-2.5 px-3">Timestamp (UTC)</th>
                 <th className="py-2.5 px-3">Event Type</th>
                 <th className="py-2.5 px-3">Actor</th>
                 <th className="py-2.5 px-3">Component</th>
@@ -552,21 +1013,25 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {filtered.length === 0 ? (
+              {logs.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-500">
-                    No Events recorded in this category.
+                    {loading ? 'Loading audit events...' : 'No audit events match the active filters.'}
                   </td>
                 </tr>
               ) : (
-                filtered.map((ev) => (
+                logs.map((ev) => (
                   <tr key={ev.eventId} className="hover:bg-slate-50">
                     <td className="py-2.5 px-3 tabular-tech font-semibold">{ev.eventId}</td>
                     <td className="py-2.5 px-3 tabular-tech text-slate-500">{ev.timestamp}</td>
-                    <td className="py-2.5 px-3 font-medium">{ev.eventType}</td>
+                    <td className="py-2.5 px-3 font-medium tabular-tech">{ev.eventType}</td>
                     <td className="py-2.5 px-3 tabular-tech">{ev.actor}</td>
                     <td className="py-2.5 px-3">{ev.component}</td>
-                    <td className="py-2.5 px-3 font-semibold">{ev.outcome}</td>
+                    <td className="py-2.5 px-3">
+                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(ev.outcome)}`}>
+                        {ev.outcome}
+                      </span>
+                    </td>
                     <td className="py-2.5 px-3 text-slate-600">{ev.summary}</td>
                     <td className="py-2.5 px-3 text-center">
                       <div className="flex items-center justify-center gap-1">
@@ -574,7 +1039,7 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
                           type="button"
                           onClick={() => setSelectedEvent(ev)}
                           className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                          title="View Event"
+                          title="Inspect Audit Event"
                         >
                           <Eye className="w-3.5 h-3.5 text-[#2563EB]" />
                         </button>
@@ -594,11 +1059,34 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
             </tbody>
           </table>
         </div>
+        <div className="px-3 py-2 bg-slate-50 border-t border-[#E2E8F0] flex items-center justify-between text-xs text-slate-600">
+          <span>
+            Page {page} of {totalPages} ({total} total)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1 border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-2.5 py-1 border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
+            >
+              Next
+            </button>
+          </div>
+        </div>
       </div>
 
       {selectedEvent && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
+          <div className="w-full max-w-lg bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
             <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
               <span className="tabular-tech font-bold text-sm text-[#0F1E36]">{selectedEvent.eventId}</span>
               <button type="button" onClick={() => setSelectedEvent(null)}>
@@ -606,11 +1094,27 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
               </button>
             </div>
             <div className="space-y-1.5">
-              <div><strong>Type:</strong> {selectedEvent.eventType}</div>
+              <div><strong>Timestamp (UTC):</strong> <span className="tabular-tech">{selectedEvent.timestamp}</span></div>
+              <div><strong>Category:</strong> {selectedEvent.category}</div>
+              <div><strong>Type:</strong> <span className="tabular-tech">{selectedEvent.eventType}</span></div>
               <div><strong>Severity:</strong> {selectedEvent.severity}</div>
-              <div><strong>Actor:</strong> <span className="tabular-tech">{selectedEvent.actor}</span></div>
+              <div><strong>Actor:</strong> <span className="tabular-tech">{selectedEvent.actor}</span>{selectedEvent.actorRole ? ` (${selectedEvent.actorRole})` : ''}</div>
+              {selectedEvent.ipAddress && (
+                <div><strong>Client IP:</strong> <span className="tabular-tech">{selectedEvent.ipAddress}</span></div>
+              )}
+              {selectedEvent.targetType && (
+                <div><strong>Affected Target:</strong> <span className="tabular-tech">{selectedEvent.targetType}{selectedEvent.targetId ? `:${selectedEvent.targetId}` : ''}</span></div>
+              )}
               <div><strong>Outcome:</strong> {selectedEvent.outcome}</div>
               <div><strong>Summary:</strong> {selectedEvent.summary}</div>
+              {selectedEvent.details && Object.keys(selectedEvent.details).length > 0 && (
+                <div>
+                  <strong>Structured Audit Details (Sanitized):</strong>
+                  <pre className="mt-1 p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px] overflow-x-auto tabular-tech text-[11px]">
+                    {JSON.stringify(selectedEvent.details, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -620,59 +1124,84 @@ export const AdminLogsPage: React.FC<{ logs: AdminLogRecord[] }> = ({ logs }) =>
 };
 
 /* -------------------------------------------------------------------------- */
-/* 5. Template Repository (/admin/nuclei/repository)                          */
+/* 5. Template Repository (/admin/nuclei/repository) — Real Governance IAM.5.7*/
 /* -------------------------------------------------------------------------- */
 export const AdminTemplateRepoPage: React.FC = () => {
   const [tab, setTab] = useState<'overview' | 'versions' | 'updates' | 'catalog'>('overview');
-  const [repoStatus, setRepoStatus] = useState<'Staging' | 'Active'>('Active');
-  const [repoVersion, setRepoVersion] = useState('v10.5.1');
-  const [versions, setVersions] = useState<Array<Record<string, unknown>>>([]);
-  const [catalogItems, setCatalogItems] = useState<NucleiTemplateItem[]>(NUCLEI_CATALOG_ITEMS);
-  const [totalIndexed, setTotalIndexed] = useState<number>(NUCLEI_CATALOG_ITEMS.length);
-  const [syncMsg, setSyncMsg] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState(false);
+  const [repo, setRepo] = useState<AdminNucleiRepoDto | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const loadRepoData = async () => {
-    const [vers, tStatus, qRes] = await Promise.all([
-      fetchBackendTemplateVersions().catch(() => []),
-      fetchBackendTemplatesStatus().catch(() => ({})),
-      queryNucleiTemplates({ page: 1, page_size: 50 }).catch(() => null),
-    ]);
-    if (vers.length > 0) {
-      setVersions(vers);
-      const first = vers[0];
-      if (first.upstream_version) setRepoVersion(String(first.upstream_version));
-      if (first.status) {
-        setRepoStatus(String(first.status).toLowerCase() === 'staging' ? 'Staging' : 'Active');
-      }
+  const loadRepoData = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const live = await fetchAdminNucleiRepository();
+      setRepo(live);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load Nuclei repository metadata.');
+    } finally {
+      setLoading(false);
     }
-    const tRec = tStatus as Record<string, unknown>;
-    if (typeof tRec.total_templates === 'number') {
-      setTotalIndexed(tRec.total_templates);
-    }
-    if (qRes && qRes.items.length > 0) {
-      setCatalogItems(qRes.items);
-      if (qRes.total_available > 0) setTotalIndexed(qRes.total_available);
-    }
-  };
+  }, []);
 
   useEffect(() => {
     void loadRepoData();
-  }, []);
+  }, [loadRepoData]);
 
   const handleSyncTemplates = async () => {
-    setSyncing(true);
-    setSyncMsg(null);
+    setActionBusy('sync');
+    setNoticeMsg(null);
+    setErrorMsg(null);
     try {
-      const res = await triggerBackendTemplatesUpdate();
-      setSyncMsg(String(res.message || 'Template update task queued in background.'));
+      const res = await triggerAdminNucleiUpdate();
+      setNoticeMsg(String(res.message || 'Template synchronization queued in background worker.'));
       await loadRepoData();
     } catch (err) {
-      setSyncMsg(err instanceof Error ? err.message : 'Failed to trigger template update.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to trigger template update.');
     } finally {
-      setSyncing(false);
+      setActionBusy(null);
     }
   };
+
+  const handleVerifyVersion = async (versionId: string) => {
+    setActionBusy(`verify:${versionId}`);
+    setNoticeMsg(null);
+    setErrorMsg(null);
+    try {
+      const res = await verifyAdminNucleiVersion(versionId);
+      if (res.is_valid) {
+        setNoticeMsg(`SHA-256 snapshot integrity verified (${res.file_count ?? 0} files) for version ${versionId.slice(0, 8)}.`);
+      } else {
+        setErrorMsg(`Snapshot integrity check FAILED for version ${versionId.slice(0, 8)}: ${res.error || 'Hash mismatch'}`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Integrity verification failed.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handlePublishVersion = async (versionId: string) => {
+    setActionBusy(`publish:${versionId}`);
+    setNoticeMsg(null);
+    setErrorMsg(null);
+    try {
+      const published = await publishAdminNucleiVersion(versionId);
+      setNoticeMsg(`Published repository version ${published.upstream_version} (${published.version_id.slice(0, 8)}) to Active.`);
+      await loadRepoData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to publish repository version.');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const summary = repo?.summary;
+  const versions = repo?.versions || [];
+  const catalogItems = repo?.catalog_preview || [];
 
   return (
     <div className="space-y-4">
@@ -683,27 +1212,49 @@ export const AdminTemplateRepoPage: React.FC = () => {
             <span>Template Repository</span>
           </h1>
           <p className="text-xs text-slate-500">
-            Nuclei template repository versioning, policy validation, and read-only catalog preview
+            Live Nuclei template repository versioning, SHA-256 integrity verification, atomic publication, and indexed catalog preview
           </p>
         </div>
-        <span
-          className={`px-2.5 py-1 text-xs font-bold rounded-[4px] border ${
-            repoStatus === 'Active'
-              ? 'bg-green-50 text-[#16A34A] border-green-200'
-              : 'bg-amber-50 text-amber-700 border-amber-200'
-          }`}
-        >
-          {repoVersion} ({repoStatus})
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadRepoData()}
+            className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          <span
+            className={`px-2.5 py-1 text-xs font-bold rounded-[4px] border ${statusBadgeClass(
+              summary?.status || 'Unknown'
+            )}`}
+          >
+            {summary?.upstream_version || 'Uninitialized'} ({summary?.status || 'Loading'})
+          </span>
+        </div>
       </div>
+
+      {noticeMsg && (
+        <div className="p-3 rounded-[6px] bg-green-50 border border-green-200 text-[#16A34A] text-xs flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{noticeMsg}</span>
+        </div>
+      )}
+      {errorMsg && (
+        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2">
         {(
           [
             { id: 'overview', label: 'Overview' },
-            { id: 'versions', label: 'Versions' },
+            { id: 'versions', label: `Versions (${versions.length})` },
             { id: 'updates', label: 'Updates & Validation' },
-            { id: 'catalog', label: 'Catalog Preview' },
+            { id: 'catalog', label: `Catalog Preview (${catalogItems.length})` },
           ] as const
         ).map((t) => (
           <button
@@ -722,25 +1273,25 @@ export const AdminTemplateRepoPage: React.FC = () => {
       {tab === 'overview' && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
           <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Indexed</div>
-            <div className="tabular-tech text-xl font-bold mt-1">{totalIndexed}</div>
+            <div className="text-slate-500">Total Indexed</div>
+            <div className="tabular-tech text-xl font-bold mt-1">{summary?.total_indexed ?? 0}</div>
           </div>
           <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Eligible</div>
+            <div className="text-slate-500">Independent Eligible</div>
             <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-1">
-              {catalogItems.filter((t) => t.independentEligible).length}
+              {summary?.independent_eligible ?? 0}
             </div>
           </div>
           <div className="enterprise-card p-3.5">
             <div className="text-slate-500">Ineligible</div>
             <div className="tabular-tech text-xl font-bold text-[#DC2626] mt-1">
-              {catalogItems.filter((t) => !t.independentEligible).length}
+              {summary?.ineligible ?? 0}
             </div>
           </div>
           <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Validated</div>
+            <div className="text-slate-500">Engine Validated</div>
             <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-1">
-              {catalogItems.filter((t) => t.engineValidationStatus === 'Validated').length}
+              {summary?.validated ?? 0}
             </div>
           </div>
         </div>
@@ -748,63 +1299,104 @@ export const AdminTemplateRepoPage: React.FC = () => {
 
       {tab === 'versions' && (
         <div className="enterprise-card overflow-hidden">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
-                <th className="py-2.5 px-3">Version</th>
-                <th className="py-2.5 px-3">Upstream Commit</th>
-                <th className="py-2.5 px-3">Policy Version</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3">Integrity</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {versions.length > 0 ? (
-                versions.map((v, idx) => (
-                  <tr key={idx}>
-                    <td className="py-2.5 px-3 tabular-tech font-bold">
-                      {String(v.upstream_version || v.version_id || repoVersion)}
-                    </td>
-                    <td className="py-2.5 px-3 tabular-tech">{String(v.upstream_commit || 'HEAD')}</td>
-                    <td className="py-2.5 px-3 tabular-tech">{String(v.policy_version || 'policy-v2')}</td>
-                    <td className="py-2.5 px-3 font-semibold capitalize">{String(v.status || repoStatus)}</td>
-                    <td className="py-2.5 px-3 tabular-tech text-slate-500">
-                      {String(v.integrity_hash || 'sha256:verified')}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                  <th className="py-2.5 px-3">Version</th>
+                  <th className="py-2.5 px-3">Upstream Commit</th>
+                  <th className="py-2.5 px-3">Policy Version</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">Integrity Hash</th>
+                  <th className="py-2.5 px-3 text-center">Governance Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                {versions.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                      No template repository versions registered in PostgreSQL yet.
                     </td>
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td className="py-2.5 px-3 tabular-tech font-bold">{repoVersion}</td>
-                  <td className="py-2.5 px-3 tabular-tech">79fb682760ab</td>
-                  <td className="py-2.5 px-3 tabular-tech">policy-v2</td>
-                  <td className="py-2.5 px-3 font-semibold">{repoStatus}</td>
-                  <td className="py-2.5 px-3 tabular-tech text-slate-500">sha256:8a8a34ea...</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  versions.map((v) => (
+                    <tr key={v.version_id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3 tabular-tech font-bold">{v.upstream_version}</td>
+                      <td className="py-2.5 px-3 tabular-tech">{(v.upstream_commit || '').slice(0, 12)}</td>
+                      <td className="py-2.5 px-3 tabular-tech">{v.policy_version || 'Unclassified'}</td>
+                      <td className="py-2.5 px-3">
+                        <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border capitalize ${statusBadgeClass(v.status)}`}>
+                          {v.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 tabular-tech text-slate-500">
+                        {v.integrity_hash ? `${v.integrity_hash.slice(0, 22)}...` : 'N/A'}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={actionBusy !== null}
+                            onClick={() => void handleVerifyVersion(v.version_id)}
+                            className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            {actionBusy === `verify:${v.version_id}` ? 'Verifying...' : 'Verify SHA-256'}
+                          </button>
+                          {v.status === 'staging' && (
+                            <button
+                              type="button"
+                              disabled={actionBusy !== null}
+                              onClick={() => void handlePublishVersion(v.version_id)}
+                              className="px-2 py-1 text-[11px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
+                            >
+                              {actionBusy === `publish:${v.version_id}` ? 'Publishing...' : 'Publish Active'}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
       {tab === 'updates' && (
         <div className="enterprise-card p-4 space-y-3 text-xs">
-          <p className="text-slate-600">
-            Trigger background Nuclei template synchronization and policy validation via <code>POST /api/templates/update</code>.
-          </p>
-          {syncMsg && (
-            <div className="p-2.5 rounded-[4px] bg-blue-50 border border-blue-200 text-[#0F1E36]">
-              {syncMsg}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+              <div className="text-slate-500">Last Sync Status</div>
+              <div className="font-bold text-[#0F1E36] capitalize mt-0.5">
+                {String(repo?.update_status?.status || summary?.update_status || 'idle')}
+              </div>
             </div>
-          )}
+            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+              <div className="text-slate-500">Last Validation</div>
+              <div className="font-bold text-[#0F1E36] capitalize mt-0.5">
+                {String(repo?.update_status?.last_validation || 'unknown')}
+              </div>
+            </div>
+            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
+              <div className="text-slate-500">Last Updated (UTC)</div>
+              <div className="tabular-tech text-[#0F1E36] mt-0.5">
+                {summary?.last_updated_at ? summary.last_updated_at.slice(0, 19).replace('T', ' ') : 'N/A'}
+              </div>
+            </div>
+          </div>
+          <p className="text-slate-600">
+            Trigger approved sandbox synchronization and Nuclei validation via{' '}
+            <code>POST /api/admin/nuclei/repository/update</code>. All governance actions are recorded in the immutable audit trail.
+          </p>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={syncing}
+              disabled={actionBusy !== null}
               onClick={() => void handleSyncTemplates()}
               className="px-3.5 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[4px]"
             >
-              {syncing ? 'Syncing Templates...' : 'Sync & Update Templates'}
+              {actionBusy === 'sync' ? 'Syncing Templates...' : 'Sync & Validate Templates'}
             </button>
           </div>
         </div>
@@ -824,18 +1416,26 @@ export const AdminTemplateRepoPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] text-xs">
-              {catalogItems.map((t) => (
-                <tr key={t.templateId}>
-                  <td className="py-2.5 px-3 tabular-tech font-semibold">{t.templateId}</td>
-                  <td className="py-2.5 px-3">{t.name}</td>
-                  <td className="py-2.5 px-3"><SeverityBadge severity={t.severity} /></td>
-                  <td className="py-2.5 px-3">{t.securityStatus}</td>
-                  <td className="py-2.5 px-3 tabular-tech">
-                    {t.sequentialEligible ? 'Seq: Yes' : 'Seq: No'} / {t.independentEligible ? 'Ind: Yes' : 'Ind: No'}
+              {catalogItems.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    No indexed templates found in PostgreSQL for the selected repository version.
                   </td>
-                  <td className="py-2.5 px-3">{t.engineValidationStatus}</td>
                 </tr>
-              ))}
+              ) : (
+                catalogItems.map((t) => (
+                  <tr key={t.template_id}>
+                    <td className="py-2.5 px-3 tabular-tech font-semibold">{t.template_id}</td>
+                    <td className="py-2.5 px-3">{t.name}</td>
+                    <td className="py-2.5 px-3"><SeverityBadge severity={t.severity} /></td>
+                    <td className="py-2.5 px-3">{t.security_status}</td>
+                    <td className="py-2.5 px-3 tabular-tech">
+                      {t.sequential_eligible ? 'Seq: Yes' : 'Seq: No'} / {t.independent_eligible ? 'Ind: Yes' : 'Ind: No'}
+                    </td>
+                    <td className="py-2.5 px-3">{t.engine_validation_status}</td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

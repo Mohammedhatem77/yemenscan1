@@ -16,14 +16,9 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from core.db_service import (
-    complete_scan_session,
-    create_target_and_session,
-    ingest_vulnerabilities,
-    save_discovered_assets,
-)
-from core.dependencies import get_current_user
-from core.scan_access import authorize_scan_access
+from core.db_service import persist_standalone_results_to_db
+from core.dependencies import require_authenticated_user
+from core.scan_access import authorize_scan_access, resolve_owned_scan_session
 from core.session import get_session_dir, get_status
 from core.standalone_tools.common import get_tools_readiness_status
 from core.target_validator import TargetValidationError, validate_standalone_target
@@ -42,7 +37,8 @@ router = APIRouter()
 @router.post("/api/tools/nuclei", tags=[TAG_STANDALONE])
 def run_standalone_nuclei_endpoint(
     req: StandaloneNucleiReq,
-    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """تشغيل Nuclei المستقل لفحص الثغرات وفق قوالب محددة ودرجات الخطورة عبر Celery."""
     if not req.target_url:
@@ -64,6 +60,7 @@ def run_standalone_nuclei_endpoint(
             clean_target,
             options=opts,
             owner_id=current_user.id,
+            db=db,
         )
     except BrokerConnectionError as bce:
         raise HTTPException(status_code=503, detail=str(bce))
@@ -72,8 +69,11 @@ def run_standalone_nuclei_endpoint(
 
 
 @router.get("/api/tools/status", tags=[TAG_STANDALONE])
-def get_tools_status_endpoint():
-    """التحقق من جاهزية وحالة الحاويات الست والأدوات في النظام."""
+def get_tools_status_endpoint(
+    current_user: User = Depends(require_authenticated_user),
+):
+    """التحقق من جاهزية وحالة الحاويات الست والأدوات في النظام (للمستخدمين المصادق عليهم)."""
+    del current_user
     return get_tools_readiness_status()
 
 
@@ -81,7 +81,7 @@ def get_tools_status_endpoint():
 def get_standalone_tool_status_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """الاستعلام عن حالة تقدم وتنفيذ فحص الأداة المستقلة في الخلفية (للمالك فقط)."""
     authorize_scan_access(db, scan_id, current_user)
@@ -106,7 +106,7 @@ def get_standalone_tool_status_endpoint(
 def get_standalone_tool_results_endpoint(
     scan_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """استرجاع نتائج فحص الأداة المستقلة بعد اكتمال تنفيذها عبر Celery (للمالك فقط)."""
     authorize_scan_access(db, scan_id, current_user)
@@ -149,49 +149,84 @@ def get_standalone_tool_results_endpoint(
 def save_standalone_to_db_endpoint(
     req: SaveStandaloneReq,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
 ):
-    """حفظ نتائج الفحص المستقل كجلسة موثقة في قاعدة البيانات."""
+    """
+    حفظ نتائج جلسة فحص مستقل مكتملة ومملوكة للمستخدم في قاعدة البيانات (IAM.2.6).
+    لا يقبل نتائج مُرسلة من العميل ولا ينشئ جلسات وهمية، بل يقرأ النتائج الموثقة من
+    التنفيذ الخلفي للخادم فقط بعد التحقق من الملكية في PostgreSQL.
+    """
+    session_row = resolve_owned_scan_session(db, req.scan_id, current_user)
+    scan_id = session_row.scan_id
+
+    stats_meta = session_row.stats_summary if isinstance(session_row.stats_summary, dict) else {}
+    exec_spec = stats_meta.get("_exec_spec") if isinstance(stats_meta.get("_exec_spec"), dict) else {}
+    is_standalone = exec_spec.get("mode") == "standalone" or str(scan_id).startswith("standalone_")
+    if not is_standalone:
+        raise HTTPException(
+            status_code=409,
+            detail="هذا المسار مخصص لحفظ نتائج جلسات الفحص المستقل فقط.",
+        )
+
+    status_data = get_status(scan_id) or {}
+    session_tool = str(exec_spec.get("tool") or status_data.get("tool") or "").strip().lower()
+    if not session_tool and str(scan_id).startswith("standalone_"):
+        parts = str(scan_id).split("_")
+        if len(parts) >= 2 and parts[1]:
+            session_tool = parts[1].strip().lower()
+    if req.tool and session_tool and req.tool.strip().lower() != session_tool:
+        raise HTTPException(
+            status_code=400,
+            detail="نوع الأداة المطلوب لا يطابق الأداة المسجلة لجلسة الفحص.",
+        )
+    if not session_tool:
+        raise HTTPException(status_code=400, detail="تعذر تحديد الأداة المرتبطة بجلسة الفحص.")
+
+    is_completed = bool(status_data.get("is_completed")) or str(session_row.status or "").lower() in ("completed", "partial")
+    if not is_completed:
+        raise HTTPException(
+            status_code=409,
+            detail="لا يمكن حفظ نتائج الفحص المستقل قبل اكتمال تنفيذه على الخادم.",
+        )
+
+    # Load verified server-side execution results ONLY (never trust client-supplied req.results)
+    server_results = None
+    session_dir = get_session_dir(scan_id)
+    results_file = os.path.join(session_dir, "results.json")
+    if os.path.isfile(results_file):
+        try:
+            with open(results_file, "r", encoding="utf-8") as rf:
+                server_results = json.load(rf)
+        except Exception:
+            server_results = None
+    if server_results is None and isinstance(status_data.get("results"), dict):
+        server_results = status_data["results"]
+    if not isinstance(server_results, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="لا توجد نتائج تنفيذ موثقة على الخادم لهذه الجلسة.",
+        )
+
+    final_status = "partial" if str(server_results.get("status") or session_row.status).lower() == "partial" else "completed"
     try:
-        clean_target = req.target.strip()
-        if "://" in clean_target:
-            domain_part = urlparse(clean_target).netloc or clean_target
-        else:
-            domain_part = clean_target.split("/")[0]
-        domain_part = domain_part.split(":")[0].rstrip(".")
-        if not domain_part:
-            domain_part = "standalone-target"
-
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        rand_id = uuid.uuid4().hex[:6]
-        scan_id = f"standalone_{req.tool}_{timestamp}_{rand_id}"
-
-        create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
-
-        tool_lower = req.tool.lower().strip()
-        if tool_lower == "subfinder":
-            subdomains = req.results.get("subdomains", [])
-            save_discovered_assets(db, scan_id, subdomains, [])
-        elif tool_lower == "naabu":
-            open_ports = req.results.get("open_ports", [])
-            save_discovered_assets(db, scan_id, open_ports, [])
-        elif tool_lower == "httpx":
-            web_targets = req.results.get("web_targets", [])
-            active_urls = req.results.get("active_urls", [])
-            save_discovered_assets(db, scan_id, web_targets or active_urls, [])
-        elif tool_lower == "kiterunner":
-            api_endpoints = req.results.get("api_endpoints", [])
-            save_discovered_assets(db, scan_id, [], api_endpoints)
-        elif tool_lower in ("nuclei", "wapiti"):
-            findings = req.results.get("findings", [])
-            ingest_vulnerabilities(db, scan_id, findings)
-
-        complete_scan_session(db, scan_id, status="completed")
+        persisted = persist_standalone_results_to_db(
+            db,
+            scan_id=scan_id,
+            owner_id=int(current_user.id),
+            tool_name=session_tool,
+            results=server_results,
+            final_status=final_status,
+        )
         return {
             "status": "success",
-            "scan_id": scan_id,
-            "message": f"تم حفظ نتائج أداة {req.tool} بنجاح في قاعدة البيانات!",
+            "scan_id": persisted["scan_id"],
+            "tool": persisted["tool"],
+            "assets_saved": persisted["assets_saved"],
+            "findings_saved": persisted["findings_saved"],
+            "message": f"تم حفظ نتائج أداة {session_tool} الموثقة بنجاح في قاعدة البيانات!",
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500,

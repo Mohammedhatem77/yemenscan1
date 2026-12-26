@@ -66,7 +66,7 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
     setErrorMsg(null);
 
     try {
-      await registerWithBackend(cleanUser, cleanEmail, password);
+      await registerWithBackend(cleanUser, cleanEmail, password, cleanName);
       onAccountCreated(cleanName, cleanUser);
       setPassword('');
       setConfirmPassword('');
