@@ -117,7 +117,7 @@ def exec_env(tmp_path_factory):
             username=f"nuc_exec_op_{run_tag}",
             email=f"nuc_exec_{run_tag}@example.test",
             hashed_password=get_password_hash("TestPass!2026"),
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         db.add(user_op)

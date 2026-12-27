@@ -5,6 +5,7 @@ Re-exports models from the models package.
 """
 
 from models.user import User, UserRole
+from models.audit import AuditLog
 from models.scan import (
     Targets,
     ScanSessions,
@@ -26,6 +27,7 @@ from models.template_catalog import NucleiTemplate
 __all__ = [
     "User",
     "UserRole",
+    "AuditLog",
     "Targets",
     "ScanSessions",
     "Assets",

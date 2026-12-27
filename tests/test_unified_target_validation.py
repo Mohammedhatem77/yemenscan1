@@ -570,12 +570,16 @@ class TestApiAndWorkerBypassResistance:
         assert exc.value.code == tv.TargetErrorCode.LOCAL_TARGET_NOT_ALLOWED_IN_PRODUCTION
 
     def test_celery_worker_rejects_local_target_when_production(self, clean_env, tmp_path):
-        with patch("core.tasks.get_session_dir", return_value=str(tmp_path)), \
+        fake_ctx = {"scan_id": "scan_swap", "owner_id": 1, "owner_is_active": True, "domain": "127.0.0.1", "exec_spec": {}}
+        with patch("core.tasks._load_scan_execution_context", return_value=fake_ctx), \
+             patch("core.tasks.get_session_dir", return_value=str(tmp_path)), \
              patch("core.tasks.get_status", return_value={"target_domain": "example.com"}):
             with pytest.raises(tv.TargetValidationError):
                 celery_run_stage1.run("scan_swap", "127.0.0.1")
 
-        with patch("core.tasks.get_session_dir", return_value=str(tmp_path)), \
+        fake_st_ctx = {"scan_id": "st_1", "owner_id": 1, "owner_is_active": True, "domain": "127.0.0.1", "exec_spec": {}}
+        with patch("core.tasks._load_scan_execution_context", return_value=fake_st_ctx), \
+             patch("core.tasks.get_session_dir", return_value=str(tmp_path)), \
              patch("core.tasks.update_status"):
             with pytest.raises(ValueError):
                 celery_run_standalone_tool.run("st_1", "nuclei", "http://127.0.0.1:8000", {})
@@ -919,29 +923,41 @@ class TestTargetedCorrectiveRegressions:
     def test_secret_separation_and_scan_job_binding(self, clean_env, tmp_path, monkeypatch):
         from core import stage2_web_probing as s2
 
+        from core.dependencies import get_current_user
+        from models.user import User as _User
+
         client = TestClient(app)
-
-        # 1. /api/target/validate must redact query/userinfo secrets in target_raw for valid AND error responses
-        with patch("core.target_validator.resolve_and_validate_dns", return_value=["93.184.216.34"]):
-            r_ok = client.post(
-                "/api/target/validate",
-                json={"target": "https://example.com/callback?q=safe&token=my_ultra_secret_999"},
-            )
-        assert r_ok.status_code == 200
-        body_ok = r_ok.json()
-        assert body_ok["valid"] is True
-        assert "my_ultra_secret_999" not in json.dumps(body_ok)
-        assert "token=***REDACTED***" in body_ok["target_raw"]
-        assert "token=***REDACTED***" in body_ok["normalized_target"]
-
-        r_err = client.post(
-            "/api/target/validate",
-            json={"target": "http://127.0.0.1/admin?api_key=leak_secret_888"},
+        prev_override = app.dependency_overrides.get(get_current_user)
+        app.dependency_overrides[get_current_user] = lambda: _User(
+            id=1, username="validator_tester", role="user", is_active=True
         )
-        assert r_err.status_code == 200
-        assert r_err.json()["valid"] is False
-        assert "leak_secret_888" not in json.dumps(r_err.json())
-        assert "api_key=***REDACTED***" in r_err.json()["target_raw"]
+        try:
+            # 1. /api/target/validate must redact query/userinfo secrets in target_raw for valid AND error responses
+            with patch("core.target_validator.resolve_and_validate_dns", return_value=["93.184.216.34"]):
+                r_ok = client.post(
+                    "/api/target/validate",
+                    json={"target": "https://example.com/callback?q=safe&token=my_ultra_secret_999"},
+                )
+            assert r_ok.status_code == 200
+            body_ok = r_ok.json()
+            assert body_ok["valid"] is True
+            assert "my_ultra_secret_999" not in json.dumps(body_ok)
+            assert "token=***REDACTED***" in body_ok["target_raw"]
+            assert "token=***REDACTED***" in body_ok["normalized_target"]
+
+            r_err = client.post(
+                "/api/target/validate",
+                json={"target": "http://127.0.0.1/admin?api_key=leak_secret_888"},
+            )
+            assert r_err.status_code == 200
+            assert r_err.json()["valid"] is False
+            assert "leak_secret_888" not in json.dumps(r_err.json())
+            assert "api_key=***REDACTED***" in r_err.json()["target_raw"]
+        finally:
+            if prev_override is not None:
+                app.dependency_overrides[get_current_user] = prev_override
+            else:
+                app.dependency_overrides.pop(get_current_user, None)
 
         # 2. Decision separates display redaction from executable_seed_url (NO literal ***REDACTED*** in seed!)
         with patch.object(tv, "resolve_and_validate_dns", return_value=["93.184.216.34"]):

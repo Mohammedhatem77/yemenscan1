@@ -167,7 +167,7 @@ class ContextBuilder:
             planned_batch.finding_ids if (planned_batch is not None and payload_scope == "batch") else None
         )
         batch_aids: Optional[Sequence[str]] = (
-            planned_batch.asset_ids if (planned_batch is not None and payload_scope == "batch" and not batch_fids) else None
+            planned_batch.asset_ids if (planned_batch is not None and payload_scope == "batch" and planned_batch.asset_ids) else None
         )
         allow_empty_fbatch: bool = bool(planned_batch is not None and payload_scope == "batch" and not batch_fids)
 

@@ -31,8 +31,10 @@ from models import (
     SystemSettings,
 )
 from core.vuln_normalizer import normalize_vulnerability
+from core.log_sanitizer import install_operational_log_sanitizer, redact_target_ref
 
 logger = logging.getLogger("yemenscan.db_service")
+install_operational_log_sanitizer(logger)
 if not logger.handlers:
     logging.basicConfig(
         level=logging.INFO,
@@ -82,65 +84,94 @@ def create_target_and_session(
     owner_id: Optional[int] = None,
     preserve_status_if_exists: bool = False,
     commit: bool = True,
+    *,
+    initial_status: str = "running",
+    current_stage: str = "running",
+    stats_summary: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Targets, ScanSessions]:
     """
-    Check if a target already exists by domain_name; create it if absent.
-    Create a new record in ScanSessions with status 'running' and current start time.
+    Creates or retrieves the owner-scoped Target `(owner_id, domain_name)` and
+    registers a ScanSessions record bound strictly to `owner_id`.
     When `preserve_status_if_exists=True`, preserves existing `started_at` and terminal status.
+
+    IAM.2.2 & IAM.2.3 Guarantees:
+    - Requires a valid positive `owner_id`; unowned scans/targets are rejected.
+    - Never shares or links a Target row owned by a different user.
+    - Rejects attempts to overwrite an existing ScanSession belonging to another owner.
     """
+    if owner_id is None:
+        raise ValueError("Valid owner_id is required to register a target and scan session.")
     try:
-        clean_domain = domain.strip().lower()
+        owner_id_int = int(owner_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("owner_id must be a positive integer.") from exc
+    if owner_id_int <= 0:
+        raise ValueError("owner_id must be a positive integer.")
+
+    try:
+        clean_domain = (domain or "").strip().lower()
         if "://" in clean_domain:
             clean_domain = urlparse(clean_domain).netloc or clean_domain
-        clean_domain = clean_domain.split(":")[0]
+        clean_domain = clean_domain.split("/")[0].split(":")[0].rstrip(".") or "standalone-target"
 
         now_utc = datetime.now(timezone.utc)
 
-        # 1. Check or create Target
-        target = db.query(Targets).filter(Targets.domain_name == clean_domain).first()
+        # 1. Strictly owner-scoped Target lookup/create (prevents cross-user domain collision)
+        target = (
+            db.query(Targets)
+            .filter(Targets.owner_id == owner_id_int, Targets.domain_name == clean_domain)
+            .first()
+        )
         if not target:
-            logger.info("Creating new Target record for domain: %s (owner_id=%s)", clean_domain, owner_id)
+            logger.info("Creating new owner-scoped Target record (%s, owner_id=%s)", redact_target_ref(clean_domain), owner_id_int)
             target = Targets(
                 domain_name=clean_domain,
                 last_scanned_at=now_utc,
                 created_at=now_utc,
-                owner_id=owner_id,
+                owner_id=owner_id_int,
             )
             db.add(target)
             db.flush()
         else:
-            logger.info("Found existing Target id=%d for domain: %s", target.id, clean_domain)
+            logger.info("Found existing owner-scoped Target id=%d (%s, owner_id=%s)", target.id, redact_target_ref(clean_domain), owner_id_int)
             target.last_scanned_at = now_utc
-            if owner_id and not target.owner_id:
-                target.owner_id = owner_id
 
-        # 2. Check or create ScanSession
+        # 2. Check or create ScanSession with strict cross-owner collision guard
         scan_session = (
             db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
         )
         if not scan_session:
-            logger.info("Creating new ScanSession record: %s (Target ID: %d, owner_id=%s)", scan_id, target.id, owner_id)
+            logger.info("Creating new ScanSession record: %s (Target ID: %d, owner_id=%s)", scan_id, target.id, owner_id_int)
             scan_session = ScanSessions(
                 scan_id=scan_id,
                 target_id=target.id,
-                owner_id=owner_id,
-                status="running",
-                current_stage="running",
+                owner_id=owner_id_int,
+                status=initial_status,
+                current_stage=current_stage,
                 progress=0,
+                stats_summary=stats_summary,
                 started_at=now_utc,
                 completed_at=None,
             )
             db.add(scan_session)
         else:
+            if scan_session.owner_id is not None and int(scan_session.owner_id) != owner_id_int:
+                raise PermissionError(
+                    f"Cross-owner scan_id collision rejected for scan_id={scan_id!r}."
+                )
             logger.info("Updating existing ScanSession record: %s", scan_id)
-            if owner_id and not scan_session.owner_id:
-                scan_session.owner_id = owner_id
+            scan_session.owner_id = owner_id_int
             scan_session.target_id = target.id
             if scan_session.started_at is None:
                 scan_session.started_at = now_utc
+            if stats_summary is not None:
+                merged_summary = dict(scan_session.stats_summary) if isinstance(scan_session.stats_summary, dict) else {}
+                merged_summary.update(stats_summary)
+                scan_session.stats_summary = merged_summary
             if not preserve_status_if_exists:
-                scan_session.status = "running"
-                scan_session.current_stage = "running"
+                scan_session.status = initial_status
+                scan_session.current_stage = current_stage
+                scan_session.started_at = now_utc
                 scan_session.completed_at = None
 
         if commit:
@@ -154,7 +185,7 @@ def create_target_and_session(
     except Exception as exc:
         if commit:
             db.rollback()
-        logger.error("Failed in create_target_and_session for %s / %s: %s", domain, scan_id, exc)
+        logger.error("Failed in create_target_and_session for %s / %s: %s", redact_target_ref(domain), scan_id, exc)
         raise exc
 
 
@@ -366,6 +397,7 @@ def save_discovered_assets(
                     "origin": item.get("origin"),
                     "method": item.get("method"),
                     "path": item.get("path"),
+                    "method": item.get("method"),
                     "status_code": status_code,
                     "content_type": item.get("content_type"),
                     "content_length": item.get("content_length", 0),
@@ -1253,14 +1285,20 @@ def complete_scan_session(
         else:
             session.completed_at = now_utc
 
+        # Preserve server-side execution metadata (_exec_spec) across status updates
+        preserved_exec_spec = (
+            session.stats_summary.get("_exec_spec")
+            if isinstance(session.stats_summary, dict)
+            else None
+        )
+
         # Compute or save stats_summary
         if stats_summary:
-            merged_summary = dict(session.stats_summary or {})
-            merged_summary.update(stats_summary)
+            merged_stats = dict(session.stats_summary or {})
+            merged_stats.update(stats_summary)
             # An explicit None means the published attempt has no valid summary: drop any stale one.
-            if merged_summary.get("nuclei_execution_summary") is None:
-                merged_summary.pop("nuclei_execution_summary", None)
-            session.stats_summary = _sanitize_pg_json(merged_summary)
+            if merged_stats.get("nuclei_execution_summary") is None:
+                merged_stats.pop("nuclei_execution_summary", None)
         else:
             # Dynamically compute summary counts from database tables
             all_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
@@ -1269,8 +1307,8 @@ def complete_scan_session(
             from core.vuln_normalizer import compute_scan_stats_from_db
 
             op_stats = compute_scan_stats_from_db(db, scan_id)
-            merged_summary = dict(session.stats_summary or {})
-            merged_summary.update({
+            merged_stats = dict(session.stats_summary or {})
+            merged_stats.update({
                 "total_assets": len(all_assets),
                 "in_scope_assets": in_scope_assets_count,
                 "third_party_assets": third_party_assets_count,
@@ -1278,7 +1316,10 @@ def complete_scan_session(
                 **op_stats,
                 "completed_at": now_utc.isoformat(),
             })
-            session.stats_summary = _sanitize_pg_json(merged_summary)
+
+        if preserved_exec_spec is not None and "_exec_spec" not in merged_stats:
+            merged_stats["_exec_spec"] = preserved_exec_spec
+        session.stats_summary = _sanitize_pg_json(merged_stats)
 
         if execution_logs is not None:
             session.execution_logs = _sanitize_pg_json(execution_logs)
@@ -1296,6 +1337,75 @@ def complete_scan_session(
             db.rollback()
         logger.error("Failed to complete scan_session %s: %s", scan_id, exc)
         raise exc
+
+
+def persist_standalone_results_to_db(
+    db: Session,
+    scan_id: str,
+    owner_id: int,
+    tool_name: str,
+    results: Dict[str, Any],
+    *,
+    final_status: str = "completed",
+) -> Dict[str, Any]:
+    """
+    Integrity-checked, owner-verified, idempotent persistence of server-produced
+    standalone tool results into an existing PostgreSQL `ScanSessions` row (IAM.2.6).
+
+    - Verifies `scan_id` exists in PostgreSQL and belongs strictly to `owner_id`.
+    - Never creates forged sessions or modifies `owner_id` / `target_id`.
+    - Replaces prior findings for `scan_id` on re-save to remain idempotent.
+    """
+    from core.scan_access import assert_scan_owner_id
+
+    session_row = assert_scan_owner_id(db, scan_id, owner_id)
+    tool_lower = str(tool_name or "").strip().lower()
+    if not isinstance(results, dict):
+        raise ValueError("Standalone results payload must be a JSON object.")
+
+    assets_saved = 0
+    findings_saved = 0
+
+    if tool_lower == "subfinder":
+        subdomains = results.get("subdomains") or []
+        assets_saved = len(save_discovered_assets(db, scan_id, subdomains, []))
+    elif tool_lower == "naabu":
+        open_ports = results.get("open_ports") or []
+        assets_saved = len(save_discovered_assets(db, scan_id, open_ports, []))
+    elif tool_lower == "httpx":
+        web_targets = results.get("web_targets") or results.get("active_urls") or []
+        assets_saved = len(save_discovered_assets(db, scan_id, web_targets, []))
+    elif tool_lower == "kiterunner":
+        api_endpoints = results.get("api_endpoints") or []
+        assets_saved = len(save_discovered_assets(db, scan_id, [], api_endpoints))
+    elif tool_lower in ("nuclei", "wapiti"):
+        findings = results.get("findings") or []
+        if isinstance(findings, list):
+            existing_findings = (
+                db.query(VulnerabilityFindings)
+                .filter(VulnerabilityFindings.scan_id == scan_id)
+                .all()
+            )
+            if existing_findings:
+                for ef in existing_findings:
+                    db.delete(ef)
+                db.flush()
+            if findings:
+                findings_saved = len(ingest_vulnerabilities(db, scan_id, findings))
+    elif tool_lower == "origin":
+        pass
+    else:
+        raise ValueError(f"Unsupported standalone tool for DB persistence: {tool_lower!r}")
+
+    complete_scan_session(db, scan_id, status=final_status)
+    return {
+        "scan_id": session_row.scan_id,
+        "owner_id": int(session_row.owner_id),
+        "tool": tool_lower,
+        "assets_saved": assets_saved,
+        "findings_saved": findings_saved,
+        "status": final_status,
+    }
 
 
 def get_or_set_system_setting(
@@ -1450,6 +1560,7 @@ def ingest_scan_from_directory(
     scan_id: str,
     domain: Optional[str] = None,
     session_dir: Optional[str] = None,
+    owner_id: Optional[int] = None,
     attempt_id: Optional[str] = None,
     fencing_token: Optional[int] = None,
     replace_existing_findings: bool = True,
@@ -1460,12 +1571,14 @@ def ingest_scan_from_directory(
 ) -> Dict[str, Any]:
     """
     Atomic single-transaction ingestion pipeline that reads artifact files from a
-    scan directory, verifies optional fencing_token ownership, replaces stale findings
-    when `replace_existing_findings=True`, and persists everything in one DB commit.
+    scan directory, enforces PostgreSQL ownership authority, verifies optional
+    fencing_token ownership, replaces stale findings when `replace_existing_findings=True`,
+    and persists everything in one DB commit.
     """
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if not session_dir:
-        session_dir = os.path.join(base_dir, "scans", scan_id)
+        from core.session import get_session_dir
+        session_dir = get_session_dir(scan_id)
 
     if not os.path.exists(session_dir):
         raise FileNotFoundError(f"Session directory does not exist: {session_dir}")
@@ -1497,7 +1610,36 @@ def ingest_scan_from_directory(
         except Exception as e:
             logger.warning("Could not read %s: %s", status_file, e)
 
-    target_domain = domain or status_data.get("target_domain") or "unknown-target.local"
+    # 2. Resolve authoritative owner_id from PostgreSQL first (disk metadata cannot override DB)
+    existing_session = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+    resolved_owner_id: Optional[int] = None
+    if existing_session is not None:
+        if existing_session.owner_id is None:
+            raise PermissionError(f"Refusing to ingest legacy unowned scan session {scan_id!r}.")
+        resolved_owner_id = int(existing_session.owner_id)
+        if owner_id is not None and int(owner_id) != resolved_owner_id:
+            raise PermissionError(
+                f"Cross-owner ingestion mismatch rejected for scan_id={scan_id!r}."
+            )
+    else:
+        if owner_id is not None:
+            resolved_owner_id = int(owner_id)
+        else:
+            _raw_owner = status_data.get("owner_id")
+            try:
+                resolved_owner_id = int(_raw_owner) if _raw_owner is not None else None
+            except (TypeError, ValueError):
+                resolved_owner_id = None
+
+    if resolved_owner_id is None or resolved_owner_id <= 0:
+        raise ValueError(f"Refusing to ingest scan {scan_id!r} without a valid owner_id.")
+
+    db_domain = (
+        existing_session.target.domain_name
+        if existing_session is not None and existing_session.target is not None
+        else None
+    )
+    target_domain = domain or db_domain or status_data.get("target_domain") or "unknown-target.local"
 
     # Accurately resolve status respecting explicit override, manual stop, timeout, interruption, failure, partial, or completion
     status_val = str(status_data.get("status") or "").strip().lower()
@@ -1636,17 +1778,12 @@ def ingest_scan_from_directory(
     execution_logs = status_data.get("logs")
 
     try:
-        # 2. Register Target and ScanSession without committing prematurely
-        _raw_owner = status_data.get("owner_id")
-        try:
-            status_owner_id = int(_raw_owner) if _raw_owner is not None else None
-        except (TypeError, ValueError):
-            status_owner_id = None
+        # 2. Register Target and ScanSession using authoritative resolved_owner_id without committing prematurely
         target, session = create_target_and_session(
             db,
             target_domain,
             scan_id,
-            owner_id=status_owner_id,
+            owner_id=resolved_owner_id,
             preserve_status_if_exists=True,
             commit=False,
         )

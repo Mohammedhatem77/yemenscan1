@@ -4,7 +4,7 @@ FastAPI Router for YemScan ISAE Analysis Lifecycle Management (Phase 11 — Sect
 Security & Governance Guarantees:
 - Mounted under `/api/v2/isae/scans/{scan_id}/analyses` (leaves legacy `/api/ai_report/{scan_id}`
   untouched and blocked, and touches ZERO React or legacy HTML UI!).
-- Enforces JWT authentication (`get_current_user`), RBAC (`RoleChecker(["admin", "analyst"])` for
+- Enforces JWT authentication (`get_current_user`), RBAC (`RoleChecker(["admin", "user"])` for
   mutating actions), and strict per-user Data Ownership Isolation (System Administrators receive
   ZERO access to other users' private scan analyses).
 - Strictly forbids client-supplied `publishable`, `validation_status`, `coverage_status`,
@@ -40,7 +40,7 @@ from core.ai_analysis.integration.db3_repositories import ActiveAnalysisConflict
 from core.ai_analysis.integration.live_runtime import get_live_analysis_service
 from core.ai_analysis.providers.errors import ProviderError
 from core.ai_analysis.repositories import AccessContext
-from core.dependencies import RoleChecker, get_current_user
+from core.dependencies import RoleChecker, require_authenticated_user
 from models.user import User
 
 ISAE_API_PRODUCTION_ENABLED: bool = True
@@ -50,7 +50,7 @@ router = APIRouter(
     tags=["ISAE Security Analysis"],
 )
 
-_ANALYST_OR_ADMIN = RoleChecker(["admin", "analyst"])
+_USER_OR_ADMIN: RoleChecker = require_authenticated_user
 
 
 class CreateISAEAnalysisRequest(BaseModel):
@@ -109,9 +109,11 @@ def _translate_service_error(exc: Exception) -> HTTPException:
             },
         )
     if isinstance(exc, CrossTenantViolationError):
+        # IAM.4.8: Return 404 Not Found for private resources outside the caller's ownership
+        # (prevents cross-user scan/analysis ID enumeration, identical to RepositoryAccessError).
         return HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Cross-user scan or analysis access is strictly prohibited.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Requested scan or analysis was not found.",
         )
     if isinstance(exc, ActiveAnalysisConflictError):
         return HTTPException(
@@ -147,7 +149,7 @@ def _translate_service_error(exc: Exception) -> HTTPException:
 def create_isae_analysis(
     scan_id: str,
     body: Optional[CreateISAEAnalysisRequest] = Body(default=None),
-    current_user: User = Depends(_ANALYST_OR_ADMIN),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedAnalysisService = Depends(get_isae_analysis_service),
 ):
     del body
@@ -173,7 +175,7 @@ def create_isae_analysis(
 @router.get("/scans/{scan_id}/analyses")
 def list_isae_scan_analyses(
     scan_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedAnalysisService = Depends(get_isae_analysis_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -193,7 +195,7 @@ def list_isae_scan_analyses(
 def get_isae_analysis_status(
     scan_id: str,
     analysis_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedAnalysisService = Depends(get_isae_analysis_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -209,7 +211,7 @@ def get_isae_analysis_status(
 def cancel_isae_analysis(
     scan_id: str,
     analysis_id: str,
-    current_user: User = Depends(_ANALYST_OR_ADMIN),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedAnalysisService = Depends(get_isae_analysis_service),
 ):
     access = _build_access_context(scan_id, current_user)
@@ -223,7 +225,7 @@ def cancel_isae_analysis(
 def get_isae_analysis_result(
     scan_id: str,
     analysis_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(_USER_OR_ADMIN),
     service: IntegratedAnalysisService = Depends(get_isae_analysis_service),
 ):
     access = _build_access_context(scan_id, current_user)

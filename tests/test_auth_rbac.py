@@ -4,7 +4,8 @@ Comprehensive Unit & Integration Tests for YemenScan Authentication, RBAC, and O
 
 import os
 import sys
-from fastapi import HTTPException
+from types import SimpleNamespace
+from fastapi import HTTPException, Response
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
@@ -16,10 +17,13 @@ from models.scan import Targets, ScanSessions
 from core.security import (
     get_password_hash,
     verify_password,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
     validate_password_strength,
+)
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    get_session,
+    revoke_all_user_sessions,
 )
 from core.dependencies import (
     RoleChecker,
@@ -34,6 +38,23 @@ from routers.auth import (
     UserRegisterRequest,
     UserLoginRequest,
 )
+
+
+def _fake_request(cookies=None, headers=None, host="127.0.0.1"):
+    return SimpleNamespace(
+        cookies=dict(cookies or {}),
+        headers=dict(headers or {}),
+        client=SimpleNamespace(host=host),
+        url=SimpleNamespace(scheme="http", hostname=host),
+        state=SimpleNamespace(),
+    )
+
+
+def _extract_cookie_from_response(resp: Response, name: str) -> str:
+    for raw_hdr in resp.headers.getlist("set-cookie"):
+        if raw_hdr.startswith(f"{name}="):
+            return raw_hdr.split(";", 1)[0].split("=", 1)[1]
+    return ""
 
 
 def run_all_tests():
@@ -73,86 +94,104 @@ def run_all_tests():
             email=test_email,
             password=test_pwd
         )
-        new_user = register(reg_req, db)
+        new_user = register(reg_req, request=_fake_request(host="127.0.0.11"), db=db)
         assert new_user.username == test_username
         assert new_user.email == test_email
-        assert new_user.role == UserRole.analyst.value
+        assert new_user.role == UserRole.user.value
         assert new_user.is_active is True
-        print("  -> User registration with default 'analyst' role: PASSED")
+        print("  -> User registration with default 'user' role: PASSED")
 
-        # Test duplicate registration rejection
+        # Test duplicate registration rejection (IAM.4.8: 409 Conflict)
         try:
-            register(reg_req, db)
-            assert False, "Duplicate user should have raised 400"
+            register(reg_req, request=_fake_request(host="127.0.0.12"), db=db)
+            assert False, "Duplicate user should have raised 409"
         except HTTPException as exc:
-            assert exc.status_code == 400
+            assert exc.status_code == 409
         print("  -> Duplicate registration rejection: PASSED")
 
-        # 3. Test Login & JWT Token Generation
-        print("[-] Testing User Login Endpoint...", flush=True)
+        # 3. Test Login & Redis Server-Side Session Issuance
+        print("[-] Testing User Login Endpoint (Redis Server-Side Session)...", flush=True)
+        login_resp = Response()
         login_req = UserLoginRequest(
             username_or_email=test_username,
             password=test_pwd
         )
-        token_res = login(login_req, db)
-        assert token_res.access_token is not None
-        assert token_res.refresh_token is not None
-        assert token_res.token_type == "Bearer"
-        assert token_res.user.username == test_username
+        sess_res = login(login_req, response=login_resp, request=_fake_request(host="127.0.0.13"), db=db)
+        assert sess_res.authenticated is True
+        assert sess_res.csrf_token is not None
+        assert sess_res.user.username == test_username
+        session_cookie = _extract_cookie_from_response(login_resp, SESSION_COOKIE_NAME)
+        csrf_cookie = _extract_cookie_from_response(login_resp, CSRF_COOKIE_NAME)
+        assert session_cookie and len(session_cookie) >= 32
+        assert csrf_cookie == sess_res.csrf_token
 
         # Login via email identifier
+        login_resp_email = Response()
         login_by_email = UserLoginRequest(
             username_or_email=test_email,
             password=test_pwd
         )
-        token_res_email = login(login_by_email, db)
-        assert token_res_email.access_token is not None
-        print("  -> Login and JWT token issuance: PASSED")
+        sess_res_email = login(login_by_email, response=login_resp_email, request=_fake_request(host="127.0.0.14"), db=db)
+        assert sess_res_email.authenticated is True
+        print("  -> Login and Redis server-side cookie session issuance: PASSED")
 
         # 4. Test Anti-Enumeration Protection
         print("[-] Testing Anti-User Enumeration Protection...", flush=True)
         try:
-            login(UserLoginRequest(username_or_email=test_username, password="WrongPassword!"), db)
+            login(UserLoginRequest(username_or_email=test_username, password="WrongPassword!"), response=Response(), request=_fake_request(host="127.0.0.15"), db=db)
             assert False, "Invalid password should raise 401"
         except HTTPException as exc:
             assert exc.status_code == 401
             assert exc.detail == "Invalid credentials"
 
         try:
-            login(UserLoginRequest(username_or_email="completely_nonexistent_user", password="AnyPassword123!"), db)
+            login(UserLoginRequest(username_or_email="completely_nonexistent_user", password="AnyPassword123!"), response=Response(), request=_fake_request(host="127.0.0.16"), db=db)
             assert False, "Nonexistent user should raise 401"
         except HTTPException as exc:
             assert exc.status_code == 401
             assert exc.detail == "Invalid credentials"
         print("  -> Anti-enumeration uniform 'Invalid credentials' response: PASSED")
 
-        # 5. Test Token Decoding & get_me Dependency
-        print("[-] Testing Token Decoding & Current User Extraction...", flush=True)
-        payload = decode_token(token_res.access_token)
-        assert payload["sub"] == test_username
-        assert payload["role"] == UserRole.analyst.value
-        assert payload["type"] == "access"
+        # 5. Test Server-Side Session Lookup & get_me Dependency (and Bearer Rejection)
+        print("[-] Testing Redis Session Validation & Current User Extraction...", flush=True)
+        sess_data = get_session(session_cookie, touch=False)
+        assert sess_data is not None
+        assert sess_data["username"] == test_username
+        assert sess_data["role"] == UserRole.user.value
 
-        current_u = get_current_user(token=token_res.access_token, db=db)
+        req_cookie = _fake_request(cookies={SESSION_COOKIE_NAME: session_cookie})
+        current_u = get_current_user(request=req_cookie, response=Response(), db=db)
         assert current_u.id == new_user.id
         assert current_u.username == test_username
 
-        me_profile = get_me(current_user=current_u)
+        me_profile = get_me(request=req_cookie, response=Response(), current_user=current_u)
         assert me_profile.username == test_username
-        print("  -> Current user profile retrieval: PASSED")
+
+        # Retired JWT Bearer header without session cookie must be rejected (401)
+        try:
+            get_current_user(
+                request=_fake_request(headers={"authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.legacy.sig"}),
+                response=Response(),
+                db=db,
+            )
+            assert False, "Retired Bearer token must be rejected with 401"
+        except HTTPException as exc:
+            assert exc.status_code == 401
+        revoke_all_user_sessions(new_user.id, reason="unit_test_cleanup")
+        print("  -> Current user profile retrieval & retired Bearer rejection: PASSED")
 
         # 6. Test RBAC (RoleChecker)
         print("[-] Testing Role-Based Access Control (RBAC)...", flush=True)
         admin_checker = RoleChecker(allowed_roles=["admin"])
-        analyst_or_admin_checker = RoleChecker(allowed_roles=["admin", "analyst"])
+        user_or_admin_checker = RoleChecker(allowed_roles=["admin", "user"])
 
-        # Analyst user should pass analyst_or_admin_checker
-        assert analyst_or_admin_checker(current_user=current_u).id == current_u.id
+        # Standard user should pass user_or_admin_checker
+        assert user_or_admin_checker(current_user=current_u).id == current_u.id
 
-        # Analyst user should be denied access by admin_checker
+        # Standard user should be denied access by admin_checker
         try:
             admin_checker(current_user=current_u)
-            assert False, "Analyst accessing admin endpoint should raise 403"
+            assert False, "User accessing admin endpoint should raise 403"
         except HTTPException as exc:
             assert exc.status_code == 403
             assert "Access denied" in exc.detail
@@ -161,8 +200,8 @@ def run_all_tests():
         # 7. Test Data Ownership Isolation (verify_ownership)
         print("[-] Testing Data Ownership Isolation...", flush=True)
         admin_user = User(id=1, username="superadmin", role=UserRole.admin.value)
-        analyst_user1 = User(id=10, username="analyst_1", role=UserRole.analyst.value)
-        analyst_user2 = User(id=20, username="analyst_2", role=UserRole.analyst.value)
+        analyst_user1 = User(id=10, username="user_1", role=UserRole.user.value)
+        analyst_user2 = User(id=20, username="user_2", role=UserRole.user.value)
 
         # Strict Deny-by-Default: admin role does NOT grant access to other users' private data
         for foreign_owner in (10, 20, None):

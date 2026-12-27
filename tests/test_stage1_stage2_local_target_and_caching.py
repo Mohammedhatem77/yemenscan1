@@ -36,8 +36,10 @@ from core.nuclei_execution_engine import (
     NucleiExecutionEngine,
 )
 from core.sequential_execution_planner import PlanIntegrityError
+from core.dependencies import get_current_user
 from core.target_validator import LabEnvironmentConfig, LabTargetEntry
 from main import app
+from models.user import User
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +48,7 @@ from main import app
 
 def test_target_policy_production_hides_lab_targets():
     client = TestClient(app)
+    assert client.get("/api/system/target-policy").status_code == 401
     prod_cfg = LabEnvironmentConfig(
         environment="production",
         allow_local_lab=False,
@@ -62,8 +65,18 @@ def test_target_policy_production_hides_lab_targets():
             ),
         ),
     )
-    with patch("core.target_validator.get_lab_environment_config", return_value=prod_cfg):
-        resp = client.get("/api/system/target-policy")
+    prev_override = app.dependency_overrides.get(get_current_user)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        id=1, username="policy_tester", role="user", is_active=True
+    )
+    try:
+        with patch("core.target_validator.get_lab_environment_config", return_value=prod_cfg):
+            resp = client.get("/api/system/target-policy")
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_current_user] = prev_override
+        else:
+            app.dependency_overrides.pop(get_current_user, None)
     assert resp.status_code == 200
     body = resp.json()
     assert body["local_lab_enabled"] is False
@@ -73,6 +86,7 @@ def test_target_policy_production_hides_lab_targets():
 
 def test_target_policy_development_exposes_only_safe_lab_metadata():
     client = TestClient(app)
+    assert client.get("/api/system/target-policy").status_code == 401
     dev_cfg = LabEnvironmentConfig(
         environment="development",
         allow_local_lab=True,
@@ -89,8 +103,18 @@ def test_target_policy_development_exposes_only_safe_lab_metadata():
             ),
         ),
     )
-    with patch("core.target_validator.get_lab_environment_config", return_value=dev_cfg):
-        resp = client.get("/api/system/target-policy")
+    prev_override = app.dependency_overrides.get(get_current_user)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        id=1, username="policy_tester", role="user", is_active=True
+    )
+    try:
+        with patch("core.target_validator.get_lab_environment_config", return_value=dev_cfg):
+            resp = client.get("/api/system/target-policy")
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_current_user] = prev_override
+        else:
+            app.dependency_overrides.pop(get_current_user, None)
     assert resp.status_code == 200
     body = resp.json()
     assert body["local_lab_enabled"] is True

@@ -875,38 +875,40 @@ class TestAnalysisAndReportingQualityRefinement(unittest.TestCase):
                 # Tool accuracy: wapiti + httpx (NOT falsely nuclei!)
                 self.assertEqual([t.tool_name for t in doc.tool_executions], ["httpx", "wapiti"])
 
-                art_html = render_report(doc, "html")
-                art_md = render_report(doc, "markdown")
-                art_json = render_report(doc, "json")
-                art_pdf = render_report(doc, "pdf")
+                from core.ai_analysis.exceptions import ContractViolationError
 
+                art_html = render_report(doc, "html")
                 html_str = art_html.content_bytes.decode("utf-8")
-                md_str = art_md.content_bytes.decode("utf-8")
                 self.assertIn("Nginx", html_str)
                 self.assertIn("wapiti", html_str)
                 if aud == "technical":
                     self.assertIn("CWE-693", html_str)
                     self.assertIn("MITRE CWE", html_str)
-                    self.assertIn("CWE-693", md_str)
                 if lang == "ar":
                     self.assertIn('dir="rtl"', html_str)
                     self.assertIn("التقرير الأمني", html_str)
                     self.assertIn("أنواع المشكلات المميزة", html_str)
                     self.assertNotIn("not مرصود", html_str)
+                    for non_html_fmt in ("markdown", "json", "pdf"):
+                        with self.assertRaises(ContractViolationError):
+                            render_report(doc, non_html_fmt)  # type: ignore[arg-type]
                 else:
                     self.assertIn('dir="ltr"', html_str)
                     self.assertIn("Distinct Issue Types", html_str)
-
-                self.assertTrue(art_pdf.content_bytes.startswith(b"%PDF-1.4\n"))
-                self.assertIn(b"%%EOF", art_pdf.content_bytes)
-                # Verify real embedded TrueType CIDFont + ToUnicode CMap on Windows/Linux with Arabic fonts!
-                self.assertIn(b"/CIDFontType2", art_pdf.content_bytes)
-                self.assertIn(b"/ToUnicode", art_pdf.content_bytes)
-                self.assertGreater(len(art_pdf.content_bytes), 20_000)
-
-                parsed = json.loads(art_json.content_bytes.decode("utf-8"))
-                self.assertEqual(parsed["distinct_issue_type_count"], 2)
-                self.assertEqual(parsed["unique_finding_count"], 3)
+                    art_md = render_report(doc, "markdown")
+                    art_json = render_report(doc, "json")
+                    art_pdf = render_report(doc, "pdf")
+                    md_str = art_md.content_bytes.decode("utf-8")
+                    if aud == "technical":
+                        self.assertIn("CWE-693", md_str)
+                    self.assertTrue(art_pdf.content_bytes.startswith(b"%PDF-1.4\n"))
+                    self.assertIn(b"%%EOF", art_pdf.content_bytes)
+                    self.assertIn(b"/CIDFontType2", art_pdf.content_bytes)
+                    self.assertIn(b"/ToUnicode", art_pdf.content_bytes)
+                    self.assertGreater(len(art_pdf.content_bytes), 20_000)
+                    parsed = json.loads(art_json.content_bytes.decode("utf-8"))
+                    self.assertEqual(parsed["distinct_issue_type_count"], 2)
+                    self.assertEqual(parsed["unique_finding_count"], 3)
 
     def test_06_arabic_shaper_and_bidi_preserve_ltr_tokens(self) -> None:
         shaped = shape_arabic_word("السلام")

@@ -15,6 +15,7 @@ import os
 import re
 from typing import Generator, Iterable
 from urllib.parse import unquote
+from core.log_sanitizer import sanitize_log_text
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.engine.url import make_url
@@ -139,7 +140,7 @@ def _resolve_database_engine():
 
     if db_url.lower().startswith("sqlite"):
         raise RuntimeError(
-            f"[!] Database Error: Unsupported database URL '{_redact_database_url(db_url)}'. "
+            f"[!] Database Error: Unsupported database URL '{sanitize_log_text(_redact_database_url(db_url))}'. "
             "YemenScan requires PostgreSQL exclusively."
         )
 
@@ -200,13 +201,13 @@ def _resolve_database_engine():
         return eng
     except Exception as err:
         secrets = _extract_url_secrets(db_url)
-        safe_endpoint = _redact_database_url(db_url)
+        safe_endpoint = sanitize_log_text(_redact_database_url(db_url))
         safe_cause = _sanitize_cause(err, secrets, db_url)
 
     # Raised outside the except block so the original exception is not
     # reachable via __context__ or __cause__.
     raise RuntimeError(
-        f"[!] Database Error: Cannot connect to PostgreSQL at '{safe_endpoint}': {safe_cause}. "
+        f"[!] Database Error: Cannot connect to PostgreSQL at '{safe_endpoint}': {sanitize_log_text(safe_cause)}. "
         "PostgreSQL is required for YemenScan. "
         "Check Docker container status and DATABASE_URL configuration."
     ) from safe_cause

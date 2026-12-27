@@ -7,23 +7,29 @@ schedules per official security reference feed, and graceful fallback.
 """
 
 import os
+from urllib.parse import quote
 from celery import Celery
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 def _resolve_redis_url() -> str:
     """Intelligently resolves Redis URL, auto-adapting localhost -> redis when inside Docker, or redis -> 127.0.0.1 when on host."""
     url = os.getenv("CELERY_BROKER_URL") or os.getenv("REDIS_URL")
+    redis_pwd = (os.getenv("REDIS_PASSWORD") or "").strip()
+    auth_prefix = f":{quote(redis_pwd, safe='')}@" if redis_pwd else ""
     in_docker = os.path.exists("/.dockerenv")
     if not url:
         if in_docker:
             try:
                 import socket
                 socket.gethostbyname("redis")
-                url = "redis://redis:6379/0"
+                url = f"redis://{auth_prefix}redis:6379/0"
             except Exception:
-                url = "redis://127.0.0.1:6379/0"
+                url = f"redis://{auth_prefix}127.0.0.1:6379/0"
         else:
-            url = "redis://127.0.0.1:6379/0"
+            url = f"redis://{auth_prefix}127.0.0.1:6379/0"
     elif in_docker and ("localhost" in url or "127.0.0.1" in url):
         try:
             import socket

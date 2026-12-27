@@ -191,7 +191,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
   };
 
   const role = String(authUser?.role || '').toLowerCase();
-  const canStart = role === 'admin' || role === 'analyst';
+  const canStart = role === 'admin' || role === 'user';
 
   return (
     <div className="space-y-4">
@@ -275,7 +275,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
               ) : (
                 scans.map((s) => (
                   <option key={s.scanId} value={s.scanId}>
-                    {s.target} — {s.scanId} ({s.status})
+                    {s.target} — {s.scanId} [{s.mode === 'independent' ? `Independent${s.tool ? `: ${s.tool}` : ''}` : 'Sequential'}] ({s.status})
                   </option>
                 ))
               )}

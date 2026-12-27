@@ -2047,11 +2047,6 @@ def load_template_auth_vars_requirements(
     protos_set = {str(p).lower() for p in (protocols or [])}
     tags_set = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
     restricted_tags = sorted(t for t in tags_set if t in OPERATIONAL_RESTRICTED_TAGS)
-    http_explicit_only_ports = (
-        sorted(http_explicit_ports_found)
-        if http_explicit_ports_found and not has_dynamic_http_port
-        else []
-    )
 
     return TemplateAuthVarsRequirements(
         template_id=template_id,

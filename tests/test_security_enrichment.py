@@ -25,6 +25,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 # Isolated real-PostgreSQL test schema (NEVER touches production `public` tables)
@@ -97,7 +98,15 @@ from core.stage3_vulnerabilities import (
     unify_and_save_vulnerabilities,
 )
 from core.celery_app import celery_app
-from core.security import create_access_token, get_password_hash
+from core.security import get_password_hash
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    create_session,
+    revoke_all_user_sessions,
+)
+import models  # noqa: F401 - ensure AuditLog and all Base tables are registered
 from init_db import audit_and_quarantine_legacy_catalog
 import init_db as init_db_mod
 from main import (
@@ -162,8 +171,43 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.commit()
         seed_cwe_definitions_to_db(self.db)
         self.tmp_dir = tempfile.mkdtemp(prefix="yemenscan_ref_enrich_")
+        self._session_uids = []
+        self._default_owner_row = None
+
+    def _default_owner_id(self) -> int:
+        if self._default_owner_row is None:
+            owner = User(
+                username=f"ref_owner_{uuid.uuid4().hex[:8]}",
+                email=f"ref_owner_{uuid.uuid4().hex[:8]}@yemscan.ye",
+                hashed_password=get_password_hash("OwnerP@ss2026!"),
+                role=UserRole.user.value,
+                is_active=True,
+            )
+            self.db.add(owner)
+            self.db.commit()
+            self.db.refresh(owner)
+            self._default_owner_row = owner
+        return int(self._default_owner_row.id)
+
+    def _session_headers(self, user: User):
+        self._session_uids.append(int(user.id))
+        rec = create_session(
+            user_id=int(user.id),
+            username=user.username,
+            role=user.role,
+            auth_version=int(getattr(user, "auth_version", 1) or 1),
+        )
+        return {
+            "Cookie": f"{SESSION_COOKIE_NAME}={rec['session_id']}; {CSRF_COOKIE_NAME}={rec['csrf_token']}",
+            CSRF_HEADER_NAME: rec["csrf_token"],
+        }
 
     def tearDown(self):
+        for uid in getattr(self, "_session_uids", []):
+            try:
+                revoke_all_user_sessions(uid, reason="test_teardown")
+            except Exception:
+                pass
         self.db.close()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
         for sid in ("scan_owned_a", "scan_e2e_ref", "scan_multi_cve", "scan_state", "scan_privacy", "scan_reingest"):
@@ -476,7 +520,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(internal_bad["cvss_status"], "CONFLICT")
 
     def test_06_multi_cve_finding_independent_catalog_records_and_epss_date_guard(self):
-        create_target_and_session(self.db, "multi.example.org", "scan_multi_cve")
+        create_target_and_session(self.db, "multi.example.org", "scan_multi_cve", owner_id=self._default_owner_id())
         # Register verified API asset (Assets.is_api=True) so API context is structurally confirmed
         from core.db_service import save_discovered_assets
         save_discovered_assets(self.db, "scan_multi_cve", [], [{"url": "https://multi.example.org/api/v1/login", "status_code": 200}])
@@ -531,7 +575,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(cat2.epss_status, "UNAVAILABLE")
 
     def test_07_rejected_disputed_and_outage_preservation(self):
-        create_target_and_session(self.db, "state.example.org", "scan_state")
+        create_target_and_session(self.db, "state.example.org", "scan_state", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_state", [{
             "id": "CVE-2024-7777",
             "title": "CVE-2024-7777 Test Flaw",
@@ -645,7 +689,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
     def test_09_zero_target_leakage_to_external_apis(self):
         secret_domain = "confidential-internal-bank.ye"
         secret_url = f"https://{secret_domain}/secret-admin-portal?token=TOPSECRET123"
-        create_target_and_session(self.db, secret_domain, "scan_privacy")
+        create_target_and_session(self.db, secret_domain, "scan_privacy", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_privacy", [{
             "id": "CVE-2024-3400",
             "title": "PAN-OS Command Injection on internal gateway",
@@ -677,14 +721,14 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
     def test_10_rbac_strict_scan_ownership_and_ai_guardrails(self):
         # Create Admin, Analyst A (owner), Analyst B (other user)
         admin_u = User(username="admin_ref", email="admin_ref@yemscan.ye", hashed_password=get_password_hash("AdminP@ss2026!"), role=UserRole.admin.value, is_active=True)
-        analyst_a = User(username="analyst_a", email="a@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
-        analyst_b = User(username="analyst_b", email="b@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        analyst_a = User(username="analyst_a", email="a@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
+        analyst_b = User(username="analyst_b", email="b@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add_all([admin_u, analyst_a, analyst_b])
         self.db.commit()
 
-        t_admin = create_access_token({"sub": admin_u.username, "role": admin_u.role})
-        t_a = create_access_token({"sub": analyst_a.username, "role": analyst_a.role})
-        t_b = create_access_token({"sub": analyst_b.username, "role": analyst_b.role})
+        h_admin = self._session_headers(admin_u)
+        h_a = self._session_headers(analyst_a)
+        h_b = self._session_headers(analyst_b)
 
         create_target_and_session(self.db, "private-a.example.org", "scan_owned_a", owner_id=analyst_a.id)
         ingest_vulnerabilities(self.db, "scan_owned_a", [{
@@ -700,17 +744,18 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
 
         # Global reference sync endpoints require ADMIN role
         self.assertEqual(client.post("/api/enrichment/sync-kev").status_code, 401)
-        self.assertEqual(client.post("/api/enrichment/sync-kev", headers={"Authorization": f"Bearer {t_a}"}).status_code, 403)
-        self.assertEqual(client.post("/api/enrichment/sync-epss", headers={"Authorization": f"Bearer {t_a}"}).status_code, 403)
+        self.assertEqual(client.post("/api/enrichment/sync-kev", headers=h_a).status_code, 403)
+        self.assertEqual(client.post("/api/enrichment/sync-epss", headers=h_a).status_code, 403)
 
-        # Strict per-user ownership isolation on owned scan (blocks Anonymous, Analyst B, AND Admin!)
+        # Strict per-user ownership isolation on owned scan (IAM.4.8: 404 anti-enumeration for non-owners & Admin)
+        client.cookies.clear()
         self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities").status_code, 401)
-        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_b}"}).status_code, 403)
-        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_admin}"}).status_code, 403)
-        self.assertEqual(client.post("/api/scans/scan_owned_a/enrich", headers={"Authorization": f"Bearer {t_admin}"}).status_code, 403)
+        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_b).status_code, 404)
+        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_admin).status_code, 404)
+        self.assertEqual(client.post("/api/scans/scan_owned_a/enrich", headers=h_admin).status_code, 404)
 
         # Owner Analyst A succeeds
-        ok_resp = client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_a}"})
+        ok_resp = client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_a)
         self.assertEqual(ok_resp.status_code, 200)
         self.assertEqual(ok_resp.json()["total_vulnerabilities_found"], 1)
 
@@ -720,7 +765,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 "/api/scans/scan_owned_a/ai-report?report_type=technical&refresh=true",
                 "/api/scans/scan_owned_a/ai-report?report_type=technical&mode=deterministic_offline",
             ):
-                gone = client.get(legacy_path, headers={"Authorization": f"Bearer {t_a}"})
+                gone = client.get(legacy_path, headers=h_a)
                 self.assertEqual(gone.status_code, 404)
             spy_post.assert_not_called()
         self.assertIsNone(self.db.query(AIReports).filter_by(scan_id="scan_owned_a").first())
@@ -788,10 +833,10 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             unified = unify_and_save_vulnerabilities(self.tmp_dir, "scan_e2e_ref", nuc_findings, wap_findings)
 
-        e2e_owner = User(username="e2e_owner", email="e2e_owner@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        e2e_owner = User(username="e2e_owner", email="e2e_owner@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add(e2e_owner)
         self.db.commit()
-        e2e_headers = {"Authorization": "Bearer " + create_access_token({"sub": e2e_owner.username, "role": e2e_owner.role})}
+        e2e_headers = self._session_headers(e2e_owner)
         create_target_and_session(self.db, "e2e.example.org", "scan_e2e_ref", owner_id=e2e_owner.id)
         ingest_vulnerabilities(self.db, "scan_e2e_ref", unified)
 
@@ -907,7 +952,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         cat.enrichment_status = "VERIFIED"
         self.db.commit()
 
-        create_target_and_session(self.db, "reingest.example.org", "scan_reingest")
+        create_target_and_session(self.db, "reingest.example.org", "scan_reingest", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_reingest", [{
             "id": "CVE-2024-55555",
             "title": "Scanner Hint 5.0",
@@ -1014,25 +1059,39 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 with self.assertRaises(TargetValidationError):
                     validate_standalone_target("nuclei", f"http://{bad}/")
 
-        # Even if metadata IP is injected in env, it remains blocked; only explicit lab host passes
+        # Even if metadata IP is injected in env, it remains blocked; only explicit lab host passes in development
+        lab_reg = json.dumps([{
+            "registration_id": "lab_yemscan_local",
+            "hosts": ["lab.yemscan.local"],
+            "authorized_ports": [80, 443],
+            "allowed_schemes": ["http", "https"],
+            "network_name": "yemenscan_lab_net",
+            "description": "Test Lab Host",
+        }])
         with patch.dict(
             os.environ,
-            {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local,169.254.169.254"},
+            {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_LAB_TARGETS": lab_reg,
+                "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local,169.254.169.254",
+            },
             clear=False,
-        ):
+        ), patch("core.target_validator.resolve_and_validate_dns", return_value=["10.99.0.10"]):
             clean_dom, ips = validate_target_domain("lab.yemscan.local", check_dns=True)
             self.assertEqual(clean_dom, "lab.yemscan.local")
             self.assertTrue(len(ips) >= 1)
-            self.assertEqual(validate_standalone_target("wapiti", "http://lab.yemscan.local/"), "http://lab.yemscan.local/")
+            self.assertEqual(validate_standalone_target("wapiti", "http://lab.yemscan.local/"), "http://lab.yemscan.local")
             with self.assertRaises(TargetValidationError):
                 validate_standalone_target("nuclei", "http://169.254.169.254/latest/meta-data/")
             with self.assertRaises(TargetValidationError):
                 validate_standalone_target("nuclei", "http://127.0.0.1/")
 
         from core.runner import _sanitize_nuclei_args
-        with patch.dict(os.environ, {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": ""}, clear=False):
+        with patch.dict(os.environ, {"YEMENSCAN_ENV": "production", "YEMENSCAN_ALLOW_LOCAL_LAB": "false", "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": ""}, clear=False):
             self.assertIn("-lna", _sanitize_nuclei_args(["-l", "t.txt", "-lna", "-delay", "2"]))
-        with patch.dict(os.environ, {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local"}, clear=False):
+        with patch.dict(os.environ, {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true", "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local"}, clear=False):
             cleaned = _sanitize_nuclei_args(["-l", "t.txt", "-lna", "-delay", "2"])
             self.assertNotIn("-lna", cleaned)
             self.assertNotIn("-delay", cleaned)
@@ -1045,14 +1104,13 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             username="ai_guard_owner",
             email="ai_guard_owner@example.org",
             hashed_password=get_password_hash("StrongTestPass!99"),
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         self.db.add(owner)
         self.db.commit()
         self.db.refresh(owner)
-        token = create_access_token({"sub": owner.username, "user_id": owner.id, "role": owner.role, "email": owner.email})
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = self._session_headers(owner)
 
         scan_id = "scan_ai_guard_fidelity"
         create_target_and_session(self.db, "ai-guard.example.org", scan_id, owner_id=owner.id)
@@ -1444,11 +1502,12 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 json.dump(raw_payload, fh)
             raw_bytes_before = open(wap_file, "rb").read()
 
-            tgt = Targets(domain_name="repair-test.local")
+            owner_id = self._default_owner_id()
+            tgt = Targets(domain_name="repair-test.local", owner_id=owner_id)
             self.db.add(tgt)
             self.db.flush()
-            self.db.add(ScanSessions(scan_id=sid_with_raw, target_id=tgt.id, status="completed"))
-            self.db.add(ScanSessions(scan_id=sid_no_raw, target_id=tgt.id, status="completed"))
+            self.db.add(ScanSessions(scan_id=sid_with_raw, target_id=tgt.id, owner_id=owner_id, status="completed"))
+            self.db.add(ScanSessions(scan_id=sid_no_raw, target_id=tgt.id, owner_id=owner_id, status="completed"))
 
             cat = VulnerabilityCatalog(title="Cross-Site Scripting (XSS)", enrichment_status="NOT_APPLICABLE")
             self.db.add(cat)
@@ -1536,7 +1595,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.add(legacy_cat)
         self.db.commit()
 
-        create_target_and_session(self.db, "isolation-test.local", "scan_cat_iso")
+        create_target_and_session(self.db, "isolation-test.local", "scan_cat_iso", owner_id=self._default_owner_id())
         findings_in = [
             {
                 "id": "WAP-RUNTIME-0001",
@@ -2003,7 +2062,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             u_1615 = unify_and_save_vulnerabilities(d1, "replay_1615", n_1615, w_1615)
 
-        create_target_and_session(self.db, "skyway-trave.onrender.com", "replay_1615")
+        create_target_and_session(self.db, "skyway-trave.onrender.com", "replay_1615", owner_id=self._default_owner_id())
         f_rows_1615 = ingest_vulnerabilities(self.db, "replay_1615", u_1615)
         ser_1615 = [
             _serialize_finding_with_catalog(f, self.db.query(VulnerabilityCatalog).get(f.catalog_id), db=self.db)
@@ -2312,7 +2371,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
 
         # 7. Verified API context via same-origin Kiterunner prefix + application/json
         from core.db_service import save_discovered_assets
-        create_target_and_session(self.db, "api-ctx.example.org", "scan_api_prefix")
+        create_target_and_session(self.db, "api-ctx.example.org", "scan_api_prefix", owner_id=self._default_owner_id())
         save_discovered_assets(
             self.db,
             "scan_api_prefix",
@@ -2414,7 +2473,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 }],
             },
         })
-        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27")
+        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27", owner_id=self._default_owner_id())
         f_multi = ingest_vulnerabilities(self.db, "scan_cvss_27", [{
             "id": "CVE-2024-88881",
             "title": "CVE-2024-88881 Multi-Authority Test",
@@ -2488,7 +2547,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         with patch.dict(os.environ, {"YEMENSCAN_DISABLE_REDIRECT_TRIAGE": "true"}), \
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             u_git = unify_and_save_vulnerabilities(d_git, "scan_cvss_27_git", [by_tid["git-config"]], [])
-        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27_git")
+        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27_git", owner_id=self._default_owner_id())
         f_git = ingest_vulnerabilities(self.db, "scan_cvss_27_git", u_git)[0]
         ser_git = _serialize_finding_with_catalog(f_git, self.db.get(VulnerabilityCatalog, f_git.catalog_id), db=self.db)
         # Reference CVSS remains NULL/UNAVAILABLE; Scanner-Published CVSS fully preserved & eligible!
@@ -2877,11 +2936,11 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
 
         # Admin RBAC on all enrichment management endpoints
         admin_u = User(username="adm_p5", email="adm_p5@yemscan.ye", hashed_password=get_password_hash("AdminP@ss2026!"), role=UserRole.admin.value, is_active=True)
-        user_u = User(username="usr_p5", email="usr_p5@yemscan.ye", hashed_password=get_password_hash("UserP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        user_u = User(username="usr_p5", email="usr_p5@yemscan.ye", hashed_password=get_password_hash("UserP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add_all([admin_u, user_u])
         self.db.commit()
-        t_adm = create_access_token({"sub": admin_u.username, "role": admin_u.role})
-        t_usr = create_access_token({"sub": user_u.username, "role": user_u.role})
+        h_adm = self._session_headers(admin_u)
+        h_usr = self._session_headers(user_u)
         client = TestClient(app)
 
         for ep in (
@@ -2890,11 +2949,12 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             "/api/enrichment/check-cwe-version",
             "/api/enrichment/sync-cwe-owasp",
         ):
+            client.cookies.clear()
             self.assertEqual(client.post(ep).status_code, 401, msg=f"Expected 401 anon on {ep}")
-            self.assertEqual(client.post(ep, headers={"Authorization": f"Bearer {t_usr}"}).status_code, 403, msg=f"Expected 403 analyst on {ep}")
+            self.assertEqual(client.post(ep, headers=h_usr).status_code, 403, msg=f"Expected 403 user on {ep}")
 
         with patch("core.enrichment_service.check_mitre_cwe_release_version", return_value={"status": "VERIFIED", "local_version": "4.21", "upstream_version": "4.21", "update_available": False}):
-            r_adm = client.post("/api/enrichment/check-cwe-version", headers={"Authorization": f"Bearer {t_adm}"})
+            r_adm = client.post("/api/enrichment/check-cwe-version", headers=h_adm)
             self.assertEqual(r_adm.status_code, 200)
             self.assertEqual(r_adm.json()["status"], "VERIFIED")
 

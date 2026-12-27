@@ -248,7 +248,7 @@ class ReportAssetEntry(StrictImmutableModel):
 
     asset_alias: str = Field(..., min_length=2, max_length=64)
     asset_type: str = Field(..., min_length=1, max_length=64)
-    display_value: str = Field(..., min_length=1, max_length=512)
+    display_value: str = Field(..., min_length=1, max_length=2048)
     scope_status: str = Field(..., min_length=1, max_length=64)
     is_api: bool = False
     open_ports: Tuple[int, ...] = ()
@@ -265,13 +265,13 @@ class ReportFindingEntry(StrictImmutableModel):
     asset_alias: str = Field(..., min_length=2, max_length=64)
     finding_category: Literal["vulnerability", "technology_detection", "informational"]
     title: str = Field(..., min_length=1, max_length=512)
-    description: str = Field(..., min_length=1, max_length=4000)
+    description: Optional[str] = Field(default=None, max_length=4000)
     source_tool: str = Field(..., min_length=1, max_length=64)
     source_rule: str = Field(..., min_length=1, max_length=256)
     affected_location: str = Field(..., min_length=1, max_length=2048)
     scanner_severity: str = Field(..., min_length=1, max_length=32)
     effective_severity: str = Field(..., min_length=1, max_length=32)
-    severity_source: str = Field(..., min_length=1, max_length=64)
+    severity_source: str = Field(..., min_length=1, max_length=128)
     verification_status: str = Field(..., min_length=1, max_length=64)
     is_api_context: bool = False
     enrichment_references: Tuple[ReportEnrichmentEntry, ...] = ()
@@ -420,7 +420,14 @@ class ReportDocument(StrictImmutableModel):
                 f"({self.unique_finding_count}) — silent finding omission is forbidden."
             )
         if self.provenance.report_origin == "deterministic_rule_engine":
-            if self.scan_level_claims or self.remediation_priorities or self.key_recommendations:
+            if (
+                self.scan_level_claims
+                or self.dedup_analysis_claims
+                or self.dedup_impact_claims
+                or self.dedup_risk_claims
+                or self.remediation_priorities
+                or self.key_recommendations
+            ):
                 raise ValueError("deterministic_rule_engine report must contain zero AI claims.")
         return self
 

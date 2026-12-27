@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from database import Base, SessionLocal, engine
 from models import (
+    AuditLog,
     Targets,
     ScanSessions,
     Assets,
@@ -43,6 +44,8 @@ from core.db_service import (
     get_or_set_system_setting,
 )
 
+from core.log_sanitizer import install_operational_log_sanitizer
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +53,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("yemenscan.init_db")
+install_operational_log_sanitizer(logger)
 
 
 def _migrate_nuclei_templates_to_17_columns_pg(conn) -> None:
@@ -121,17 +125,155 @@ def migrate_schema() -> bool:
 
     if dialect == "postgresql":
         pg_migrations = [
+            # Normalize legacy roles to the two-role model (admin, user) & enforce DB3-aligned role check
+            "UPDATE users SET role = 'user' WHERE role NOT IN ('admin', 'user');",
+            # IAM Phase 04: Profile persistence (full_name, updated_at) & atomic session revocation fence (auth_version)
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_version INTEGER NOT NULL DEFAULT 1;",
+            # IAM Phase 05 (IAM.5.1): Persistent, append-only immutable audit_logs table & PostgreSQL triggers
+            """CREATE TABLE IF NOT EXISTS audit_logs (
+                id SERIAL PRIMARY KEY,
+                event_id VARCHAR(64) NOT NULL UNIQUE,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                category VARCHAR(40) NOT NULL,
+                event_type VARCHAR(80) NOT NULL,
+                severity VARCHAR(20) NOT NULL DEFAULT 'Info',
+                actor_user_id INTEGER NULL,
+                actor_username VARCHAR(120) NULL,
+                actor_role VARCHAR(40) NULL,
+                target_type VARCHAR(60) NULL,
+                target_id VARCHAR(120) NULL,
+                component VARCHAR(60) NOT NULL DEFAULT 'IAM',
+                outcome VARCHAR(20) NOT NULL,
+                summary VARCHAR(500) NOT NULL,
+                ip_address VARCHAR(64) NULL,
+                details JSONB NULL
+            );""",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs (created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_category ON audit_logs (category);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_event_type ON audit_logs (event_type);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_outcome ON audit_logs (outcome);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_user_id ON audit_logs (actor_user_id);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_username ON audit_logs (actor_username);",
+            """CREATE OR REPLACE FUNCTION prevent_audit_logs_mutation()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                RAISE EXCEPTION 'audit_logs is append-only and immutable: % operations are strictly prohibited.', TG_OP;
+            END;
+            $$ LANGUAGE plpgsql;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgname = 'trg_audit_logs_block_update_delete'
+                      AND tgrelid = 'audit_logs'::regclass
+                ) THEN
+                    CREATE TRIGGER trg_audit_logs_block_update_delete
+                    BEFORE UPDATE OR DELETE ON audit_logs
+                    FOR EACH ROW EXECUTE FUNCTION prevent_audit_logs_mutation();
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgname = 'trg_audit_logs_block_truncate'
+                      AND tgrelid = 'audit_logs'::regclass
+                ) THEN
+                    CREATE TRIGGER trg_audit_logs_block_truncate
+                    BEFORE TRUNCATE ON audit_logs
+                    FOR EACH STATEMENT EXECUTE FUNCTION prevent_audit_logs_mutation();
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'ck_users_role_valid' AND conrelid = 'users'::regclass
+                ) THEN
+                    ALTER TABLE users ADD CONSTRAINT ck_users_role_valid CHECK (role IN ('admin', 'user'));
+                END IF;
+            END $$;""",
             # Targets
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS organization VARCHAR(255);",
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS description TEXT;",
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS last_scanned_at TIMESTAMP WITH TIME ZONE;",
-            "ALTER TABLE targets ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL;",
+            "ALTER TABLE targets ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE RESTRICT;",
+            # IAM.2.2 & IAM.2.8: Replace legacy global domain_name uniqueness with owner-scoped (owner_id, domain_name)
+            "DROP INDEX IF EXISTS ix_targets_domain_name;",
+            """DO $$ DECLARE
+                c_name TEXT;
+            BEGIN
+                FOR c_name IN
+                    SELECT con.conname
+                    FROM pg_constraint con
+                    JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
+                    WHERE con.conrelid = 'targets'::regclass
+                      AND con.contype = 'u'
+                      AND array_length(con.conkey, 1) = 1
+                      AND att.attname = 'domain_name'
+                LOOP
+                    EXECUTE format('ALTER TABLE targets DROP CONSTRAINT IF EXISTS %I', c_name);
+                END LOOP;
+            END $$;""",
+            "CREATE INDEX IF NOT EXISTS ix_targets_domain_name_lookup ON targets (domain_name);",
+            "CREATE INDEX IF NOT EXISTS ix_targets_owner_id ON targets (owner_id);",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'uq_targets_owner_domain' AND conrelid = 'targets'::regclass
+                ) THEN
+                    IF NOT EXISTS (
+                        SELECT owner_id, domain_name FROM targets
+                        WHERE owner_id IS NOT NULL
+                        GROUP BY owner_id, domain_name HAVING COUNT(*) > 1
+                    ) THEN
+                        ALTER TABLE targets ADD CONSTRAINT uq_targets_owner_domain UNIQUE (owner_id, domain_name);
+                    END IF;
+                END IF;
+            END $$;""",
             # ScanSessions
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS current_stage VARCHAR(50);",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS progress INTEGER DEFAULT 0;",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS stats_summary JSONB;",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS execution_logs JSONB;",
-            "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL;",
+            "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE RESTRICT;",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_id ON scan_sessions (owner_id);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_started ON scan_sessions (owner_id, started_at DESC);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_status ON scan_sessions (status);",
+            # IAM.2.8 (DB3-aligned): Tighten owner_id FKs to ON DELETE RESTRICT & NOT NULL once unowned rows are cleared
+            """DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'targets_owner_id_fkey'
+                      AND conrelid = 'targets'::regclass
+                      AND confdeltype <> 'r'
+                ) THEN
+                    ALTER TABLE targets DROP CONSTRAINT targets_owner_id_fkey;
+                    ALTER TABLE targets ADD CONSTRAINT targets_owner_id_fkey
+                        FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE RESTRICT;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'scan_sessions_owner_id_fkey'
+                      AND conrelid = 'scan_sessions'::regclass
+                      AND confdeltype <> 'r'
+                ) THEN
+                    ALTER TABLE scan_sessions DROP CONSTRAINT scan_sessions_owner_id_fkey;
+                    ALTER TABLE scan_sessions ADD CONSTRAINT scan_sessions_owner_id_fkey
+                        FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE RESTRICT;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM targets WHERE owner_id IS NULL) THEN
+                    ALTER TABLE targets ALTER COLUMN owner_id SET NOT NULL;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM scan_sessions WHERE owner_id IS NULL) THEN
+                    ALTER TABLE scan_sessions ALTER COLUMN owner_id SET NOT NULL;
+                END IF;
+            END $$;""",
             # Assets
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS asset_type VARCHAR(50) DEFAULT 'web_service';",
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS status_code INTEGER;",
@@ -179,6 +321,9 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS vuln_status VARCHAR(50);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS is_disputed BOOLEAN NOT NULL DEFAULT FALSE;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_status VARCHAR(30) NOT NULL DEFAULT 'PENDING';",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_status SET DEFAULT 'PENDING';",
+            "ALTER TABLE system_settings ALTER COLUMN description TYPE TEXT;",
+            "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_source VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_error TEXT;",
@@ -213,12 +358,8 @@ def migrate_schema() -> bool:
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_2021_list JSONB;",
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_api_2023_list JSONB;",
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS source_url VARCHAR(500);",
-            # Non-destructively clear deprecated default CVSS columns if they still exist in legacy PG table
-            """DO $$ BEGIN
-                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='cwe_definitions' AND column_name='default_cvss_score') THEN
-                    UPDATE cwe_definitions SET default_cvss_score = NULL, default_cvss_vector = NULL WHERE default_cvss_score IS NOT NULL OR default_cvss_vector IS NOT NULL;
-                END IF;
-            END $$;""",
+            # Remove deprecated default CVSS columns from legacy PG table (removed from CWEDefinition ORM)
+            "ALTER TABLE cwe_definitions DROP COLUMN IF EXISTS default_cvss_score, DROP COLUMN IF EXISTS default_cvss_vector;",
             # CISAKEVEntry Atomic Mirror Table Extensions
             """CREATE TABLE IF NOT EXISTS cisa_kev_entries (
                 cve_id VARCHAR(50) PRIMARY KEY,
@@ -293,8 +434,8 @@ def migrate_schema() -> bool:
                 published_at TIMESTAMP WITH TIME ZONE
             );""",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_template_repo_single_active ON template_repository_versions (status) WHERE status = 'active';",
-            "CREATE INDEX IF NOT EXISTS ix_template_repo_version_commit ON template_repository_versions (upstream_commit);",
-            "CREATE INDEX IF NOT EXISTS ix_template_repo_version_hash ON template_repository_versions (snapshot_hash);",
+            "DROP INDEX IF EXISTS ix_template_repo_version_commit;",
+            "DROP INDEX IF EXISTS ix_template_repo_version_hash;",
             # NucleiTemplates Catalog
             """CREATE TABLE IF NOT EXISTS nuclei_templates (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -319,7 +460,7 @@ def migrate_schema() -> bool:
                 CONSTRAINT uq_nuclei_templates_repo_tid UNIQUE (repository_version_id, template_id),
                 CONSTRAINT uq_nuclei_templates_repo_path UNIQUE (repository_version_id, relative_path)
             );""",
-            "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_id ON nuclei_templates (repository_version_id);",
+            "DROP INDEX IF EXISTS ix_nuclei_templates_repo_id;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_template_id ON nuclei_templates (template_id);",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_severity ON nuclei_templates (severity);",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_sev ON nuclei_templates (repository_version_id, severity);",
@@ -330,11 +471,23 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_name_fts ON nuclei_templates USING gin (to_tsvector('english', COALESCE(name, '')));",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_seq_eligible ON nuclei_templates (repository_version_id) WHERE sequential_eligible = TRUE;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_ind_eligible ON nuclei_templates (repository_version_id) WHERE independent_eligible = TRUE;",
-            # Performance & Reference Enrichment Indexes
+            # Performance & Reference Enrichment Indexes (drop redundant/unused indexes)
             "CREATE INDEX IF NOT EXISTS ix_targets_owner_id ON targets (owner_id);",
             "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_id ON scan_sessions (owner_id);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_source ON vulnerability_findings (source);",
-            "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_raw_gin ON vulnerability_findings USING gin (raw_output);",
+            "DROP INDEX IF EXISTS ix_vulnerability_findings_raw_gin;",
+            "DROP INDEX IF EXISTS ix_cwe_definitions_owasp2021;",
+            "DROP INDEX IF EXISTS ix_cisa_kev_entries_ransomware;",
+            "DROP INDEX IF EXISTS ix_ai_reports_id;",
+            "DROP INDEX IF EXISTS ix_assets_id;",
+            "DROP INDEX IF EXISTS ix_audit_logs_id;",
+            "DROP INDEX IF EXISTS ix_finding_cve_links_id;",
+            "DROP INDEX IF EXISTS ix_scan_sessions_id;",
+            "DROP INDEX IF EXISTS ix_system_settings_id;",
+            "DROP INDEX IF EXISTS ix_targets_id;",
+            "DROP INDEX IF EXISTS ix_users_id;",
+            "DROP INDEX IF EXISTS ix_vulnerability_catalog_id;",
+            "DROP INDEX IF EXISTS ix_vulnerability_findings_id;",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_is_cisa_kev ON vulnerability_catalog (is_cisa_kev);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cvss_status ON vulnerability_catalog (cvss_status);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_enrichment_status ON vulnerability_catalog (enrichment_status);",
@@ -345,9 +498,7 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_finding_id ON finding_cve_links (finding_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_catalog_id ON finding_cve_links (catalog_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_cve_id ON finding_cve_links (cve_id);",
-            "CREATE INDEX IF NOT EXISTS ix_cwe_definitions_owasp2021 ON cwe_definitions (owasp_2021);",
             "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_active ON cisa_kev_entries (is_active);",
-            "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_ransomware ON cisa_kev_entries (known_ransomware_campaign_use);",
             "CREATE INDEX IF NOT EXISTS ix_assets_asset_type ON assets (asset_type);",
             "CREATE INDEX IF NOT EXISTS ix_system_settings_key ON system_settings (key);",
             # Synchronize sequences after migrations/imports

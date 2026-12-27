@@ -85,6 +85,7 @@ _PRIORITY_AR: Dict[str, str] = {
     "high": "عالٍ (High)",
     "medium": "متوسط (Medium)",
     "low": "منخفض (Low)",
+    "informational_only": "معلوماتي فقط (Informational Only)",
 }
 
 _TOOL_STATUS_AR: Dict[str, str] = {
@@ -289,7 +290,7 @@ def label_priority(val: Optional[str], lang: ReportLanguage) -> str:
     low = val.strip().lower()
     if lang == "ar":
         return _PRIORITY_AR.get(low, val)
-    return low.capitalize()
+    return low.replace("_", " ").title()
 
 
 def label_tool_status(val: str, lang: ReportLanguage) -> str:
@@ -333,6 +334,80 @@ def label_availability(val: str, lang: ReportLanguage) -> str:
 def label_enrichment_status(val: str, lang: ReportLanguage) -> str:
     up = (val or "").strip().upper()
     return _ENRICHMENT_STATUS_AR.get(up, val) if lang == "ar" else up.replace("_", " ").title()
+
+
+_SCOPE_STATUS_AR: Dict[str, str] = {
+    "in_scope_full": "ضمن النطاق الكامل",
+    "in_scope": "ضمن النطاق",
+    "in_scope_partial": "ضمن النطاق الجزئي",
+    "out_of_scope": "خارج النطاق",
+    "third_party": "طرف ثالث",
+}
+
+_COVERAGE_STATUS_AR: Dict[str, str] = {
+    "complete": "تغطية مكتملة",
+    "partial_coverage": "تغطية جزئية",
+    "incomplete": "تغطية غير مكتملة",
+    "not_started": "لم يبدأ",
+    "zero_findings_completed_scan": "فحص مكتمل بدون نتائج مرصودة",
+    "zero_findings_incomplete_scan": "فحص غير مكتمل بدون نتائج",
+    "zero_findings_failed_scan": "فحص متعثر بدون نتائج",
+    "zero_findings_no_vuln_scanner": "بدون تشغيل ماسح ثغرات",
+}
+
+_EXECUTION_ENV_AR: Dict[str, str] = {
+    "production": "بيئة إنتاجية",
+    "isolated_dev_test": "بيئة اختبار معزولة",
+    "external_synthetic_test": "بيئة اختبار اصطناعي خارجي",
+}
+
+_EVIDENCE_TYPE_AR: Dict[str, str] = {
+    "scanner_output": "مخرجات أداة الفحص",
+    "http_exchange": "تبادل HTTP",
+    "http_response": "استجابة HTTP",
+    "http_request": "طلب HTTP",
+    "raw_artifact": "مخرج فحص خام",
+}
+
+_KNOWLEDGE_TYPE_AR: Dict[str, str] = {
+    "project_kb": "قاعدة معرفة المشروع (PKB)",
+    "security_kb": "قاعدة المعرفة الأمنية (SKB)",
+}
+
+
+def label_scope_status(val: str, lang: ReportLanguage) -> str:
+    low = (val or "").strip().lower()
+    if lang == "ar":
+        return _SCOPE_STATUS_AR.get(low, val)
+    return low.replace("_", " ").title()
+
+
+def label_coverage_status(val: str, lang: ReportLanguage) -> str:
+    low = (val or "").strip().lower()
+    if lang == "ar":
+        return _COVERAGE_STATUS_AR.get(low, val)
+    return low.replace("_", " ").title()
+
+
+def label_execution_env(val: str, lang: ReportLanguage) -> str:
+    low = (val or "").strip().lower()
+    if lang == "ar":
+        return _EXECUTION_ENV_AR.get(low, val)
+    return low.replace("_", " ").title()
+
+
+def label_evidence_type(val: str, lang: ReportLanguage) -> str:
+    low = (val or "").strip().lower()
+    if lang == "ar":
+        return _EVIDENCE_TYPE_AR.get(low, val)
+    return low.replace("_", " ").title()
+
+
+def label_knowledge_type(val: str, lang: ReportLanguage) -> str:
+    low = (val or "").strip().lower()
+    if lang == "ar":
+        return _KNOWLEDGE_TYPE_AR.get(low, val)
+    return "Project KB" if low == "project_kb" else ("Security KB" if low == "security_kb" else val)
 
 
 def localize_text(text: str, lang: ReportLanguage) -> str:
@@ -515,7 +590,7 @@ def localize_claim_presentation(
                 "على مستوى المتصفح (Browser Defense-in-Depth) ضد تنفيذ السكربتات غير المصرح بها، وتحميل الإضافات، "
                 "والتضمين داخل إطارات غير موثوقة (Framing)، وتغيير Base URI، وإرسال النماذج إلى وجهات غير مقصودة عند وجود نقاط ضعف أخرى."
             ).replace("  ", " ").strip()
-        elif claim_type == "risk_interpretation":
+        elif claim_type == "risk_interpretation" and "wapiti" in low and "medium" in low and "cvss" in low:
             translated_stmt = (
                 f"يبقى تفسير المخاطر {target_ctx} مقيدًا بحدود الفحص الخارجي الآلي: صنّفت أداة Wapiti الملاحظة بشدة متوسطة (Medium) "
                 "دون توفر درجة CVSS رسمية، وتُعد مشكلات تهيئة CSP ضعفًا في طبقة الدفاع بالعمق وليست ناقل استغلال مستقل بذاته. "
@@ -528,7 +603,7 @@ def localize_claim_presentation(
                 f"Content-Security-Policy عبر تقييد توجيهات ({'، '.join(permissive_dirs) if permissive_dirs else 'script-src، object-src، default-src'}) "
                 f"وتعريف توجيهات ({'، '.join(missing_dirs) if missing_dirs else 'frame-ancestors، base-uri، form-action'}) بصورة صريحة."
             ).replace("  ", " ").strip()
-        elif claim_type == "remediation_priority":
+        elif claim_type == "remediation_priority" and "medium" in low and "cvss" in low and ("without" in low or "unavailable" in low):
             prio_lbl = label_priority(remediation_priority or "medium", "ar")
             translated_stmt = (
                 f"تُقيَّم أولوية المعالجة {target_ctx} بدرجة ({prio_lbl})، استنادًا إلى الشدة المتوسطة المرصودة بأداة الفحص "
@@ -539,7 +614,7 @@ def localize_claim_presentation(
     translated_rat = priority_rationale
     if priority_rationale:
         rlow = priority_rationale.lower()
-        if is_csp and ("wapiti" in rlow or "csp" in rlow) and ("defense-in-depth" in rlow or "cvss" in rlow):
+        if is_csp and "wapiti" in rlow and "medium" in rlow and ("defense-in-depth" in rlow or "cvss" in rlow):
             owasp_r = _extract_tokens(r"\b(?:A\d{2}:\d{4}|API\d+:\d{4})-[A-Za-z][A-Za-z0-9 /&-]*?(?=(?:\s*/\s*|\s*\)|\s*\.|\s*,|$))", priority_rationale)
             owasp_clause = f" ({' / '.join(owasp_r)})" if owasp_r else ""
             translated_rat = (
@@ -614,8 +689,18 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
         or "from this batch" in low
         or "this batch contains no" in low
         or "this coverage batch" in low
+        or "coverage-only batch" in low
+        or "batch payload" in low
+        or "scan_coverage_assessment batch" in low
         or "batch evidence and findings arrays are empty" in low
-    ) and ("evidence" in low or "ev_" in low or "a_" in low or "enrichment_references" in low or "findings arrays" in low):
+    ) and (
+        "evidence" in low
+        or "ev_" in low
+        or "a_" in low
+        or "enrichment_references" in low
+        or "findings arrays" in low
+        or "finding" in low
+    ):
         assets = _extract_tokens(r"\bA_\d{4,}\b", raw)
         key = "batch_scoped_no_evidence_for_assets"
         if is_ar:
@@ -646,11 +731,46 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
             ),
         )
 
-    # 3. Automated black-box scan / no exploitation proof / analyst review required
+    # 2b. Request-only / curl-only scanner evidence excerpts omitting HTTP response status, headers, or bodies
+    if (
+        "response body" in low
+        or "response bodies" in low
+        or "response payload" in low
+        or "curl request" in low
+        or "curl get request" in low
+        or "request commands only" in low
+        or "response content is missing" in low
+    ) and (
+        "omit" in low
+        or "without" in low
+        or "does not include" in low
+        or "lacks" in low
+        or "absent" in low
+        or "missing" in low
+        or low.startswith("http response status codes")
+    ):
+        return (
+            "scan_wide",
+            "evidence_omits_http_response_body",
+            (
+                "توثّق بعض مقتطفات الأدلة أوامر طلب الفحص (مثل curl) دون تضمين رموز حالة استجابة HTTP أو ترويساتها أو محتوى الاستجابة؛ لذا يلزم فحص الاستجابات الفعلية يدويًا قبل الجزم بانكشاف بيانات حساسة."
+                if is_ar
+                else "Recorded scanner evidence excerpts capture request commands without full HTTP response status codes, headers, or bodies; manual inspection of live HTTP responses is required before confirming sensitive exposure."
+            ),
+        )
+
+    # 3. Automated black-box scan / open template signature observations / no exploitation proof
     if (
         ("black-box" in low or "black box" in low or "automated" in low)
         and ("exploit" in low or "confirm" in low or "review" in low or "observation" in low or "passive" in low)
-    ) or ("do not prove active exploitation" in low) or ("does not prove" in low and "exploit" in low):
+    ) or ("do not prove active exploitation" in low) or ("does not prove" in low and "exploit" in low) or (
+        ("template signature observation" in low or "template observations" in low or "verification_status" in low)
+        and ("open" in low or "manual" in low or "proof" in low or "false positive" in low)
+    ) or (
+        "scan completion" in low and ("does not establish" in low or "absence of" in low)
+    ) or (
+        "custom business logic" in low and "zero-day" in low
+    ):
         return (
             "scan_wide",
             "automated_blackbox_no_exploit_proof",
@@ -672,6 +792,9 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
         or "no published" in low
         or "lack published" in low
         or "lack official" in low
+        or "missing" in low
+        or low.startswith("official cvss score")
+        or low.startswith("official published cvss score")
     ):
         return (
             "scan_wide",
@@ -721,6 +844,26 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
                 "لم تتضمن حزمة الفحص ترويسات استجابة HTTP الكاملة أو وجهات إعادة التوجيه (مثل HTTP 308) أو تفاصيل سلوك البروتوكول والنماذج لجميع الأصول."
                 if is_ar
                 else "Full HTTP response headers, redirect destinations (e.g., HTTP 308), protocol handling details, and application form/endpoint telemetry were not included in the scan payload."
+            ),
+        )
+
+    # 5c. Independent single-tool scan scope (MUST precede partial sequential tool disclosure!)
+    if (
+        "independent single-tool" in low
+        or "independent_single_tool_scope" in low
+        or ("independent" in low and ("mode" in low or "single-tool" in low or "standalone" in low))
+        or ("unexecuted" in low and ("sequential tools" in low or "standalone" in low or "subfinder" in low))
+    ):
+        tool_match = re.search(r"independent(?:\s+single-tool)?\s+mode\s*\(([A-Za-z0-9_.-]+)\)", raw, re.I)
+        tool_suffix_ar = f" ({tool_match.group(1)})" if tool_match else ""
+        tool_suffix_en = f" ({tool_match.group(1)})" if tool_match else ""
+        return (
+            "scan_wide",
+            "independent_single_tool_scope",
+            (
+                f"نُفّذ الفحص في وضع الفحص المستقل لأداة واحدة{tool_suffix_ar}؛ لم تُشغّل مراحل الاستطلاع المتسلسلة أو أدوات الفحص الأخرى عمدًا، وتقتصر التغطية على نطاق هذه الأداة فقط."
+                if is_ar
+                else f"Scan executed in independent single-tool mode{tool_suffix_en}; multi-stage sequential discovery and other scanner stages were intentionally not executed, so coverage is bounded to this tool only."
             ),
         )
 
@@ -774,6 +917,30 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
             ),
         )
 
+    # 9b. Unpopulated asset service/technology metadata (when probing/fingerprinting stages did not populate webserver/ports/tech)
+    if (
+        "webserver" in low
+        or "open_ports" in low
+        or "open ports" in low
+        or "technology stack metadata" in low
+        or "web server software" in low
+    ) and (
+        "null" in low
+        or "empty" in low
+        or "unknown" in low
+        or "unpopulated" in low
+        or low.startswith("webserver, open ports")
+    ):
+        return (
+            "scan_wide",
+            "unpopulated_asset_service_metadata",
+            (
+                "بيانات تعريف الخدمة على الأصول (نوع خادم الويب والمنافذ المفتوحة وحزمة التقنيات) غير مأهولة في لقطة الفحص هذه لعدم تشغيل مراحل البصمة التقنية."
+                if is_ar
+                else "Asset service metadata fields (webserver, open ports, HTTP status code, and technology stack) are unpopulated in this scan snapshot because service fingerprinting stages were not executed."
+            ),
+        )
+
     # 10. Specific CSP allowlist tailoring (finding-specific!)
     if ("allowlist" in low or "front-end assets" in low or "compatibility" in low) and (
         "directive" in low or "recaptcha" in low or "vercel" in low or "enforcement" in low or "policy" in low
@@ -792,8 +959,8 @@ def classify_and_localize_limitation(text: str, lang: ReportLanguage) -> Tuple[s
     if "skb" in low and ("human signoff" in low or "pending" in low or "excluded" in low):
         return "scan_wide", "skb_pending_signoff", localize_text(raw, lang)
 
-    # Default: localize if exact match exists, classify as finding_specific if it references F_xxxx
+    # Default: localize if exact match exists, classify as finding_specific if it references F_xxxx / EV_xxxx / EREF_xxxx
     loc = localize_text(raw, lang)
-    scope = "finding_specific" if re.search(r"\bF_\d{4,}\b", raw) else "scan_wide"
+    scope = "finding_specific" if re.search(r"\b(?:F|EV|EREF)_\d{4,}\b", raw) else "scan_wide"
     norm_key = "other:" + re.sub(r"[^a-z0-9]+", "_", low)[:64]
     return scope, norm_key, loc

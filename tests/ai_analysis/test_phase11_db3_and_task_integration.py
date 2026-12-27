@@ -119,7 +119,7 @@ def _seed_synthetic_db3_scan(
     db,
     *,
     owner_username: str = "analyst_a",
-    role: str = "analyst",
+    role: str = "user",
 ) -> Tuple[int, str, str]:
     """Seeds one synthetic DB3 user + scan_job + stage + artifact + asset + finding + NVD CVE-2023-34362 ref."""
     user = db.query(TargetUser).filter(TargetUser.username == owner_username).first()
@@ -475,8 +475,8 @@ class TestPhase11DB3AndTaskIntegration(unittest.TestCase):
     def test_02_owner_isolation_and_admin_non_exemption(self) -> None:
         with self.SessionLocal() as db:
             with db.begin():
-                owner_a, scan_a, _ = _seed_synthetic_db3_scan(db, owner_username="iso_owner_a", role="analyst")
-                owner_b, _, _ = _seed_synthetic_db3_scan(db, owner_username="iso_owner_b", role="analyst")
+                owner_a, scan_a, _ = _seed_synthetic_db3_scan(db, owner_username="iso_owner_a", role="user")
+                owner_b, _, _ = _seed_synthetic_db3_scan(db, owner_username="iso_owner_b", role="user")
                 admin_c, _, _ = _seed_synthetic_db3_scan(db, owner_username="iso_admin_c", role="admin")
 
         acc_a = AccessContext(owner_id=owner_a, scan_id=scan_a)
@@ -1146,22 +1146,29 @@ class TestPhase11DB3AndTaskIntegration(unittest.TestCase):
 
         with self.SessionLocal() as db:
             with db.begin():
-                owner_id, scan_id, _ = _seed_synthetic_db3_scan(db, owner_username="api_owner", role="analyst")
-                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="api_other", role="analyst")
+                owner_id, scan_id, _ = _seed_synthetic_db3_scan(db, owner_username="api_owner", role="user")
+                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="api_other", role="user")
                 admin_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="api_admin", role="admin")
-                viewer_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="api_viewer", role="viewer")
+                viewer_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="api_viewer", role="invalid_role")
 
         app = FastAPI()
         app.include_router(isae_router)
         client = _DirectASGIClient(app)
 
         # 1. Unauthenticated request -> HTTP 401
-        r_unauth = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={"model_id": "gemini-3.8-flash"})
+        r_unauth = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={})
         self.assertEqual(r_unauth.status_code, 401)
 
-        # 2. Default production dependency -> HTTP 503 (`ISAE_PRODUCTION_MODE_BLOCKED`)
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="analyst", is_active=True)
-        r_prod_503 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={"model_id": "gemini-3.8-flash"})
+        # 2. ProductionModeBlockedError -> HTTP 503 (`ISAE_PRODUCTION_MODE_BLOCKED`)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="user", is_active=True)
+
+        class _BlockedProdSvc:
+            def request_analysis(self, **kwargs):
+                del kwargs
+                raise ProductionModeBlockedError("ISAE_PRODUCTION_MODE_BLOCKED: production disabled")
+
+        app.dependency_overrides[get_isae_analysis_service] = lambda: _BlockedProdSvc()
+        r_prod_503 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={})
         self.assertEqual(r_prod_503.status_code, 503)
         self.assertIn("ISAE_PRODUCTION_MODE_BLOCKED", r_prod_503.text)
 
@@ -1177,37 +1184,39 @@ class TestPhase11DB3AndTaskIntegration(unittest.TestCase):
         )
         app.dependency_overrides[get_isae_analysis_service] = lambda: svc
 
-        # 4. Viewer role attempting POST -> HTTP 403
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=viewer_id, role="viewer", is_active=True)
-        r_viewer = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={"model_id": "gemini-3.8-flash"})
+        # 4. Invalid/non-allowed role attempting POST -> HTTP 403
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=viewer_id, role="invalid_role", is_active=True)
+        r_viewer = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={})
         self.assertEqual(r_viewer.status_code, 403)
 
-        # 5. Client attempting to inject `publishable=True` or `api_key` -> HTTP 422 (`extra="forbid"`)
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="analyst", is_active=True)
-        r_forbid = client.post(
-            f"/api/v2/isae/scans/{scan_id}/analyses",
-            json={"model_id": "gemini-3.8-flash", "publishable": True},
-        )
-        self.assertEqual(r_forbid.status_code, 422)
+        # 5. Client attempting to inject manual `model_id`, `publishable=True`, or `api_key` -> HTTP 422 (`extra="forbid"`)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="user", is_active=True)
+        for bad_body in (
+            {"model_id": "gemini-3.8-flash"},
+            {"publishable": True},
+            {"api_key": "forged-key"},
+        ):
+            r_forbid = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json=bad_body)
+            self.assertEqual(r_forbid.status_code, 422)
 
         # 6. Owner POST -> HTTP 202; duplicate active POST -> HTTP 409 Conflict with `active_analysis_id`!
-        r_202 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={"model_id": "gemini-3.8-flash"})
+        r_202 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={})
         self.assertEqual(r_202.status_code, 202)
         an_id = r_202.json()["analysis_id"]
         self.assertFalse(r_202.json()["publishable"])
 
-        r_409 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={"model_id": "gemini-3.8-flash"})
+        r_409 = client.post(f"/api/v2/isae/scans/{scan_id}/analyses", json={})
         self.assertEqual(r_409.status_code, 409)
         self.assertEqual(r_409.json()["detail"]["active_analysis_id"], an_id)
 
-        # 7. Other user AND Admin CANNOT view or cancel owner's scan/analysis -> HTTP 403!
-        for uid, urole in ((other_id, "analyst"), (admin_id, "admin")):
+        # 7. Other user AND Admin CANNOT view or cancel owner's scan/analysis -> HTTP 404 (IAM.4.8 anti-enumeration)!
+        for uid, urole in ((other_id, "user"), (admin_id, "admin")):
             app.dependency_overrides[get_current_user] = lambda u=uid, r=urole: SimpleNamespace(id=u, role=r, is_active=True)
-            self.assertEqual(client.get(f"/api/v2/isae/scans/{scan_id}/analyses").status_code, 403)
+            self.assertEqual(client.get(f"/api/v2/isae/scans/{scan_id}/analyses").status_code, 404)
             self.assertEqual(client.post(f"/api/v2/isae/scans/{scan_id}/analyses/{an_id}/cancel").status_code, 404)
 
         # 8. Owner GET status & POST cancel -> HTTP 200
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="analyst", is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=owner_id, role="user", is_active=True)
         r_stat = client.get(f"/api/v2/isae/scans/{scan_id}/analyses/{an_id}")
         self.assertEqual(r_stat.status_code, 200)
         self.assertEqual(r_stat.json()["status"], "pending")

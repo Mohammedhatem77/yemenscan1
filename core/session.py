@@ -1,9 +1,11 @@
 import os
 import json
+import re
 import time
 import uuid
 import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from core.fs_utils import atomic_replace
@@ -12,6 +14,29 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCANS_DIR = os.path.join(BASE_DIR, "scans")
 
 _STATUS_LOCK = threading.Lock()
+_SAFE_SCAN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+
+
+def validate_scan_id(scan_id: str) -> str:
+    """
+    Validates that `scan_id` is a safe single-segment identifier with no path
+    traversal sequences (`..`), path separators, drive letters, or null bytes.
+    Raises ValueError on invalid input.
+    """
+    if not isinstance(scan_id, str):
+        raise ValueError("Invalid scan_id: must be a string.")
+    cleaned = scan_id.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or ".." in cleaned
+        or not _SAFE_SCAN_ID_RE.match(cleaned)
+    ):
+        raise ValueError("Invalid scan_id: path traversal or disallowed characters rejected.")
+    return cleaned
 
 def ensure_scans_dir() -> str:
     """Ensures the base scans directory exists."""
@@ -51,18 +76,19 @@ def create_scan_session(
     target_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Creates a new scan session with a unique ID and initialized status file.
-    Format: scan_YYYYMMDD_HHMMSS_<rand_suffix>_<clean_domain>
+    Creates a new scan session with an opaque unique ID and initialized status file.
+    IAM.2.7: Uses an opaque random suffix instead of embedding raw target domains
+    in `scan_id` so targets never leak via Celery task arguments, Flower, or URLs.
+    Format: scan_YYYYMMDD_HHMMSS_<12-hex>
     Preserves full redacted `target_spec` metadata (scheme, explicit port, path, auth mode).
     """
     from core.target_validator import redact_target_string
 
     ensure_scans_dir()
     safe_domain = redact_target_string(domain)
-    clean_domain = "".join(c if c.isalnum() or c in ".-_" else "_" for c in safe_domain)[:120].strip("._-") or "target"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    rand_suffix = uuid.uuid4().hex[:6]
-    scan_id = f"scan_{timestamp}_{rand_suffix}_{clean_domain}"
+    rand_suffix = uuid.uuid4().hex[:12]
+    scan_id = f"scan_{timestamp}_{rand_suffix}"
     
     from core.runner import clear_scan_cancelled
     clear_scan_cancelled(scan_id)
@@ -129,12 +155,31 @@ def create_scan_session(
     return scan_id
 
 def get_session_dir(scan_id: str) -> str:
-    """Returns the absolute path to a scan session directory."""
-    return os.path.join(SCANS_DIR, scan_id)
+    """
+    Returns the absolute path to a scan session directory, strictly confined
+    inside `SCANS_DIR` (blocks path traversal and symlink escapes).
+    """
+    clean_id = validate_scan_id(scan_id)
+    base_dir = Path(SCANS_DIR).resolve()
+    candidate = base_dir / clean_id
+    if os.path.islink(candidate):
+        raise ValueError("Invalid scan_id: symbolic link session path rejected.")
+    resolved = candidate.resolve()
+    try:
+        rel = resolved.relative_to(base_dir)
+    except ValueError as exc:
+        raise ValueError("Invalid scan_id: resolved path escaped SCANS_DIR.") from exc
+    if not rel.parts or len(rel.parts) != 1:
+        raise ValueError("Invalid scan_id: must resolve to a direct child of SCANS_DIR.")
+    return str(resolved)
+
 
 def get_status(scan_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves current status data for a specific scan ID."""
-    session_dir = get_session_dir(scan_id)
+    try:
+        session_dir = get_session_dir(scan_id)
+    except ValueError:
+        return None
     status_file = os.path.join(session_dir, "status.json")
     if not os.path.exists(status_file):
         return None
@@ -496,7 +541,9 @@ def create_standalone_session(
     """
     Initializes a tracked standalone tool scan session directory under SCANS_DIR
     with a fully standardized status.json.
-    Format: standalone_<tool>_<YYYYMMDD_HHMMSS>_<rand>_<clean_target>
+    IAM.2.7: Uses an opaque random suffix so raw targets are not leaked in `scan_id`
+    or Celery broker/Flower task metadata.
+    Format: standalone_<tool>_<YYYYMMDD_HHMMSS>_<12-hex>
     """
     from core.target_validator import redact_target_string
 
@@ -508,11 +555,9 @@ def create_standalone_session(
     else:
         safe_target_val = redact_target_string(target)
         target_str = str(safe_target_val or "")
-
-    clean_target = "".join(c if c.isalnum() or c in ".-_" else "_" for c in target_str)[:30].strip("._-") or "target"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    rand_suffix = uuid.uuid4().hex[:6]
-    scan_id = f"standalone_{tool_clean}_{timestamp}_{rand_suffix}_{clean_target}"
+    rand_suffix = uuid.uuid4().hex[:12]
+    scan_id = f"standalone_{tool_clean}_{timestamp}_{rand_suffix}"
 
     from core.runner import clear_scan_cancelled
     clear_scan_cancelled(scan_id)

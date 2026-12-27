@@ -1064,12 +1064,22 @@ def run_docker_tool(
             local_bin = shutil.which("kr") or shutil.which("kr.exe")
         if local_bin:
             base_args = _sanitize_nuclei_args(list(args)) if "nuclei" in image.lower() else list(args)
+            sorted_extra_vols = (
+                sorted(extra_volumes, key=lambda pair: len(pair[1]), reverse=True)
+                if extra_volumes
+                else []
+            )
             local_args = []
             for arg in base_args:
-                translated = arg.replace(container_mount, volume_dir)
-                if extra_volumes:
-                    for host_p, cont_p in extra_volumes:
+                translated = arg
+                matched_extra = False
+                for host_p, cont_p in sorted_extra_vols:
+                    if cont_p in translated:
                         translated = translated.replace(cont_p, host_p)
+                        matched_extra = True
+                        break
+                if not matched_extra:
+                    translated = translated.replace(container_mount, volume_dir)
                 local_args.append(translated)
             ok_loc, out_loc = run_local_tool([local_bin] + local_args, cwd=volume_dir, timeout=timeout, scan_id=scan_id)
             _record_last_docker_execution(
@@ -1355,6 +1365,9 @@ def run_docker_tool(
                     },
                     exec_meta=exec_meta,
                 )
+                if "nuclei" in image.lower() and stderr:
+                    combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
+                    return True, combined
                 return True, stdout
             else:
                 err_msg = (stderr or "").strip()
@@ -1658,9 +1671,16 @@ def run_local_tool(
         check_active_lifecycle(scan_id)
 
         if proc.returncode == 0:
+            is_nuclei_cmd = bool(cmd) and os.path.basename(str(cmd[0])).lower().startswith("nuclei")
+            if is_nuclei_cmd and stderr:
+                combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
+                return True, combined
             return True, stdout
         else:
-            return False, f"Process returned code {proc.returncode}: {stderr}"
+            err_msg = (stderr or "").strip()
+            if not err_msg:
+                err_msg = (stdout or "").strip()
+            return False, f"Process returned code {proc.returncode}: {err_msg}"
     except subprocess.TimeoutExpired:
         if proc:
             proc.kill()

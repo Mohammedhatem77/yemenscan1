@@ -12,6 +12,7 @@ import { ReportOriginBadge } from './IsaeStatusBadges';
 interface ReportPreviewModalProps {
   report: ISAEReportMetadata;
   contentText: string | null;
+  pdfUrl?: string | null;
   loadingContent: boolean;
   previewError: string | null;
   downloading: boolean;
@@ -22,11 +23,13 @@ interface ReportPreviewModalProps {
 /**
  * Sandboxed Report Preview Modal:
  * - Renders HTML exclusively inside `<iframe sandbox="" srcDoc={contentText} />`
+ * - Renders PDF via authenticated in-memory Blob URL inside `<object type="application/pdf" />`
  * - Renders Markdown/JSON as read-only text inside `<pre>`
  */
 export const ReportPreviewModal: React.FC<ReportPreviewModalProps> = ({
   report,
   contentText,
+  pdfUrl = null,
   loadingContent,
   previewError,
   downloading,
@@ -106,7 +109,31 @@ export const ReportPreviewModal: React.FC<ReportPreviewModalProps> = ({
             </div>
           )}
 
-          {!loadingContent && !previewError && isPdf && (
+          {!loadingContent && !previewError && isPdf && pdfUrl && (
+            <object
+              data={pdfUrl}
+              type="application/pdf"
+              aria-label={`PDF Preview ${report.report_id}`}
+              className="w-full h-[68vh] bg-white border border-[#CBD5E1] rounded-[6px]"
+            >
+              <div className="bg-white border border-[#CBD5E1] rounded-[6px] p-8 text-center space-y-3">
+                <FileText className="w-8 h-8 text-[#0F1E36] mx-auto" />
+                <div className="text-xs text-slate-600">
+                  Inline PDF preview is not supported by this browser. Use Download to open the PDF locally.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onDownload(report)}
+                  className="px-4 py-2 rounded-[4px] bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PDF</span>
+                </button>
+              </div>
+            </object>
+          )}
+
+          {!loadingContent && !previewError && isPdf && !pdfUrl && (
             <div className="bg-white border border-[#CBD5E1] rounded-[6px] p-8 text-center space-y-3">
               <FileText className="w-8 h-8 text-[#0F1E36] mx-auto" />
               <div className="text-xs text-slate-600">

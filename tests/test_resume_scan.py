@@ -126,7 +126,7 @@ def test_resume_endpoint():
     from database import SessionLocal
 
     test_domain = "resume-endpoint.example.com"
-    owner_user = SimpleNamespace(id=999999, username="resume_tester", role="analyst")
+    owner_user = SimpleNamespace(id=999999, username="resume_tester", role="user")
     scan_id = create_scan_session(test_domain, owner_id=owner_user.id)
     stop_scan_session(scan_id)
 
