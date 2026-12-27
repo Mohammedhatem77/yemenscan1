@@ -26,6 +26,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
     text,
 )
@@ -33,6 +34,27 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import relationship
 
 from database import Base
+
+
+class _SQLiteUUID(TypeDecorator):
+    """SQLite UUID TypeDecorator accepting both uuid.UUID and str, returning uuid.UUID."""
+
+    impl = String(36)
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if isinstance(value, uuid.UUID):
+            return str(value)
+        return str(uuid.UUID(str(value)))
+
+    def process_result_value(self, value: Any, dialect: Any) -> Optional[uuid.UUID]:
+        if value is None:
+            return None
+        if isinstance(value, uuid.UUID):
+            return value
+        return uuid.UUID(str(value))
 
 
 class NucleiTemplate(Base):
@@ -44,9 +66,9 @@ class NucleiTemplate(Base):
     """
     __tablename__ = "nuclei_templates"
 
-    # 1. Primary Key: UUID
+    # 1. Primary Key: UUID (native PostgreSQL UUID; SQLite UUID fallback for in-memory tests)
     id = Column(
-        UUID(as_uuid=True),
+        UUID(as_uuid=True).with_variant(_SQLiteUUID(), "sqlite"),
         primary_key=True,
         default=uuid.uuid4,
         nullable=False,
@@ -74,28 +96,28 @@ class NucleiTemplate(Base):
 
     # 7. Tags (array of strings)
     tags = Column(
-        ARRAY(String),
+        ARRAY(String).with_variant(JSON(), "sqlite"),
         nullable=False,
         default=list,
     )
 
     # 8. Protocols (array of canonical protocol strings)
     protocols = Column(
-        ARRAY(String),
+        ARRAY(String).with_variant(JSON(), "sqlite"),
         nullable=False,
         default=list,
     )
 
     # 9. CVE IDs (array of strings)
     cve_ids = Column(
-        ARRAY(String),
+        ARRAY(String).with_variant(JSON(), "sqlite"),
         nullable=False,
         default=list,
     )
 
     # 10. CWE IDs (array of strings)
     cwe_ids = Column(
-        ARRAY(String),
+        ARRAY(String).with_variant(JSON(), "sqlite"),
         nullable=False,
         default=list,
     )
@@ -118,14 +140,14 @@ class NucleiTemplate(Base):
     # 16. Template Metadata JSONB (aliased to template_metadata to avoid Declarative collision)
     template_metadata = Column(
         "metadata",
-        JSONB(),
+        JSONB().with_variant(JSON(), "sqlite"),
         nullable=False,
         default=dict,
     )
 
     # 17. Policy Details JSONB (reasons, requirements, exclusions, rule IDs, indexed_at)
     policy_details = Column(
-        JSONB(),
+        JSONB().with_variant(JSON(), "sqlite"),
         nullable=False,
         default=dict,
     )

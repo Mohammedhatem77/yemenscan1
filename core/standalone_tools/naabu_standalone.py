@@ -20,13 +20,18 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.runner import run_docker_tool
+from core.session import get_session_execution_context
 from core.standalone_tools.common import (
     NAABU_DOCKER_IMAGE,
     resolve_standalone_work_dir,
     update_standalone_status,
 )
 from core.target_prioritizer import prioritize_ports
-from core.target_validator import is_authorized_local_target
+from core.target_validator import (
+    TargetValidationError,
+    is_authorized_local_target,
+    parse_and_normalize_target,
+)
 
 logger = logging.getLogger("yemenscan.standalone.naabu")
 
@@ -298,11 +303,33 @@ def run_standalone_naabu(
     # Defense-in-depth validation even when invoked directly outside the HTTP router
     port_flags, mode_label, ports_spec = validate_and_normalize_ports(ports)
 
+    explicit_port: Optional[int] = None
+    try:
+        parsed_t = parse_and_normalize_target(target)
+        if parsed_t.explicit_port is not None and 1 <= int(parsed_t.explicit_port) <= 65535:
+            explicit_port = int(parsed_t.explicit_port)
+    except TargetValidationError:
+        explicit_port = None
+
+    if explicit_port is not None and mode_label not in ("top-100", "top-1000"):
+        port_tokens = [tok.strip() for tok in ports_spec.split(",") if tok.strip()]
+        explicit_s = str(explicit_port)
+        if explicit_s not in port_tokens:
+            ports_spec = ",".join([explicit_s] + port_tokens)
+            port_flags = ["-p", ports_spec]
+
     run_id, work_dir = resolve_standalone_work_dir(
         "naabu",
         session_dir=session_dir,
         scan_id=scan_id,
     )
+
+    network_mode: Optional[str] = None
+    if session_dir or os.path.exists(os.path.join(work_dir, "status.json")):
+        try:
+            network_mode = get_session_execution_context(work_dir).get("network_mode")
+        except TargetValidationError:
+            network_mode = None
 
     update_standalone_status(
         scan_id,
@@ -351,13 +378,17 @@ def run_standalone_naabu(
     if is_authorized_local_target(clean_target):
         args.extend(["-r", _resolve_local_nameserver()])
 
-    ok, output = run_docker_tool(
-        image=NAABU_DOCKER_IMAGE,
-        args=args,
-        volume_dir=work_dir,
-        timeout=calc_timeout,
-        scan_id=scan_id,
-    )
+    docker_kwargs: Dict[str, Any] = {
+        "image": NAABU_DOCKER_IMAGE,
+        "args": args,
+        "volume_dir": work_dir,
+        "timeout": calc_timeout,
+        "scan_id": scan_id,
+    }
+    if network_mode is not None:
+        docker_kwargs["network_mode"] = network_mode
+
+    ok, output = run_docker_tool(**docker_kwargs)
 
     if not ok:
         err_msg = output.strip() if output else "Naabu tool execution failed"

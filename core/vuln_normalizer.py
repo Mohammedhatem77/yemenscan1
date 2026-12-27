@@ -36,6 +36,7 @@ from core.cvss_validator import (
 )
 from core.cwe_owasp_kb import (
     CWE_CATALOG,
+    NUCLEI_DAST_CWE_REVIEW_NOTES,
     WAPITI_CWE_REVIEW_NOTES,
     assess_api_context,
     classify_csp_evidence_violations,
@@ -45,6 +46,7 @@ from core.cwe_owasp_kb import (
     extract_http_response_context,
     get_cwe_metadata,
     is_nvd_cwe_placeholder,
+    match_nuclei_dast_verified_cwe,
     match_wapiti_official_cwe,
     normalize_cwe_id,
     resolve_evidence_based_owasp,
@@ -167,6 +169,8 @@ def classify_finding_category(
                                  robots.txt/security.txt/metafile discovery without CVE/CWE
       - 'informational'        : other INFORMATIONAL observations without CVE/CWE
     """
+    if str(title or "").strip().lower().startswith("wapiti anomaly:"):
+        return "informational"
     if cve_id:
         return "vulnerability"
 
@@ -256,23 +260,68 @@ def _extract_cwes(
         if norm and norm not in cwes:
             cwes.append(norm)
 
-    if cwes:
-        mapping_source = data.get("cwe_mapping_source") or "scanner_classification"
-        return cwes[0], cwes, placeholders, mapping_source, review_notes
-
-    # Official Wapiti 3.3.2 verified definition/module mapping ONLY for Wapiti findings
     source_str = str(data.get("source") or "").lower()
     sources_list = [str(s).lower() for s in (data.get("sources") or [])]
     is_wapiti = (
         "wapiti" in source_str
         or "wapiti" in sources_list
         or str(data.get("id") or "").startswith("WAP-")
+        or bool(data.get("wapiti_category"))
     )
+    src_ev = data.get("source_evidence") if isinstance(data.get("source_evidence"), dict) else {}
+    mod_name = str(data.get("wapiti_module") or src_ev.get("module") or "")
+    raw_refs = data.get("wapiti_references") or data.get("references")
+    explicit_cat = str(data.get("wapiti_category") or data.get("source_rule") or "").strip()
+
+    if cwes:
+        raw_map_src = data.get("cwe_mapping_source")
+        if is_wapiti and not str(raw_map_src or "").startswith("wapiti_"):
+            wap_match = match_wapiti_official_cwe(
+                vuln_category=explicit_cat,
+                module_name=mod_name,
+                raw_references=raw_refs,
+            )
+            if not wap_match and not explicit_cat and data.get("title"):
+                wap_match = match_wapiti_official_cwe(
+                    vuln_category=str(data.get("title") or ""),
+                    module_name=mod_name,
+                    raw_references=raw_refs,
+                )
+            cat_low = explicit_cat.lower()
+            is_generic_wapiti_err = (
+                cat_low in {
+                    "internal server error",
+                    "resource consumption",
+                    "server error",
+                    "http 500",
+                    "anomaly",
+                    "timeout",
+                    "connection timeout",
+                }
+                or cat_low.startswith("internal server error")
+                or cat_low.startswith("http 5")
+            )
+            if wap_match and wap_match.get("mapping_source"):
+                mapping_source = wap_match["mapping_source"]
+                for wn in (wap_match.get("cwe_review_notes") or []):
+                    if wn and wn not in review_notes:
+                        review_notes.append(wn)
+            elif not is_generic_wapiti_err and any(c in WAPITI_CWE_REVIEW_NOTES for c in cwes):
+                mapping_source = "wapiti_332_official_definition"
+                for c in cwes:
+                    wn = WAPITI_CWE_REVIEW_NOTES.get(c)
+                    if wn and wn not in review_notes:
+                        review_notes.append(wn)
+            else:
+                mapping_source = raw_map_src or "scanner_classification"
+        elif raw_map_src == "nuclei_dast_verified_definition":
+            mapping_source = raw_map_src
+        else:
+            mapping_source = raw_map_src or "scanner_classification"
+        return cwes[0], cwes, placeholders, mapping_source, review_notes
+
+    # Official Wapiti 3.3.2 verified definition/module mapping ONLY for Wapiti findings
     if is_wapiti:
-        src_ev = data.get("source_evidence") if isinstance(data.get("source_evidence"), dict) else {}
-        mod_name = str(data.get("wapiti_module") or src_ev.get("module") or "")
-        raw_refs = data.get("wapiti_references") or data.get("references")
-        explicit_cat = str(data.get("wapiti_category") or data.get("source_rule") or "").strip()
         wap_match = match_wapiti_official_cwe(
             vuln_category=explicit_cat,
             module_name=mod_name,
@@ -289,6 +338,26 @@ def _extract_cwes(
             w_cwes = list(wap_match["cwe_ids"])
             w_notes = list(wap_match.get("cwe_review_notes") or [])
             return w_cwes[0], w_cwes, placeholders, wap_match["mapping_source"], w_notes
+
+    # Strict exact-template-id official Nuclei DAST mapping when YAML lacks classification.cwe-id
+    is_nuclei = (
+        "nuclei" in source_str
+        or "nuclei" in sources_list
+        or bool(data.get("template_id") or data.get("template-id"))
+    )
+    if is_nuclei and not is_wapiti:
+        tid_cand = str(
+            data.get("template_id")
+            or data.get("template-id")
+            or data.get("source_rule")
+            or data.get("id")
+            or ""
+        ).strip()
+        dast_match = match_nuclei_dast_verified_cwe(tid_cand)
+        if dast_match and dast_match.get("cwe_ids"):
+            d_cwes = list(dast_match["cwe_ids"])
+            d_notes = list(dast_match.get("cwe_review_notes") or [])
+            return d_cwes[0], d_cwes, placeholders, dast_match["mapping_source"], d_notes
 
     return None, [], placeholders, None, review_notes
 
@@ -480,8 +549,15 @@ def normalize_vulnerability(
            - Path 2 (`evidence_based_official_owasp_doc`): direct official OWASP docs + evidence.
       6. Produces ZERO fabricated CVSS/EPSS values and ZERO custom risk_priority scores.
     """
+    is_wapiti_anomaly = bool(vuln_data.get("is_wapiti_anomaly")) or str(vuln_data.get("id") or "").startswith("WAP-ANOMALY-")
     cve_id, cve_ids = _extract_cves(vuln_data)
-    cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = _extract_cwes(vuln_data)
+    if is_wapiti_anomaly:
+        cve_id, cve_ids = None, []
+        cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = (
+            None, [], [], None, list(vuln_data.get("cwe_review_notes") or [])
+        )
+    else:
+        cwe_id, cwe_ids, cwe_placeholders, cwe_mapping_source, cwe_review_notes = _extract_cwes(vuln_data)
     scanner_hints = _extract_scanner_cvss_and_epss(vuln_data)
     http_ctx = extract_http_response_context(vuln_data)
 
@@ -573,7 +649,16 @@ def normalize_vulnerability(
         ]
         if official_cwes:
             candidate_cwes = official_cwes
-            cwe_mapping_source = "official_cve_catalog"
+            cat_cwe_prov = (
+                (catalog_row.source_provenance or {}).get("mitre_cwe")
+                if isinstance(catalog_row.source_provenance, dict)
+                else None
+            )
+            cwe_mapping_source = (
+                cat_cwe_prov.get("cwe_mapping_source")
+                if isinstance(cat_cwe_prov, dict) and cat_cwe_prov.get("cwe_mapping_source")
+                else "official_cve_catalog"
+            )
         if catalog_row.nvd_cwe_placeholders:
             for ph in catalog_row.nvd_cwe_placeholders:
                 if ph not in cwe_placeholders:
@@ -605,15 +690,23 @@ def normalize_vulnerability(
     )
 
     # Apply official MITRE CWE MappingNotes.Usage policy uniformly across ALL CWEs
+    approved_review_cwes = None
+    if str(cwe_mapping_source or "").startswith("wapiti_"):
+        approved_review_cwes = set(WAPITI_CWE_REVIEW_NOTES.keys())
+    elif cwe_mapping_source == "nuclei_dast_verified_definition":
+        approved_review_cwes = set(NUCLEI_DAST_CWE_REVIEW_NOTES.keys())
+
     cwe_policy = evaluate_cwe_mapping_policy(
         candidate_cwes,
         mapping_source=cwe_mapping_source,
-        approved_review_cwes=(
-            set(WAPITI_CWE_REVIEW_NOTES.keys())
-            if str(cwe_mapping_source or "").startswith("wapiti_")
-            else None
+        approved_review_cwes=approved_review_cwes,
+        trust_allowed_with_review=(
+            cwe_mapping_source == "official_cve_catalog"
+            or any(
+                tok in str(cwe_mapping_source or "").lower()
+                for tok in ("nist_nvd", "mitre_cve", "cisa_kev")
+            )
         ),
-        trust_allowed_with_review=(cwe_mapping_source == "official_cve_catalog"),
         extra_review_notes=cwe_review_notes,
         context_text=cwe_context_text,
         mapping_method=cwe_mapping_source,
@@ -630,7 +723,7 @@ def normalize_vulnerability(
     # Evidence-based official MITRE CWE definition review for non-CVE findings
     # without an approved direct CWE (e.g., git-config -> CWE-527, wildcard CSP -> CWE-942,
     # verified sensitive session cookies -> CWE-614/1004/1275, nginx-eol -> CWE-1104).
-    if not cve_id and not cwe_ids:
+    if not is_wapiti_anomaly and not cve_id and not cwe_ids:
         def_review = evaluate_official_cwe_definition_review(vuln_data)
         if def_review:
             if def_review.get("csp_violation_types"):
@@ -866,7 +959,15 @@ def normalize_vulnerability(
         is_api_context=is_api_ctx,
         finding_category=finding_category,
     )
-    if catalog_row is not None and catalog_row.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
+    if is_wapiti_anomaly:
+        owasp_res["owasp_primary"] = None
+        owasp_res["owasp_2025_categories"] = []
+        owasp_res["owasp_2021_categories"] = []
+        owasp_res["owasp_api_2023"] = None
+        owasp_res["owasp_api_2023_categories"] = []
+        owasp_res["owasp_mappings_detail"] = []
+        owasp_res["owasp_status"] = "NOT_APPLICABLE"
+    elif catalog_row is not None and catalog_row.enrichment_status in ("REJECTED", "QUARANTINED_TEST"):
         owasp_res["owasp_status"] = "NOT_APPLICABLE"
     elif (
         cve_id
@@ -1031,7 +1132,9 @@ def compute_operational_finding_stats(items: Any) -> Dict[str, Any]:
             continue
         operational += 1
         cat = item.get("finding_category")
-        if not cat:
+        if item.get("is_wapiti_anomaly") or cat == "wapiti_anomaly" or str(item.get("id") or "").startswith("WAP-ANOMALY-"):
+            cat = "informational"
+        elif not cat:
             cat = classify_finding_category(
                 title=item.get("title"),
                 source_rule=item.get("source_rule") or item.get("id"),
@@ -1040,7 +1143,7 @@ def compute_operational_finding_stats(items: Any) -> Dict[str, Any]:
                 cve_id=item.get("cve_id"),
                 cwe_id=item.get("cwe_id"),
             )
-            item["finding_category"] = cat
+        item["finding_category"] = cat
         s = str(item.get("effective_severity") or item.get("severity") or "unknown").strip().lower()
         if s == "info":
             s = "informational"

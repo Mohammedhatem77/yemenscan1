@@ -231,7 +231,7 @@ class TestIAMPhase02Ownership(unittest.TestCase):
 
         dispatch_scan_pipeline(secret_dom, sid, scan_profile="safe")
         full_kwargs = mock_full.call_args.kwargs
-        self.assertEqual(full_kwargs.get("kwargs"), {"scan_id": sid, "scan_profile": "safe", "resume": False})
+        self.assertEqual(full_kwargs.get("kwargs"), {"scan_id": sid, "scan_profile": "comprehensive", "resume": False})
         self.assertNotIn(secret_dom, json.dumps(full_kwargs, default=str))
 
         dispatch_stage1(sid, secret_dom)

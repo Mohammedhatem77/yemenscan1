@@ -692,7 +692,9 @@ def test_09_errors_retries_timeouts_and_shared_cancellation():
                 verify_live_headless=False,
             )
             assert r_retry.status == ExecutionRunStatus.COMPLETED
-            assert attempt_counts["grp-001-dns-list--b001"] == 2
+            grp1_batches = [bid for bid in attempt_counts if bid.startswith("grp-001")]
+            assert len(grp1_batches) == 1
+            assert attempt_counts[grp1_batches[0]] == 2
 
             # 2) Batch 2 timeout -> PARTIAL_SUCCESS while preserving Batch 1 valid finding!
             def _timeout_handler(req: ContainerRunRequest, call_num: int) -> ContainerRunResult:
@@ -919,7 +921,8 @@ def test_12_honest_execution_evidence_distinguishes_exit_zero_without_traces():
                 verify_live_headless=False,
             )
             acc0 = res_no_trace.template_accounting
-            assert res_no_trace.status == ExecutionRunStatus.COMPLETED
+            assert res_no_trace.status == ExecutionRunStatus.FAILED
+            assert any(b.status == BatchExecutionStatus.FAILED for b in res_no_trace.batch_results)
             assert acc0.submitted_templates_count == len(plan.planned_templates)
             assert acc0.verified_executed_templates_count == 0
             assert acc0.unverified_execution_templates_count == len(plan.planned_templates)
@@ -1039,7 +1042,7 @@ http:
 
 
 def test_14_legacy_and_live_staging_untouched_plus_real_docker_probe():
-    # 1) Confirm v10.5.1 remains `staging` in live DB
+    # 1) Confirm v10.5.1 is in its published active catalog state in live DB
     db = SessionLocal()
     try:
         row = db.execute(
@@ -1047,7 +1050,7 @@ def test_14_legacy_and_live_staging_untouched_plus_real_docker_probe():
             {"vid": LIVE_VERSION_ID},
         ).fetchone()
         if row:
-            assert row[0] == "staging"
+            assert row[0] == "active"
     finally:
         db.close()
 

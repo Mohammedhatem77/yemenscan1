@@ -21,6 +21,7 @@ if BASE_DIR not in sys.path:
 
 from sqlalchemy.orm import Session
 from models import (
+    User,
     Targets,
     ScanSessions,
     Assets,
@@ -42,11 +43,47 @@ if not logger.handlers:
     )
 
 
+def _sanitize_pg_text(value: Optional[str]) -> Optional[str]:
+    """Strips PostgreSQL-illegal NUL bytes (\\x00) and lone UTF-16 surrogates from text."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = text.encode("utf-8", errors="replace").decode("utf-8")
+    return text
+
+
+def _sanitize_pg_json(value: Any) -> Any:
+    """Recursively strips PostgreSQL-illegal NUL bytes and surrogates from JSON/JSONB structures."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _sanitize_pg_text(value)
+    if isinstance(value, bytes):
+        return _sanitize_pg_text(value.decode("utf-8", errors="replace"))
+    if isinstance(value, dict):
+        return {
+            (_sanitize_pg_text(k) if isinstance(k, str) else k): _sanitize_pg_json(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_pg_json(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [_sanitize_pg_json(v) for v in sorted(value, key=lambda x: str(x))]
+    return _sanitize_pg_text(str(value))
+
+
 def create_target_and_session(
     db: Session,
     domain: str,
     scan_id: str,
     owner_id: Optional[int] = None,
+    preserve_status_if_exists: bool = False,
+    commit: bool = True,
     *,
     initial_status: str = "running",
     current_stage: str = "running",
@@ -55,6 +92,7 @@ def create_target_and_session(
     """
     Creates or retrieves the owner-scoped Target `(owner_id, domain_name)` and
     registers a ScanSessions record bound strictly to `owner_id`.
+    When `preserve_status_if_exists=True`, preserves existing `started_at` and terminal status.
 
     IAM.2.2 & IAM.2.3 Guarantees:
     - Requires a valid positive `owner_id`; unowned scans/targets are rejected.
@@ -124,24 +162,85 @@ def create_target_and_session(
             logger.info("Updating existing ScanSession record: %s", scan_id)
             scan_session.owner_id = owner_id_int
             scan_session.target_id = target.id
-            scan_session.status = initial_status
-            scan_session.current_stage = current_stage
+            if scan_session.started_at is None:
+                scan_session.started_at = now_utc
             if stats_summary is not None:
                 merged_summary = dict(scan_session.stats_summary) if isinstance(scan_session.stats_summary, dict) else {}
                 merged_summary.update(stats_summary)
                 scan_session.stats_summary = merged_summary
-            scan_session.started_at = now_utc
-            scan_session.completed_at = None
+            if not preserve_status_if_exists:
+                scan_session.status = initial_status
+                scan_session.current_stage = current_stage
+                scan_session.started_at = now_utc
+                scan_session.completed_at = None
 
-        db.commit()
-        db.refresh(target)
-        db.refresh(scan_session)
+        if commit:
+            db.commit()
+            db.refresh(target)
+            db.refresh(scan_session)
+        else:
+            db.flush()
         return target, scan_session
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed in create_target_and_session for %s / %s: %s", redact_target_ref(domain), scan_id, exc)
         raise exc
+
+
+def resolve_execution_owner_id(
+    db: Session,
+    scan_id: Optional[str] = None,
+    authorization_mode: Optional[str] = None,
+    bind_session_if_unset: bool = False,
+) -> Optional[int]:
+    """
+    Resolves a trusted server-side `owner_id` for sequential Nuclei execution:
+      1. If `scan_id` exists in `ScanSessions` with a non-null `owner_id`, ALWAYS verifies
+         and returns that bound active user's ID (never overrides real ownership).
+      2. Strictly in `development` mode with local lab enabled (`YEMENSCAN_ALLOW_LOCAL_LAB=true`)
+         for a `local_lab` scan ONLY, resolves the explicitly configured server-side
+         `YEMENSCAN_DEV_EXECUTION_OWNER_ID` against an active row in `users` (and optionally
+         binds an unowned dev `ScanSessions` row).
+      3. Returns `None` (Fail-Closed) in production or when any check fails.
+    """
+    scan_session = None
+    if scan_id:
+        scan_session = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+        if scan_session is not None and scan_session.owner_id is not None:
+            owner_row = (
+                db.query(User)
+                .filter(User.id == scan_session.owner_id, User.is_active.is_(True))
+                .first()
+            )
+            return int(owner_row.id) if owner_row is not None else None
+
+    env_mode = os.getenv("YEMENSCAN_ENV", "production").strip().lower()
+    allow_lab = os.getenv("YEMENSCAN_ALLOW_LOCAL_LAB", "false").strip().lower() in ("true", "1", "yes")
+    auth_mode_clean = str(authorization_mode or "").strip().lower()
+    if env_mode != "development" or not allow_lab or auth_mode_clean != "local_lab":
+        return None
+
+    raw_dev_owner = os.getenv("YEMENSCAN_DEV_EXECUTION_OWNER_ID", "").strip()
+    if not raw_dev_owner:
+        return None
+    try:
+        dev_uid = int(raw_dev_owner)
+    except ValueError:
+        return None
+    if dev_uid <= 0:
+        return None
+
+    dev_user = db.query(User).filter(User.id == dev_uid, User.is_active.is_(True)).first()
+    if dev_user is None:
+        return None
+
+    if bind_session_if_unset and scan_session is not None and scan_session.owner_id is None:
+        scan_session.owner_id = int(dev_user.id)
+        db.commit()
+
+    return int(dev_user.id)
 
 
 def _extract_port(url_str: str, default_port: Optional[str] = None) -> Optional[str]:
@@ -166,6 +265,7 @@ def save_discovered_assets(
     scan_id: str,
     active_urls_data: List[Union[Dict[str, Any], str]],
     api_endpoints_data: List[Union[Dict[str, Any], str]],
+    commit: bool = True,
 ) -> List[Assets]:
     """
     Process HTTPX (web alive) and Kiterunner (API endpoints) outputs and save them to the Assets table.
@@ -236,8 +336,9 @@ def save_discovered_assets(
             else:
                 continue
 
-            # Clamp URL to max 2048 chars
-            url = url[:2048]
+            # Clamp URL to max 2048 chars and strip PostgreSQL-illegal NUL bytes
+            url = (_sanitize_pg_text(url) or "")[:2048]
+            tech_stack = _sanitize_pg_json(tech_stack)
 
             if url in existing_assets:
                 asset = existing_assets[url]
@@ -250,7 +351,7 @@ def save_discovered_assets(
                 if tech_stack:
                     current_stack = asset.tech_stack or {}
                     current_stack.update(tech_stack)
-                    asset.tech_stack = current_stack
+                    asset.tech_stack = _sanitize_pg_json(current_stack)
             else:
                 asset = Assets(
                     scan_id=scan_id,
@@ -268,6 +369,7 @@ def save_discovered_assets(
         # 2. Process api_endpoints_data (API endpoints)
         for item in api_endpoints_data:
             status_code = None
+            classification = None
             if isinstance(item, str):
                 url = item.strip()
                 if not url:
@@ -279,6 +381,10 @@ def save_discovered_assets(
                 url = url.strip()
                 if not url:
                     continue
+                raw_cls = item.get("classification")
+                classification = str(raw_cls).strip() if raw_cls is not None else None
+                if classification == "Rejected":
+                    continue
                 port = _extract_port(url, str(item.get("port", "")))
                 raw_sc = item.get("status_code")
                 if raw_sc is not None:
@@ -286,12 +392,20 @@ def save_discovered_assets(
                         status_code = int(raw_sc)
                     except (ValueError, TypeError):
                         status_code = None
+                is_uncertain_api = classification == "Uncertain"
                 tech_stack = {
+                    "origin": item.get("origin"),
+                    "method": item.get("method"),
                     "path": item.get("path"),
                     "method": item.get("method"),
                     "status_code": status_code,
                     "content_type": item.get("content_type"),
                     "content_length": item.get("content_length", 0),
+                    "discovery_source": item.get("discovery_source") or item.get("source"),
+                    "classification": classification,
+                    "confirmed_api": False if is_uncertain_api else True,
+                    "confidence": item.get("confidence"),
+                    "classification_reason": item.get("classification_reason"),
                     "is_swagger_or_doc": item.get("is_swagger_or_doc", False),
                     "is_auth_endpoint": item.get("is_auth_endpoint", False),
                     "is_actuator": item.get("is_actuator", False),
@@ -300,39 +414,49 @@ def save_discovered_assets(
             else:
                 continue
 
-            # Clamp URL to max 2048 chars
-            url = url[:2048]
+            # Clamp URL to max 2048 chars and strip PostgreSQL-illegal NUL bytes
+            url = (_sanitize_pg_text(url) or "")[:2048]
+            tech_stack = _sanitize_pg_json(tech_stack)
+            is_confirmed_api = classification != "Uncertain"
+            target_asset_type = "api_endpoint" if is_confirmed_api else "api_candidate_uncertain"
 
             if url in existing_assets:
                 asset = existing_assets[url]
-                asset.is_api = True
-                asset.asset_type = "api_endpoint"
+                if is_confirmed_api:
+                    asset.is_api = True
+                    asset.asset_type = "api_endpoint"
+                elif not asset.is_api:
+                    asset.asset_type = target_asset_type
                 if status_code is not None:
                     asset.status_code = status_code
                 if tech_stack:
                     current_stack = asset.tech_stack or {}
                     current_stack.update(tech_stack)
-                    asset.tech_stack = current_stack
+                    asset.tech_stack = _sanitize_pg_json(current_stack)
             else:
                 asset = Assets(
                     scan_id=scan_id,
                     url=url,
                     open_ports=port,
                     tech_stack=tech_stack,
-                    is_api=True,
-                    asset_type="api_endpoint",
+                    is_api=is_confirmed_api,
+                    asset_type=target_asset_type,
                     status_code=status_code,
                 )
                 db.add(asset)
                 existing_assets[url] = asset
             saved_assets.append(asset)
 
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         logger.info("Successfully persisted %d assets for scan_id: %s", len(saved_assets), scan_id)
         return saved_assets
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to save assets for scan_id %s: %s", scan_id, exc)
         raise exc
 
@@ -612,6 +736,12 @@ def get_or_create_catalog_entry(
     elif isinstance(raw_refs, str) and raw_refs.strip():
         reference_links = [raw_refs.strip()]
 
+    title = _sanitize_pg_text(title)
+    description = _sanitize_pg_text(description)
+    remediation = _sanitize_pg_text(remediation)
+    reference_links = _sanitize_pg_json(reference_links)
+    cvss_assessments = _sanitize_pg_json(cvss_assessments)
+
     dialect_name = ""
     try:
         bind = db.get_bind()
@@ -684,16 +814,27 @@ def get_or_create_catalog_entry(
         non_cve_identity_key = _build_non_cve_catalog_identity_key(vuln_data, norm)
         # Match ONLY an existing non-CVE row carrying the EXACT SAME structured rule identity key.
         # NEVER match by `title` alone and NEVER reuse an untagged legacy title-only row.
-        non_cve_candidates = (
-            db.query(VulnerabilityCatalog)
-            .filter(VulnerabilityCatalog.cve_id.is_(None))
-            .all()
-        )
-        for cand in non_cve_candidates:
-            prov = cand.source_provenance if isinstance(cand.source_provenance, dict) else {}
-            if prov.get("catalog_identity_key") == non_cve_identity_key:
-                catalog_entry = cand
-                break
+        if dialect_name == "postgresql":
+            catalog_entry = (
+                db.query(VulnerabilityCatalog)
+                .filter(
+                    VulnerabilityCatalog.cve_id.is_(None),
+                    VulnerabilityCatalog.source_provenance.op("->>")("catalog_identity_key")
+                    == non_cve_identity_key,
+                )
+                .first()
+            )
+        else:
+            non_cve_candidates = (
+                db.query(VulnerabilityCatalog)
+                .filter(VulnerabilityCatalog.cve_id.is_(None))
+                .all()
+            )
+            for cand in non_cve_candidates:
+                prov = cand.source_provenance if isinstance(cand.source_provenance, dict) else {}
+                if prov.get("catalog_identity_key") == non_cve_identity_key:
+                    catalog_entry = cand
+                    break
 
     cwe_prov_payload = {
         "cwe_mapping_source": norm.get("cwe_mapping_source"),
@@ -831,7 +972,7 @@ def get_or_create_catalog_entry(
         risk_priority=None,
         enrichment_status=enrichment_status,
         enrichment_source=enrichment_source,
-        source_provenance=initial_provenance,
+        source_provenance=_sanitize_pg_json(initial_provenance),
     )
     db.add(catalog_entry)
     db.flush()
@@ -839,7 +980,11 @@ def get_or_create_catalog_entry(
 
 
 def ingest_vulnerabilities(
-    db: Session, scan_id: str, vulnerabilities_list: List[Dict[str, Any]]
+    db: Session,
+    scan_id: str,
+    vulnerabilities_list: List[Dict[str, Any]],
+    replace_existing: bool = False,
+    commit: bool = True,
 ) -> List[VulnerabilityFindings]:
     """
     Persists vulnerability findings into `vulnerability_findings`, creating
@@ -847,8 +992,26 @@ def ingest_vulnerabilities(
     CVE (supporting multi-CVE findings without merging/averaging scores),
     preserving original `scanner_severity` separately from `effective_severity`,
     and scheduling asynchronous official reference enrichment for pending CVEs.
+    When `replace_existing=True`, clears prior finding rows for `scan_id` inside the
+    same transaction so retries/redeliveries never duplicate findings.
     """
     try:
+        if replace_existing:
+            existing_ids = [
+                row[0]
+                for row in db.query(VulnerabilityFindings.id)
+                .filter(VulnerabilityFindings.scan_id == scan_id)
+                .all()
+            ]
+            if existing_ids:
+                db.query(FindingCVELink).filter(
+                    FindingCVELink.finding_id.in_(existing_ids)
+                ).delete(synchronize_session=False)
+                db.query(VulnerabilityFindings).filter(
+                    VulnerabilityFindings.scan_id == scan_id
+                ).delete(synchronize_session=False)
+                db.flush()
+
         created_findings: List[VulnerabilityFindings] = []
         observed_cves: List[str] = []
 
@@ -939,7 +1102,7 @@ def ingest_vulnerabilities(
             else:
                 primary_catalog = get_or_create_catalog_entry(db, vuln, norm=norm)
 
-            affected_url = (norm.get("affected_url") or prelim_url)[:2048]
+            affected_url = (_sanitize_pg_text(norm.get("affected_url") or prelim_url) or "")[:2048]
             scanner_sev = (norm.get("scanner_severity") or "UNKNOWN").upper()[:20]
             eff_sev = (norm.get("effective_severity") or scanner_sev).upper()[:20]
             sev_source = str(norm.get("severity_source") or "scanner_unknown")[:80]
@@ -1033,10 +1196,10 @@ def ingest_vulnerabilities(
                 effective_severity=eff_sev,
                 severity_source=sev_source,
                 is_api_context=bool(norm.get("is_api_context", False)),
-                source=source,
-                status=status,
-                evidence=evidence,
-                raw_output=finding_raw,
+                source=_sanitize_pg_text(source),
+                status=_sanitize_pg_text(status),
+                evidence=_sanitize_pg_text(evidence),
+                raw_output=_sanitize_pg_json(finding_raw),
                 discovered_at=datetime.now(timezone.utc),
             )
             db.add(finding)
@@ -1053,7 +1216,10 @@ def ingest_vulnerabilities(
 
             created_findings.append(finding)
 
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         logger.info(
             "Successfully ingested %d vulnerabilities for scan_id: %s (unique CVEs=%d)",
             len(created_findings),
@@ -1076,7 +1242,8 @@ def ingest_vulnerabilities(
         return created_findings
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to ingest vulnerabilities for scan_id %s: %s", scan_id, exc)
         raise exc
 
@@ -1089,19 +1256,11 @@ def complete_scan_session(
     progress: Optional[int] = None,
     stats_summary: Optional[Dict[str, Any]] = None,
     execution_logs: Optional[Any] = None,
+    commit: bool = True,
 ) -> Optional[ScanSessions]:
     """
     Updates the status of a scan session and sets its completed_at timestamp,
     progress, stage, stats summary, and execution logs.
-
-    :param db: Active SQLAlchemy Session
-    :param scan_id: Unique scan identifier
-    :param status: Final status ('completed', 'failed', 'stopped', etc.)
-    :param current_stage: Name of the current/final stage
-    :param progress: Scan completion percentage (0-100)
-    :param stats_summary: Dictionary of summary statistics
-    :param execution_logs: Structured log messages or status trace
-    :return: Updated ScanSessions record or None if not found
     """
     try:
         session = (
@@ -1115,11 +1274,16 @@ def complete_scan_session(
         session.status = status
         session.current_stage = current_stage or status
         if progress is not None:
-            session.progress = progress
-        elif status in ("completed", "failed", "partial"):
+            session.progress = max(0, min(100, int(progress)))
+        elif status in ("completed", "blocked_no_targets"):
             session.progress = 100
+        elif status in ("stopped", "cancelled", "failed", "partial", "timed_out", "interrupted"):
+            session.progress = max(0, min(99, int(session.progress or 0)))
 
-        session.completed_at = now_utc
+        if status in ("running", "queued", "pending", "interrupted"):
+            session.completed_at = None
+        else:
+            session.completed_at = now_utc
 
         # Preserve server-side execution metadata (_exec_spec) across status updates
         preserved_exec_spec = (
@@ -1130,7 +1294,11 @@ def complete_scan_session(
 
         # Compute or save stats_summary
         if stats_summary:
-            merged_stats = dict(stats_summary)
+            merged_stats = dict(session.stats_summary or {})
+            merged_stats.update(stats_summary)
+            # An explicit None means the published attempt has no valid summary: drop any stale one.
+            if merged_stats.get("nuclei_execution_summary") is None:
+                merged_stats.pop("nuclei_execution_summary", None)
         else:
             # Dynamically compute summary counts from database tables
             all_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
@@ -1139,29 +1307,34 @@ def complete_scan_session(
             from core.vuln_normalizer import compute_scan_stats_from_db
 
             op_stats = compute_scan_stats_from_db(db, scan_id)
-            merged_stats = {
+            merged_stats = dict(session.stats_summary or {})
+            merged_stats.update({
                 "total_assets": len(all_assets),
                 "in_scope_assets": in_scope_assets_count,
                 "third_party_assets": third_party_assets_count,
                 "total_vulnerabilities": op_stats["vulnerability_count"],
                 **op_stats,
                 "completed_at": now_utc.isoformat(),
-            }
+            })
 
         if preserved_exec_spec is not None and "_exec_spec" not in merged_stats:
             merged_stats["_exec_spec"] = preserved_exec_spec
-        session.stats_summary = merged_stats
+        session.stats_summary = _sanitize_pg_json(merged_stats)
 
         if execution_logs is not None:
-            session.execution_logs = execution_logs
+            session.execution_logs = _sanitize_pg_json(execution_logs)
 
-        db.commit()
-        db.refresh(session)
+        if commit:
+            db.commit()
+            db.refresh(session)
+        else:
+            db.flush()
         logger.info("ScanSession %s marked as %s (progress: %d%%)", scan_id, status, session.progress)
         return session
 
     except Exception as exc:
-        db.rollback()
+        if commit:
+            db.rollback()
         logger.error("Failed to complete scan_session %s: %s", scan_id, exc)
         raise exc
 
@@ -1272,17 +1445,135 @@ def get_or_set_system_setting(
         return default_value or ""
 
 
+_NUCLEI_SUMMARY_COUNT_KEYS = (
+    "eligible_templates_count",
+    "planned_templates_count",
+    "blocked_templates_count",
+    "submitted_templates_count",
+    "verified_executed_templates_count",
+    "verified_errored_templates_count",
+    "unverified_execution_templates_count",
+    "runtime_blocked_templates_count",
+    "matched_templates_count",
+    "detected_findings_count",
+    "loaded_by_engine_aggregate",
+    "planned_pairs_count",
+    "submitted_pairs_count",
+    "unprocessed_batches_count",
+)
+
+
+def build_nuclei_execution_summary(
+    nuclei_meta: Any, attempt_id: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """
+    Builds a structured, redaction-safe execution-accounting summary from the original
+    Nuclei metadata counters (no re-estimation, no zero-filling of missing values).
+    Returns None when the metadata is absent/unusable or belongs to a different attempt.
+    Error text is never copied; only record counts are exposed.
+    """
+    if not isinstance(nuclei_meta, dict):
+        return None
+    meta_att = nuclei_meta.get("attempt_id")
+    if attempt_id and meta_att != attempt_id:
+        return None
+    summary: Dict[str, Any] = {}
+    for key in _NUCLEI_SUMMARY_COUNT_KEYS:
+        val = nuclei_meta.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            summary[key] = val
+    if isinstance(nuclei_meta.get("execution_evidence_complete"), bool):
+        summary["execution_evidence_complete"] = nuclei_meta["execution_evidence_complete"]
+    if not summary:
+        return None
+
+    errors = nuclei_meta.get("errors")
+    total = nuclei_meta.get("total_errors_count")
+    if isinstance(errors, list):
+        retained = len(errors)
+        summary["retained_errors_count"] = retained
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            summary["total_errors_count"] = total
+            if total >= retained:
+                summary["omitted_errors_count"] = total - retained
+                summary["errors_truncated"] = total > retained
+            else:
+                # Contradictory source data: keep originals, infer neither omission nor truncation.
+                logger.warning(
+                    "nuclei summary inconsistency: total_errors_count=%d < retained_errors_count=%d",
+                    total, retained,
+                )
+    if isinstance(meta_att, str) and meta_att and len(meta_att) <= 200:
+        summary["attempt_id"] = meta_att
+    return summary
+
+
+_NUCLEI_SUMMARY_NONNEG_INT_KEYS = _NUCLEI_SUMMARY_COUNT_KEYS + (
+    "retained_errors_count", "total_errors_count", "omitted_errors_count",
+)
+_NUCLEI_SUMMARY_BOOL_KEYS = ("execution_evidence_complete", "errors_truncated")
+
+
+def _sanitize_nuclei_summary(cand: Any) -> Optional[Dict[str, Any]]:
+    """Allow-list of known summary fields and types; everything else (error text, URLs, secrets) is dropped."""
+    if not isinstance(cand, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for key in _NUCLEI_SUMMARY_NONNEG_INT_KEYS:
+        val = cand.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    for key in _NUCLEI_SUMMARY_BOOL_KEYS:
+        if isinstance(cand.get(key), bool):
+            out[key] = cand[key]
+    att = cand.get("attempt_id")
+    if isinstance(att, str) and att and len(att) <= 200:
+        out["attempt_id"] = att
+    return out or None
+
+
+def _resolve_attempt_scoped_nuclei_summary(
+    session_dir: str, status_stats: Dict[str, Any], attempt_id: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Returns the nuclei summary only if provably produced by `attempt_id`; never borrows other attempts' data."""
+    if not attempt_id:
+        return _sanitize_nuclei_summary(status_stats.get("nuclei_execution_summary"))
+    meta_path = os.path.join(session_dir, "scan_metadata.json")
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                smeta = json.load(mf) or {}
+            if isinstance(smeta, dict) and smeta.get("attempt_id") == attempt_id:
+                cand = smeta.get("nuclei_execution_summary")
+                if isinstance(cand, dict) and cand.get("attempt_id") == attempt_id:
+                    return _sanitize_nuclei_summary(cand)
+        except Exception:
+            pass
+    cand = status_stats.get("nuclei_execution_summary")
+    if isinstance(cand, dict) and cand.get("attempt_id") == attempt_id:
+        return _sanitize_nuclei_summary(cand)
+    return None
+
+
 def ingest_scan_from_directory(
     db: Session,
     scan_id: str,
     domain: Optional[str] = None,
     session_dir: Optional[str] = None,
     owner_id: Optional[int] = None,
+    attempt_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    replace_existing_findings: bool = True,
+    override_final_status: Optional[str] = None,
+    override_stage: Optional[str] = None,
+    override_progress: Optional[int] = None,
+    published_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    High-level ingestion pipeline that reads artifact files from a scan directory
-    and loads all discovered data (Target, Session, Assets, Vulnerabilities)
-    into PostgreSQL while enforcing PostgreSQL ownership authority.
+    Atomic single-transaction ingestion pipeline that reads artifact files from a
+    scan directory, enforces PostgreSQL ownership authority, verifies optional
+    fencing_token ownership, replaces stale findings when `replace_existing_findings=True`,
+    and persists everything in one DB commit.
     """
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if not session_dir:
@@ -1292,7 +1583,24 @@ def ingest_scan_from_directory(
     if not os.path.exists(session_dir):
         raise FileNotFoundError(f"Session directory does not exist: {session_dir}")
 
-    # 1. Read status.json to detect final status and stats
+    # Fencing verification before DB mutation
+    if fencing_token is not None:
+        from core.scan_lifecycle import ExecutionManifestStore, OwnershipLostError
+        manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+        cur_tok = int(manifest.get("current_fencing_token") or 0)
+        if int(fencing_token) < cur_tok:
+            raise OwnershipLostError(
+                f"Stale DB ingestion blocked for {scan_id}: token {fencing_token} < {cur_tok}"
+            )
+        existing_sess = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+        if existing_sess and isinstance(existing_sess.stats_summary, dict):
+            prev_db_tok = int(existing_sess.stats_summary.get("published_fencing_token") or 0)
+            if int(fencing_token) < prev_db_tok:
+                raise OwnershipLostError(
+                    f"Stale DB ingestion blocked for {scan_id}: token {fencing_token} < published DB token {prev_db_tok}"
+                )
+
+    # 1. Read status.json to detect domain and final status
     status_file = os.path.join(session_dir, "status.json")
     status_data: Dict[str, Any] = {}
     if os.path.exists(status_file):
@@ -1333,107 +1641,227 @@ def ingest_scan_from_directory(
     )
     target_domain = domain or db_domain or status_data.get("target_domain") or "unknown-target.local"
 
-    target, session = create_target_and_session(db, target_domain, scan_id, owner_id=resolved_owner_id)
+    # Accurately resolve status respecting explicit override, manual stop, timeout, interruption, failure, partial, or completion
+    status_val = str(status_data.get("status") or "").strip().lower()
+    stage = str(status_data.get("current_stage") or "").strip().lower()
+    has_err = bool(status_data.get("has_error", False))
 
-    # 3. Read and ingest Assets (active_urls.json & api_endpoints.json)
-    active_urls: List[Dict[str, Any]] = []
-    active_urls_file = os.path.join(session_dir, "active_urls.json")
-    if os.path.exists(active_urls_file):
-        try:
-            with open(active_urls_file, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if content:
-                    if content.startswith("["):
-                        active_urls = json.loads(content)
-                    else:
-                        for line in content.splitlines():
-                            if line.strip():
-                                active_urls.append(json.loads(line.strip()))
-        except Exception as e:
-            logger.warning("Error reading active_urls.json: %s", e)
-
-    api_endpoints: List[Dict[str, Any]] = []
-    api_endpoints_file = os.path.join(session_dir, "api_endpoints.json")
-    if os.path.exists(api_endpoints_file):
-        try:
-            with open(api_endpoints_file, "r", encoding="utf-8") as f:
-                api_endpoints = json.load(f)
-        except Exception as e:
-            logger.warning("Error reading api_endpoints.json: %s", e)
-
-    # Accurately resolve status respecting manual stop, failure, partial, or completion
-    status_val = status_data.get("status") or ""
-    stage = status_data.get("current_stage", "")
-    has_err = status_data.get("has_error", False)
-
-    if stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
+    if override_final_status:
+        final_status = str(override_final_status).strip().lower()
+        effective_stage = str(override_stage or final_status).strip().lower()
+    elif stage in ("stopped", "cancelled") or status_val in ("stopped", "cancelled"):
         final_status = "stopped"
+        effective_stage = stage or final_status
+    elif stage == "timed_out" or status_val == "timed_out":
+        final_status = "timed_out"
+        effective_stage = stage or final_status
+    elif stage == "interrupted" or status_val == "interrupted":
+        final_status = "interrupted"
+        effective_stage = stage or final_status
     elif stage == "failed" or status_val == "failed":
         final_status = "failed"
+        effective_stage = stage or final_status
     elif stage == "blocked_no_targets" or status_val == "blocked_no_targets":
         final_status = "blocked_no_targets"
-    elif stage == "partial" or status_val == "partial":
+        effective_stage = stage or final_status
+    elif stage in ("partial", "blocked") or status_val in ("partial", "blocked"):
         final_status = "partial"
+        effective_stage = stage or final_status
     elif status_data.get("is_completed") and not has_err:
         final_status = "completed"
+        effective_stage = stage or final_status
     elif has_err:
-        final_status = "partial" if (active_urls or api_endpoints) else "failed"
+        final_status = "partial"
+        effective_stage = stage or final_status
     else:
         final_status = status_val or stage or "completed"
+        effective_stage = stage or final_status
 
-    progress = status_data.get(
-        "progress_percentage",
-        status_data.get("progress", 100 if final_status in ("completed", "blocked_no_targets", "partial") else 0),
+    if override_progress is not None:
+        progress = max(0, min(100, int(override_progress)))
+        if final_status not in ("completed", "blocked_no_targets"):
+            progress = min(progress, 99)
+    elif final_status in ("completed", "blocked_no_targets"):
+        progress = 100
+    elif final_status in ("stopped", "cancelled", "partial", "timed_out", "failed", "interrupted"):
+        raw_prog = status_data.get("progress_percentage", status_data.get("progress", 0))
+        try:
+            progress = max(0, min(99, int(raw_prog or 0)))
+        except (TypeError, ValueError):
+            progress = 0
+    else:
+        progress = status_data.get("progress_percentage", status_data.get("progress", 0))
+
+    stats_summary = dict(status_data.get("stats") or {}) if isinstance(status_data.get("stats"), dict) else {}
+    effective_attempt_id = attempt_id or status_data.get("published_attempt_id") or status_data.get("last_attempt_id") or status_data.get("active_attempt_id")
+    effective_token = fencing_token if fencing_token is not None else status_data.get("active_fencing_token")
+    if effective_attempt_id:
+        stats_summary["published_attempt_id"] = effective_attempt_id
+        stats_summary["last_attempt_id"] = effective_attempt_id
+    stats_summary.pop("nuclei_execution_summary", None)
+    _nuc_sum = _resolve_attempt_scoped_nuclei_summary(
+        session_dir, dict(status_data.get("stats") or {}) if isinstance(status_data.get("stats"), dict) else {}, effective_attempt_id
     )
-    stats_summary = status_data.get("stats")
+    # None (not absent) tells complete_scan_session to clear any stale previous-attempt summary.
+    stats_summary["nuclei_execution_summary"] = _nuc_sum or None
+    if effective_token is not None:
+        stats_summary["published_fencing_token"] = int(effective_token)
+        stats_summary["publication_state"] = "committed"
+    if published_at:
+        stats_summary["published_at"] = published_at
+    if final_status in ("completed", "blocked_no_targets", "stopped", "cancelled", "partial", "timed_out", "failed", "interrupted"):
+        stats_summary["active_attempt_id"] = None
+        stats_summary["current_tool"] = "none"
+        stats_summary["execution_finished"] = True
+        stats_summary["scan_completed_fully"] = (final_status == "completed")
+    if status_data.get("terminal_reason"):
+        stats_summary["terminal_reason"] = status_data.get("terminal_reason")
+    if status_data.get("terminal_reason_detail"):
+        stats_summary["terminal_reason_detail"] = status_data.get("terminal_reason_detail")
+    if status_data.get("cancellation_reason"):
+        stats_summary["cancellation_reason"] = status_data.get("cancellation_reason")
+
+    # Privacy-safe passive WAF/CDN and block telemetry (zero raw origin IPs persisted to stats_summary)
+    waf_bypass_file = os.path.join(session_dir, "waf_bypass.json")
+    if os.path.isfile(waf_bypass_file):
+        try:
+            with open(waf_bypass_file, "r", encoding="utf-8") as wf:
+                waf_data = json.load(wf) or {}
+            if isinstance(waf_data, dict) and waf_data.get("status") != "none":
+                stats_summary["waf_telemetry"] = {
+                    "is_behind_waf": bool(waf_data.get("is_behind_waf", False)),
+                    "waf_detected": bool(waf_data.get("waf_detected", False)),
+                    "cdn_detected": bool(waf_data.get("cdn_detected", False)),
+                    "cdn_provider": str(waf_data["cdn_provider"])[:128] if waf_data.get("cdn_provider") else None,
+                    "waf_provider": str(waf_data.get("waf_provider") or "None detected")[:128],
+                    "waf_bypassed": False,
+                    "origin_exposure_detected": bool(waf_data.get("origin_discovered") or waf_data.get("verified_origins")),
+                    "verified_origins_count": len(waf_data.get("verified_origins") or []),
+                    "detection_basis": [str(b) for b in (waf_data.get("detection_basis") or [])[:10]],
+                    "detection_confidence": str(waf_data.get("detection_confidence") or "none"),
+                    "observed_waf_providers": [str(p) for p in (waf_data.get("observed_waf_providers") or [])[:10]],
+                    "observed_cdn_providers": [str(p) for p in (waf_data.get("observed_cdn_providers") or [])[:10]],
+                    "protected_assets_count": int(waf_data.get("protected_assets_count") or 0),
+                    "routing_policy": str(waf_data.get("routing_policy") or "passive_telemetry_only"),
+                }
+        except Exception:
+            pass
+
+    wap_cb_data: Optional[Dict[str, Any]] = None
+    wap_meta_file = os.path.join(session_dir, "wapiti_metadata.json")
+    if os.path.isfile(wap_meta_file):
+        try:
+            with open(wap_meta_file, "r", encoding="utf-8") as wmf:
+                wmd = json.load(wmf) or {}
+            if isinstance(wmd, dict) and isinstance(wmd.get("waf_circuit_breaker"), dict):
+                wap_cb_data = dict(wmd["waf_circuit_breaker"])
+        except Exception:
+            wap_cb_data = None
+
+    waf_suppressed_cnt = 0
+    triage_file_p = os.path.join(session_dir, "triage_suppressed.json")
+    if os.path.isfile(triage_file_p):
+        try:
+            with open(triage_file_p, "r", encoding="utf-8") as tf:
+                td = json.load(tf) or {}
+            if isinstance(td, dict):
+                waf_suppressed_cnt = int(td.get("waf_block_suppressed_count") or 0)
+        except Exception:
+            waf_suppressed_cnt = 0
+
+    if wap_cb_data is not None or waf_suppressed_cnt > 0:
+        stats_summary["waf_block_telemetry"] = {
+            "waf_circuit_breaker": wap_cb_data,
+            "waf_block_suppressed_count": waf_suppressed_cnt,
+        }
+
     execution_logs = status_data.get("logs")
 
-    saved_assets = save_discovered_assets(db, scan_id, active_urls, api_endpoints)
+    try:
+        # 2. Register Target and ScanSession using authoritative resolved_owner_id without committing prematurely
+        target, session = create_target_and_session(
+            db,
+            target_domain,
+            scan_id,
+            owner_id=resolved_owner_id,
+            preserve_status_if_exists=True,
+            commit=False,
+        )
 
-    # 4. Read and ingest Vulnerabilities (replace prior rows on resumed full-directory re-ingestion to avoid duplicates)
-    vulnerabilities: List[Dict[str, Any]] = []
-    unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
-    if not os.path.exists(unified_file):
-        unified_file = os.path.join(session_dir, "vulnerabilities.json")
+        # 3. Read and ingest Assets (active_urls.json & api_endpoints.json)
+        active_urls: List[Dict[str, Any]] = []
+        active_urls_file = os.path.join(session_dir, "active_urls.json")
+        if os.path.exists(active_urls_file):
+            try:
+                with open(active_urls_file, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                    if content:
+                        if content.startswith("["):
+                            active_urls = json.loads(content)
+                        else:
+                            for line in content.splitlines():
+                                if line.strip():
+                                    active_urls.append(json.loads(line.strip()))
+            except Exception as e:
+                logger.warning("Error reading active_urls.json: %s", e)
 
-    if os.path.exists(unified_file):
-        try:
-            with open(unified_file, "r", encoding="utf-8") as f:
-                vulnerabilities = json.load(f)
-        except Exception as e:
-            logger.warning("Error reading vulnerabilities file: %s", e)
+        api_endpoints: List[Dict[str, Any]] = []
+        api_endpoints_file = os.path.join(session_dir, "api_endpoints.json")
+        if os.path.exists(api_endpoints_file):
+            try:
+                with open(api_endpoints_file, "r", encoding="utf-8") as f:
+                    api_endpoints = json.load(f)
+            except Exception as e:
+                logger.warning("Error reading api_endpoints.json: %s", e)
 
-    if vulnerabilities:
-        existing_findings = db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).all()
-        if existing_findings:
-            for ef in existing_findings:
-                db.delete(ef)
-            db.flush()
+        saved_assets = save_discovered_assets(db, scan_id, active_urls, api_endpoints, commit=False)
 
-    saved_findings = ingest_vulnerabilities(db, scan_id, vulnerabilities)
+        # 4. Read and ingest Vulnerabilities atomically
+        vulnerabilities: List[Dict[str, Any]] = []
+        unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
+        if not os.path.exists(unified_file):
+            unified_file = os.path.join(session_dir, "vulnerabilities.json")
 
-    # 5. Legacy AI report files on disk are intentionally NOT ingested (legacy engine removed;
-    #    historical `ai_reports` rows remain untouched and are never attributed to ISAE).
+        if os.path.exists(unified_file):
+            try:
+                with open(unified_file, "r", encoding="utf-8") as f:
+                    vulnerabilities = json.load(f)
+            except Exception as e:
+                logger.warning("Error reading vulnerabilities file: %s", e)
 
-    # 6. Complete Session
-    complete_scan_session(
-        db,
-        scan_id,
-        status=final_status,
-        current_stage=stage or final_status,
-        progress=progress,
-        stats_summary=stats_summary,
-        execution_logs=execution_logs,
-    )
+        saved_findings = ingest_vulnerabilities(
+            db,
+            scan_id,
+            vulnerabilities,
+            replace_existing=replace_existing_findings,
+            commit=False,
+        )
 
-    return {
-        "scan_id": scan_id,
-        "target_id": target.id,
-        "domain": target.domain_name,
-        "assets_count": len(saved_assets),
-        "vulnerabilities_count": len(saved_findings),
-        "status": final_status,
-    }
+        # 6. Complete Session & commit entire DB unit atomically
+        complete_scan_session(
+            db,
+            scan_id,
+            status=final_status,
+            current_stage=effective_stage or final_status,
+            progress=progress,
+            stats_summary=stats_summary,
+            execution_logs=execution_logs,
+            commit=True,
+        )
+
+        return {
+            "scan_id": scan_id,
+            "target_id": target.id,
+            "domain": target.domain_name,
+            "assets_count": len(saved_assets),
+            "vulnerabilities_count": len(saved_findings),
+            "status": final_status,
+            "attempt_id": effective_attempt_id,
+            "fencing_token": effective_token,
+        }
+    except Exception:
+        db.rollback()
+        raise
 
 
 # ==============================================================================

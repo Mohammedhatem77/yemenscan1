@@ -13,10 +13,14 @@ Provides:
 import os
 import stat
 import uuid
+import json
+import time
 import shutil
 import hashlib
 import logging
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Dict, List, Tuple, Optional, Any
 
@@ -25,8 +29,10 @@ from sqlalchemy.orm import Session
 
 from database import SessionLocal
 from models.template_repository import TemplateRepositoryVersion
+from core.fs_utils import atomic_write_json
 from core.nuclei_shared import (
     BASE_DIR,
+    NUCLEI_CACHE_DIR,
     NUCLEI_TEMPLATES_OFFICIAL_DIR,
     NUCLEI_STORAGE_DIR,
     NUCLEI_VERSIONS_DIR,
@@ -36,6 +42,13 @@ from core.nuclei_shared import (
 )
 
 logger = logging.getLogger("yemenscan.repository_service")
+
+_SNAPSHOT_VERIFY_CACHE_FILE = os.path.join(NUCLEI_CACHE_DIR, ".snapshot_verify_cache.json")
+_SNAPSHOT_CACHE_MTIME_SAFETY_NS = 2_000_000_000  # 2 seconds
+_VERIFIED_SNAPSHOT_LOCK = threading.Lock()
+# version_id -> {real_path, expected_hash, stat_fingerprint, file_count, max_mtime_ns, stat_map}
+_VERIFIED_SNAPSHOT_CACHE: Dict[str, Dict[str, Any]] = {}
+_DISK_CACHE_LOADED = False
 
 
 # -----------------------------------------------------------------------------
@@ -210,16 +223,159 @@ class RepositoryLock:
 # Cryptographic and Security Utilities
 # -----------------------------------------------------------------------------
 
+def _read_file_bytes(full_path: str) -> bytes:
+    with open(full_path, "rb") as fp:
+        return fp.read()
+
+
+def _compute_snapshot_stat_fingerprint(
+    directory_path: str,
+) -> Tuple[str, int, int, Dict[str, Tuple[int, int]]]:
+    """
+    Fast directory stat scan using recursive `os.scandir()` (zero file opens).
+    Returns `(stat_fingerprint_sha256, file_count, max_mtime_ns, stat_map)`.
+    """
+    entries: List[Tuple[str, int, int]] = []
+    max_mtime_ns = 0
+    base_len = len(os.path.normpath(directory_path))
+    stack = [os.path.normpath(directory_path)]
+
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    rel_path = entry.path[base_len:].lstrip("/\\").replace("\\", "/")
+                    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                    size = int(st.st_size)
+                    entries.append((rel_path, size, mtime_ns))
+                    if mtime_ns > max_mtime_ns:
+                        max_mtime_ns = mtime_ns
+
+    entries.sort(key=lambda x: x[0])
+    hasher = hashlib.sha256()
+    stat_map: Dict[str, Tuple[int, int]] = {}
+    for rel_path, size, mtime_ns in entries:
+        hasher.update(f"{rel_path}\x00{size}\x00{mtime_ns}\n".encode("utf-8"))
+        stat_map[rel_path] = (size, mtime_ns)
+    return hasher.hexdigest(), len(entries), max_mtime_ns, stat_map
+
+
+def _load_snapshot_disk_cache_locked() -> Dict[str, Dict[str, Any]]:
+    global _DISK_CACHE_LOADED
+    if _DISK_CACHE_LOADED:
+        return {}
+    _DISK_CACHE_LOADED = True
+    if not os.path.isfile(_SNAPSHOT_VERIFY_CACHE_FILE):
+        return {}
+    try:
+        with open(_SNAPSHOT_VERIFY_CACHE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and data.get("schema_version") == "1.0" and isinstance(data.get("entries"), dict):
+            return data["entries"]
+    except Exception:
+        pass
+    return {}
+
+
+def _persist_snapshot_disk_cache_locked() -> None:
+    try:
+        os.makedirs(os.path.dirname(_SNAPSHOT_VERIFY_CACHE_FILE) or NUCLEI_CACHE_DIR, exist_ok=True)
+        entries: Dict[str, Dict[str, Any]] = {}
+        for vid, rec in _VERIFIED_SNAPSHOT_CACHE.items():
+            if not isinstance(rec, dict):
+                continue
+            entries[vid] = {
+                "real_path": rec.get("real_path"),
+                "expected_hash": rec.get("expected_hash"),
+                "stat_fingerprint": rec.get("stat_fingerprint"),
+                "file_count": int(rec.get("file_count") or 0),
+                "max_mtime_ns": int(rec.get("max_mtime_ns") or 0),
+            }
+        atomic_write_json(
+            _SNAPSHOT_VERIFY_CACHE_FILE,
+            {"schema_version": "1.0", "entries": entries},
+            ensure_ascii=False,
+        )
+    except Exception:
+        pass
+
+
+def scan_snapshot_live_stat_map(directory_path: str) -> Dict[str, Tuple[int, int]]:
+    """
+    Perform a single recursive `os.scandir()` pass (zero file opens) returning
+    `{rel_posix_path: (st_size, st_mtime_ns)}` for live-disk tamper detection.
+    """
+    _, _, _, stat_map = _compute_snapshot_stat_fingerprint(directory_path)
+    return stat_map
+
+
+def get_verified_snapshot_stat_map(
+    version_id: str,
+    expected_snapshot_hash: str,
+    abs_path: str,
+) -> Optional[Dict[str, Tuple[int, int]]]:
+    """
+    Returns the verified `{rel_posix_path: (size, mtime_ns)}` map ONLY when this process
+    has already cryptographically verified `(version_id, expected_snapshot_hash, real_path)`
+    AND every file in the snapshot is older than the 2-second mtime safety window.
+    """
+    if not version_id or not expected_snapshot_hash or not abs_path:
+        return None
+    real_path = os.path.realpath(abs_path)
+    with _VERIFIED_SNAPSHOT_LOCK:
+        rec = _VERIFIED_SNAPSHOT_CACHE.get(version_id)
+        if not isinstance(rec, dict):
+            return None
+        if (
+            rec.get("real_path") != real_path
+            or rec.get("expected_hash") != expected_snapshot_hash
+            or not isinstance(rec.get("stat_map"), dict)
+        ):
+            return None
+        max_mtime_ns = int(rec.get("max_mtime_ns") or 0)
+        if (time.time_ns() - max_mtime_ns) <= _SNAPSHOT_CACHE_MTIME_SAFETY_NS:
+            return None
+        return dict(rec["stat_map"])
+
+
+def is_snapshot_recently_verified(
+    version_id: str,
+    expected_snapshot_hash: str,
+    abs_path: str,
+    max_age_seconds: float = 600.0,
+) -> bool:
+    """
+    Returns True ONLY when this process cryptographically verified
+    `(version_id, expected_snapshot_hash, real_path)` within `max_age_seconds`.
+    """
+    if not version_id or not expected_snapshot_hash or not abs_path:
+        return False
+    real_path = os.path.realpath(abs_path)
+    with _VERIFIED_SNAPSHOT_LOCK:
+        rec = _VERIFIED_SNAPSHOT_CACHE.get(version_id)
+        if not isinstance(rec, dict):
+            return False
+        if (
+            rec.get("real_path") != real_path
+            or rec.get("expected_hash") != expected_snapshot_hash
+        ):
+            return False
+        verified_mono = rec.get("verified_at_mono")
+        if verified_mono is None:
+            return False
+        return (time.monotonic() - float(verified_mono)) <= max(0.0, float(max_age_seconds))
+
+
 def compute_deterministic_snapshot_hash(directory_path: str) -> Tuple[str, int, List[str]]:
     """
     Computes a deterministic SHA-256 cryptographic hash of an entire directory snapshot.
-    
-    Algorithm:
-    1. Collects all file paths relative to directory_path.
-    2. Normalizes path separators to POSIX '/' regardless of host OS.
-    3. Strictly sorts relative paths alphabetically.
-    4. Hashes each relative path followed by its exact file byte content.
-    
+    Uses bounded batched parallel reads while folding bytes into SHA-256 in strict
+    sorted POSIX relative-path order (bit-for-bit identical digest).
+
     Returns:
         (sha256_hexdigest, total_files_count, sorted_relative_paths)
     """
@@ -228,22 +384,42 @@ def compute_deterministic_snapshot_hash(directory_path: str) -> Tuple[str, int, 
 
     hasher = hashlib.sha256()
     rel_files: List[Tuple[str, str]] = []
+    norm_root = os.path.normpath(directory_path)
+    base_len = len(norm_root)
+    stack = [norm_root]
 
-    for root, _, files in os.walk(directory_path):
-        for fname in files:
-            full_path = os.path.join(root, fname)
-            rel_path = os.path.relpath(full_path, directory_path).replace("\\", "/")
-            rel_files.append((rel_path, full_path))
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    rel_path = entry.path[base_len:].lstrip("/\\").replace("\\", "/")
+                    rel_files.append((rel_path, entry.path))
 
     rel_files.sort(key=lambda x: x[0])
 
-    for rel_path, full_path in rel_files:
-        hasher.update(rel_path.encode("utf-8"))
-        hasher.update(b"\x00")
-        with open(full_path, "rb") as fp:
-            while chunk := fp.read(65536):
-                hasher.update(chunk)
-        hasher.update(b"\x00")
+    batch_size = 256
+    max_workers = min(8, os.cpu_count() or 4)
+    if len(rel_files) <= 64 or max_workers <= 1:
+        for rel_path, full_path in rel_files:
+            hasher.update(rel_path.encode("utf-8"))
+            hasher.update(b"\x00")
+            with open(full_path, "rb") as fp:
+                while chunk := fp.read(65536):
+                    hasher.update(chunk)
+            hasher.update(b"\x00")
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for i in range(0, len(rel_files), batch_size):
+                batch = rel_files[i : i + batch_size]
+                paths = [fp for _, fp in batch]
+                for (rel_path, _), content in zip(batch, pool.map(_read_file_bytes, paths)):
+                    hasher.update(rel_path.encode("utf-8"))
+                    hasher.update(b"\x00")
+                    hasher.update(content)
+                    hasher.update(b"\x00")
 
     return hasher.hexdigest(), len(rel_files), [rf[0] for rf in rel_files]
 
@@ -607,8 +783,57 @@ def verify_snapshot_integrity(
                 "expected_hash": version.snapshot_hash
             }
 
+        real_abs_path = os.path.realpath(abs_path)
+        stat_fp, stat_file_count, max_mtime_ns, stat_map = _compute_snapshot_stat_fingerprint(abs_path)
+        is_mtime_safe = (time.time_ns() - max_mtime_ns) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+
+        if is_mtime_safe:
+            with _VERIFIED_SNAPSHOT_LOCK:
+                disk_entries = _load_snapshot_disk_cache_locked()
+                if disk_entries:
+                    for d_vid, d_rec in disk_entries.items():
+                        if d_vid not in _VERIFIED_SNAPSHOT_CACHE and isinstance(d_rec, dict):
+                            _VERIFIED_SNAPSHOT_CACHE[d_vid] = dict(d_rec)
+                cached = _VERIFIED_SNAPSHOT_CACHE.get(version_id)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("real_path") == real_abs_path
+                    and cached.get("expected_hash") == version.snapshot_hash
+                    and cached.get("stat_fingerprint") == stat_fp
+                ):
+                    # Populate in-memory stat_map on disk-cache hit so post-egress checks avoid re-hashing
+                    if "stat_map" not in cached:
+                        cached["stat_map"] = stat_map
+                        cached["max_mtime_ns"] = max_mtime_ns
+                        cached["file_count"] = stat_file_count
+                    return True, {
+                        "version_id": version_id,
+                        "expected_hash": version.snapshot_hash,
+                        "actual_hash": version.snapshot_hash,
+                        "file_count": stat_file_count,
+                        "is_valid": True,
+                        "repository_path": rel_path,
+                        "cache_hit": True,
+                    }
+
         recalculated_hash, file_count, _ = compute_deterministic_snapshot_hash(abs_path)
         is_valid = (recalculated_hash == version.snapshot_hash)
+
+        with _VERIFIED_SNAPSHOT_LOCK:
+            if is_valid and is_mtime_safe:
+                _VERIFIED_SNAPSHOT_CACHE[version_id] = {
+                    "real_path": real_abs_path,
+                    "expected_hash": version.snapshot_hash,
+                    "stat_fingerprint": stat_fp,
+                    "file_count": file_count,
+                    "max_mtime_ns": max_mtime_ns,
+                    "stat_map": stat_map,
+                    "verified_at_mono": time.monotonic(),
+                }
+                _persist_snapshot_disk_cache_locked()
+            elif not is_valid and version_id in _VERIFIED_SNAPSHOT_CACHE:
+                _VERIFIED_SNAPSHOT_CACHE.pop(version_id, None)
+                _persist_snapshot_disk_cache_locked()
 
         return is_valid, {
             "version_id": version_id,
@@ -616,7 +841,8 @@ def verify_snapshot_integrity(
             "actual_hash": recalculated_hash,
             "file_count": file_count,
             "is_valid": is_valid,
-            "repository_path": rel_path
+            "repository_path": rel_path,
+            "cache_hit": False,
         }
     finally:
         if close_db:

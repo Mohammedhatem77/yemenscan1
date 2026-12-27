@@ -11,10 +11,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import MagicMock, patch
 
 from core.session import get_status
 from core.standalone_tools.origin_standalone import (
+    detect_waf_presence,
     is_ip_in_cdn,
     run_standalone_origin_recon,
     verify_origin_ip,
@@ -129,11 +131,25 @@ class TestStandaloneOriginRecon(unittest.TestCase):
     ):
         from fastapi.testclient import TestClient
         from core.dependencies import get_current_user
+        from core.security import get_password_hash
+        from database import SessionLocal
         from main import app
+        from models.scan import ScanSessions, Targets
         from models.user import User as _User
 
-        owner = _User(id=987657, username="origin_tester", role="user", is_active=True)
+        db = SessionLocal()
+        owner = _User(
+            username=f"origin_tester_{uuid.uuid4().hex[:8]}",
+            email=f"origin_tester_{uuid.uuid4().hex[:8]}@example.test",
+            hashed_password=get_password_hash("OriginTest!2026"),
+            role="user",
+            is_active=True,
+        )
+        db.add(owner)
+        db.commit()
+        db.refresh(owner)
         app.dependency_overrides[get_current_user] = lambda: owner
+        created_scan_id = None
         try:
             client = TestClient(app)
 
@@ -152,12 +168,24 @@ class TestStandaloneOriginRecon(unittest.TestCase):
                 ok_resp = client.post("/api/tools/origin-ip", json={"domain": "example.com"})
             self.assertEqual(ok_resp.status_code, 200)
             data = ok_resp.json()
+            created_scan_id = data.get("scan_id")
             self.assertEqual(data["status"], "scheduled")
             self.assertEqual(data["tool"], "origin")
             self.assertTrue(data["scan_id"].startswith("standalone_origin_"))
             mock_apply_async.assert_called_once()
         finally:
             app.dependency_overrides.pop(get_current_user, None)
+            if created_scan_id:
+                import shutil
+                from core.session import get_session_dir
+                shutil.rmtree(get_session_dir(created_scan_id), ignore_errors=True)
+            try:
+                db.query(ScanSessions).filter(ScanSessions.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(Targets).filter(Targets.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(_User).filter(_User.id == owner.id).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
 
     @patch("core.tasks.is_celery_broker_reachable", return_value=False)
     @patch("core.standalone_tools.origin_standalone.run_standalone_origin_recon")
@@ -168,10 +196,23 @@ class TestStandaloneOriginRecon(unittest.TestCase):
     ):
         from fastapi.testclient import TestClient
         from core.dependencies import get_current_user
+        from core.security import get_password_hash
+        from database import SessionLocal
         from main import app
+        from models.scan import ScanSessions, Targets
         from models.user import User as _User
 
-        owner = _User(id=987658, username="origin_503_tester", role="user", is_active=True)
+        db = SessionLocal()
+        owner = _User(
+            username=f"origin_503_{uuid.uuid4().hex[:8]}",
+            email=f"origin_503_{uuid.uuid4().hex[:8]}@example.test",
+            hashed_password=get_password_hash("OriginTest!2026"),
+            role="user",
+            is_active=True,
+        )
+        db.add(owner)
+        db.commit()
+        db.refresh(owner)
         app.dependency_overrides[get_current_user] = lambda: owner
         try:
             client = TestClient(app)
@@ -181,6 +222,17 @@ class TestStandaloneOriginRecon(unittest.TestCase):
             mock_run_origin.assert_not_called()
         finally:
             app.dependency_overrides.pop(get_current_user, None)
+            try:
+                import shutil
+                from core.session import get_session_dir
+                for srow in db.query(ScanSessions.scan_id).filter(ScanSessions.owner_id == owner.id).all():
+                    shutil.rmtree(get_session_dir(srow[0]), ignore_errors=True)
+                db.query(ScanSessions).filter(ScanSessions.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(Targets).filter(Targets.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(_User).filter(_User.id == owner.id).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
 
     @patch("core.standalone_tools.origin_standalone.verify_origin_ip", return_value=(False, "no match"))
     @patch("core.standalone_tools.origin_standalone.find_candidate_origin_ips", return_value=[])
@@ -206,21 +258,50 @@ class TestStandaloneOriginRecon(unittest.TestCase):
             "headers_sample": {},
         }
 
-        with patch("core.tasks.is_celery_broker_reachable", return_value=True), \
-             patch("core.tasks.celery_run_standalone_tool.apply_async"):
-            disp = dispatch_standalone_tool("origin", "example.com")
-            scan_id = disp["scan_id"]
+        from core.security import get_password_hash
+        from database import SessionLocal
+        from models.scan import ScanSessions, Targets
+        from models.user import User as _User
 
-        result = celery_run_standalone_tool(scan_id, "origin", "example.com")
-        self.assertEqual(result["tool"], "origin")
-        self.assertEqual(result["status"], "success")
-        self.assertEqual(result["domain"], "example.com")
+        db = SessionLocal()
+        owner = _User(
+            username=f"origin_06_{uuid.uuid4().hex[:8]}",
+            email=f"origin_06_{uuid.uuid4().hex[:8]}@example.test",
+            hashed_password=get_password_hash("OriginTest!2026"),
+            role="user",
+            is_active=True,
+        )
+        db.add(owner)
+        db.commit()
+        db.refresh(owner)
+        scan_id = None
+        try:
+            with patch("core.tasks.is_celery_broker_reachable", return_value=True), \
+                 patch("core.tasks.celery_run_standalone_tool.apply_async"):
+                disp = dispatch_standalone_tool("origin", "example.com", owner_id=owner.id)
+                scan_id = disp["scan_id"]
 
-        status = get_status(scan_id)
-        self.assertEqual(status["status"], "completed")
-        self.assertEqual(status["current_stage"], "completed")
-        self.assertTrue(status["is_completed"])
-        self.assertEqual(status["results"]["domain"], "example.com")
+            result = celery_run_standalone_tool(scan_id, "origin", "example.com")
+            self.assertEqual(result["tool"], "origin")
+            self.assertEqual(result["status"], "success")
+
+            status = get_status(scan_id)
+            self.assertEqual(status["status"], "completed")
+            self.assertEqual(status["current_stage"], "completed")
+            self.assertTrue(status["is_completed"])
+            self.assertEqual(status["results"]["domain"], "example.com")
+        finally:
+            if scan_id:
+                import shutil
+                from core.session import get_session_dir
+                shutil.rmtree(get_session_dir(scan_id), ignore_errors=True)
+            try:
+                db.query(ScanSessions).filter(ScanSessions.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(Targets).filter(Targets.owner_id == owner.id).delete(synchronize_session=False)
+                db.query(_User).filter(_User.id == owner.id).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
 
     def test_07_origin_module_imports_zero_sequential_or_legacy_origin_modules(self):
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -249,6 +330,34 @@ class TestStandaloneOriginRecon(unittest.TestCase):
             check=True,
         )
         self.assertEqual(proc.stdout.strip(), "[]", f"Forbidden imports loaded: {proc.stdout}")
+
+    def test_08_expanded_passive_waf_detection_and_hardened_verify(self):
+        in_cf6, prov_cf6 = is_ip_in_cdn("2606:4700:4700::1111")
+        self.assertTrue(in_cf6)
+        self.assertEqual(prov_cf6, "Cloudflare")
+
+        with patch("core.standalone_tools.origin_standalone.is_safe_host_or_ip", return_value=(True, "")), \
+             patch("core.standalone_tools.origin_standalone.resolve_domain_ips", return_value=["203.0.113.10"]), \
+             patch("socket.gethostbyname_ex", side_effect=OSError("no dns")), \
+             patch("core.standalone_tools.origin_standalone.requests.get") as mock_get:
+            mock_get.return_value = MagicMock(headers={"x-azure-ref": "0xyz", "server": "Microsoft-Azure"})
+            res_az = detect_waf_presence("example.com")
+            self.assertTrue(res_az["is_behind_waf"])
+            self.assertTrue(res_az["waf_detected"])
+            self.assertEqual(res_az["waf_provider"], "Azure Front Door / WAF")
+
+            mock_get.return_value = MagicMock(headers={"server": "Apache mod_security"})
+            res_mod = detect_waf_presence("example.com")
+            self.assertTrue(res_mod["waf_detected"])
+            self.assertEqual(res_mod["waf_provider"], "ModSecurity")
+
+        with patch("core.standalone_tools.origin_standalone.requests.get") as mock_get:
+            mock_get.return_value = MagicMock(
+                status_code=200,
+                text="<html><title>Welcome to nginx!</title><body>" + ("x" * 300) + "</body></html>",
+            )
+            ok_gen, _ = verify_origin_ip("93.184.216.34", "example.com", baseline_title="Example Portal")
+            self.assertFalse(ok_gen)
 
 
 if __name__ == "__main__":

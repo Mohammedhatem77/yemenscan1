@@ -19,7 +19,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
 from database import Base, SessionLocal, engine
@@ -280,9 +280,8 @@ def migrate_schema() -> bool:
             # VulnerabilityCatalog (Reference-Only Security Enrichment Extensions)
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS reference_links JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_vector VARCHAR(255);",
             "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
-            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
-            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cve_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
@@ -290,6 +289,7 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_version VARCHAR(10);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source_type VARCHAR(50);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_reference_url VARCHAR(500);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_fetched_at TIMESTAMP WITH TIME ZONE;",
@@ -325,6 +325,7 @@ def migrate_schema() -> bool:
             "ALTER TABLE system_settings ALTER COLUMN description TYPE TEXT;",
             "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_source VARCHAR(160);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_error TEXT;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS source_provenance JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS legacy_audit_snapshot JSONB;",
@@ -416,6 +417,9 @@ def migrate_schema() -> bool:
             # AIReports
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS model_used VARCHAR(100);",
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS report_metadata JSONB;",
+            # SystemSettings
+            "ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS description TEXT;",
+            "ALTER TABLE system_settings ALTER COLUMN description TYPE TEXT;",
             # TemplateRepositoryVersions
             """CREATE TABLE IF NOT EXISTS template_repository_versions (
                 id VARCHAR(36) PRIMARY KEY,
@@ -468,6 +472,8 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_seq_eligible ON nuclei_templates (repository_version_id) WHERE sequential_eligible = TRUE;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_ind_eligible ON nuclei_templates (repository_version_id) WHERE independent_eligible = TRUE;",
             # Performance & Reference Enrichment Indexes (drop redundant/unused indexes)
+            "CREATE INDEX IF NOT EXISTS ix_targets_owner_id ON targets (owner_id);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_id ON scan_sessions (owner_id);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_source ON vulnerability_findings (source);",
             "DROP INDEX IF EXISTS ix_vulnerability_findings_raw_gin;",
             "DROP INDEX IF EXISTS ix_cwe_definitions_owasp2021;",
@@ -485,9 +491,10 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_is_cisa_kev ON vulnerability_catalog (is_cisa_kev);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cvss_status ON vulnerability_catalog (cvss_status);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_enrichment_status ON vulnerability_catalog (enrichment_status);",
-            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp ON vulnerability_catalog (owasp_category);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp_category ON vulnerability_catalog (owasp_category);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_refs_gin ON vulnerability_catalog USING gin (reference_links);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cwe_ids_gin ON vulnerability_catalog USING gin (cwe_ids);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_identity_key ON vulnerability_catalog ((source_provenance->>'catalog_identity_key')) WHERE cve_id IS NULL;",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_finding_id ON finding_cve_links (finding_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_catalog_id ON finding_cve_links (catalog_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_cve_id ON finding_cve_links (cve_id);",
@@ -495,28 +502,77 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_assets_asset_type ON assets (asset_type);",
             "CREATE INDEX IF NOT EXISTS ix_system_settings_key ON system_settings (key);",
             # Synchronize sequences after migrations/imports
-            "SELECT setval(pg_get_serial_sequence('targets', 'id'), COALESCE(max(id), 1)) FROM targets;",
-            "SELECT setval(pg_get_serial_sequence('scan_sessions', 'id'), COALESCE(max(id), 1)) FROM scan_sessions;",
-            "SELECT setval(pg_get_serial_sequence('assets', 'id'), COALESCE(max(id), 1)) FROM assets;",
-            "SELECT setval(pg_get_serial_sequence('vulnerability_catalog', 'id'), COALESCE(max(id), 1)) FROM vulnerability_catalog;",
-            "SELECT setval(pg_get_serial_sequence('vulnerability_findings', 'id'), COALESCE(max(id), 1)) FROM vulnerability_findings;",
-            "SELECT setval(pg_get_serial_sequence('finding_cve_links', 'id'), COALESCE(max(id), 1)) FROM finding_cve_links;",
-            "SELECT setval(pg_get_serial_sequence('ai_reports', 'id'), COALESCE(max(id), 1)) FROM ai_reports;",
-            "SELECT setval(pg_get_serial_sequence('system_settings', 'id'), COALESCE(max(id), 1)) FROM system_settings;",
+            "SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM users HAVING pg_get_serial_sequence('users', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('targets', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM targets HAVING pg_get_serial_sequence('targets', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('scan_sessions', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM scan_sessions HAVING pg_get_serial_sequence('scan_sessions', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('assets', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM assets HAVING pg_get_serial_sequence('assets', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('vulnerability_catalog', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM vulnerability_catalog HAVING pg_get_serial_sequence('vulnerability_catalog', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('vulnerability_findings', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM vulnerability_findings HAVING pg_get_serial_sequence('vulnerability_findings', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('finding_cve_links', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM finding_cve_links HAVING pg_get_serial_sequence('finding_cve_links', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('ai_reports', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM ai_reports HAVING pg_get_serial_sequence('ai_reports', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('system_settings', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM system_settings HAVING pg_get_serial_sequence('system_settings', 'id') IS NOT NULL;",
         ]
 
         with engine.begin() as conn:
-            for stmt in pg_migrations:
+            for idx, stmt in enumerate(pg_migrations, start=1):
                 try:
                     conn.execute(text(stmt))
                 except Exception as ex:
-                    logger.warning("Migration statement note: %s (%s)", stmt.strip()[:120], ex)
-            _migrate_nuclei_templates_to_17_columns_pg(conn)
+                    raise RuntimeError(
+                        f"PostgreSQL migration failed at statement #{idx}: "
+                        f"{stmt.strip()[:160]} -> {ex}"
+                    ) from ex
 
-        logger.info("PostgreSQL schema migration completed successfully.")
+            _migrate_nuclei_templates_to_17_columns_pg(conn)
+            _verify_pg_schema(conn)
+
+        logger.info("PostgreSQL schema migration and verification completed successfully.")
         return True
 
     raise RuntimeError(f"Unsupported database dialect '{dialect}'. YemenScan requires PostgreSQL.")
+
+
+def _verify_pg_schema(conn) -> None:
+    """
+    Fail-closed post-migration schema verification against Base.metadata.
+    Ensures every ORM table, column, and key index exists in PostgreSQL.
+    """
+    insp = sa_inspect(conn)
+    schema = conn.execute(text("SELECT current_schema()")).scalar() or "public"
+    existing_tables = set(insp.get_table_names(schema=schema))
+
+    missing_tables = sorted(set(Base.metadata.tables.keys()) - existing_tables)
+    if missing_tables:
+        raise RuntimeError(f"Post-migration missing tables: {missing_tables}")
+
+    missing_columns: Dict[str, List[str]] = {}
+    missing_indexes: Dict[str, List[str]] = {}
+
+    for table_name, table_obj in Base.metadata.tables.items():
+        db_cols = {c["name"] for c in insp.get_columns(table_name, schema=schema)}
+        expected_cols = {c.name for c in table_obj.columns}
+        diff_cols = sorted(expected_cols - db_cols)
+        if diff_cols:
+            missing_columns[table_name] = diff_cols
+
+        db_indexes = {ix["name"] for ix in insp.get_indexes(table_name, schema=schema) if ix.get("name")}
+        db_uqs = {uq["name"] for uq in insp.get_unique_constraints(table_name, schema=schema) if uq.get("name")}
+        expected_indexes = {ix.name for ix in table_obj.indexes if ix.name}
+        diff_idx = sorted(expected_indexes - db_indexes - db_uqs)
+        if diff_idx:
+            missing_indexes[table_name] = diff_idx
+
+    if missing_columns or missing_indexes:
+        raise RuntimeError(
+            f"Post-migration schema verification failed: "
+            f"missing_columns={missing_columns}, missing_indexes={missing_indexes}"
+        )
+
+    nuclei_cols = [c["name"] for c in insp.get_columns("nuclei_templates", schema=schema)]
+    if len(nuclei_cols) != 17 or "created_at" in nuclei_cols:
+        raise RuntimeError(
+            f"nuclei_templates schema invariant violated: expected 17 columns without created_at, found {len(nuclei_cols)}"
+        )
 
 
 def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
@@ -969,18 +1025,12 @@ def init_database() -> bool:
 
         with SessionLocal() as session:
             seed_system_settings(session)
-            try:
-                from core.enrichment_service import seed_cwe_definitions_to_db
-                cwe_count = seed_cwe_definitions_to_db(session)
-                logger.info("Seeded/verified %d official MITRE CWE v4.21 definitions in PostgreSQL.", cwe_count)
-            except Exception as cwe_err:
-                logger.warning("CWE definitions seed note: %s", cwe_err)
+            from core.enrichment_service import seed_cwe_definitions_to_db
+            cwe_count = seed_cwe_definitions_to_db(session)
+            logger.info("Seeded/verified %d official MITRE CWE v4.21 definitions in PostgreSQL.", cwe_count)
 
-            try:
-                audit_stats = audit_and_quarantine_legacy_catalog(session)
-                logger.info("Legacy catalog quarantine stats: %s", audit_stats)
-            except Exception as audit_err:
-                logger.warning("Legacy catalog quarantine note: %s", audit_err)
+            audit_stats = audit_and_quarantine_legacy_catalog(session)
+            logger.info("Legacy catalog quarantine stats: %s", audit_stats)
 
         logger.info("Verified all YemenScan database tables:")
         for table_name in Base.metadata.tables.keys():

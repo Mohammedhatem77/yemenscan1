@@ -614,19 +614,74 @@ def _parse_enrichment_status(raw: Optional[str], *, default: EnrichmentVerificat
     return default
 
 
-def _normalize_cvss_assessments(raw: Any) -> Tuple[CVSSAssessmentRecord, ...]:
+_CNA_EMAIL_SOURCE_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b"
+)
+_KNOWN_CNA_EMAIL_LABELS: Dict[str, str] = {
+    "nvd@nist.gov": "NIST NVD",
+    "cve@mitre.org": "MITRE CVE",
+    "cert@cert.org": "CERT/CC",
+    "cret@cert.org": "CERT/CC",
+    "ics-cert@hq.dhs.gov": "CISA ICS-CERT",
+}
+
+
+def _sanitize_enrichment_source_label(raw: Optional[str], *, max_len: int = 200) -> Optional[str]:
+    """
+    Normalizes official NVD/MITRE/CNA source identifiers that use email syntax
+    (e.g. 'nvd@nist.gov' -> 'NIST NVD', 'psirt@vendor.com' -> 'CNA (vendor.com)')
+    so provenance labels never carry raw email addresses into outbound wire payloads.
+    """
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+
+    def _replace_email(match: re.Match[str]) -> str:
+        local_part = match.group(1)
+        domain = match.group(2).lower()
+        full_lower = match.group(0).lower()
+        if full_lower in _KNOWN_CNA_EMAIL_LABELS:
+            return _KNOWN_CNA_EMAIL_LABELS[full_lower]
+        for email_key, label in _KNOWN_CNA_EMAIL_LABELS.items():
+            if full_lower.endswith("_" + email_key) or full_lower.endswith(":" + email_key):
+                prefix = match.group(0)[: len(match.group(0)) - len(email_key)]
+                return f"{prefix}{label.replace(' ', '_')}"
+        if "_" in local_part and local_part.lower().startswith("official_cvss_"):
+            last_sep = local_part.rfind("_")
+            prefix = local_part[: last_sep + 1]
+            return f"{prefix}cna_{domain}"
+        return f"CNA ({domain})"
+
+    normalized = _CNA_EMAIL_SOURCE_RE.sub(_replace_email, cleaned).strip()
+    return normalized[:max_len] if normalized else None
+
+
+def _normalize_cvss_assessments(
+    raw: Any,
+    *,
+    redactor: Optional[SensitiveDataRedactor] = None,
+    pseudonymizer: Optional[StrictPseudonymizer] = None,
+) -> Tuple[CVSSAssessmentRecord, ...]:
     if not isinstance(raw, list):
         return ()
     records: List[CVSSAssessmentRecord] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
-        ver = str(item.get("version") or "").strip()
-        sev = str(item.get("severity") or "").strip().upper()
-        vec = str(item.get("vector") or "").strip()
-        src = str(item.get("source") or "NVD").strip()[:200]
-        src_type = str(item.get("source_type") or "Primary").strip()[:64]
-        score = item.get("score")
+        ver = str(item.get("version") or item.get("cvss_version") or "").strip()
+        sev = str(item.get("severity") or item.get("cvss_severity") or "").strip().upper()
+        vec = str(item.get("vector") or item.get("cvss_vector") or "").strip()
+        raw_src = str(item.get("source") or item.get("cvss_source") or "NVD").strip()
+        src = _sanitize_enrichment_source_label(raw_src, max_len=200) or "NVD"
+        if redactor is not None:
+            src = redactor.redact_text(src).redacted_text
+        if pseudonymizer is not None:
+            src = pseudonymizer.pseudonymize_text(src)
+        src = src.strip()[:200]
+        src_type = str(item.get("source_type") or item.get("cvss_source_type") or "Primary").strip()[:64]
+        score = item.get("score") if item.get("score") is not None else item.get("cvss_score")
         if (
             ver not in _VALID_CVSS_VERSIONS
             or sev not in _VALID_CVSS_SEVERITIES
@@ -638,7 +693,7 @@ def _normalize_cvss_assessments(raw: Any) -> Tuple[CVSSAssessmentRecord, ...]:
         score_f = float(score)
         if not (0.0 <= score_f <= 10.0):
             continue
-        ref_url = item.get("reference_url")
+        ref_url = item.get("reference_url") or item.get("cvss_reference_url")
         if ref_url is not None and not str(ref_url).startswith(("https://", "http://")):
             ref_url = None
         records.append(
@@ -985,7 +1040,12 @@ class LiveScanAnalysisInputBuilder:
                 owasp_api = _safe_string_tuple(cat.owasp_api_2023_categories or ([cat.owasp_api_category] if cat.owasp_api_category else []))
 
                 primary_cwe_def = cwe_def_by_id.get(cwes[0]) if cwes else None
-                cwe_name_val = primary_cwe_def.name[:256] if (primary_cwe_def and primary_cwe_def.name) else None
+                raw_cwe_name = primary_cwe_def.name[:256] if (primary_cwe_def and primary_cwe_def.name) else None
+                cwe_name_val = (
+                    pseudo.pseudonymize_text(self._redactor.redact_text(raw_cwe_name).redacted_text)[:256]
+                    if raw_cwe_name
+                    else None
+                )
 
                 extra_urls: List[Any] = []
                 if cat.cvss_reference_url:
@@ -1000,18 +1060,39 @@ class LiveScanAnalysisInputBuilder:
                             for uk in ("url", "reference_url", "source_url"):
                                 if prov_val.get(uk):
                                     extra_urls.append(prov_val[uk])
-                urls = _safe_http_urls(extra_urls)
+                urls = tuple(
+                    u for u in _safe_http_urls(extra_urls)
+                    if not self._redactor.contains_residual_secret(u)[0]
+                )
+
+                clean_cvss_source = _sanitize_enrichment_source_label(cat.cvss_source, max_len=200)
+                if clean_cvss_source:
+                    clean_cvss_source = pseudo.pseudonymize_text(
+                        self._redactor.redact_text(clean_cvss_source).redacted_text
+                    )[:200]
 
                 enr_sources: List[str] = []
-                if cat.cvss_source:
-                    enr_sources.append(str(cat.cvss_source).strip())
-                if cat.enrichment_source and str(cat.enrichment_source).strip() not in enr_sources:
-                    enr_sources.append(str(cat.enrichment_source).strip())
-                if primary_cwe_def and primary_cwe_def.source and primary_cwe_def.source not in enr_sources:
-                    enr_sources.append(primary_cwe_def.source)
-                if cat.owasp_mapping_source and str(cat.owasp_mapping_source).strip() not in enr_sources:
-                    enr_sources.append(str(cat.owasp_mapping_source).strip())
+                for candidate_src in (
+                    clean_cvss_source,
+                    _sanitize_enrichment_source_label(cat.enrichment_source, max_len=200),
+                    _sanitize_enrichment_source_label(primary_cwe_def.source if primary_cwe_def else None, max_len=200),
+                    _sanitize_enrichment_source_label(cat.owasp_mapping_source, max_len=200),
+                ):
+                    if candidate_src and candidate_src not in enr_sources:
+                        enr_sources.append(candidate_src)
                 enr_source_str = "; ".join(enr_sources)[:200] if enr_sources else None
+                if enr_source_str:
+                    enr_source_str = pseudo.pseudonymize_text(
+                        self._redactor.redact_text(enr_source_str).redacted_text
+                    )[:200]
+
+                clean_ransomware_use = (
+                    pseudo.pseudonymize_text(
+                        self._redactor.redact_text(str(cat.cisa_ransomware_use)[:128]).redacted_text
+                    )[:128]
+                    if cat.cisa_ransomware_use
+                    else None
+                )
 
                 enr_versions: List[str] = []
                 if cvss_ver:
@@ -1040,17 +1121,21 @@ class LiveScanAnalysisInputBuilder:
                     cvss_vector=cat.cvss_vector[:256] if cat.cvss_vector else None,
                     cvss_version=cvss_ver,  # type: ignore[arg-type]
                     cvss_severity=cvss_sev,  # type: ignore[arg-type]
-                    cvss_source=cat.cvss_source[:200] if cat.cvss_source else None,
+                    cvss_source=clean_cvss_source,
                     cvss_source_type=cat.cvss_source_type[:64] if cat.cvss_source_type else None,
                     cvss_status=cvss_status,
-                    cvss_assessments=_normalize_cvss_assessments(cat.cvss_assessments),
+                    cvss_assessments=_normalize_cvss_assessments(
+                        cat.cvss_assessments,
+                        redactor=self._redactor,
+                        pseudonymizer=pseudo,
+                    ),
                     epss_score=epss_score,
                     epss_percentile=epss_pct,
                     epss_date=cat.epss_date[:32] if cat.epss_date else None,
                     epss_status=_parse_enrichment_status(cat.epss_status, default=EnrichmentVerificationStatus.NOT_APPLICABLE),
                     is_cisa_kev=cat.is_cisa_kev if isinstance(cat.is_cisa_kev, bool) else None,
                     kev_status=_parse_enrichment_status(cat.kev_status, default=EnrichmentVerificationStatus.NOT_APPLICABLE),
-                    cisa_ransomware_use=cat.cisa_ransomware_use[:128] if cat.cisa_ransomware_use else None,
+                    cisa_ransomware_use=clean_ransomware_use,
                     owasp_2025_categories=owasp25,
                     owasp_2021_categories=owasp21,
                     owasp_api_2023_categories=owasp_api,
@@ -1092,6 +1177,25 @@ class LiveScanAnalysisInputBuilder:
             if norm_f_tool and norm_f_tool not in tools_seen:
                 tools_seen.append(norm_f_tool)
 
+            raw_sev_source = (f_row.severity_source or f"scanner_{(f_row.source or 'unknown').lower()}")[:80]
+            safe_sev_source = (
+                _sanitize_enrichment_source_label(raw_sev_source, max_len=80)
+                or f"scanner_{(f_row.source or 'unknown').lower()}"
+            )
+            safe_sev_source = pseudo.pseudonymize_text(
+                self._redactor.redact_text(safe_sev_source).redacted_text
+            )[:80]
+
+            raw_src_rule = (
+                (cat_primary.cve_id if (cat_primary and cat_primary.cve_id) else None)
+                or getattr(cat_primary, "template_id", None)
+                or getattr(f_row, "template_id", None)
+                or f"{(f_row.source or 'scanner').strip()}-finding-{f_row.id}"
+            )
+            safe_src_rule = pseudo.pseudonymize_text(
+                self._redactor.redact_text(str(raw_src_rule)[:128]).redacted_text
+            )[:128]
+
             findings.append(
                 InternalFindingRecord(
                     finding_id=fid_str,
@@ -1102,17 +1206,12 @@ class LiveScanAnalysisInputBuilder:
                     title_sanitized=safe_title,
                     description_sanitized=safe_desc,
                     source_tool=(norm_f_tool or (f_row.source or "scanner").strip()[:64]),
-                    source_rule=(
-                        (cat_primary.cve_id if (cat_primary and cat_primary.cve_id) else None)
-                        or getattr(cat_primary, "template_id", None)
-                        or getattr(f_row, "template_id", None)
-                        or f"{(f_row.source or 'scanner').strip()}-finding-{f_row.id}"
-                    ),
+                    source_rule=safe_src_rule,
                     real_affected_url=real_url,
                     pseudonymized_affected_url=pseudo_url,
                     scanner_severity=_normalize_live_severity(f_row.scanner_severity or f_row.severity),
                     effective_severity=_normalize_live_severity(f_row.effective_severity or f_row.severity),
-                    severity_source=(f_row.severity_source or f"scanner_{(f_row.source or 'unknown').lower()}")[:80],
+                    severity_source=safe_sev_source,
                     verification_status=_normalize_verification_status(f_row.status),
                     is_api_context=bool(f_row.is_api_context),
                     evidence_aliases=tuple(ev_aliases),
@@ -1244,15 +1343,32 @@ class LiveScanAnalysisInputBuilder:
         scan_status_effective = (
             scan_status_norm if scan_status_norm in ("completed", "partial", "failed") else "completed"
         )
+        waf_present: Optional[bool] = None
+        waf_provider: Optional[str] = None
+        waf_bypassed: Optional[bool] = None
+        origin_ip_availability = DataAvailabilityState.NOT_COLLECTED
+
+        if isinstance(scan.stats_summary, dict) and isinstance(scan.stats_summary.get("waf_telemetry"), dict):
+            wt = scan.stats_summary["waf_telemetry"]
+            waf_present = bool(wt.get("is_behind_waf"))
+            raw_prov = str(wt.get("waf_provider") or "").strip()
+            waf_provider = raw_prov[:128] if (raw_prov and raw_prov.lower() != "none detected") else None
+            waf_bypassed = bool(wt.get("waf_bypassed", False))
+            origin_ip_availability = (
+                DataAvailabilityState.AVAILABLE
+                if wt.get("origin_exposure_detected")
+                else DataAvailabilityState.UNAVAILABLE
+            )
+
         input_fp = compute_input_fingerprint(
             scan_id=access.scan_id,
             scan_mode=scan_mode,
             scan_status=scan_status_effective,
             target_domain_real=target_domain_real,
-            waf_present=None,
-            waf_provider=None,
-            waf_bypassed=None,
-            origin_ip_availability=DataAvailabilityState.NOT_COLLECTED,
+            waf_present=waf_present,
+            waf_provider=waf_provider,
+            waf_bypassed=waf_bypassed,
+            origin_ip_availability=origin_ip_availability,
             assets=tuple(assets),
             findings=tuple(findings),
             evidence_records=tuple(evidence_records),
@@ -1272,7 +1388,10 @@ class LiveScanAnalysisInputBuilder:
             target_domain_alias=target_domain_alias,
             scan_mode=scan_mode,
             scan_status=scan_status_effective,
-            origin_ip_availability=DataAvailabilityState.NOT_COLLECTED,
+            waf_present=waf_present,
+            waf_provider=waf_provider,
+            waf_bypassed=waf_bypassed,
+            origin_ip_availability=origin_ip_availability,
             assets=tuple(assets),
             findings=tuple(findings),
             enrichment_references=tuple(enrichment_references),

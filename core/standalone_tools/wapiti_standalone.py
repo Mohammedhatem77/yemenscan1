@@ -44,6 +44,12 @@ from core.runner import (
     is_scan_cancelled,
     run_docker_tool,
 )
+from core.session import get_session_execution_context
+from core.target_validator import (
+    TargetValidationError,
+    parse_and_normalize_target,
+    redact_target_string,
+)
 from core.standalone_tools.common import (
     WAPITI_DOCKER_IMAGE,
     resolve_standalone_work_dir,
@@ -811,6 +817,7 @@ def parse_wapiti_json_output(
                 "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
                 "cwe_id": wap_cwe_id,
                 "cwe_ids": wap_cwe_ids,
+                "cwe_mapping_source": wapiti_cwe_match.get("mapping_source") if wapiti_cwe_match else None,
                 "cwe_review_notes": wap_cwe_review_notes,
                 "wapiti_module": wapiti_module,
                 "wapiti_wstg": wapiti_wstg,
@@ -891,7 +898,16 @@ def run_standalone_wapiti(
     with validated profile/modules, isolated `running_wapiti` progress updates,
     and full CWE/OWASP-aligned finding parsing.
     """
+    safe_target = redact_target_string(target_url)
     scan_url, target_origin = normalize_wapiti_target(target_url)
+    wapiti_scan_url = scan_url
+    try:
+        parsed_t = parse_and_normalize_target(target_url)
+        exec_seed, _ = parsed_t.execution_url()
+        wapiti_scan_url = exec_seed or parsed_t.origin or target_origin
+    except TargetValidationError:
+        wapiti_scan_url = target_origin
+
     clean_profile, enabled_modules, modules_csv = validate_and_normalize_wapiti_modules(
         modules=modules,
         profile=profile,
@@ -904,12 +920,19 @@ def run_standalone_wapiti(
         scan_id=scan_id,
     )
 
+    network_mode: Optional[str] = None
+    if session_dir or os.path.exists(os.path.join(work_dir, "status.json")):
+        try:
+            network_mode = get_session_execution_context(work_dir).get("network_mode")
+        except TargetValidationError:
+            network_mode = None
+
     update_standalone_status(
         scan_id,
         "wapiti",
         status="running",
         progress=25,
-        log_message=f"بدء الفحص الديناميكي المستقل (Wapiti DAST - {clean_profile}) للهدف: {scan_url}...",
+        log_message=f"بدء الفحص الديناميكي المستقل (Wapiti DAST - {clean_profile}) للهدف: {safe_target}...",
         tool_status={"wapiti": "running"},
     )
 
@@ -933,7 +956,7 @@ def run_standalone_wapiti(
         shutil.rmtree(sess_sub_dir, ignore_errors=True)
 
     args: List[str] = [
-        "-u", scan_url,
+        "-u", wapiti_scan_url,
         "--scope", "domain",
         "-m", modules_csv,
         "-S", "normal",
@@ -960,13 +983,16 @@ def run_standalone_wapiti(
     args.extend(["--verify-ssl", "1" if verify_ssl else "0"])
 
     start_time = time.time()
-    success, output = run_docker_tool(
-        image=WAPITI_DOCKER_IMAGE,
-        args=args,
-        volume_dir=work_dir,
-        timeout=prof_cfg["container_timeout"],
-        scan_id=scan_id,
-    )
+    docker_kwargs: Dict[str, Any] = {
+        "image": WAPITI_DOCKER_IMAGE,
+        "args": args,
+        "volume_dir": work_dir,
+        "timeout": prof_cfg["container_timeout"],
+        "scan_id": scan_id,
+    }
+    if network_mode is not None:
+        docker_kwargs["network_mode"] = network_mode
+    success, output = run_docker_tool(**docker_kwargs)
     duration = round(time.time() - start_time, 2)
 
     # Always clean up ephemeral Wapiti SQLite session folder
@@ -984,7 +1010,7 @@ def run_standalone_wapiti(
 
     if not success:
         err_msg = (output or "Wapiti DAST execution failed.").strip()
-        logger.warning("[Standalone Wapiti] Execution failed for %s: %s", scan_url, err_msg)
+        logger.warning("[Standalone Wapiti] Execution failed for %s: %s", safe_target, err_msg)
         with open(findings_file, "w", encoding="utf-8") as ff:
             json.dump(findings, ff, ensure_ascii=False, indent=2)
 
@@ -1001,7 +1027,7 @@ def run_standalone_wapiti(
             "form_submission_enabled": not prof_cfg["no_form_submission"],
             "modules_executed": enabled_modules,
             "verify_ssl": 1 if verify_ssl else 0,
-            "target_url": scan_url,
+            "target_url": safe_target,
             "target_origin": target_origin,
             "status": "failed",
             "raw_count": raw_count,
@@ -1026,7 +1052,7 @@ def run_standalone_wapiti(
             "tool": "wapiti",
             "status": "failed",
             "scan_id": run_id,
-            "target_url": scan_url,
+            "target_url": safe_target,
             "profile": clean_profile,
             "modules_executed": enabled_modules,
             "total_findings": len(findings),
@@ -1056,7 +1082,7 @@ def run_standalone_wapiti(
         "form_submission_enabled": not prof_cfg["no_form_submission"],
         "modules_executed": enabled_modules,
         "verify_ssl": 1 if verify_ssl else 0,
-        "target_url": scan_url,
+        "target_url": safe_target,
         "target_origin": target_origin,
         "status": "completed",
         "raw_count": raw_count,
@@ -1083,7 +1109,7 @@ def run_standalone_wapiti(
         "tool": "wapiti",
         "status": "success",
         "scan_id": run_id,
-        "target_url": scan_url,
+        "target_url": safe_target,
         "profile": clean_profile,
         "modules_executed": enabled_modules,
         "total_findings": len(findings),

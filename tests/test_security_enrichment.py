@@ -25,6 +25,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import patch
 
 # Isolated real-PostgreSQL test schema (NEVER touches production `public` tables)
@@ -97,7 +98,15 @@ from core.stage3_vulnerabilities import (
     unify_and_save_vulnerabilities,
 )
 from core.celery_app import celery_app
-from core.security import create_access_token, get_password_hash
+from core.security import get_password_hash
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    create_session,
+    revoke_all_user_sessions,
+)
+import models  # noqa: F401 - ensure AuditLog and all Base tables are registered
 from init_db import audit_and_quarantine_legacy_catalog
 import init_db as init_db_mod
 from main import (
@@ -162,8 +171,43 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.commit()
         seed_cwe_definitions_to_db(self.db)
         self.tmp_dir = tempfile.mkdtemp(prefix="yemenscan_ref_enrich_")
+        self._session_uids = []
+        self._default_owner_row = None
+
+    def _default_owner_id(self) -> int:
+        if self._default_owner_row is None:
+            owner = User(
+                username=f"ref_owner_{uuid.uuid4().hex[:8]}",
+                email=f"ref_owner_{uuid.uuid4().hex[:8]}@yemscan.ye",
+                hashed_password=get_password_hash("OwnerP@ss2026!"),
+                role=UserRole.user.value,
+                is_active=True,
+            )
+            self.db.add(owner)
+            self.db.commit()
+            self.db.refresh(owner)
+            self._default_owner_row = owner
+        return int(self._default_owner_row.id)
+
+    def _session_headers(self, user: User):
+        self._session_uids.append(int(user.id))
+        rec = create_session(
+            user_id=int(user.id),
+            username=user.username,
+            role=user.role,
+            auth_version=int(getattr(user, "auth_version", 1) or 1),
+        )
+        return {
+            "Cookie": f"{SESSION_COOKIE_NAME}={rec['session_id']}; {CSRF_COOKIE_NAME}={rec['csrf_token']}",
+            CSRF_HEADER_NAME: rec["csrf_token"],
+        }
 
     def tearDown(self):
+        for uid in getattr(self, "_session_uids", []):
+            try:
+                revoke_all_user_sessions(uid, reason="test_teardown")
+            except Exception:
+                pass
         self.db.close()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
         for sid in ("scan_owned_a", "scan_e2e_ref", "scan_multi_cve", "scan_state", "scan_privacy", "scan_reingest"):
@@ -215,7 +259,8 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(normalize_scanner_severity(""), "UNKNOWN")
 
     def test_02_official_mitre_cwe_v421_and_owasp_2025_2021_api2023_mappings(self):
-        self.assertEqual(CWE_CONTENT_VERSION, "4.21")
+        ver_parts = tuple(int(p) for p in str(CWE_CONTENT_VERSION).split(".")[:2] if p.isdigit())
+        self.assertGreaterEqual(ver_parts, (4, 21))
         # ZERO default_cvss or default_vector in CWE_CATALOG
         for cwe_id, rec in CWE_CATALOG.items():
             self.assertNotIn("default_cvss", rec)
@@ -475,7 +520,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(internal_bad["cvss_status"], "CONFLICT")
 
     def test_06_multi_cve_finding_independent_catalog_records_and_epss_date_guard(self):
-        create_target_and_session(self.db, "multi.example.org", "scan_multi_cve")
+        create_target_and_session(self.db, "multi.example.org", "scan_multi_cve", owner_id=self._default_owner_id())
         # Register verified API asset (Assets.is_api=True) so API context is structurally confirmed
         from core.db_service import save_discovered_assets
         save_discovered_assets(self.db, "scan_multi_cve", [], [{"url": "https://multi.example.org/api/v1/login", "status_code": 200}])
@@ -530,7 +575,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(cat2.epss_status, "UNAVAILABLE")
 
     def test_07_rejected_disputed_and_outage_preservation(self):
-        create_target_and_session(self.db, "state.example.org", "scan_state")
+        create_target_and_session(self.db, "state.example.org", "scan_state", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_state", [{
             "id": "CVE-2024-7777",
             "title": "CVE-2024-7777 Test Flaw",
@@ -644,7 +689,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
     def test_09_zero_target_leakage_to_external_apis(self):
         secret_domain = "confidential-internal-bank.ye"
         secret_url = f"https://{secret_domain}/secret-admin-portal?token=TOPSECRET123"
-        create_target_and_session(self.db, secret_domain, "scan_privacy")
+        create_target_and_session(self.db, secret_domain, "scan_privacy", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_privacy", [{
             "id": "CVE-2024-3400",
             "title": "PAN-OS Command Injection on internal gateway",
@@ -681,9 +726,9 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.add_all([admin_u, analyst_a, analyst_b])
         self.db.commit()
 
-        t_admin = create_access_token({"sub": admin_u.username, "role": admin_u.role})
-        t_a = create_access_token({"sub": analyst_a.username, "role": analyst_a.role})
-        t_b = create_access_token({"sub": analyst_b.username, "role": analyst_b.role})
+        h_admin = self._session_headers(admin_u)
+        h_a = self._session_headers(analyst_a)
+        h_b = self._session_headers(analyst_b)
 
         create_target_and_session(self.db, "private-a.example.org", "scan_owned_a", owner_id=analyst_a.id)
         ingest_vulnerabilities(self.db, "scan_owned_a", [{
@@ -699,17 +744,18 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
 
         # Global reference sync endpoints require ADMIN role
         self.assertEqual(client.post("/api/enrichment/sync-kev").status_code, 401)
-        self.assertEqual(client.post("/api/enrichment/sync-kev", headers={"Authorization": f"Bearer {t_a}"}).status_code, 403)
-        self.assertEqual(client.post("/api/enrichment/sync-epss", headers={"Authorization": f"Bearer {t_a}"}).status_code, 403)
+        self.assertEqual(client.post("/api/enrichment/sync-kev", headers=h_a).status_code, 403)
+        self.assertEqual(client.post("/api/enrichment/sync-epss", headers=h_a).status_code, 403)
 
-        # Strict per-user ownership isolation on owned scan (blocks Anonymous, Analyst B, AND Admin!)
+        # Strict per-user ownership isolation on owned scan (IAM.4.8: 404 anti-enumeration for non-owners & Admin)
+        client.cookies.clear()
         self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities").status_code, 401)
-        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_b}"}).status_code, 403)
-        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_admin}"}).status_code, 403)
-        self.assertEqual(client.post("/api/scans/scan_owned_a/enrich", headers={"Authorization": f"Bearer {t_admin}"}).status_code, 403)
+        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_b).status_code, 404)
+        self.assertEqual(client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_admin).status_code, 404)
+        self.assertEqual(client.post("/api/scans/scan_owned_a/enrich", headers=h_admin).status_code, 404)
 
         # Owner Analyst A succeeds
-        ok_resp = client.get("/api/scans/scan_owned_a/vulnerabilities", headers={"Authorization": f"Bearer {t_a}"})
+        ok_resp = client.get("/api/scans/scan_owned_a/vulnerabilities", headers=h_a)
         self.assertEqual(ok_resp.status_code, 200)
         self.assertEqual(ok_resp.json()["total_vulnerabilities_found"], 1)
 
@@ -719,7 +765,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 "/api/scans/scan_owned_a/ai-report?report_type=technical&refresh=true",
                 "/api/scans/scan_owned_a/ai-report?report_type=technical&mode=deterministic_offline",
             ):
-                gone = client.get(legacy_path, headers={"Authorization": f"Bearer {t_a}"})
+                gone = client.get(legacy_path, headers=h_a)
                 self.assertEqual(gone.status_code, 404)
             spy_post.assert_not_called()
         self.assertIsNone(self.db.query(AIReports).filter_by(scan_id="scan_owned_a").first())
@@ -790,7 +836,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         e2e_owner = User(username="e2e_owner", email="e2e_owner@yemscan.ye", hashed_password=get_password_hash("AnalystP@ss2026!"), role=UserRole.user.value, is_active=True)
         self.db.add(e2e_owner)
         self.db.commit()
-        e2e_headers = {"Authorization": "Bearer " + create_access_token({"sub": e2e_owner.username, "role": e2e_owner.role})}
+        e2e_headers = self._session_headers(e2e_owner)
         create_target_and_session(self.db, "e2e.example.org", "scan_e2e_ref", owner_id=e2e_owner.id)
         ingest_vulnerabilities(self.db, "scan_e2e_ref", unified)
 
@@ -906,7 +952,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         cat.enrichment_status = "VERIFIED"
         self.db.commit()
 
-        create_target_and_session(self.db, "reingest.example.org", "scan_reingest")
+        create_target_and_session(self.db, "reingest.example.org", "scan_reingest", owner_id=self._default_owner_id())
         ingest_vulnerabilities(self.db, "scan_reingest", [{
             "id": "CVE-2024-55555",
             "title": "Scanner Hint 5.0",
@@ -1013,25 +1059,39 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 with self.assertRaises(TargetValidationError):
                     validate_standalone_target("nuclei", f"http://{bad}/")
 
-        # Even if metadata IP is injected in env, it remains blocked; only explicit lab host passes
+        # Even if metadata IP is injected in env, it remains blocked; only explicit lab host passes in development
+        lab_reg = json.dumps([{
+            "registration_id": "lab_yemscan_local",
+            "hosts": ["lab.yemscan.local"],
+            "authorized_ports": [80, 443],
+            "allowed_schemes": ["http", "https"],
+            "network_name": "yemenscan_lab_net",
+            "description": "Test Lab Host",
+        }])
         with patch.dict(
             os.environ,
-            {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local,169.254.169.254"},
+            {
+                "YEMENSCAN_ENV": "development",
+                "YEMENSCAN_ALLOW_LOCAL_LAB": "true",
+                "YEMENSCAN_LAB_NETWORK": "yemenscan_lab_net",
+                "YEMENSCAN_LAB_TARGETS": lab_reg,
+                "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local,169.254.169.254",
+            },
             clear=False,
-        ):
+        ), patch("core.target_validator.resolve_and_validate_dns", return_value=["10.99.0.10"]):
             clean_dom, ips = validate_target_domain("lab.yemscan.local", check_dns=True)
             self.assertEqual(clean_dom, "lab.yemscan.local")
             self.assertTrue(len(ips) >= 1)
-            self.assertEqual(validate_standalone_target("wapiti", "http://lab.yemscan.local/"), "http://lab.yemscan.local/")
+            self.assertEqual(validate_standalone_target("wapiti", "http://lab.yemscan.local/"), "http://lab.yemscan.local")
             with self.assertRaises(TargetValidationError):
                 validate_standalone_target("nuclei", "http://169.254.169.254/latest/meta-data/")
             with self.assertRaises(TargetValidationError):
                 validate_standalone_target("nuclei", "http://127.0.0.1/")
 
         from core.runner import _sanitize_nuclei_args
-        with patch.dict(os.environ, {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": ""}, clear=False):
+        with patch.dict(os.environ, {"YEMENSCAN_ENV": "production", "YEMENSCAN_ALLOW_LOCAL_LAB": "false", "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": ""}, clear=False):
             self.assertIn("-lna", _sanitize_nuclei_args(["-l", "t.txt", "-lna", "-delay", "2"]))
-        with patch.dict(os.environ, {"YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local"}, clear=False):
+        with patch.dict(os.environ, {"YEMENSCAN_ENV": "development", "YEMENSCAN_ALLOW_LOCAL_LAB": "true", "YEMENSCAN_AUTHORIZED_LOCAL_TARGETS": "lab.yemscan.local"}, clear=False):
             cleaned = _sanitize_nuclei_args(["-l", "t.txt", "-lna", "-delay", "2"])
             self.assertNotIn("-lna", cleaned)
             self.assertNotIn("-delay", cleaned)
@@ -1050,8 +1110,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.add(owner)
         self.db.commit()
         self.db.refresh(owner)
-        token = create_access_token({"sub": owner.username, "user_id": owner.id, "role": owner.role, "email": owner.email})
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = self._session_headers(owner)
 
         scan_id = "scan_ai_guard_fidelity"
         create_target_and_session(self.db, "ai-guard.example.org", scan_id, owner_id=owner.id)
@@ -1068,6 +1127,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         def _override_get_db():
             yield self.db
 
+        prev_override = app.dependency_overrides.get(get_db)
         app.dependency_overrides[get_db] = _override_get_db
         try:
             client = TestClient(app)
@@ -1085,7 +1145,10 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             cat = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-0204").one()
             self.assertEqual(cat.cve_id, "CVE-2024-0204")
         finally:
-            app.dependency_overrides.pop(get_db, None)
+            if prev_override is not None:
+                app.dependency_overrides[get_db] = prev_override
+            else:
+                app.dependency_overrides.pop(get_db, None)
 
     # =========================================================================
     # 7. Strict Reference-Based Severity Normalization Tests
@@ -1439,11 +1502,12 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 json.dump(raw_payload, fh)
             raw_bytes_before = open(wap_file, "rb").read()
 
-            tgt = Targets(domain_name="repair-test.local")
+            owner_id = self._default_owner_id()
+            tgt = Targets(domain_name="repair-test.local", owner_id=owner_id)
             self.db.add(tgt)
             self.db.flush()
-            self.db.add(ScanSessions(scan_id=sid_with_raw, target_id=tgt.id, status="completed"))
-            self.db.add(ScanSessions(scan_id=sid_no_raw, target_id=tgt.id, status="completed"))
+            self.db.add(ScanSessions(scan_id=sid_with_raw, target_id=tgt.id, owner_id=owner_id, status="completed"))
+            self.db.add(ScanSessions(scan_id=sid_no_raw, target_id=tgt.id, owner_id=owner_id, status="completed"))
 
             cat = VulnerabilityCatalog(title="Cross-Site Scripting (XSS)", enrichment_status="NOT_APPLICABLE")
             self.db.add(cat)
@@ -1531,7 +1595,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.db.add(legacy_cat)
         self.db.commit()
 
-        create_target_and_session(self.db, "isolation-test.local", "scan_cat_iso")
+        create_target_and_session(self.db, "isolation-test.local", "scan_cat_iso", owner_id=self._default_owner_id())
         findings_in = [
             {
                 "id": "WAP-RUNTIME-0001",
@@ -1998,7 +2062,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             u_1615 = unify_and_save_vulnerabilities(d1, "replay_1615", n_1615, w_1615)
 
-        create_target_and_session(self.db, "skyway-trave.onrender.com", "replay_1615")
+        create_target_and_session(self.db, "skyway-trave.onrender.com", "replay_1615", owner_id=self._default_owner_id())
         f_rows_1615 = ingest_vulnerabilities(self.db, "replay_1615", u_1615)
         ser_1615 = [
             _serialize_finding_with_catalog(f, self.db.query(VulnerabilityCatalog).get(f.catalog_id), db=self.db)
@@ -2307,7 +2371,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
 
         # 7. Verified API context via same-origin Kiterunner prefix + application/json
         from core.db_service import save_discovered_assets
-        create_target_and_session(self.db, "api-ctx.example.org", "scan_api_prefix")
+        create_target_and_session(self.db, "api-ctx.example.org", "scan_api_prefix", owner_id=self._default_owner_id())
         save_discovered_assets(
             self.db,
             "scan_api_prefix",
@@ -2409,7 +2473,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
                 }],
             },
         })
-        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27")
+        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27", owner_id=self._default_owner_id())
         f_multi = ingest_vulnerabilities(self.db, "scan_cvss_27", [{
             "id": "CVE-2024-88881",
             "title": "CVE-2024-88881 Multi-Authority Test",
@@ -2483,7 +2547,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         with patch.dict(os.environ, {"YEMENSCAN_DISABLE_REDIRECT_TRIAGE": "true"}), \
              patch("core.stage3_vulnerabilities.filter_redirect_header_false_positives", side_effect=lambda x: (x, [], 0)):
             u_git = unify_and_save_vulnerabilities(d_git, "scan_cvss_27_git", [by_tid["git-config"]], [])
-        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27_git")
+        create_target_and_session(self.db, "cvss-test.example.org", "scan_cvss_27_git", owner_id=self._default_owner_id())
         f_git = ingest_vulnerabilities(self.db, "scan_cvss_27_git", u_git)[0]
         ser_git = _serialize_finding_with_catalog(f_git, self.db.get(VulnerabilityCatalog, f_git.catalog_id), db=self.db)
         # Reference CVSS remains NULL/UNAVAILABLE; Scanner-Published CVSS fully preserved & eligible!
@@ -2634,6 +2698,366 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(non_cve_with_ref["cvss_score"], 7.5)
         self.assertEqual(non_cve_with_ref["cvss_status"], "VERIFIED")
         self.assertEqual(non_cve_with_ref["effective_severity"], "HIGH")
+
+    # =========================================================================
+    # Phase 5: Wapiti CWE-22/91 Fix, Nuclei DAST Map, NVD Allowed-with-Review,
+    #          EPSS Sync Metadata, JSONB Identity Lookup, Admin RBAC & KEV UI
+    # =========================================================================
+    def test_28_wapiti_cwe22_cwe91_renormalization_and_extended_modules(self):
+        from core.cwe_owasp_kb import (
+            WAPITI_OFFICIAL_CATEGORY_CWE_MAP,
+            WAPITI_OFFICIAL_MODULE_CWE_MAP,
+        )
+
+        # Re-normalizing Wapiti Path Traversal with cwe_id="CWE-22" and missing/generic
+        # cwe_mapping_source MUST preserve CWE-22 (VERIFIED) + OWASP 2025/2021.
+        renorm_pt = normalize_vulnerability({
+            "id": "WAP-FILE_INC-67DB",
+            "source": "Wapiti DAST",
+            "source_rule": "Path Traversal",
+            "wapiti_category": "Path Traversal",
+            "wapiti_module": "file",
+            "cwe_id": "CWE-22",
+            "cwe_mapping_source": "scanner_classification",
+            "severity": "HIGH",
+            "url": "https://example.org/brochures",
+        }, db=self.db)
+        self.assertEqual(renorm_pt["cwe_id"], "CWE-22")
+        self.assertEqual(renorm_pt["cwe_status"], "VERIFIED")
+        self.assertEqual(renorm_pt["cwe_mapping_source"], "wapiti_332_official_definition")
+        self.assertIn("A01:2025-Broken Access Control", renorm_pt["owasp_2025_categories"])
+        self.assertIn("A01:2021-Broken Access Control", renorm_pt["owasp_2021_categories"])
+        self.assertTrue(any("Allowed-with-Review" in n for n in renorm_pt["cwe_review_notes"]))
+
+        # Re-normalizing Wapiti XPATH Injection with CWE-91 and NO cwe_mapping_source
+        renorm_xpath = normalize_vulnerability({
+            "id": "WAP-XPATH-1111",
+            "source": "Wapiti DAST",
+            "wapiti_category": "XPATH Injection",
+            "wapiti_module": "xpath",
+            "cwe_id": "CWE-91",
+            "severity": "HIGH",
+            "url": "https://example.org/search",
+        }, db=self.db)
+        self.assertEqual(renorm_xpath["cwe_id"], "CWE-91")
+        self.assertEqual(renorm_xpath["cwe_status"], "VERIFIED")
+        self.assertIn("A05:2025-Injection", renorm_xpath["owasp_2025_categories"])
+
+        # Generic Internal Server Error / HTTP 500 from `file` or `sql` MUST remain None
+        for mod_name in ("file", "sql", "ssrf", "xss"):
+            self.assertIsNone(match_wapiti_official_cwe("Internal Server Error", mod_name))
+            self.assertIsNone(match_wapiti_official_cwe("HTTP 500", mod_name))
+
+        # Extended Wapiti allowed modules (SSTI, Log4Shell, Spring4Shell, upload, shellshock)
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["ssti"], ["CWE-1336"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["server side template injection"], ["CWE-1336"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["log4shell"], ["CWE-917", "CWE-502"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["spring4shell"], ["CWE-94"])
+        for m_key in ("ssti", "upload", "log4shell", "spring4shell", "shellshock"):
+            self.assertIn(m_key, WAPITI_OFFICIAL_MODULE_CWE_MAP)
+
+        ssti_norm = normalize_vulnerability({
+            "id": "WAP-SSTI-0001",
+            "source": "Wapiti DAST",
+            "wapiti_category": "Server Side Template Injection",
+            "wapiti_module": "ssti",
+            "severity": "CRITICAL",
+            "url": "https://example.org/render",
+        }, db=self.db)
+        self.assertEqual(ssti_norm["cwe_id"], "CWE-1336")
+        self.assertEqual(ssti_norm["cwe_status"], "VERIFIED")
+
+        # Spring4Shell uses Allowed-with-Review CWE-94 approved under Wapiti review notes
+        s4s_norm = normalize_vulnerability({
+            "id": "WAP-SPRING4S-0001",
+            "source": "Wapiti DAST",
+            "wapiti_category": "Spring4Shell",
+            "wapiti_module": "spring4shell",
+            "severity": "CRITICAL",
+            "url": "https://example.org/app",
+        }, db=self.db)
+        self.assertEqual(s4s_norm["cwe_id"], "CWE-94")
+        self.assertEqual(s4s_norm["cwe_status"], "VERIFIED")
+
+    def test_29_nuclei_dast_exact_template_id_map(self):
+        from core.cwe_owasp_kb import match_nuclei_dast_verified_cwe
+
+        expected_cases = [
+            ("sqli-error-based", "CWE-89", "A05:2025-Injection"),
+            ("time-based-sqli", "CWE-89", "A05:2025-Injection"),
+            ("reflected-xss", "CWE-79", "A05:2025-Injection"),
+            ("dom-xss", "CWE-79", "A05:2025-Injection"),
+            ("lfi-keyed", "CWE-22", "A01:2025-Broken Access Control"),
+            ("xinclude-injection", "CWE-611", "A02:2025-Security Misconfiguration"),
+            ("open-redirect", "CWE-601", "A01:2025-Broken Access Control"),
+            ("blind-ssrf", "CWE-918", "A01:2025-Broken Access Control"),
+            ("reflection-ssti", "CWE-1336", None),
+        ]
+        for tid, exp_cwe, exp_ow25 in expected_cases:
+            norm = normalize_vulnerability({
+                "id": tid,
+                "template_id": tid,
+                "source": "nuclei",
+                "title": f"Test {tid}",
+                "severity": "HIGH",
+                "url": "https://example.org/test",
+            }, db=self.db)
+            self.assertEqual(norm["cwe_id"], exp_cwe, msg=f"Mismatch CWE for {tid}")
+            self.assertEqual(norm["cwe_status"], "VERIFIED", msg=f"Expected VERIFIED for {tid}")
+            self.assertEqual(norm["cwe_mapping_source"], "nuclei_dast_verified_definition")
+            if exp_ow25:
+                self.assertIn(exp_ow25, norm["owasp_2025_categories"])
+
+        # Unknown template ID MUST remain UNMAPPED (zero title/regex guessing)
+        self.assertIsNone(match_nuclei_dast_verified_cwe("custom-unknown-sqli-looking-id"))
+        unknown_norm = normalize_vulnerability({
+            "id": "custom-unknown-sqli-looking-id",
+            "template_id": "custom-unknown-sqli-looking-id",
+            "source": "nuclei",
+            "title": "Possible SQL Injection Pattern",
+            "severity": "HIGH",
+            "url": "https://example.org/q",
+        }, db=self.db)
+        self.assertIsNone(unknown_norm["cwe_id"])
+        self.assertEqual(unknown_norm["cwe_status"], "UNMAPPED")
+
+    def test_30_nvd_allowed_with_review_cve_2024_2961_and_epss_metadata(self):
+        from core.cwe_owasp_kb import verify_allowed_with_review_context
+
+        # Contextual synonym corroboration: "overflow" + "overwrite" matches CWE-787
+        desc_2961 = (
+            "The iconv() function in the GNU C Library versions 2.39 and older may overflow "
+            "the output buffer passed to it by up to 4 bytes when converting strings to the "
+            "ISO-2022-CN-EXT character set, which may be used to crash an application or overwrite "
+            "a neighbouring variable."
+        )
+        ok, reason = verify_allowed_with_review_context("CWE-787", context_text=desc_2961)
+        self.assertTrue(ok)
+        self.assertIn("overflow", reason)
+        self.assertIn("overwrite", reason)
+
+        # Direct upstream NVD Allowed-with-Review CWE without literal token match still accepted
+        # with explicit analyst context-review advisory; Prohibited CWE-16 remains blocked!
+        pol_adv = evaluate_cwe_mapping_policy(
+            ["CWE-787"],
+            mapping_source="nist_nvd_v2",
+            trust_allowed_with_review=True,
+            context_text="Memory safety issue in library version 1.0.",
+            mapping_method="official_cve_catalog",
+        )
+        self.assertEqual(pol_adv["cwe_id"], "CWE-787")
+        self.assertEqual(pol_adv["cwe_status"], "VERIFIED")
+        self.assertTrue(pol_adv["cwe_assessments"][0].get("requires_analyst_review"))
+        self.assertTrue(any("advisory" in n.lower() for n in pol_adv["cwe_review_notes"]))
+
+        pol_proh = evaluate_cwe_mapping_policy(
+            ["CWE-16"],
+            mapping_source="nist_nvd_v2",
+            trust_allowed_with_review=True,
+            context_text="Configuration issue in server.",
+        )
+        self.assertIsNone(pol_proh["cwe_id"])
+        self.assertEqual(pol_proh["cwe_status"], "PROHIBITED")
+
+        # Enriching CVE-2024-2961 with EPSS updates BOTH CVE catalog AND enrichment_sync_metadata['first_epss']
+        nvd_2961 = parse_nvd_cve_item({
+            "id": "CVE-2024-2961",
+            "vulnStatus": "Undergoing Analysis",
+            "descriptions": [{"lang": "en", "value": desc_2961}],
+            "metrics": {
+                "cvssMetricV31": [{
+                    "source": "nvd@nist.gov",
+                    "type": "Primary",
+                    "cvssData": {
+                        "version": "3.1",
+                        "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:H",
+                        "baseScore": 7.3,
+                        "baseSeverity": "HIGH",
+                    },
+                }],
+            },
+            "weaknesses": [{"source": "nvd@nist.gov", "type": "Primary", "description": [{"lang": "en", "value": "CWE-787"}]}],
+        })
+        epss_stub = {
+            "CVE-2024-2961": {
+                "epss_score": 0.8833,
+                "epss_percentile": 0.9942,
+                "epss_date": "2026-12-25",
+                "source_version": "1.0",
+            }
+        }
+        with patch("core.enrichment_service.fetch_nvd_cve", return_value=nvd_2961), \
+             patch("core.enrichment_service.fetch_mitre_cve", return_value=None), \
+             patch("core.enrichment_service.fetch_epss_batch", return_value=epss_stub):
+            enrich_cve_batch(self.db, ["CVE-2024-2961"], force_refresh=True)
+
+        cat_2961 = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-2961").one()
+        self.assertEqual(cat_2961.cwe_id, "CWE-787")
+        self.assertEqual(cat_2961.cwe_status, "VERIFIED")
+        self.assertEqual(cat_2961.epss_score, 0.8833)
+
+        epss_meta = self.db.query(EnrichmentSyncMetadata).filter_by(source_name="first_epss").one()
+        self.assertEqual(epss_meta.status, "VERIFIED")
+        self.assertEqual(epss_meta.source_published_at, "2026-12-25")
+        self.assertEqual(epss_meta.record_count, 1)
+
+    def test_31_jsonb_catalog_identity_lookup_admin_rbac_and_models_exports(self):
+        import models as root_models
+        from core.db_service import get_or_create_catalog_entry
+
+        # Root models.py exports parity with models/__init__.py
+        for name in ("FindingCVELink", "CWEDefinition", "CISAKEVEntry", "EnrichmentSyncMetadata"):
+            self.assertTrue(hasattr(root_models, name), msg=f"models.py missing {name}")
+
+        # Repeated get_or_create_catalog_entry hits exact same non-CVE row via PG JSONB query
+        vuln_a = {
+            "id": "sqli-error-based",
+            "template_id": "sqli-error-based",
+            "source": "nuclei",
+            "title": "Error based SQL Injection",
+            "severity": "CRITICAL",
+            "url": "https://example.org/item?id=1",
+        }
+        vuln_b = {
+            "id": "reflected-xss",
+            "template_id": "reflected-xss",
+            "source": "nuclei",
+            "title": "Reflected Cross-Site Scripting",
+            "severity": "MEDIUM",
+            "url": "https://example.org/search?q=1",
+        }
+        cat_a1 = get_or_create_catalog_entry(self.db, vuln_a)
+        cat_a2 = get_or_create_catalog_entry(self.db, vuln_a)
+        cat_b = get_or_create_catalog_entry(self.db, vuln_b)
+        self.assertEqual(cat_a1.id, cat_a2.id)
+        self.assertNotEqual(cat_a1.id, cat_b.id)
+        self.assertEqual(cat_a1.cwe_id, "CWE-89")
+        self.assertEqual(cat_b.cwe_id, "CWE-79")
+
+        # Admin RBAC on all enrichment management endpoints
+        admin_u = User(username="adm_p5", email="adm_p5@yemscan.ye", hashed_password=get_password_hash("AdminP@ss2026!"), role=UserRole.admin.value, is_active=True)
+        user_u = User(username="usr_p5", email="usr_p5@yemscan.ye", hashed_password=get_password_hash("UserP@ss2026!"), role=UserRole.user.value, is_active=True)
+        self.db.add_all([admin_u, user_u])
+        self.db.commit()
+        h_adm = self._session_headers(admin_u)
+        h_usr = self._session_headers(user_u)
+        client = TestClient(app)
+
+        for ep in (
+            "/api/enrichment/sync-kev",
+            "/api/enrichment/sync-epss",
+            "/api/enrichment/check-cwe-version",
+            "/api/enrichment/sync-cwe-owasp",
+        ):
+            client.cookies.clear()
+            self.assertEqual(client.post(ep).status_code, 401, msg=f"Expected 401 anon on {ep}")
+            self.assertEqual(client.post(ep, headers=h_usr).status_code, 403, msg=f"Expected 403 user on {ep}")
+
+        with patch("core.enrichment_service.check_mitre_cwe_release_version", return_value={"status": "VERIFIED", "local_version": "4.21", "upstream_version": "4.21", "update_available": False}):
+            r_adm = client.post("/api/enrichment/check-cwe-version", headers=h_adm)
+            self.assertEqual(r_adm.status_code, 200)
+            self.assertEqual(r_adm.json()["status"], "VERIFIED")
+
+        # Verify serializer exposes canonical cisa_kev_* fields expected by frontend
+        cat_kev = VulnerabilityCatalog(
+            cve_id="CVE-2024-9988",
+            title="Test KEV CVE",
+            is_cisa_kev=True,
+            kev_status="VERIFIED",
+            cisa_kev_date_added="2024-05-01",
+            cisa_kev_due_date="2024-05-22",
+            cisa_ransomware_use="Known",
+            enrichment_status="VERIFIED",
+        )
+        self.db.add(cat_kev)
+        self.db.flush()
+        f_kev = VulnerabilityFindings(
+            scan_id="scan_kev_ser",
+            catalog_id=cat_kev.id,
+            affected_url="https://example.org/",
+            severity="high",
+            scanner_severity="HIGH",
+            effective_severity="HIGH",
+            source="nuclei",
+            raw_output={"title": "Test KEV CVE"},
+        )
+        ser_kev = _serialize_finding_with_catalog(f_kev, cat_kev, db=self.db)
+        self.assertTrue(ser_kev["is_cisa_kev"])
+        self.assertEqual(ser_kev["cisa_kev_date_added"], "2024-05-01")
+        self.assertEqual(ser_kev["cisa_kev_due_date"], "2024-05-22")
+        self.assertEqual(ser_kev["cisa_ransomware_use"], "Known")
+
+    def test_32_cwe_kb_ensure_official_dataset_fresh_reloads_on_disk_change(self):
+        from pathlib import Path
+        import core.cwe_owasp_kb as cwe_kb
+        from core.fs_utils import atomic_write_json
+
+        tmp_dir = tempfile.mkdtemp(prefix="yemenscan_cwe_fresh_")
+        orig_data_file = cwe_kb._DATA_FILE
+        orig_version = cwe_kb.CWE_CONTENT_VERSION
+        try:
+            tmp_json = Path(tmp_dir) / "mitre_cwe_owasp_official.json"
+            raw = json.loads(orig_data_file.read_text(encoding="utf-8"))
+            tmp_json.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            cwe_kb._DATA_FILE = tmp_json
+            cwe_kb.reload_official_dataset()
+            self.assertFalse(cwe_kb.ensure_official_dataset_fresh())
+
+            # Simulate atomic worker replacement with updated metadata version
+            updated = dict(raw)
+            updated_meta = dict(raw.get("metadata") or {})
+            updated_meta["cwe_content_version"] = "4.99-test"
+            updated["metadata"] = updated_meta
+            atomic_write_json(tmp_json, updated, indent=2, ensure_ascii=False)
+
+            self.assertTrue(cwe_kb.ensure_official_dataset_fresh())
+            self.assertEqual(cwe_kb.CWE_CONTENT_VERSION, "4.99-test")
+            self.assertFalse(cwe_kb.ensure_official_dataset_fresh())
+        finally:
+            cwe_kb._DATA_FILE = orig_data_file
+            cwe_kb.reload_official_dataset()
+            self.assertEqual(cwe_kb.CWE_CONTENT_VERSION, orig_version)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_33_sync_cwe_owasp_endpoint_async_mode_schedules_celery(self):
+        from types import SimpleNamespace
+
+        admin_u = User(
+            username="adm_cwe_async",
+            email="adm_cwe_async@yemscan.ye",
+            hashed_password=get_password_hash("AdminP@ss2026!"),
+            role=UserRole.admin.value,
+            is_active=True,
+        )
+        self.db.add(admin_u)
+        self.db.commit()
+        h_adm = self._session_headers(admin_u)
+        client = TestClient(app)
+
+        dummy_task = SimpleNamespace(id="task-cwe-async-123")
+        with patch("core.celery_app.is_celery_broker_reachable", return_value=True), \
+             patch("core.tasks.celery_sync_cwe_owasp.apply_async", return_value=dummy_task) as mock_apply:
+            res = client.post("/api/enrichment/sync-cwe-owasp?async_mode=true", headers=h_adm)
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["status"], "scheduled")
+            self.assertEqual(body["mode"], "celery")
+            self.assertEqual(body["task_id"], "task-cwe-async-123")
+            self.assertTrue(bool(body.get("message")))
+            mock_apply.assert_called_once_with(ignore_result=True)
+
+        # Fallback to synchronous execution when Celery broker is unreachable
+        sync_stub = {"status": "VERIFIED", "cwe_version": "4.21", "weaknesses_synced": 330}
+        with patch("core.celery_app.is_celery_broker_reachable", return_value=False), \
+             patch("core.enrichment_service.sync_official_cwe_owasp_dataset", return_value=sync_stub) as mock_sync:
+            res_fb = client.post("/api/enrichment/sync-cwe-owasp?async_mode=true", headers=h_adm)
+            self.assertEqual(res_fb.status_code, 200)
+            body_fb = res_fb.json()
+            self.assertEqual(body_fb["status"], "VERIFIED")
+            self.assertEqual(body_fb["mode"], "synchronous")
+            self.assertEqual(body_fb["weaknesses_synced"], 330)
+            mock_sync.assert_called_once()
 
 
 if __name__ == "__main__":

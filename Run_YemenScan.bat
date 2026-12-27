@@ -30,7 +30,7 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr :8000 ^| findstr LISTENING') 
 echo [*] [2/4] Starting PostgreSQL, Redis, Celery Worker, and Celery Beat containers in Docker...
 docker compose up -d db redis worker beat >nul 2>&1
 if errorlevel 1 (
-    echo [!] Note: Docker is not available. Using local SQLite database yemenscan.db
+    echo [!] Warning: Docker is not available. Ensure PostgreSQL and Redis are running and DATABASE_URL is configured.
 ) else (
     echo [+] Docker services db, redis, worker, beat started cleanly.
     ping 127.0.0.1 -n 3 >nul

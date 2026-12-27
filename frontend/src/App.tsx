@@ -70,8 +70,8 @@ const SEQUENTIAL_STAGES_TEMPLATE: Array<{ id: string; name: string; tool: string
   { id: 'st-3', name: 'Web Probing & Tech Fingerprinting', tool: 'HTTPX', key: 'httpx' },
   { id: 'st-4', name: 'Scope Classification', tool: 'ScopeGuard', key: 'scope' },
   { id: 'st-5', name: 'API Route Discovery', tool: 'Kiterunner', key: 'kiterunner' },
-  { id: 'st-6', name: 'Nuclei Vulnerability Scan', tool: 'Nuclei', key: 'nuclei' },
-  { id: 'st-7', name: 'Wapiti DAST Assessment', tool: 'Wapiti', key: 'wapiti' },
+  { id: 'st-6', name: 'Wapiti DAST Assessment', tool: 'Wapiti', key: 'wapiti' },
+  { id: 'st-7', name: 'Nuclei Vulnerability Scan', tool: 'Nuclei', key: 'nuclei' },
   { id: 'st-8', name: 'Result Processing & Normalization', tool: 'Normalizer', key: 'normalizer' },
 ];
 
@@ -122,6 +122,8 @@ function mapStatusToStages(
   scanFindings?: FindingItem[]
 ): ScanStageItem[] {
   const toolStatuses = data.tool_statuses || {};
+  const stageCounts = data.stage_output_counts || {};
+  const stats = data.stats || {};
   const currentTool = (data.current_tool || '').toLowerCase();
   const currentStage = (data.current_stage || '').toLowerCase();
   const rawScanStatus = String(data.status || '').toLowerCase().trim();
@@ -130,43 +132,62 @@ function mapStatusToStages(
   const isCancelledScan = rawScanStatus === 'stopped' || rawScanStatus === 'cancelled' || rawScanStatus === 'canceled';
   const isBlockedScan = rawScanStatus === 'blocked' || rawScanStatus === 'blocked_no_targets';
   const isFailedScan = rawScanStatus === 'failed' || rawScanStatus === 'error' || rawScanStatus === 'timeout';
-  const doneSet = new Set(['success', 'empty', 'completed']);
-  const finishedSet = new Set(['success', 'empty', 'completed', 'failed', 'skipped']);
+  const normRawStat = String(toolStatuses['normalizer'] || '').toLowerCase().trim();
+  const unificationDone =
+    isCompletedCleanly ||
+    ['completed', 'success', 'partial'].includes(normRawStat) ||
+    ['partial', 'partially_completed', 'stopped', 'cancelled', 'timed_out', 'failed'].includes(rawScanStatus);
 
-  const subfinderStat = (toolStatuses.subfinder || '').toLowerCase();
-  const naabuStat = (toolStatuses.naabu || '').toLowerCase();
-  const httpxStat = (toolStatuses.httpx || '').toLowerCase();
-  const kiterunnerStat = (toolStatuses.kiterunner || '').toLowerCase();
-  const nucleiStat = (toolStatuses.nuclei || '').toLowerCase();
-  const wapitiStat = (toolStatuses.wapiti || '').toLowerCase();
+  const doneSet = new Set(['success', 'empty', 'completed']);
+  const finishedSet = new Set(['success', 'empty', 'completed', 'partial', 'partial_success', 'not_applicable', 'unsupported', 'failed', 'skipped', 'timed_out', 'timeout']);
+  const partialSet = new Set(['partial', 'partial_success']);
+  const naSet = new Set(['not_applicable', 'unsupported']);
+  const timeoutSet = new Set(['timed_out', 'timeout']);
+  const failSet = new Set(['failed', 'error']);
+  const blockedSet = new Set(['blocked', 'blocked_pre_execution', 'blocked_no_eligible_templates']);
+  const cancelSet = new Set(['cancelled', 'canceled', 'stopped']);
+
+  const subfinderStat = (toolStatuses.subfinder || '').toLowerCase().trim();
+  const naabuStat = (toolStatuses.naabu || '').toLowerCase().trim();
+  const httpxStat = (toolStatuses.httpx || '').toLowerCase().trim();
+  const kiterunnerStat = (toolStatuses.kiterunner || '').toLowerCase().trim();
+  const nucleiStat = (toolStatuses.nuclei || '').toLowerCase().trim();
+  const wapitiStat = (toolStatuses.wapiti || '').toLowerCase().trim();
   const anyToolProgressed = Boolean(
     subfinderStat || naabuStat || httpxStat || kiterunnerStat || nucleiStat || wapitiStat || currentTool
   );
 
   const subCount =
-    data.stats?.subdomains_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'domain').length : 0);
+    stats.subdomains_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'domain').length : 0);
   const portCount =
-    data.stats?.open_ports_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'host_port').length : 0);
+    stats.open_ports_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'host_port').length : 0);
   const webCount =
-    data.stats?.live_urls_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'web_service').length : 0);
+    stats.live_urls_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'web_service').length : 0);
   const apiCount =
-    data.stats?.api_endpoints_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'api_endpoint').length : 0);
+    stats.api_endpoints_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'api_endpoint').length : 0);
   const totalVulns =
-    scanFindings && scanFindings.length > 0 ? scanFindings.length : (data.stats?.vulnerabilities_count ?? 0);
+    scanFindings && scanFindings.length > 0 ? scanFindings.length : (stats.vulnerabilities_count ?? 0);
   const nucleiVulns = scanFindings
     ? scanFindings.filter((f) => f.sources.some((s) => s.toLowerCase().includes('nuclei'))).length
-    : !wapitiStat || wapitiStat === 'skipped' || wapitiStat === 'pending'
-    ? totalVulns
-    : 0;
+    : Number(stats.nuclei_preliminary_findings_count ?? (!wapitiStat || wapitiStat === 'skipped' || wapitiStat === 'pending' ? totalVulns : 0));
   const wapitiVulns = scanFindings
     ? scanFindings.filter((f) => f.sources.some((s) => s.toLowerCase().includes('wapiti'))).length
-    : 0;
+    : Number(stats.wapiti_preliminary_findings_count ?? 0);
 
   return SEQUENTIAL_STAGES_TEMPLATE.map((tpl) => {
-    const tStat = (toolStatuses[tpl.key] || '').toLowerCase();
+    const tStat = (toolStatuses[tpl.key] || '').toLowerCase().trim();
     let status: ScanStageItem['status'] = 'Pending';
 
-    if (tpl.key === 'assessment') {
+    if (doneSet.has(tStat)) status = 'Completed';
+    else if (partialSet.has(tStat)) status = 'Partial';
+    else if (naSet.has(tStat)) status = 'Not Applicable';
+    else if (tStat === 'skipped') status = 'Skipped';
+    else if (timeoutSet.has(tStat)) status = 'Timed Out';
+    else if (failSet.has(tStat)) status = 'Failed';
+    else if (blockedSet.has(tStat)) status = 'Blocked';
+    else if (cancelSet.has(tStat)) status = 'Cancelled';
+    else if (tStat === 'running') status = isCancelledScan ? 'Cancelled' : 'Running';
+    else if (tpl.key === 'assessment') {
       if (isCompletedCleanly || anyToolProgressed || (data.progress_percentage ?? 0) > 0) status = 'Completed';
       else if (isBlockedScan) status = 'Blocked';
       else if (isFailedScan) status = 'Failed';
@@ -189,13 +210,9 @@ function mapStatusToStages(
       } else if (currentStage.includes('normaliz') || currentStage.includes('process')) {
         status = isCancelledScan ? 'Cancelled' : 'Running';
       }
-    } else {
-      if (isCompletedCleanly || doneSet.has(tStat)) status = 'Completed';
-      else if (tStat === 'failed') status = 'Failed';
-      else if (tStat === 'skipped') status = 'Skipped';
-      else if (isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Cancelled';
-      else if (!isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Running';
-    }
+    } else if (isCancelledScan && currentTool === tpl.key) status = 'Cancelled';
+    else if (!isCancelledScan && currentTool === tpl.key) status = 'Running';
+    else if (isCompletedCleanly) status = 'Completed';
 
     let outputCount = 0;
     let completedSummary = 'Stage completed';
@@ -205,39 +222,70 @@ function mapStatusToStages(
         completedSummary = 'Target authorization & DNS safety validated';
         break;
       case 'subfinder':
-        outputCount = subCount;
-        completedSummary = `Discovered ${subCount} subdomain(s)`;
+        outputCount = Number(subCount);
+        completedSummary = `Discovered ${outputCount} subdomain(s)`;
         break;
       case 'naabu':
-        outputCount = portCount;
-        completedSummary = `Identified ${portCount} open port(s)`;
+        outputCount = Number(portCount);
+        completedSummary = `Identified ${outputCount} open port(s)`;
         break;
       case 'httpx':
-        outputCount = webCount;
-        completedSummary = `Probed ${webCount} live web service(s)`;
+        outputCount = Number(webCount);
+        completedSummary = `Probed ${outputCount} live web service(s)`;
         break;
       case 'scope':
-        outputCount = webCount;
-        completedSummary = `Classified ${webCount} web target(s) by scope`;
+        outputCount = Number(webCount);
+        completedSummary = `Classified ${outputCount} web target(s) by scope`;
         break;
       case 'kiterunner':
-        outputCount = apiCount;
-        completedSummary = `Discovered ${apiCount} API endpoint(s)`;
-        break;
-      case 'nuclei':
-        outputCount = nucleiVulns;
-        completedSummary = `Detected ${nucleiVulns} Nuclei finding(s)`;
+        outputCount = Number(apiCount);
+        completedSummary = `Discovered ${outputCount} API endpoint(s)`;
         break;
       case 'wapiti':
-        outputCount = wapitiVulns;
-        completedSummary = `Detected ${wapitiVulns} Wapiti finding(s)`;
+        outputCount = Number(stats.wapiti_preliminary_findings_count ?? wapitiVulns);
+        completedSummary = `Detected ${outputCount} Wapiti finding(s)`;
+        break;
+      case 'nuclei':
+        outputCount = Number(stats.nuclei_preliminary_findings_count ?? nucleiVulns);
+        completedSummary = `Detected ${outputCount} Nuclei finding(s)`;
         break;
       case 'normalizer':
-        outputCount = totalVulns;
-        completedSummary = `Normalized ${totalVulns} total finding(s)`;
+        outputCount = Number(totalVulns);
+        completedSummary = `Normalized ${outputCount} total finding(s)`;
         break;
       default:
         break;
+    }
+
+    const explicitCount = stageCounts[tpl.key];
+    if (typeof explicitCount === 'number' && !Number.isNaN(explicitCount)) {
+      outputCount = explicitCount;
+    }
+
+    let outputSummary = 'Pending';
+    if (tpl.key === 'wapiti' && (status === 'Completed' || status === 'Partial') && !unificationDone) {
+      outputSummary =
+        outputCount > 0
+          ? `${outputCount} preliminary DAST finding(s) — awaiting unification with Nuclei`
+          : 'Completed (0 preliminary findings) — awaiting Nuclei';
+    } else if (status === 'Completed') {
+      outputSummary = tStat === 'empty' ? 'Completed (0 outputs)' : completedSummary;
+    } else if (status === 'Partial') {
+      outputSummary = 'Partially completed';
+    } else if (status === 'Not Applicable') {
+      outputSummary = 'Not applicable for target';
+    } else if (status === 'Timed Out') {
+      outputSummary = 'Stage timed out';
+    } else if (status === 'Blocked') {
+      outputSummary = 'Blocked by target/policy safety';
+    } else if (status === 'Running') {
+      outputSummary = 'Executing...';
+    } else if (status === 'Cancelled') {
+      outputSummary = 'Cancelled by user';
+    } else if (status === 'Failed') {
+      outputSummary = 'Stage failed';
+    } else if (status === 'Skipped') {
+      outputSummary = 'Skipped';
     }
 
     return {
@@ -246,20 +294,7 @@ function mapStatusToStages(
       tool: tpl.tool,
       status,
       attemptCount: status === 'Pending' ? 0 : 1,
-      outputSummary:
-        status === 'Completed'
-          ? completedSummary
-          : status === 'Running'
-          ? 'Executing...'
-          : status === 'Cancelled'
-          ? 'Cancelled by user'
-          : status === 'Blocked'
-          ? 'Blocked by target safety policy'
-          : status === 'Failed'
-          ? 'Stage failed'
-          : status === 'Skipped'
-          ? 'Skipped'
-          : 'Pending',
+      outputSummary,
       outputCount,
       reason:
         (status === 'Failed' || status === 'Blocked') && data.error_message
@@ -872,7 +907,7 @@ export function App() {
   };
 
   const handleStartSequential = async (domain: string) => {
-    const resp = await startBackendScan(domain, 'safe');
+    const resp = await startBackendScan(domain, 'comprehensive');
     const newScan: ScanJobItem = {
       scanId: resp.scan_id,
       target: resp.target_domain || domain,
@@ -1235,7 +1270,9 @@ export function App() {
             />
           )}
 
-          {activePage === 'adminSettings' && authUser.role === 'admin' && <AdminSettingsPage />}
+          {activePage === 'adminSettings' && authUser.role === 'admin' && (
+            <AdminSettingsPage userRole={authUser.role} />
+          )}
 
           {activePage === 'adminLogs' && authUser.role === 'admin' && <AdminLogsPage />}
 

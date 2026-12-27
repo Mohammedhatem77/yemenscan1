@@ -1,29 +1,54 @@
-# Multi-stage Dockerfile for Assetnote Kiterunner v1.0.2-yemscan1
-# - Pinned official Go 1.19 Alpine builder with exact sha256 digest
-# - Pinned official Alpine 3.18 runtime with exact sha256 digest
-# - Eliminates default 'X-Forwarded-For: 127.0.0.1' header injection
-# - Uses vendored dependencies (-mod=vendor) for 100% reproducible offline build
-# - Bundles official verified routes-small.kite wordlist in /opt/kiterunner/
+# Multi-stage Dockerfile for Assetnote Kiterunner v1.0.2-yemscan6 (Final Adopted Release)
+# - Builds deterministically from tracked repository source (kiterunner-src/kiterunner-1.0.2/)
+# - Applies tracked v6 patch (patches/kiterunner-v1.0.2-yemscan6.patch) including deterministic kb convert
+# - Bundles official routes-small.kite + general-purpose wordlists/yemscan-modern-rest.json -> .kite
+# - Generates cryptographic /opt/kiterunner/build_manifest.json and embeds Patch-SHA256 in kr version
+# - Uses pinned official Go 1.19 Alpine builder and Alpine 3.18 runtime with exact sha256 digests
 
 FROM golang:1.19-alpine@sha256:0ec0646e208ea58e5d29e558e39f2e59fccf39b7bda306cb53bbaff91919eca5 AS builder
 
+RUN apk add --no-cache patch python3
+
 WORKDIR /go/src/github.com/assetnote/kiterunner
 COPY kiterunner-src/kiterunner-1.0.2/ ./
+COPY patches/kiterunner-v1.0.2-yemscan6.patch /tmp/yemscan6.patch
+COPY routes-small.kite /opt/kiterunner/routes-small.kite
+COPY wordlists/yemscan-modern-rest.json /tmp/yemscan-modern-rest.json
 
-RUN GO111MODULE=off CGO_ENABLED=0 GOOS=linux go build \
-    -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan1' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -s -w" \
-    -o /kr ./cmd/kiterunner
+RUN sed -i 's/\r$//' \
+        cmd/kiterunner/cmd/version.go \
+        internal/scan/scan.go \
+        pkg/http/client.go \
+        pkg/http/response.go \
+        pkg/http/target.go \
+        pkg/kiterunner/kiterunner.go \
+        pkg/kiterunner/validator.go \
+        pkg/proute/kitebuilder.go \
+        /tmp/yemscan6.patch \
+    && PATCH_SHA=$(sha256sum /tmp/yemscan6.patch | awk '{print $1}') \
+    && patch -p1 < /tmp/yemscan6.patch \
+    && rm -f /tmp/yemscan6.patch \
+    && GO111MODULE=off CGO_ENABLED=0 GOOS=linux go build \
+        -ldflags "-X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Version=v1.0.2-yemscan6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Commit=e7a7fa6' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Date=2021-04-11' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.Patches=remove-default-x-forwarded-for,headless-prompt-elimination,yemscan3-wildcard-validator-fixes,yemscan4-phase2-depth-and-original-evidence,yemscan5-quarantine-diversity-and-build-provenance,yemscan6-deterministic-kb-convert' -X 'github.com/assetnote/kiterunner/cmd/kiterunner/cmd.PatchSHA256=${PATCH_SHA}' -s -w" \
+        -o /kr ./cmd/kiterunner \
+    && /kr kb convert /tmp/yemscan-modern-rest.json /opt/kiterunner/yemscan-modern-rest.kite \
+    && rm -f /tmp/yemscan-modern-rest.json \
+    && python3 -c "import hashlib, json; hs=lambda p: hashlib.sha256(open(p,'rb').read()).hexdigest(); m={'tool':'kiterunner','upstream_version':'v1.0.2','upstream_commit':'e7a7fa6','build_variant':'yemscan6','applied_patches':['remove-default-x-forwarded-for','headless-prompt-elimination','yemscan3-wildcard-validator-fixes','yemscan4-phase2-depth-and-original-evidence','yemscan5-quarantine-diversity-and-build-provenance','yemscan6-deterministic-kb-convert'],'patch_sha256':'${PATCH_SHA}','binary_sha256':hs('/kr'),'wordlists':{'routes-small.kite':hs('/opt/kiterunner/routes-small.kite'),'yemscan-modern-rest.kite':hs('/opt/kiterunner/yemscan-modern-rest.kite')}}; open('/opt/kiterunner/build_manifest.json','w').write(json.dumps(m,indent=2)+'\n')"
 
-# Final minimal runtime image with pinned alpine version and digest
 FROM alpine:3.18@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f
+
+LABEL org.yemscan.tool="kiterunner" \
+      org.yemscan.upstream_version="v1.0.2" \
+      org.yemscan.upstream_commit="e7a7fa6" \
+      org.yemscan.build_variant="yemscan6" \
+      org.yemscan.patch_file="patches/kiterunner-v1.0.2-yemscan6.patch" \
+      org.yemscan.patches="remove-default-x-forwarded-for,headless-prompt-elimination,yemscan3-wildcard-validator-fixes,yemscan4-phase2-depth-and-original-evidence,yemscan5-quarantine-diversity-and-build-provenance,yemscan6-deterministic-kb-convert"
 
 RUN apk add --no-cache ca-certificates bind-tools
 
 COPY --from=builder /kr /usr/local/bin/kr
-
-# Bundle official routes-small.kite
-RUN mkdir -p /opt/kiterunner /data
-COPY routes-small.kite /opt/kiterunner/routes-small.kite
+COPY --from=builder /opt/kiterunner /opt/kiterunner
+RUN mkdir -p /data
 
 WORKDIR /data
 

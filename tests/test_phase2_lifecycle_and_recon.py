@@ -4,6 +4,7 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -32,24 +33,32 @@ class TestPhase2LifecycleAndRecon(unittest.TestCase):
     """
 
     def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="yemenscan_p2_test_")
+        self._status_path = os.path.join(self._tmp_dir.name, "nuclei_update_status.json")
+        self._runtime_tpl_dir = os.path.join(self._tmp_dir.name, "nuclei_runtime_templates")
+        os.makedirs(self._runtime_tpl_dir, exist_ok=True)
+        for idx in (1, 2):
+            with open(os.path.join(self._runtime_tpl_dir, f"sample_{idx}.yaml"), "w", encoding="utf-8") as fh:
+                fh.write(f"id: sample-{idx}\ninfo:\n  name: Sample {idx}\n  severity: info\n")
+
+        self._patch_status = patch("core.template_updater.STATUS_FILE", self._status_path)
+        self._patch_runtime_dir = patch("core.template_updater.NUCLEI_RUNTIME_TEMPLATES_DIR", self._runtime_tpl_dir)
+        self._patch_status.start()
+        self._patch_runtime_dir.start()
+
         _save_status({
             "status": "idle",
             "last_updated_at": "2026-11-18T20:00:00Z",
-            "total_templates": 10972,
+            "total_templates": 2,
             "upstream_version": "v10.5.1",
             "last_validation": "passed",
             "last_error": None
         })
 
     def tearDown(self):
-        _save_status({
-            "status": "idle",
-            "last_updated_at": "2026-11-18T20:00:00Z",
-            "total_templates": 10972,
-            "upstream_version": "v10.5.1",
-            "last_validation": "passed",
-            "last_error": None
-        })
+        self._patch_runtime_dir.stop()
+        self._patch_status.stop()
+        self._tmp_dir.cleanup()
 
     def test_01_template_status_retrieval(self):
         status = get_template_status()
@@ -58,15 +67,25 @@ class TestPhase2LifecycleAndRecon(unittest.TestCase):
         self.assertIn("upstream_version", status)
         self.assertGreaterEqual(status["total_templates"], 0)
 
+    @patch("core.template_updater.is_docker_available", return_value=True)
     @patch("core.template_updater.validate_templates_in_sandbox")
     @patch("core.template_updater.run_docker_tool")
-    def test_02_run_template_update_job_success(self, mock_docker, mock_val):
-        mock_docker.return_value = (True, "Download OK")
+    def test_02_run_template_update_job_success(self, mock_docker, mock_val, mock_docker_avail):
+        def _fake_pull(**kwargs):
+            extra_vols = kwargs.get("extra_volumes") or []
+            if extra_vols:
+                staging_root = extra_vols[0][0]
+                with open(os.path.join(staging_root, "updated_check.yaml"), "w", encoding="utf-8") as fh:
+                    fh.write("id: updated-check\ninfo:\n  name: Updated Check\n  severity: low\n")
+            return True, "Download OK"
+
+        mock_docker.side_effect = _fake_pull
         mock_val.return_value = (True, "Validation passed")
 
         res = run_template_update_job()
         self.assertEqual(res["status"], "success")
         self.assertIn("total_templates", res)
+        self.assertGreaterEqual(res["total_templates"], 3)
 
     @patch("core.template_updater.run_template_update_job")
     @patch("core.tasks.is_celery_broker_reachable")
@@ -101,9 +120,9 @@ class TestPhase2LifecycleAndRecon(unittest.TestCase):
         mock_resp.text = "<html><title>Target Company Portal</title><body>Welcome to target.com</body></html>"
         mock_get.return_value = mock_resp
 
-        verified, evidence = verify_origin_ip("198.51.100.25", "target.com", baseline_title="Target Company Portal")
+        verified, evidence = verify_origin_ip("195.201.45.10", "target.com", baseline_title="Target Company Portal")
         self.assertTrue(verified)
-        self.assertIn("198.51.100.25", evidence)
+        self.assertIn("195.201.45.10", evidence)
 
     @patch("core.origin_recon.detect_waf_presence")
     @patch("core.origin_recon.find_candidate_origin_ips")

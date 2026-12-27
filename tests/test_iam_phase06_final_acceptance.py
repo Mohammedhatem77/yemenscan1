@@ -604,7 +604,7 @@ class TestIAMPhase06FinalAcceptance(unittest.TestCase):
             )
 
             # 2a. Sequential scan start queues cleanly (HTTP 200, status='queued') instead of 409!
-            with patch("main.validate_target_domain", return_value=("second.example.com", ["93.184.216.34"])), \
+            with patch("core.target_validator.resolve_and_validate_dns", return_value=["93.184.216.34"]), \
                  patch("main.dispatch_scan_pipeline", return_value="celery"):
                 r_seq_q = _asgi_request(
                     "POST",

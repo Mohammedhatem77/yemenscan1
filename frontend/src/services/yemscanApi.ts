@@ -288,11 +288,14 @@ export interface BackendScanStatusData {
   current_tool: string;
   progress_percentage: number;
   tool_statuses?: Record<string, string>;
+  stage_output_counts?: Record<string, number>;
   stats?: {
     subdomains_count?: number;
     open_ports_count?: number;
     live_urls_count?: number;
     api_endpoints_count?: number;
+    wapiti_preliminary_findings_count?: number;
+    nuclei_preliminary_findings_count?: number;
     vulnerabilities_count?: number;
     vuln_by_severity?: {
       critical?: number;
@@ -308,9 +311,49 @@ export interface BackendScanStatusData {
   error_message?: string | null;
 }
 
+export interface RegisteredLabTarget {
+  id: string;
+  description: string;
+  aliases: string[];
+  allowed_schemes: string[];
+  authorized_ports: number[];
+  display_target: string;
+}
+
+export interface TargetPolicyInfo {
+  environment: string;
+  local_lab_enabled: boolean;
+  registered_lab_targets: RegisteredLabTarget[];
+}
+
+export async function fetchTargetPolicy(): Promise<TargetPolicyInfo> {
+  const fallback: TargetPolicyInfo = {
+    environment: 'production',
+    local_lab_enabled: false,
+    registered_lab_targets: [],
+  };
+  try {
+    const res = await fetchWithAuthRetry('/api/system/target-policy');
+    if (!res.ok) return fallback;
+    const payload = (await res.json().catch(() => null)) as Partial<TargetPolicyInfo> | null;
+    if (!payload || typeof payload !== 'object') return fallback;
+    const enabled = payload.local_lab_enabled === true;
+    const targets = enabled && Array.isArray(payload.registered_lab_targets)
+      ? payload.registered_lab_targets
+      : [];
+    return {
+      environment: typeof payload.environment === 'string' ? payload.environment : 'production',
+      local_lab_enabled: enabled,
+      registered_lab_targets: targets,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export async function startBackendScan(
   domain: string,
-  scanProfile: 'safe' | 'dast_light' | 'deep' = 'safe'
+  scanProfile: 'comprehensive' | 'safe' | 'dast_light' | 'deep' = 'comprehensive'
 ): Promise<StartScanResponse> {
   const res = await apiFetch('/api/scans/start', {
     method: 'POST',
@@ -365,7 +408,6 @@ export async function fetchBackendScanStatus(scanId: string): Promise<BackendSca
 async function fetchWithAuthRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   return apiFetch(input, init);
 }
-
 export async function stopBackendScan(scanId: string): Promise<void> {
   const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/stop`, {
     method: 'POST',
@@ -500,6 +542,9 @@ function mapBackendFindingItem(
     kevDueDate: optStr(item.cisa_kev_due_date ?? item.kev_due_date),
     kevRansomwareUse: optStr(item.cisa_ransomware_use ?? item.kev_ransomware_use),
     kevStatus: optStr(item.kev_status),
+    cweStatus: optStr(item.cwe_status),
+    cweMappingSource: optStr(item.cwe_mapping_source),
+    cweReviewNotes: strList(item.cwe_review_notes),
     epssScore: optNum(item.epss_score),
     epssPercentile: optNum(item.epss_percentile),
     epssDate: optStr(item.epss_date),
@@ -836,7 +881,7 @@ export function mapBackendScanStatus(rawStatus: unknown, isCompleted?: boolean, 
   }
   if (s === 'scheduling_failed') return 'Scheduling Failed';
   if (s === 'blocked' || s === 'blocked_no_targets') return 'Blocked — No Targets';
-  if (s === 'failed' || s === 'error' || s === 'timeout') return 'Failed';
+  if (s === 'failed' || s === 'error' || s === 'timeout' || s === 'timed_out') return 'Failed';
   if (s === 'partial' || s === 'partially_completed') return 'Partially Completed';
   if (s === 'completed' || isCompleted) return hasError ? 'Partially Completed' : 'Completed';
   if (s === 'pending' || s === 'scheduled' || s === 'queued') return 'Scheduled';
@@ -1225,6 +1270,105 @@ export async function triggerBackendTemplatesUpdate(): Promise<Record<string, un
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
   }
   return payload as Record<string, unknown>;
+}
+
+export interface EnrichmentSourceStatusDto {
+  source_url?: string | null;
+  source_version?: string | null;
+  source_published_at?: string | null;
+  last_successful_sync?: string | null;
+  last_attempt_at?: string | null;
+  record_count?: number | null;
+  status: string;
+  last_error?: string | null;
+}
+
+export interface EnrichmentStatusResponseDto {
+  status: string;
+  policy: string;
+  cvss_selection_policy?: string;
+  database_dialect: string;
+  nvd_api_key_configured: boolean;
+  nvd_rate_tier: string;
+  cwe_reference_version: string;
+  cwe_reference_date: string;
+  cwe_definitions_count: number;
+  cisa_kev_entries_count: number;
+  cisa_kev_withdrawn_count: number;
+  cisa_kev_catalog_version?: string | null;
+  cisa_kev_last_synced_at?: string | null;
+  sources: Record<string, EnrichmentSourceStatusDto>;
+  vulnerability_catalog: {
+    total: number;
+    total_including_quarantined_test?: number;
+    quarantined_test_count?: number;
+    by_status: Record<string, number>;
+    kev_true: number;
+    kev_false: number;
+    kev_unknown_or_na: number;
+  };
+}
+
+export interface EnrichmentSyncActionResponseDto {
+  status: string;
+  mode?: string;
+  task_id?: string;
+  triggered_by?: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export async function fetchEnrichmentStatus(): Promise<EnrichmentStatusResponseDto> {
+  const res = await apiFetch('/api/enrichment/status');
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentStatusResponseDto;
+}
+
+export async function syncCisaKev(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await apiFetch(`/api/enrichment/sync-kev?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function syncFirstEpss(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await apiFetch(`/api/enrichment/sync-epss?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function checkMitreCweVersion(): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await apiFetch('/api/enrichment/check-cwe-version', {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function syncCweOwaspDataset(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await apiFetch(`/api/enrichment/sync-cwe-owasp?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
 }
 
 export function mapBackendUserToAdminUser(u: BackendUserDto): AdminUserRecord {

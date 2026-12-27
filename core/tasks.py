@@ -9,15 +9,33 @@ is unavailable (e.g. during local tests).
 import os
 import sys
 import json
+import uuid
 import logging
 from typing import Optional, Dict, Any
 
 from core.celery_app import celery_app, is_celery_broker_reachable
+from core.runner import cleanup_scan_containers, ScanCancelledException
+
+
+def run_full_pipeline(*args, **kwargs):
+    """Lazy proxy to core.pipeline.run_full_pipeline preserving standalone import isolation and test patchability."""
+    from core.pipeline import run_full_pipeline as _run_full_pipeline_impl
+    return _run_full_pipeline_impl(*args, **kwargs)
 from core.session import (
     create_standalone_session,
     get_session_dir,
+    get_session_execution_context,
     get_status,
     update_status,
+)
+from core.target_validator import (
+    TargetErrorCode,
+    TargetValidationError,
+    evaluate_target_policy,
+    parse_and_normalize_target,
+    redact_target_string,
+    validate_standalone_target,
+    validate_target_decision,
 )
 from core.db_service import (
     complete_scan_session,
@@ -120,21 +138,122 @@ def _abort_task_for_disabled_owner(scan_id: str, *, tool_name: Optional[str] = N
 # Celery Asynchronous Tasks
 # ---------------------------------------------------------------------------
 
+def _verify_worker_session_target(scan_id: str, supplied_domain: Optional[str] = None) -> None:
+    """
+    Defense-in-depth Celery worker verification: ensures bound session target parity,
+    re-checks server-side local lab posture, and enforces central SSRF/target policy
+    so queued or tampered jobs cannot bypass FastAPI ingress validation.
+    """
+    session_dir = get_session_dir(scan_id)
+    stat = get_status(scan_id) or {}
+    if stat:
+        get_session_execution_context(session_dir)
+
+    bound = stat.get("target_domain")
+    if supplied_domain and bound:
+        p_sup = parse_and_normalize_target(supplied_domain)
+        p_bnd = parse_and_normalize_target(bound)
+        if p_sup.normalized_host != p_bnd.normalized_host:
+            raise TargetValidationError(
+                f"تم رفض تنفيذ المهمة: الهدف '{supplied_domain}' لا يطابق هدف الجلسة '{bound}'.",
+                status_code=403,
+                code=TargetErrorCode.TARGET_OUT_OF_SCOPE,
+                stage="worker_execution",
+            )
+
+    effective = bound or supplied_domain
+    if effective and effective != "unknown":
+        validate_target_decision(effective, check_dns=False, verify_lab_network=True)
+
+
+def _validate_standalone_with_lab(tool_clean: str, target: Any) -> Any:
+    try:
+        return validate_standalone_target(tool_clean, target, verify_lab_network=True)
+    except TypeError:
+        return validate_standalone_target(tool_clean, target)
+
+
+def _safe_set_db_terminal_status(scan_id: str, status: str, fencing_token: Optional[int] = None) -> None:
+    try:
+        with SessionLocal() as db:
+            if fencing_token is not None:
+                from models import ScanSessions
+                sess = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                if sess and isinstance(sess.stats_summary, dict):
+                    pub_tok = int(sess.stats_summary.get("published_fencing_token") or 0)
+                    if fencing_token < pub_tok:
+                        return
+            complete_scan_session(db, scan_id, status=status)
+    except Exception:
+        pass
+
+
+def _safe_ingest_terminal_outcome(
+    scan_id: str,
+    domain: str,
+    session_dir: str,
+    identity: Any,
+    final_status: str,
+) -> None:
+    try:
+        with SessionLocal() as db:
+            ingest_scan_from_directory(
+                db,
+                scan_id,
+                domain=domain,
+                session_dir=session_dir,
+                attempt_id=identity.attempt_id,
+                fencing_token=identity.fencing_token,
+                replace_existing_findings=True,
+                override_final_status=final_status,
+                override_stage=final_status,
+                override_progress=100 if final_status in ("completed", "blocked_no_targets") else None,
+            )
+    except Exception:
+        _safe_set_db_terminal_status(scan_id, final_status, fencing_token=identity.fencing_token)
+
+
 @celery_app.task(bind=True, name="yemenscan.tasks.full_scan_pipeline",
                  soft_time_limit=1800, time_limit=2400)
 def celery_run_full_pipeline(
     self,
     domain: Optional[str] = None,
     scan_id: Optional[str] = None,
-    scan_profile: str = "safe",
+    scan_profile: str = "comprehensive",
     resume: bool = False,
 ):
     """
-    Executes the full sequential pipeline via Celery worker and ingests into PostgreSQL.
-    IAM.2.7: Supports scan_id-only invocation (loading target domain and authoritative
-    owner_id from PostgreSQL) so raw targets are not exposed in Celery broker args.
+    Executes the full pipeline via Celery worker under:
+    - IAM.2.7 scan_id-only invocation (loading target domain and authoritative owner_id from PostgreSQL)
+    - IAM.4.5 active-owner verification before execution start
+    - IAM.5.5 atomic worker concurrency slot gating
+    - Idempotent task admission & stale-redelivery protection
+    - Atomic lease-first acquisition BEFORE attempt/fencing allocation
+    - Background lease heartbeat & progress-based stall watchdog
+    - Durable checkpointed adaptive slice continuation without handoff gaps
+    - Atomic fenced result publication into files & PostgreSQL
     """
-    from core.pipeline import run_full_pipeline
+    import time as _time
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    from core.scan_lifecycle import (
+        ExecutionManifestStore,
+        LeaseHeartbeatManager,
+        OwnershipLostError,
+        ScanExecutionLease,
+        ScanSliceBudgetExceeded,
+        ScanStalledError,
+        _get_accumulated_consumed_seconds,
+        acquire_owned_attempt,
+        compute_adaptive_lifecycle_budget,
+        default_worker_owner,
+        evaluate_task_admission,
+        reconcile_interrupted_publication,
+    )
+    try:
+        from celery.exceptions import SoftTimeLimitExceeded as _CelerySoftTimeout
+    except Exception:
+        class _CelerySoftTimeout(Exception):
+            pass
 
     # Support both new scan_id-only calls and legacy positional (domain, scan_id) calls
     resolved_scan_id = scan_id
@@ -149,10 +268,19 @@ def celery_run_full_pipeline(
     if not ctx["owner_is_active"]:
         return _abort_task_for_disabled_owner(resolved_scan_id)
 
+    resolved_domain = ctx["domain"] or resolved_domain
+    if not resolved_domain:
+        raise ValueError(f"Could not resolve target domain for scan_id={resolved_scan_id!r}.")
+    if not scan_profile and ctx["exec_spec"].get("scan_profile"):
+        scan_profile = str(ctx["exec_spec"]["scan_profile"])
+
+    scan_id = resolved_scan_id
+    domain = resolved_domain
+
     # IAM.5.5 / IAM.6.5: Atomically acquire a worker execution slot without disabling queuing.
     from core.platform_settings import try_acquire_worker_execution_slot
     slot = try_acquire_worker_execution_slot(
-        resolved_scan_id,
+        scan_id,
         target_status=("resuming" if resume else "running"),
     )
     if not slot.acquired:
@@ -160,48 +288,603 @@ def celery_run_full_pipeline(
             "[Celery Worker] Worker concurrency limit reached (%s/%s running); keeping scan %s queued for retry.",
             slot.active_running,
             slot.max_concurrency,
-            resolved_scan_id,
+            scan_id,
         )
         raise self.retry(countdown=5, max_retries=None)
 
-    owner_id = ctx["owner_id"]
-    resolved_domain = ctx["domain"] or resolved_domain
-    if not resolved_domain:
-        raise ValueError(f"Could not resolve target domain for scan_id={resolved_scan_id!r}.")
-    if not scan_profile and ctx["exec_spec"].get("scan_profile"):
-        scan_profile = str(ctx["exec_spec"]["scan_profile"])
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    req_obj = getattr(self, "request", None)
+    task_id = str(getattr(req_obj, "id", None) or f"local-{uuid.uuid4().hex[:8]}")
+    delivery_info = getattr(req_obj, "delivery_info", None) or {}
+    redelivered = bool(delivery_info.get("redelivered", False))
+    session_dir = get_session_dir(scan_id)
+    os.makedirs(session_dir, exist_ok=True)
 
-    logger.info(
-        "[Celery Worker] Starting full scan (resume=%s, %s, Scan ID: %s, Profile: %s)",
-        resume,
-        redact_target_ref(resolved_domain),
-        resolved_scan_id,
-        scan_profile,
+    decision = evaluate_task_admission(
+        scan_id=scan_id,
+        session_dir=session_dir,
+        task_id=task_id,
+        resume=resume,
+        redelivered=redelivered,
     )
+    if decision.action == "handoff_wait":
+        wait_max = max(0.5, float(os.getenv("YEMENSCAN_CONTINUATION_HANDOFF_WAIT_SECONDS", "10.0")))
+        deadline = _time.monotonic() + wait_max
+        while _time.monotonic() < deadline:
+            if not ScanExecutionLease.is_actively_locked(scan_id, session_dir):
+                break
+            _time.sleep(0.1)
+        decision = evaluate_task_admission(
+            scan_id=scan_id,
+            session_dir=session_dir,
+            task_id=task_id,
+            resume=resume,
+            redelivered=redelivered,
+        )
+        if decision.action == "handoff_wait":
+            is_async_worker = bool(req_obj and not getattr(req_obj, "called_directly", True) and hasattr(self, "retry"))
+            if is_async_worker:
+                raise self.retry(countdown=3, max_retries=6)
+            return {
+                "status": "retry_handoff",
+                "action": "handoff_wait",
+                "reason": decision.reason,
+                "scan_id": scan_id,
+                "task_id": task_id,
+            }
+
+    if not decision.allowed:
+        logger.info(
+            "[Celery Worker] Admission skipped scan %s (task=%s, action=%s, reason=%s, redelivered=%s).",
+            scan_id, task_id, decision.action, decision.reason, redelivered,
+        )
+        return {
+            "status": "skipped",
+            "action": decision.action,
+            "reason": decision.reason,
+            "scan_id": scan_id,
+            "task_id": task_id,
+        }
+
+    manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id, domain=domain)
+    planner = SecurityScanPlanner()
+    profile_cfg = planner.get_profile_config(scan_profile)
+    completed_cp = [
+        k for k, v in (manifest.get("checkpoints") or {}).items()
+        if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
+    ]
+    budget_plan = compute_adaptive_lifecycle_budget(
+        profile_cfg,
+        session_dir=session_dir,
+        completed_stages=completed_cp,
+        continuations_used=int(manifest.get("continuations_used") or 0),
+        consumed_seconds=_get_accumulated_consumed_seconds(session_dir, manifest),
+    )
+    applied_b = manifest.get("applied_slice_budget") if isinstance(manifest.get("applied_slice_budget"), dict) else {}
+    if applied_b.get("task_id") == task_id:
+        budget_plan = {
+            **budget_plan,
+            "slice_soft_limit": int(applied_b.get("soft_time_limit") or budget_plan["slice_soft_limit"]),
+            "slice_hard_limit": int(applied_b.get("hard_time_limit") or budget_plan["slice_hard_limit"]),
+        }
+
+    # Acquire exclusive ownership atomically BEFORE allocating attempt/fencing token
+    acquired, identity, lease, holder = acquire_owned_attempt(
+        scan_id=scan_id,
+        session_dir=session_dir,
+        task_id=task_id,
+        owner=default_worker_owner(),
+        domain=domain,
+        ttl_seconds=float(budget_plan.get("lease_ttl_seconds") or 300.0),
+        db_session_factory=SessionLocal,
+    )
+    if not acquired or identity is None or lease is None:
+        logger.info("[Celery Worker] Lease acquisition failed/lost for %s (task=%s, holder=%s).", scan_id, task_id, holder)
+        return {
+            "status": "skipped",
+            "reason": (holder or {}).get("reason", "lease_race_lost") if isinstance(holder, dict) else "lease_race_lost",
+            "scan_id": scan_id,
+            "task_id": task_id,
+        }
+
+    if decision.recovered_stale_attempt:
+        logger.warning(
+            "[Celery Worker] Cleaning stale attempt %s and reconciling publication for scan %s.",
+            decision.recovered_stale_attempt, scan_id,
+        )
+        cleanup_scan_containers(scan_id, attempt_id=decision.recovered_stale_attempt)
+        reconcile_interrupted_publication(
+            session_dir, scan_id, SessionLocal, ingest_scan_from_directory, lease_or_mgr=lease
+        )
+
+    from core.scan_lifecycle import reconcile_stranded_scan_status
+
+    def _on_lease_abort(reason: str) -> None:
+        logger.warning("[Celery Worker] Lease abort triggered for %s (attempt=%s): %s", scan_id, identity.attempt_id, reason)
+        cleanup_scan_containers(scan_id, attempt_id=identity.attempt_id)
+
+    hb_mgr = LeaseHeartbeatManager(
+        lease=lease,
+        stall_timeout_seconds=float(budget_plan.get("stall_timeout_seconds") or 900.0),
+        no_progress_timeout_seconds=float(budget_plan.get("no_progress_timeout_seconds") or budget_plan.get("stall_timeout_seconds") or 900.0),
+        silent_process_grace_seconds=float(budget_plan.get("silent_process_grace_seconds") or 1800.0),
+        on_abort=_on_lease_abort,
+    )
+    logger.info(
+        "[Celery Worker] Starting scan %s attempt=%s token=%d (resume=%s, task=%s, redelivered=%s)",
+        scan_id, identity.attempt_id, identity.fencing_token, decision.effective_resume, task_id, redelivered,
+    )
+
+    reconcile_ctx: Optional[Dict[str, Any]] = None
     try:
-        run_full_pipeline(resolved_domain, resolved_scan_id, scan_profile=scan_profile, resume=resume)
-        cur_st = get_status(resolved_scan_id) or {}
-        if cur_st.get("status") == "running" and not cur_st.get("is_completed"):
-            return {"status": "superseded", "scan_id": resolved_scan_id, "scan_profile": scan_profile, "resume": resume}
-        try:
-            with SessionLocal() as db:
-                ingest_scan_from_directory(db, resolved_scan_id, domain=resolved_domain, owner_id=owner_id)
-        except Exception as db_err:
-            logger.error("[Celery Worker] DB ingestion error for %s: %s", resolved_scan_id, db_err)
-        return {"status": "success", "scan_id": resolved_scan_id, "scan_profile": scan_profile, "resume": resume}
-    except Exception as e:
-        logger.error("[Celery Worker] Error in full scan %s: %s", resolved_scan_id, e)
-        try:
-            with SessionLocal() as db:
-                complete_scan_session(db, resolved_scan_id, status="failed")
-        except Exception:
-            pass
-        raise e
+        with hb_mgr:
+            try:
+                _verify_worker_session_target(scan_id, domain)
+                outcome = run_full_pipeline(
+                    domain,
+                    scan_id,
+                    scan_profile=scan_profile,
+                    resume=decision.effective_resume,
+                    attempt_context=identity,
+                    lease_manager=hb_mgr,
+                    budget_plan=budget_plan,
+                    db_ingest_fn=(SessionLocal, ingest_scan_from_directory),
+                )
+                final_st = str(
+                    (outcome.get("status") if isinstance(outcome, dict) else None)
+                    or (get_status(scan_id) or {}).get("status")
+                    or "completed"
+                ).strip().lower()
+
+                if final_st in ("stopped", "cancelled"):
+                    ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled", reason="pipeline_cancelled")
+                    cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id and hb_mgr.has_ownership():
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
+                    out_dict = outcome if isinstance(outcome, dict) else {}
+                    return {
+                        "status": "stopped",
+                        "final_status": "stopped",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": out_dict.get("published_attempt_id") or cur_manifest.get("published_attempt_id"),
+                        "findings_count": out_dict.get("findings_count", 0),
+                        "progress_percentage": out_dict.get("progress_percentage"),
+                        "terminal_reason": out_dict.get("terminal_reason") or "user_requested",
+                    }
+
+                if final_st in ("failed", "partial", "timed_out"):
+                    err_txt = outcome.get("error") if isinstance(outcome, dict) else None
+                    ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st, reason=err_txt)
+                    cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id and hb_mgr.has_ownership():
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, final_st)
+                    out_dict = outcome if isinstance(outcome, dict) else {}
+                    return {
+                        "status": final_st,
+                        "final_status": final_st,
+                        "error": err_txt,
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": out_dict.get("published_attempt_id") or cur_manifest.get("published_attempt_id"),
+                        "findings_count": out_dict.get("findings_count", 0),
+                        "progress_percentage": out_dict.get("progress_percentage"),
+                        "terminal_reason": out_dict.get("terminal_reason") or final_st,
+                    }
+
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, final_st)
+                out_dict = outcome if isinstance(outcome, dict) else {}
+                return {
+                    "status": "success" if final_st == "completed" else final_st,
+                    "final_status": final_st,
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "fencing_token": identity.fencing_token,
+                    "published_attempt_id": out_dict.get("published_attempt_id"),
+                    "findings_count": out_dict.get("findings_count", 0),
+                    "progress_percentage": out_dict.get("progress_percentage"),
+                    "terminal_reason": out_dict.get("terminal_reason") or final_st,
+                    "domain": domain,
+                    "scan_profile": scan_profile,
+                    "resume": decision.effective_resume,
+                }
+            except ScanSliceBudgetExceeded:
+                latest_m = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                cur_cont = int(latest_m.get("continuations_used") or 0) + 1
+                next_task_id = str(uuid.uuid4())
+                comp_now = [
+                    k for k, v in (latest_m.get("checkpoints") or {}).items()
+                    if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
+                ]
+                next_budget = compute_adaptive_lifecycle_budget(
+                    profile_cfg,
+                    session_dir=session_dir,
+                    completed_stages=comp_now,
+                    continuations_used=cur_cont,
+                    consumed_seconds=_get_accumulated_consumed_seconds(session_dir, latest_m),
+                )
+                if not next_budget.get("can_continue"):
+                    ExecutionManifestStore.mark_attempt_status(
+                        session_dir, identity.attempt_id, "timed_out", reason="adaptive_global_budget_exhausted"
+                    )
+                    _publish_budget_exhausted_outcome(
+                        scan_id, domain, session_dir, identity, hb_mgr,
+                        "adaptive_global_budget_exhausted",
+                    )
+                    return {
+                        "status": "timed_out",
+                        "final_status": "timed_out",
+                        "terminal_reason": "adaptive_global_budget_exhausted",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                    }
+                ExecutionManifestStore.record_dispatch(
+                    session_dir,
+                    scan_id,
+                    domain,
+                    task_id=next_task_id,
+                    scan_profile=scan_profile,
+                    resume=True,
+                    budget_plan=next_budget,
+                    continuations_used=cur_cont,
+                    from_attempt_id=identity.attempt_id,
+                    is_continuation=True,
+                )
+                # Enqueue continuation BEFORE releasing lease (never run synchronous fallback inside Celery worker)
+                try:
+                    dispatch_scan_pipeline(
+                        domain,
+                        scan_id,
+                        scan_profile=scan_profile,
+                        resume=True,
+                        pre_recorded_task_id=next_task_id,
+                        allow_in_process_fallback=False,
+                    )
+                except Exception as disp_exc:
+                    ExecutionManifestStore.update_pending_continuation_state(
+                        session_dir, next_task_id, "dispatch_failed", detail=str(disp_exc)
+                    )
+                    ExecutionManifestStore.mark_attempt_status(
+                        session_dir, identity.attempt_id, "interrupted", reason=f"continuation_dispatch_failed:{disp_exc}"
+                    )
+                    ExecutionManifestStore.mark_manual_recovery_required(
+                        session_dir, scan_id, reason=f"continuation_dispatch_failed:{disp_exc}", task_id=next_task_id
+                    )
+                    if hb_mgr.has_ownership():
+                        update_status(
+                            scan_id,
+                            status="interrupted",
+                            stage="interrupted",
+                            is_completed=False,
+                            has_error=True,
+                            attempt_id=identity.attempt_id,
+                            fencing_token=identity.fencing_token,
+                            error="تعذر إرسال شريحة الاستكمال إلى قائمة الانتظار؛ الجلسة محفوظة بحالة interrupted للاستئناف الصريح.",
+                            extra_fields={"manual_recovery_required": True},
+                            force_transition=True,
+                        )
+                        _safe_set_db_terminal_status(scan_id, "interrupted", fencing_token=identity.fencing_token)
+                    return {
+                        "status": "interrupted",
+                        "reason": "continuation_dispatch_failed",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "next_task_id": next_task_id,
+                    }
+
+                ExecutionManifestStore.update_pending_continuation_state(session_dir, next_task_id, "enqueued")
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir, identity.attempt_id, "continued", reason="slice_budget_checkpoint"
+                )
+                return {
+                    "status": "continued",
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "next_task_id": next_task_id,
+                    "continuations_used": cur_cont,
+                }
+            except OwnershipLostError as ole:
+                abort_snap = hb_mgr.get_snapshot() if hasattr(hb_mgr, "get_snapshot") else {}
+                p_cause = getattr(ole, "primary_cause", None) or abort_snap.get("primary_abort_kind")
+                p_reason = getattr(ole, "primary_reason", None) or abort_snap.get("primary_abort_reason")
+                sec_reason = (
+                    getattr(ole, "secondary_ownership_loss_reason", None)
+                    or abort_snap.get("secondary_ownership_loss_reason")
+                    or str(ole)
+                )
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "ownership_lost",
+                    reason=str(ole),
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                        "secondary_ownership_loss_reason": sec_reason,
+                    },
+                )
+                reconcile_ctx = {
+                    "primary_cause": p_cause or "ownership_lost",
+                    "primary_reason": p_reason or str(ole),
+                    "secondary_ownership_loss_reason": sec_reason,
+                }
+                logger.warning(
+                    "[Celery Worker] Ownership lost for %s attempt=%s (primary=%s); aborting cleanly without DB overwrite.",
+                    scan_id, identity.attempt_id, p_cause,
+                )
+                return {
+                    "status": "aborted_ownership_lost",
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "primary_cause": p_cause,
+                }
+            except ScanCancelledException:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled")
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "stopped")
+                else:
+                    reconcile_ctx = {
+                        "primary_cause": "cancelled",
+                        "primary_reason": "user_requested",
+                        "secondary_ownership_loss_reason": "ownership_lost_before_cancelled_publish",
+                    }
+                return {"status": "stopped", "final_status": "stopped", "scan_id": scan_id, "attempt_id": identity.attempt_id}
+            except (ScanStalledError, _CelerySoftTimeout) as te:
+                abort_snap = hb_mgr.get_snapshot() if hasattr(hb_mgr, "get_snapshot") else {}
+                p_cause = abort_snap.get("primary_abort_kind") or ("stalled" if isinstance(te, ScanStalledError) else "soft_time_limit_exceeded")
+                p_reason = abort_snap.get("primary_abort_reason") or str(te)
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "timed_out",
+                    reason=str(te) or p_reason,
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                    },
+                )
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, "timed_out")
+                    return {
+                        "status": "timed_out",
+                        "final_status": "timed_out",
+                        "scan_id": scan_id,
+                        "attempt_id": identity.attempt_id,
+                        "fencing_token": identity.fencing_token,
+                        "published_attempt_id": cur_manifest.get("published_attempt_id"),
+                        "terminal_reason": p_cause,
+                    }
+                reconcile_ctx = {
+                    "primary_cause": p_cause,
+                    "primary_reason": p_reason or str(te),
+                    "secondary_ownership_loss_reason": abort_snap.get("secondary_ownership_loss_reason") or "ownership_lost_before_timed_out_publish",
+                }
+                return {
+                    "status": "aborted_ownership_lost",
+                    "scan_id": scan_id,
+                    "attempt_id": identity.attempt_id,
+                    "primary_cause": p_cause,
+                }
+            except Exception as e:
+                disk_st = str((get_status(scan_id) or {}).get("status") or "").strip().lower()
+                terminal_st = disk_st if disk_st in ("partial", "failed") else "failed"
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, terminal_st, reason=str(e))
+                logger.error("[Celery Worker] Error in full scan %s attempt=%s: %s", scan_id, identity.attempt_id, e)
+                cur_manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                if hb_mgr.has_ownership():
+                    if cur_manifest.get("published_attempt_id") != identity.attempt_id:
+                        _safe_ingest_terminal_outcome(scan_id, domain, session_dir, identity, terminal_st)
+                else:
+                    reconcile_ctx = {
+                        "primary_cause": terminal_st,
+                        "primary_reason": str(e),
+                        "secondary_ownership_loss_reason": "ownership_lost_before_error_publish",
+                    }
+                raise
+    finally:
+        if reconcile_ctx is not None:
+            try:
+                rec_res = reconcile_stranded_scan_status(
+                    session_dir,
+                    scan_id,
+                    expected_attempt_id=identity.attempt_id,
+                    expected_fencing_token=identity.fencing_token,
+                    primary_cause=reconcile_ctx.get("primary_cause"),
+                    primary_reason=reconcile_ctx.get("primary_reason"),
+                    secondary_ownership_loss_reason=reconcile_ctx.get("secondary_ownership_loss_reason"),
+                    db_session_factory=SessionLocal,
+                    ingest_fn=ingest_scan_from_directory,
+                )
+                if isinstance(rec_res, dict) and rec_res.get("reconciled"):
+                    logger.info(
+                        "[Celery Worker] Reconciled stranded scan %s attempt=%s -> status=%s",
+                        scan_id, identity.attempt_id, rec_res.get("status"),
+                    )
+                else:
+                    logger.warning(
+                        "[Celery Worker] Stranded scan reconciliation skipped for %s attempt=%s: %s",
+                        scan_id, identity.attempt_id, rec_res,
+                    )
+            except Exception as rec_exc:
+                logger.warning("[Celery Worker] Stranded scan reconciliation skipped/failed for %s: %s", scan_id, rec_exc)
+
+
+def _publish_budget_exhausted_outcome(
+    scan_id: str,
+    domain: str,
+    session_dir: str,
+    identity: Any,
+    hb_mgr: Any,
+    reason: str,
+) -> None:
+    """Publishes verified partial findings as timed_out when the global adaptive budget is exhausted."""
+    from core.pipeline import _collect_verified_findings_for_terminal_publish
+    from core.scan_lifecycle import AttemptResultPublisher
+    from core.stage3_vulnerabilities import unify_and_save_vulnerabilities
+
+    if not hb_mgr.has_ownership():
+        return
+    try:
+        nuc_f, wap_f, _ = _collect_verified_findings_for_terminal_publish(
+            session_dir, scan_id, identity.attempt_id, {}
+        )
+        unified = unify_and_save_vulnerabilities(
+            session_dir, scan_id, nuc_f, wap_f,
+            write_canonical=False, update_session_status=False, allow_network_probes=False,
+        ) or []
+        publisher = AttemptResultPublisher(session_dir, scan_id, identity)
+        publisher.publish_atomic(
+            domain=domain,
+            final_status="timed_out",
+            tool_statuses={},
+            scan_profile="comprehensive",
+            unified_findings=unified,
+            metadata_dict={"terminal_reason": reason, "budget_exhausted": True},
+            lease_or_mgr=hb_mgr,
+            db_session_factory=SessionLocal,
+            ingest_fn=ingest_scan_from_directory,
+            terminal_reason=reason,
+        )
+        update_status(
+            scan_id,
+            status="timed_out",
+            stage="timed_out",
+            tool="none",
+            is_completed=True,
+            has_error=True,
+            error="استُنفد السقف الزمني الإجمالي للفحص؛ تم نشر النتائج الموثقة المتاحة.",
+            attempt_id=identity.attempt_id,
+            fencing_token=identity.fencing_token,
+            clear_active_attempt=True,
+            extra_fields={"terminal_reason": reason, "execution_finished": True, "resume_eligible": True},
+            force_transition=True,
+        )
+    except Exception as exc:
+        logger.warning("[Lifecycle] Budget-exhausted publication failed for %s: %s", scan_id, exc)
+
+
+def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
+    from core.runner import (
+        clear_active_execution_context,
+        set_active_execution_context,
+    )
+    from core.scan_lifecycle import (
+        ExecutionManifestStore,
+        LeaseHeartbeatManager,
+        OwnershipLostError,
+        ScanStalledError,
+        acquire_owned_attempt,
+        default_worker_owner,
+        reconcile_stranded_scan_status,
+    )
+    session_dir = get_session_dir(scan_id)
+    os.makedirs(session_dir, exist_ok=True)
+    task_id = str(getattr(getattr(task_obj, "request", None), "id", None) or f"stage-{uuid.uuid4().hex[:8]}")
+    acquired, identity, lease, holder = acquire_owned_attempt(
+        scan_id=scan_id,
+        session_dir=session_dir,
+        task_id=task_id,
+        owner=default_worker_owner(),
+        db_session_factory=SessionLocal,
+    )
+    if not acquired or identity is None or lease is None:
+        return {"status": "skipped", "reason": "already_running_active_lease", "holder": holder, "scan_id": scan_id}
+    hb_stage = LeaseHeartbeatManager(
+        lease=lease,
+        on_abort=lambda _: cleanup_scan_containers(scan_id, attempt_id=identity.attempt_id),
+    )
+    stage_reconcile_ctx: Optional[Dict[str, Any]] = None
+    set_active_execution_context(scan_id, identity.attempt_id, lease_manager=hb_stage)
+    try:
+        with hb_stage:
+            try:
+                res = fn()
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "completed")
+                return res
+            except OwnershipLostError as ole:
+                snap = hb_stage.get_snapshot() if hasattr(hb_stage, "get_snapshot") else {}
+                p_cause = getattr(ole, "primary_cause", None) or snap.get("primary_abort_kind")
+                p_reason = getattr(ole, "primary_reason", None) or snap.get("primary_abort_reason")
+                sec_reason = (
+                    getattr(ole, "secondary_ownership_loss_reason", None)
+                    or snap.get("secondary_ownership_loss_reason")
+                    or str(ole)
+                )
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "ownership_lost",
+                    reason=str(ole),
+                    extra={
+                        "original_abort_cause": p_cause,
+                        "original_abort_reason": p_reason,
+                        "secondary_ownership_loss_reason": sec_reason,
+                    },
+                )
+                stage_reconcile_ctx = {
+                    "primary_cause": p_cause or "ownership_lost",
+                    "primary_reason": p_reason or str(ole),
+                    "secondary_ownership_loss_reason": sec_reason,
+                }
+                return {"status": "aborted_ownership_lost", "scan_id": scan_id, "attempt_id": identity.attempt_id}
+            except ScanStalledError as se:
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    identity.attempt_id,
+                    "timed_out",
+                    reason=str(se),
+                    extra={"original_abort_cause": "stalled", "original_abort_reason": str(se)},
+                )
+                if not hb_stage.has_ownership():
+                    stage_reconcile_ctx = {
+                        "primary_cause": "stalled",
+                        "primary_reason": str(se),
+                        "secondary_ownership_loss_reason": "ownership_lost_before_stage_timeout",
+                    }
+                raise
+            except ScanCancelledException as ce:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "cancelled", reason=str(ce))
+                raise
+            except Exception as exc:
+                ExecutionManifestStore.mark_attempt_status(session_dir, identity.attempt_id, "failed", reason=str(exc))
+                raise
+    finally:
+        clear_active_execution_context(scan_id)
+        if stage_reconcile_ctx is not None:
+            try:
+                rec_res = reconcile_stranded_scan_status(
+                    session_dir,
+                    scan_id,
+                    expected_attempt_id=identity.attempt_id,
+                    expected_fencing_token=identity.fencing_token,
+                    primary_cause=stage_reconcile_ctx.get("primary_cause"),
+                    primary_reason=stage_reconcile_ctx.get("primary_reason"),
+                    secondary_ownership_loss_reason=stage_reconcile_ctx.get("secondary_ownership_loss_reason"),
+                    db_session_factory=SessionLocal,
+                )
+                if isinstance(rec_res, dict) and rec_res.get("reconciled"):
+                    logger.info(
+                        "[Celery Worker] Reconciled stranded scan %s attempt=%s -> status=%s",
+                        scan_id, identity.attempt_id, rec_res.get("status"),
+                    )
+                else:
+                    logger.warning(
+                        "[Celery Worker] Stranded scan reconciliation skipped for %s attempt=%s: %s",
+                        scan_id, identity.attempt_id, rec_res,
+                    )
+            except Exception as rec_exc:
+                logger.warning("[Celery Worker] Stranded scan reconciliation skipped/failed for %s: %s", scan_id, rec_exc)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
 def celery_run_stage1(self, scan_id: str, domain: Optional[str] = None):
-    """Executes stage 1 (Discovery) via Celery worker, resolving domain from PostgreSQL."""
+    """Executes stage 1 (Discovery) via Celery worker under scan lease, resolving domain from PostgreSQL."""
     from core.execution_engine import run_stage1_pipeline
 
     ctx = _load_scan_execution_context(scan_id)
@@ -210,48 +893,44 @@ def celery_run_stage1(self, scan_id: str, domain: Optional[str] = None):
     resolved_domain = ctx["domain"] or domain
     if not resolved_domain:
         raise ValueError(f"Could not resolve target domain for stage1 scan_id={scan_id!r}.")
-    return run_stage1_pipeline(scan_id, resolved_domain)
+    _verify_worker_session_target(scan_id, resolved_domain)
+    return _run_stage_with_lease(scan_id, self, lambda: run_stage1_pipeline(scan_id, resolved_domain))
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage2_web_probing")
 def celery_run_stage2(self, scan_id: str):
-    """Executes stage 2 (Web Probing) via Celery worker."""
+    """Executes stage 2 (Web Probing) via Celery worker under scan lease."""
     from core.execution_engine import run_stage2_pipeline
-
     ctx = _load_scan_execution_context(scan_id)
     if not ctx["owner_is_active"]:
         return _abort_task_for_disabled_owner(scan_id)
-    return run_stage2_pipeline(scan_id)
+    _verify_worker_session_target(scan_id)
+    return _run_stage_with_lease(scan_id, self, lambda: run_stage2_pipeline(scan_id))
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage3_vulnerabilities",
                  soft_time_limit=1800, time_limit=2400)
-def celery_run_stage3(self, scan_id: str, scan_profile: str = "safe"):
-    """Executes stage 3 (Vulnerabilities) via Celery worker.
-    
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Drives timeouts,
-                      rate-limits, concurrency and DAST module selection.
-                      Note: deep profile overrides soft_time_limit/time_limit
-                      at dispatch time via apply_async(kwargs).
-    """
+def celery_run_stage3(self, scan_id: str, scan_profile: str = "comprehensive"):
+    """Executes stage 3 (Vulnerabilities) via Celery worker under scan lease and comprehensive policy."""
     from core.execution_engine import run_stage3_pipeline
-
+    from core.security_scan_planner import normalize_sequential_scan_policy
     ctx = _load_scan_execution_context(scan_id)
     if not ctx["owner_is_active"]:
         return _abort_task_for_disabled_owner(scan_id)
-    return run_stage3_pipeline(scan_id, scan_profile=scan_profile)
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    _verify_worker_session_target(scan_id)
+    return _run_stage_with_lease(scan_id, self, lambda: run_stage3_pipeline(scan_id, scan_profile=scan_profile))
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.tool_in_session")
 def celery_run_tool(self, scan_id: str, tool_name: str, options: Dict[str, Any]):
-    """Executes an individual tool in a session via Celery worker."""
+    """Executes an individual tool in a session via Celery worker under scan lease."""
     from core.execution_engine import run_tool_in_session
-
     ctx = _load_scan_execution_context(scan_id)
     if not ctx["owner_is_active"]:
         return _abort_task_for_disabled_owner(scan_id, tool_name=tool_name)
-    return run_tool_in_session(scan_id, tool_name, options)
+    _verify_worker_session_target(scan_id)
+    return _run_stage_with_lease(scan_id, self, lambda: run_tool_in_session(scan_id, tool_name, options))
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.update_nuclei_templates")
@@ -318,15 +997,18 @@ def celery_run_standalone_tool(
         update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err)
         raise ValueError(err)
 
-    # Defense-in-depth: re-verify target safety inside Celery Worker before Docker execution
-    from core.target_validator import validate_standalone_target, TargetValidationError
+    # Defense-in-depth: re-verify target safety & lab posture inside Celery Worker before Docker execution
+    session_dir = get_session_dir(scan_id)
     try:
-        clean_target = validate_standalone_target(tool_clean, resolved_target)
+        clean_target = _validate_standalone_with_lab(tool_clean, resolved_target)
+        if os.path.isfile(os.path.join(session_dir, "status.json")):
+            get_session_execution_context(session_dir)
     except TargetValidationError as ve:
-        err = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
-        logger.error("[Celery Worker] %s", err)
-        update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err, log_message=err)
-        raise ValueError(err)
+        err_ui = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
+        err_console = f"Target security validation failed inside Celery worker: {str(ve)}"
+        logger.error("[Celery Worker] %s", err_console)
+        update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err_ui, log_message=err_ui)
+        raise ValueError(err_ui)
 
     from core.runner import ScanCancelledException, is_scan_cancelled
     if is_scan_cancelled(scan_id):
@@ -439,24 +1121,44 @@ def celery_run_standalone_tool(
         except Exception as fe:
             logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
 
-        # Resolve honest completion status (supporting completed, partial, stopped, failed)
-        res_status = str(res.get("status") or "failed").lower()
-        if res_status == "success":
+        # Resolve honest completion status preserving both catalog lifecycle states & unified target guard states
+        raw_status = str(res.get("status") or "failed").strip().lower()
+        if raw_status == "success":
             final_status = "completed"
-            final_stage = "completed"
+            stage_status = "completed"
+            tool_stat = "success"
             has_err = False
-        elif res_status == "partial":
+            log_msg = f"اكتمل تنفيذ أداة {tool_clean} بنجاح."
+        elif raw_status == "partial":
             final_status = "partial"
-            final_stage = "partial"
+            stage_status = "partial"
+            tool_stat = "partial"
             has_err = True
-        elif res_status == "stopped":
+            log_msg = f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة."
+        elif raw_status == "stopped":
             final_status = "stopped"
-            final_stage = "stopped"
+            stage_status = "stopped"
+            tool_stat = "stopped"
             has_err = False
+            log_msg = f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة."
+        elif raw_status in ("not_applicable", "skipped"):
+            final_status = "skipped"
+            stage_status = "skipped"
+            tool_stat = raw_status
+            has_err = False
+            log_msg = f"أداة {tool_clean} غير منطبقة على نوع الهدف وتم تخطيها ({res.get('reason') or raw_status})."
+        elif raw_status in ("unsupported", "blocked"):
+            final_status = raw_status
+            stage_status = raw_status
+            tool_stat = raw_status
+            has_err = True
+            log_msg = f"تعذر تشغيل أداة {tool_clean} ({raw_status}): {res.get('reason') or res.get('error_code') or raw_status}"
         else:
             final_status = "failed"
-            final_stage = "failed"
+            stage_status = "failed"
+            tool_stat = "failed"
             has_err = True
+            log_msg = res.get("error_message") or res.get("reason") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل."
 
         # Save results and 7-state template_lifecycle directly in status.json
         status_file = os.path.join(session_dir, "status.json")
@@ -485,29 +1187,22 @@ def celery_run_standalone_tool(
                 )
         except Exception as db_err:
             logger.warning("[Celery Worker] DB persistence warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
-
-        status_msg_map = {
-            "completed": f"اكتمل تنفيذ أداة {tool_clean} بنجاح.",
-            "partial": f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة.",
-            "stopped": f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة.",
-            "failed": res.get("error_message") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل.",
-        }
         update_status(
             scan_id,
             status=final_status,
-            stage=final_stage,
+            stage=stage_status,
             tool=tool_clean,
             progress=100,
             is_completed=True,
             has_error=has_err,
-            error=res.get("error_message") if has_err else None,
-            tool_status={tool_clean: res_status},
-            log_message=status_msg_map.get(final_status, ""),
+            error=(res.get("error_message") or res.get("reason")) if has_err else None,
+            tool_status={tool_clean: tool_stat},
+            log_message=log_msg,
         )
         # IAM.2.7: Return minimal non-sensitive status metadata to Celery result backend
         # (full scan findings/assets remain safely stored in server-side session storage + PostgreSQL).
         return {
-            "status": res_status,
+            "status": raw_status,
             "final_status": final_status,
             "scan_id": scan_id,
             "tool": tool_clean,
@@ -553,49 +1248,38 @@ def celery_run_standalone_tool(
 def _compute_dynamic_celery_limits(
     profile_cfg: Dict[str, Any],
     session_dir: Optional[str] = None,
+    continuations_used: int = 0,
 ) -> tuple[int, int]:
     """
-    Computes adaptive Celery (soft_time_limit, time_limit) scaled proportionally
-    to discovered or allowed origin counts while preserving matrix minimums.
+    Computes adaptive Celery (soft_time_limit, time_limit) for a single bounded
+    execution slice, strictly below Redis/Kombu `visibility_timeout - 1800` headroom.
     """
-    base_soft = int(profile_cfg.get("celery_soft_time_limit", 2400))
-    base_hard = int(profile_cfg.get("celery_time_limit", 3000))
-    max_origins = int(profile_cfg.get("wapiti_max_origins", 10))
-    per_origin_scan = int(profile_cfg.get("wapiti_max_scan_time", 240))
-
-    origin_count = max_origins
-    if session_dir:
-        active_txt = os.path.join(session_dir, "active_urls.txt")
-        if os.path.exists(active_txt):
-            try:
-                with open(active_txt, "r", encoding="utf-8", errors="replace") as af:
-                    lines = [l.strip() for l in af if l.strip()]
-                if lines:
-                    from urllib.parse import urlparse
-                    uniq = {f"{urlparse(u).scheme}://{urlparse(u).netloc}" for u in lines if "://" in u}
-                    origin_count = min(max_origins, max(1, len(uniq)))
-            except Exception:
-                pass
-
-    # Allocate headroom for Stage 1/2 + Nuclei + Wapiti per-origin budget (capped at 6 hours)
-    scaled_soft = min(21600, max(base_soft, origin_count * per_origin_scan + 1800))
-    scaled_hard = min(23400, max(base_hard, scaled_soft + 900))
-    return scaled_soft, scaled_hard
+    from core.scan_lifecycle import compute_adaptive_lifecycle_budget
+    plan = compute_adaptive_lifecycle_budget(
+        profile_cfg,
+        session_dir=session_dir,
+        continuations_used=continuations_used,
+    )
+    return int(plan["slice_soft_limit"]), int(plan["slice_hard_limit"])
 
 
-def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe", background_tasks=None, resume: bool = False) -> str:
+def dispatch_scan_pipeline(
+    domain: str,
+    scan_id: str,
+    scan_profile: str = "comprehensive",
+    background_tasks=None,
+    resume: bool = False,
+    pre_recorded_task_id: Optional[str] = None,
+    allow_in_process_fallback: bool = True,
+) -> str:
     """
-    Dispatches full scan to Celery worker if Redis is reachable;
-    otherwise gracefully falls back to FastAPI BackgroundTasks or in-process.
-    Dynamically loads profile config to set Celery soft/hard time limits.
-    Supports atomic resumption (resume=True).
-    Returns: 'celery' or 'background_tasks'
+    Dispatches full scan to Celery worker with single-recorded dispatch epoch & task_id;
+    otherwise falls back to FastAPI BackgroundTasks / in-process ONLY when
+    `allow_in_process_fallback=True`.
     """
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    if scan_profile not in _VALID_PROFILES:
-        scan_profile = "safe"
-
-    from core.security_scan_planner import SecurityScanPlanner
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    from core.scan_lifecycle import ExecutionManifestStore, _get_accumulated_consumed_seconds, compute_adaptive_lifecycle_budget
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
     planner = SecurityScanPlanner()
     profile_cfg = planner.get_profile_config(scan_profile)
     sess_dir = None
@@ -603,23 +1287,62 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
         sess_dir = get_session_dir(scan_id)
     except Exception:
         sess_dir = None
-    soft_tl, hard_tl = _compute_dynamic_celery_limits(profile_cfg, session_dir=sess_dir)
+    manifest = ExecutionManifestStore.load(sess_dir, scan_id=scan_id, domain=domain) if sess_dir else {}
+    cont_used = int(manifest.get("continuations_used") or 0)
+    completed_cp = [
+        k for k, v in (manifest.get("checkpoints") or {}).items()
+        if isinstance(v, dict) and v.get("status") in ("completed", "success", "empty", "not_applicable")
+    ]
+    applied_b = manifest.get("applied_slice_budget") if isinstance(manifest.get("applied_slice_budget"), dict) else {}
+    if pre_recorded_task_id and isinstance(manifest.get("budget_plan"), dict) and applied_b.get("task_id") == pre_recorded_task_id:
+        budget_plan = dict(manifest["budget_plan"])
+    else:
+        budget_plan = compute_adaptive_lifecycle_budget(
+            profile_cfg,
+            session_dir=sess_dir,
+            completed_stages=completed_cp,
+            continuations_used=cont_used,
+            consumed_seconds=_get_accumulated_consumed_seconds(sess_dir, manifest),
+        )
+    soft_tl = int(budget_plan["slice_soft_limit"])
+    hard_tl = int(budget_plan["slice_hard_limit"])
+    task_id = pre_recorded_task_id or str(uuid.uuid4())
+
+    if sess_dir and not pre_recorded_task_id:
+        try:
+            ExecutionManifestStore.record_dispatch(
+                sess_dir,
+                scan_id=scan_id,
+                domain=domain,
+                task_id=task_id,
+                scan_profile=scan_profile,
+                resume=resume,
+                budget_plan=budget_plan,
+                continuations_used=cont_used,
+            )
+        except Exception as man_err:
+            logger.warning("[Dispatcher] Failed recording dispatch manifest for %s: %s", scan_id, man_err)
 
     if is_celery_broker_reachable():
         try:
             # IAM.2.7: Pass ONLY scan_id & non-sensitive profile/resume flags (NO raw target domain in Celery args)
             celery_run_full_pipeline.apply_async(
                 kwargs={"scan_id": scan_id, "scan_profile": scan_profile, "resume": resume},
+                task_id=task_id,
                 soft_time_limit=soft_tl,
                 time_limit=hard_tl,
                 ignore_result=True
             )
-            print(f"[+] Scan {scan_id} (resume={resume}) dispatched to Celery worker (profile={scan_profile}, soft_limit={soft_tl}s, hard_limit={hard_tl}s).", flush=True)
+            print(f"[+] Scan {scan_id} (task_id={task_id}, resume={resume}) dispatched to Celery worker (profile={scan_profile}, slice_soft={soft_tl}s, slice_hard={hard_tl}s, vis_timeout={budget_plan['visibility_timeout']}s).", flush=True)
             return "celery"
         except Exception as ex:
+            if not allow_in_process_fallback:
+                raise BrokerConnectionError(f"Celery continuation dispatch failed for {scan_id}: {sanitize_log_text(ex)}") from ex
             print(f"[!] Warning: Celery dispatch failed ({sanitize_log_text(ex)}), falling back to background tasks.", flush=True)
+    elif not allow_in_process_fallback:
+        raise BrokerConnectionError(f"Celery broker unreachable for continuation dispatch of {scan_id}.")
 
-    # Fallback to local background tasks
+    # Fallback to local background tasks (web ingress only)
     if background_tasks:
         background_tasks.add_task(_execute_full_scan_fallback, domain, scan_id, scan_profile, resume)
     else:
@@ -628,6 +1351,7 @@ def dispatch_scan_pipeline(domain: str, scan_id: str, scan_profile: str = "safe"
 
 
 def dispatch_stage1(scan_id: str, domain: str, background_tasks=None) -> str:
+    _verify_worker_session_target(scan_id, domain)
     if is_celery_broker_reachable():
         try:
             # IAM.2.7: Pass ONLY scan_id (worker loads target domain from PostgreSQL)
@@ -660,20 +1384,10 @@ def dispatch_stage2(scan_id: str, background_tasks=None) -> str:
     return "background_tasks"
 
 
-def dispatch_stage3(scan_id: str, scan_profile: str = "safe", background_tasks=None) -> str:
-    """Dispatches Stage 3 to Celery worker or BackgroundTasks fallback.
-    
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Passed to the
-                      pipeline and all tool calls. Deep profile extends
-                      Celery time limits automatically.
-    """
-    # Validate profile
-    _VALID_PROFILES = {"safe", "dast_light", "deep"}
-    if scan_profile not in _VALID_PROFILES:
-        scan_profile = "safe"
-
-    from core.security_scan_planner import SecurityScanPlanner
+def dispatch_stage3(scan_id: str, scan_profile: str = "comprehensive", background_tasks=None) -> str:
+    """Dispatches sequential Stage 3 under unified comprehensive policy."""
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
     planner = SecurityScanPlanner()
     profile_cfg = planner.get_profile_config(scan_profile)
     sess_dir = None
@@ -719,21 +1433,27 @@ def dispatch_tool(scan_id: str, tool_name: str, options: Dict[str, Any], backgro
     return "background_tasks"
 
 
-def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "safe", resume: bool = False):
-    """In-process execution of full scan with DB ingestion."""
+def _execute_full_scan_fallback(domain: str, scan_id: str, scan_profile: str = "comprehensive", resume: bool = False):
+    """In-process execution of full scan with DB ingestion honoring true terminal status."""
     try:
         ctx = _load_scan_execution_context(scan_id)
         if not ctx["owner_is_active"]:
             _abort_task_for_disabled_owner(scan_id)
             return
-        from core.pipeline import run_full_pipeline
-        run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
+        outcome = run_full_pipeline(domain, scan_id, scan_profile=scan_profile, resume=resume)
         cur_st = get_status(scan_id) or {}
         if cur_st.get("status") == "running" and not cur_st.get("is_completed"):
             return
+        final_st = (outcome.get("status") if isinstance(outcome, dict) else None)
         try:
             with SessionLocal() as db:
-                ingest_scan_from_directory(db, scan_id, domain=domain)
+                ingest_scan_from_directory(
+                    db,
+                    scan_id,
+                    domain=domain,
+                    override_final_status=final_st,
+                    override_stage=final_st,
+                )
         except Exception as db_err:
             print(f"[!] Database ingestion error for {scan_id}: {db_err}", flush=True)
     except Exception as e:
@@ -787,9 +1507,8 @@ def dispatch_standalone_tool(
     if not target or (isinstance(target, str) and not target.strip()) or (isinstance(target, list) and not target):
         raise ValueError("الهدف المطلوب فحصه غير صالح أو فارغ.")
 
-    from core.target_validator import validate_standalone_target, TargetValidationError
     try:
-        clean_target = validate_standalone_target(tool_clean, target)
+        clean_target = _validate_standalone_with_lab(tool_clean, target)
     except TargetValidationError as ve:
         raise ValueError(str(ve))
 
@@ -809,9 +1528,27 @@ def dispatch_standalone_tool(
     if owner_id_int <= 0:
         raise ValueError("معرف المالك (owner_id) يجب أن يكون رقماً موجباً.")
 
+    # Build server-signed/redacted target_spec when policy decision applies cleanly
+    target_spec: Optional[Dict[str, Any]] = None
+    try:
+        first_item = clean_target[0] if isinstance(clean_target, list) and clean_target else str(clean_target)
+        target_spec = evaluate_target_policy(
+            str(first_item),
+            check_dns=False,
+            verify_lab_network=True,
+        ).to_audit_dict()
+    except Exception:
+        target_spec = None
+
     # Create tracked disk session (task queuing remains enabled; concurrency is enforced atomically in worker)
     if not scan_id:
-        scan_id = create_standalone_session(tool_clean, clean_target, opts, owner_id=owner_id_int)
+        scan_id = create_standalone_session(
+            tool_clean,
+            clean_target,
+            opts,
+            target_spec=target_spec,
+            owner_id=owner_id_int,
+        )
 
     # IAM.2.3: Register Target + ScanSession + _exec_spec in PostgreSQL BEFORE Celery dispatch
     db_domain = _extract_db_domain(clean_target)
@@ -1134,4 +1871,84 @@ def dispatch_cve_enrichment(
     return "deferred"
 
 
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.reconcile_stranded_scans",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def celery_reconcile_stranded_scans(self) -> Dict[str, Any]:
+    """Periodic reaper for stranded scans and orphaned ephemeral containers."""
+    from core.session import SCANS_DIR
+    from core.scan_lifecycle import reconcile_all_stranded_scans
 
+    summary = reconcile_all_stranded_scans(
+        SCANS_DIR,
+        db_session_factory=SessionLocal,
+        ingest_fn=ingest_scan_from_directory,
+    )
+    if summary.get("reconciled") or summary.get("db_synced") or summary.get("cleaned_containers"):
+        logger.warning(
+            "[Celery Reaper] Reconciled=%d db_synced=%d cleaned_containers=%d",
+            len(summary.get("reconciled") or []),
+            len(summary.get("db_synced") or []),
+            len(summary.get("cleaned_containers") or []),
+        )
+    return summary
+
+
+def _register_worker_lifecycle_signals() -> None:
+    try:
+        from celery.signals import worker_process_shutdown, worker_ready
+    except Exception:
+        return
+
+    @worker_ready.connect(weak=False)
+    def _on_worker_ready(sender=None, **kwargs):
+        if os.getenv("YEMENSCAN_DISABLE_STARTUP_RECONCILE", "").strip().lower() in ("1", "true", "yes"):
+            return
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return
+
+        import threading
+
+        def _startup_reconcile():
+            try:
+                from core.session import SCANS_DIR
+                from core.scan_lifecycle import reconcile_all_stranded_scans
+
+                summary = reconcile_all_stranded_scans(
+                    SCANS_DIR,
+                    db_session_factory=SessionLocal,
+                    ingest_fn=ingest_scan_from_directory,
+                )
+                logger.info(
+                    "[Celery Startup Reconcile] checked=%d reconciled=%d db_synced=%d cleaned_containers=%d",
+                    summary.get("checked", 0),
+                    len(summary.get("reconciled") or []),
+                    len(summary.get("db_synced") or []),
+                    len(summary.get("cleaned_containers") or []),
+                )
+            except Exception as exc:
+                logger.warning("[Celery Startup Reconcile] Failed: %s", exc)
+
+        t = threading.Thread(target=_startup_reconcile, name="ys-startup-reconcile", daemon=True)
+        t.start()
+
+    @worker_process_shutdown.connect(weak=False)
+    def _on_worker_process_shutdown(pid=None, exitcode=None, **kwargs):
+        try:
+            from core import runner as _runner_mod
+
+            with _runner_mod._LOCK:
+                scan_ids = set(_runner_mod._ACTIVE_PROCS.keys()) | set(_runner_mod._ACTIVE_CONTAINERS.keys())
+            for sid in scan_ids:
+                try:
+                    _runner_mod.cleanup_scan_containers(sid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+_register_worker_lifecycle_signals()

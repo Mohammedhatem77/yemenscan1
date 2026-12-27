@@ -46,10 +46,11 @@ class Targets(Base):
     __tablename__ = "targets"
     __table_args__ = (
         UniqueConstraint("owner_id", "domain_name", name="uq_targets_owner_domain"),
+        Index("ix_targets_domain_name_lookup", "domain_name"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    domain_name = Column(String(255), index=True, nullable=False)
+    domain_name = Column(String(255), nullable=False)
     organization = Column(String(255), nullable=True)
     description = Column(Text, nullable=True)
     last_scanned_at = Column(DateTime(timezone=True), nullable=True)
