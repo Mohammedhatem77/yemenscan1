@@ -41,6 +41,40 @@ if not logger.handlers:
     )
 
 
+def _sanitize_pg_text(value: Optional[str]) -> Optional[str]:
+    """Strips PostgreSQL-illegal NUL bytes (\\x00) and lone UTF-16 surrogates from text."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = text.encode("utf-8", errors="replace").decode("utf-8")
+    return text
+
+
+def _sanitize_pg_json(value: Any) -> Any:
+    """Recursively strips PostgreSQL-illegal NUL bytes and surrogates from JSON/JSONB structures."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _sanitize_pg_text(value)
+    if isinstance(value, bytes):
+        return _sanitize_pg_text(value.decode("utf-8", errors="replace"))
+    if isinstance(value, dict):
+        return {
+            (_sanitize_pg_text(k) if isinstance(k, str) else k): _sanitize_pg_json(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_pg_json(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [_sanitize_pg_json(v) for v in sorted(value, key=lambda x: str(x))]
+    return _sanitize_pg_text(str(value))
+
+
 def create_target_and_session(
     db: Session,
     domain: str,
@@ -271,8 +305,9 @@ def save_discovered_assets(
             else:
                 continue
 
-            # Clamp URL to max 2048 chars
-            url = url[:2048]
+            # Clamp URL to max 2048 chars and strip PostgreSQL-illegal NUL bytes
+            url = (_sanitize_pg_text(url) or "")[:2048]
+            tech_stack = _sanitize_pg_json(tech_stack)
 
             if url in existing_assets:
                 asset = existing_assets[url]
@@ -285,7 +320,7 @@ def save_discovered_assets(
                 if tech_stack:
                     current_stack = asset.tech_stack or {}
                     current_stack.update(tech_stack)
-                    asset.tech_stack = current_stack
+                    asset.tech_stack = _sanitize_pg_json(current_stack)
             else:
                 asset = Assets(
                     scan_id=scan_id,
@@ -347,8 +382,9 @@ def save_discovered_assets(
             else:
                 continue
 
-            # Clamp URL to max 2048 chars
-            url = url[:2048]
+            # Clamp URL to max 2048 chars and strip PostgreSQL-illegal NUL bytes
+            url = (_sanitize_pg_text(url) or "")[:2048]
+            tech_stack = _sanitize_pg_json(tech_stack)
             is_confirmed_api = classification != "Uncertain"
             target_asset_type = "api_endpoint" if is_confirmed_api else "api_candidate_uncertain"
 
@@ -364,7 +400,7 @@ def save_discovered_assets(
                 if tech_stack:
                     current_stack = asset.tech_stack or {}
                     current_stack.update(tech_stack)
-                    asset.tech_stack = current_stack
+                    asset.tech_stack = _sanitize_pg_json(current_stack)
             else:
                 asset = Assets(
                     scan_id=scan_id,
@@ -668,6 +704,12 @@ def get_or_create_catalog_entry(
     elif isinstance(raw_refs, str) and raw_refs.strip():
         reference_links = [raw_refs.strip()]
 
+    title = _sanitize_pg_text(title)
+    description = _sanitize_pg_text(description)
+    remediation = _sanitize_pg_text(remediation)
+    reference_links = _sanitize_pg_json(reference_links)
+    cvss_assessments = _sanitize_pg_json(cvss_assessments)
+
     dialect_name = ""
     try:
         bind = db.get_bind()
@@ -740,16 +782,27 @@ def get_or_create_catalog_entry(
         non_cve_identity_key = _build_non_cve_catalog_identity_key(vuln_data, norm)
         # Match ONLY an existing non-CVE row carrying the EXACT SAME structured rule identity key.
         # NEVER match by `title` alone and NEVER reuse an untagged legacy title-only row.
-        non_cve_candidates = (
-            db.query(VulnerabilityCatalog)
-            .filter(VulnerabilityCatalog.cve_id.is_(None))
-            .all()
-        )
-        for cand in non_cve_candidates:
-            prov = cand.source_provenance if isinstance(cand.source_provenance, dict) else {}
-            if prov.get("catalog_identity_key") == non_cve_identity_key:
-                catalog_entry = cand
-                break
+        if dialect_name == "postgresql":
+            catalog_entry = (
+                db.query(VulnerabilityCatalog)
+                .filter(
+                    VulnerabilityCatalog.cve_id.is_(None),
+                    VulnerabilityCatalog.source_provenance.op("->>")("catalog_identity_key")
+                    == non_cve_identity_key,
+                )
+                .first()
+            )
+        else:
+            non_cve_candidates = (
+                db.query(VulnerabilityCatalog)
+                .filter(VulnerabilityCatalog.cve_id.is_(None))
+                .all()
+            )
+            for cand in non_cve_candidates:
+                prov = cand.source_provenance if isinstance(cand.source_provenance, dict) else {}
+                if prov.get("catalog_identity_key") == non_cve_identity_key:
+                    catalog_entry = cand
+                    break
 
     cwe_prov_payload = {
         "cwe_mapping_source": norm.get("cwe_mapping_source"),
@@ -887,7 +940,7 @@ def get_or_create_catalog_entry(
         risk_priority=None,
         enrichment_status=enrichment_status,
         enrichment_source=enrichment_source,
-        source_provenance=initial_provenance,
+        source_provenance=_sanitize_pg_json(initial_provenance),
     )
     db.add(catalog_entry)
     db.flush()
@@ -1017,7 +1070,7 @@ def ingest_vulnerabilities(
             else:
                 primary_catalog = get_or_create_catalog_entry(db, vuln, norm=norm)
 
-            affected_url = (norm.get("affected_url") or prelim_url)[:2048]
+            affected_url = (_sanitize_pg_text(norm.get("affected_url") or prelim_url) or "")[:2048]
             scanner_sev = (norm.get("scanner_severity") or "UNKNOWN").upper()[:20]
             eff_sev = (norm.get("effective_severity") or scanner_sev).upper()[:20]
             sev_source = str(norm.get("severity_source") or "scanner_unknown")[:80]
@@ -1111,10 +1164,10 @@ def ingest_vulnerabilities(
                 effective_severity=eff_sev,
                 severity_source=sev_source,
                 is_api_context=bool(norm.get("is_api_context", False)),
-                source=source,
-                status=status,
-                evidence=evidence,
-                raw_output=finding_raw,
+                source=_sanitize_pg_text(source),
+                status=_sanitize_pg_text(status),
+                evidence=_sanitize_pg_text(evidence),
+                raw_output=_sanitize_pg_json(finding_raw),
                 discovered_at=datetime.now(timezone.utc),
             )
             db.add(finding)
@@ -1207,7 +1260,7 @@ def complete_scan_session(
             # An explicit None means the published attempt has no valid summary: drop any stale one.
             if merged_summary.get("nuclei_execution_summary") is None:
                 merged_summary.pop("nuclei_execution_summary", None)
-            session.stats_summary = merged_summary
+            session.stats_summary = _sanitize_pg_json(merged_summary)
         else:
             # Dynamically compute summary counts from database tables
             all_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
@@ -1225,10 +1278,10 @@ def complete_scan_session(
                 **op_stats,
                 "completed_at": now_utc.isoformat(),
             })
-            session.stats_summary = merged_summary
+            session.stats_summary = _sanitize_pg_json(merged_summary)
 
         if execution_logs is not None:
-            session.execution_logs = execution_logs
+            session.execution_logs = _sanitize_pg_json(execution_logs)
 
         if commit:
             db.commit()
@@ -1525,6 +1578,61 @@ def ingest_scan_from_directory(
         stats_summary["terminal_reason_detail"] = status_data.get("terminal_reason_detail")
     if status_data.get("cancellation_reason"):
         stats_summary["cancellation_reason"] = status_data.get("cancellation_reason")
+
+    # Privacy-safe passive WAF/CDN and block telemetry (zero raw origin IPs persisted to stats_summary)
+    waf_bypass_file = os.path.join(session_dir, "waf_bypass.json")
+    if os.path.isfile(waf_bypass_file):
+        try:
+            with open(waf_bypass_file, "r", encoding="utf-8") as wf:
+                waf_data = json.load(wf) or {}
+            if isinstance(waf_data, dict) and waf_data.get("status") != "none":
+                stats_summary["waf_telemetry"] = {
+                    "is_behind_waf": bool(waf_data.get("is_behind_waf", False)),
+                    "waf_detected": bool(waf_data.get("waf_detected", False)),
+                    "cdn_detected": bool(waf_data.get("cdn_detected", False)),
+                    "cdn_provider": str(waf_data["cdn_provider"])[:128] if waf_data.get("cdn_provider") else None,
+                    "waf_provider": str(waf_data.get("waf_provider") or "None detected")[:128],
+                    "waf_bypassed": False,
+                    "origin_exposure_detected": bool(waf_data.get("origin_discovered") or waf_data.get("verified_origins")),
+                    "verified_origins_count": len(waf_data.get("verified_origins") or []),
+                    "detection_basis": [str(b) for b in (waf_data.get("detection_basis") or [])[:10]],
+                    "detection_confidence": str(waf_data.get("detection_confidence") or "none"),
+                    "observed_waf_providers": [str(p) for p in (waf_data.get("observed_waf_providers") or [])[:10]],
+                    "observed_cdn_providers": [str(p) for p in (waf_data.get("observed_cdn_providers") or [])[:10]],
+                    "protected_assets_count": int(waf_data.get("protected_assets_count") or 0),
+                    "routing_policy": str(waf_data.get("routing_policy") or "passive_telemetry_only"),
+                }
+        except Exception:
+            pass
+
+    wap_cb_data: Optional[Dict[str, Any]] = None
+    wap_meta_file = os.path.join(session_dir, "wapiti_metadata.json")
+    if os.path.isfile(wap_meta_file):
+        try:
+            with open(wap_meta_file, "r", encoding="utf-8") as wmf:
+                wmd = json.load(wmf) or {}
+            if isinstance(wmd, dict) and isinstance(wmd.get("waf_circuit_breaker"), dict):
+                wap_cb_data = dict(wmd["waf_circuit_breaker"])
+        except Exception:
+            wap_cb_data = None
+
+    waf_suppressed_cnt = 0
+    triage_file_p = os.path.join(session_dir, "triage_suppressed.json")
+    if os.path.isfile(triage_file_p):
+        try:
+            with open(triage_file_p, "r", encoding="utf-8") as tf:
+                td = json.load(tf) or {}
+            if isinstance(td, dict):
+                waf_suppressed_cnt = int(td.get("waf_block_suppressed_count") or 0)
+        except Exception:
+            waf_suppressed_cnt = 0
+
+    if wap_cb_data is not None or waf_suppressed_cnt > 0:
+        stats_summary["waf_block_telemetry"] = {
+            "waf_circuit_breaker": wap_cb_data,
+            "waf_block_suppressed_count": waf_suppressed_cnt,
+        }
+
     execution_logs = status_data.get("logs")
 
     try:

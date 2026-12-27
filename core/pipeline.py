@@ -4,7 +4,7 @@ import time
 import json
 import shutil
 import inspect
-from typing import Dict, Any, List, Optional, Tuple, Sequence
+from typing import Dict, Any, List, Optional, Tuple, Sequence, Set
 from core.session import get_session_dir, get_status, update_status
 from core.fs_utils import atomic_write_json
 from core.runtime_diagnostics import redact_diagnostic_text as _base_redact_diagnostic_text
@@ -126,23 +126,45 @@ def package_session_evidence_and_metadata(
             unified_meta["attempt_id"] = attempt_id
         if fencing_token is not None:
             unified_meta["fencing_token"] = int(fencing_token)
+        waf_info_meta: Dict[str, Any] = {}
         waf_file = os.path.join(session_dir, "waf_bypass.json")
         if os.path.exists(waf_file):
             try:
                 with open(waf_file, "r", encoding="utf-8") as wf:
-                    unified_meta["waf_bypass"] = json.load(wf)
+                    waf_info_meta = json.load(wf) or {}
+                    unified_meta["waf_bypass"] = waf_info_meta
             except Exception:
-                pass
+                waf_info_meta = {}
 
         try:
             from core.waf_evasion import WAFEvasionEngine
             ev_cfg = WAFEvasionEngine.resolve_evasion_config(session_dir)
             unified_meta["waf_evasion"] = {
-                "evasion_active": ev_cfg.evasion_active,
-                "is_behind_waf": ev_cfg.is_behind_waf,
-                "spoofed_headers_count": len(ev_cfg.spoofed_headers) if ev_cfg.evasion_active else 0,
-                "user_agent_masked": ev_cfg.evasion_active,
-                "nuclei_delay": ev_cfg.nuclei_delay if ev_cfg.evasion_active else None
+                "evasion_active": False,
+                "policy": ev_cfg.policy,
+                "is_behind_waf": bool(waf_info_meta.get("is_behind_waf", ev_cfg.is_behind_waf)),
+                "waf_detected": bool(waf_info_meta.get("waf_detected", False)),
+                "cdn_detected": bool(waf_info_meta.get("cdn_detected", False)),
+                "waf_provider": waf_info_meta.get("waf_provider", ev_cfg.waf_provider or "None detected"),
+                "spoofed_headers_count": 0,
+                "user_agent_masked": False,
+                "nuclei_delay": None
+            }
+        except Exception:
+            pass
+
+        try:
+            wap_meta_obj = tool_metas.get("wapiti") if isinstance(tool_metas.get("wapiti"), dict) else {}
+            wap_cb = wap_meta_obj.get("waf_circuit_breaker") if isinstance(wap_meta_obj.get("waf_circuit_breaker"), dict) else None
+            waf_suppressed_cnt = 0
+            triage_path = os.path.join(session_dir, "triage_suppressed.json")
+            if os.path.isfile(triage_path):
+                with open(triage_path, "r", encoding="utf-8") as tf:
+                    tdata = json.load(tf) or {}
+                    waf_suppressed_cnt = int(tdata.get("waf_block_suppressed_count") or 0)
+            unified_meta["waf_block_telemetry"] = {
+                "waf_circuit_breaker": wap_cb,
+                "waf_block_suppressed_count": waf_suppressed_cnt,
             }
         except Exception:
             pass
@@ -154,7 +176,7 @@ def package_session_evidence_and_metadata(
         if package_raw_evidence:
             _archive_raw_evidence(session_dir)
     except Exception as e:
-        print(f"[-] ملاحظة: تعذر أرشفة الأدلة الخام والميتاداتا: {e}", flush=True)
+        print(f"[-] Note: could not archive raw evidence and metadata: {e}", flush=True)
     if return_metadata:
         return unified_meta
     return None
@@ -167,26 +189,30 @@ def _invoke_tool_with_profile(tool_func, *args, **kwargs):
     target = getattr(tool_func, "side_effect", None)
     if not callable(target):
         target = tool_func
+    call_kwargs = kwargs
     try:
         sig = inspect.signature(target)
         params = sig.parameters
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if has_var_kw:
-            return tool_func(*args, **kwargs)
-        filtered = {k: v for k, v in kwargs.items() if k in params}
-        return tool_func(*args, **filtered)
+        if not has_var_kw:
+            call_kwargs = {k: v for k, v in kwargs.items() if k in params}
     except (ValueError, TypeError):
-        return tool_func(*args, **kwargs)
+        call_kwargs = kwargs
+    return tool_func(*args, **call_kwargs)
 
 def _try_resume_kiterunner_stage(
     session_dir: str,
     scan_id: str,
     kiterunner_meta_path: str,
     api_endpoints_json_path: str,
+    *,
+    allow_partial_when_phase3_started: bool = False,
 ) -> Tuple[bool, bool, List[Dict[str, Any]], Optional[str]]:
     """
     Evaluates whether a previous Kiterunner run is genuinely complete and safe to resume.
-    Partial or timed-out runs are never treated as complete.
+    Partial or timed-out runs are never treated as complete — unless Phase 3 has already
+    started (`allow_partial_when_phase3_started=True`), in which case we preserve the
+    honest partial status and existing endpoints so DAST/Nuclei batch fingerprints remain stable.
     Returns `(resumed_done, ok_api, api_endpoints, tool_status)`.
     """
     if not (os.path.exists(kiterunner_meta_path) and os.path.exists(api_endpoints_json_path)):
@@ -201,8 +227,32 @@ def _try_resume_kiterunner_stage(
             and not bool(kmeta.get("timed_out"))
         )
         if not is_complete_kr:
+            is_partial_kr = (
+                eff_exec_status in ("partial", "timed_out")
+                or bool(kmeta.get("partial_execution"))
+                or bool(kmeta.get("timed_out"))
+            )
+            if allow_partial_when_phase3_started and is_partial_kr:
+                with open(api_endpoints_json_path, "r", encoding="utf-8") as aef:
+                    loaded_eps = json.load(aef)
+                if isinstance(loaded_eps, list):
+                    tool_st = eff_exec_status if eff_exec_status in ("partial", "timed_out") else "partial"
+                    msg = (
+                        f"الحفاظ على نتائج Kiterunner الجزئية السابقة ({len(loaded_eps)} مسار API) "
+                        "لأن الفحص تجاوز المرحلة إلى Phase 3."
+                    )
+                    print(f"[+] [Resume] Preserved prior partial Kiterunner results ({len(loaded_eps)} API route(s)) because Phase 3 already started.", flush=True)
+                    update_status(
+                        scan_id,
+                        tool_status={"kiterunner": tool_st},
+                        stage_output_counts={"kiterunner": len(loaded_eps)},
+                        progress=48,
+                        stats_update={"api_endpoints_count": len(loaded_eps)},
+                        log_message=msg,
+                    )
+                    return True, True, loaded_eps, tool_st
             print(
-                f"[*] [Resume] إعادة تشغيل Kiterunner: الفحص السابق غير مكتمل "
+                f"[*] [Resume] Re-running Kiterunner: prior scan was incomplete "
                 f"(execution_status={eff_exec_status or 'unknown'}, partial={bool(kmeta.get('partial_execution'))}, timed_out={bool(kmeta.get('timed_out'))}).",
                 flush=True,
             )
@@ -213,16 +263,18 @@ def _try_resume_kiterunner_stage(
         if not isinstance(loaded_eps, list):
             return False, False, [], None
         tool_st = "success" if loaded_eps else "empty"
-        print(f"[+] [Resume] ✅ تم تخطي Kiterunner: تم العثور على {len(loaded_eps)} مسار API من الفحص السابق.", flush=True)
+        print(f"[+] [Resume] Skipped Kiterunner: loaded {len(loaded_eps)} API route(s) from prior run.", flush=True)
         update_status(
             scan_id,
             tool_status={"kiterunner": tool_st},
+            stage_output_counts={"kiterunner": len(loaded_eps)},
+            progress=48,
             stats_update={"api_endpoints_count": len(loaded_eps)},
             log_message=f"استرجاع نتائج Kiterunner المسبقة ({len(loaded_eps)} مسار API)."
         )
         return True, True, loaded_eps, tool_st
     except Exception as ex:
-        print(f"[-] [Resume] تعذر قراءة نتائج Kiterunner السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+        print(f"[-] [Resume] Could not read prior Kiterunner results ({ex}); re-running tool.", flush=True)
         return False, False, [], None
 
 
@@ -444,6 +496,41 @@ def _collect_verified_findings_for_terminal_publish(
         else:
             provenance["rejected_unverified_count"] += 1
 
+    # Also merge verified completed batch checkpoints so executed Nuclei batches are NEVER lost on error/stop/interrupted.
+    try:
+        from core.stage3_vulnerabilities import load_verified_nuclei_batch_checkpoint_findings
+        cp_nuc = load_verified_nuclei_batch_checkpoint_findings(session_dir)
+    except Exception:
+        cp_nuc = []
+    if cp_nuc:
+        seen_n_keys = {
+            (
+                str(it.get("template_id") or it.get("id") or ""),
+                str(it.get("matched_at") or it.get("url") or ""),
+                str(it.get("matcher_name") or ""),
+            )
+            for it in verified_nuc
+        }
+        merged_from_cp = 0
+        for cp_item in cp_nuc:
+            if time.monotonic() >= deadline:
+                break
+            if not _is_valid_nuclei_finding(cp_item):
+                provenance["rejected_unverified_count"] += 1
+                continue
+            ckey = (
+                str(cp_item.get("template_id") or cp_item.get("id") or ""),
+                str(cp_item.get("matched_at") or cp_item.get("url") or ""),
+                str(cp_item.get("matcher_name") or ""),
+            )
+            if ckey not in seen_n_keys:
+                seen_n_keys.add(ckey)
+                verified_nuc.append(dict(cp_item))
+                merged_from_cp += 1
+        provenance["nuclei_batch_checkpoints_merged"] = merged_from_cp
+        if merged_from_cp > 0 and provenance.get("nuclei_source") == "none":
+            provenance["nuclei_source"] = "batch_checkpoints_verified_disk"
+
     provenance["verified_wapiti_count"] = len(verified_wap)
     provenance["verified_nuclei_count"] = len(verified_nuc)
     return verified_nuc, verified_wap, provenance
@@ -529,6 +616,7 @@ def run_full_pipeline(
     scan_profile = normalize_sequential_scan_policy(scan_profile)
     session_dir = get_session_dir(scan_id)
     tool_statuses: Dict[str, str] = {}
+    ui_stage_statuses: Dict[str, str] = {}
     phase_completed = {"phase1": False, "phase2": False, "phase3": False}
     slice_start_mono = time.monotonic()
     made_progress = False
@@ -602,6 +690,16 @@ def run_full_pipeline(
         fin_t0 = time.perf_counter()
         fin_timings: Dict[str, Any] = {}
         offline_finalization = final_status in ("stopped", "cancelled", "timed_out")
+
+        if final_status not in ("stopped", "cancelled") and (lease_manager is None or lease_manager.has_ownership()):
+            ui_stage_statuses["normalizer"] = "running"
+            update_status(
+                scan_id,
+                tool="normalizer",
+                progress=95,
+                tool_status={"normalizer": "running"},
+                **_status_kw(),
+            )
 
         if attempt_context is not None:
             t_uni = time.perf_counter()
@@ -721,6 +819,25 @@ def run_full_pipeline(
             if db_ingest_fn is not None and callable(db_ingest_fn):
                 db_ingest_fn(scan_id, domain)
 
+        if final_status == "completed":
+            norm_status = "completed"
+        elif final_status == "blocked_no_targets":
+            norm_status = "skipped"
+        elif len(unified_vulns) > 0:
+            norm_status = "partial"
+        else:
+            norm_status = final_status
+        ui_stage_statuses["normalizer"] = norm_status
+        if "assessment" not in ui_stage_statuses:
+            ui_stage_statuses["assessment"] = "success"
+        combined_stage_statuses = {**ui_stage_statuses, **tool_statuses}
+
+        term_stage_counts: Dict[str, int] = {"normalizer": len(unified_vulns)}
+        if final_status != "completed" and len(nuc_findings) > 0:
+            term_stage_counts["nuclei"] = len(nuc_findings)
+            if isinstance(stats_upd, dict):
+                stats_upd["nuclei_preliminary_findings_count"] = len(nuc_findings)
+
         update_status(
             scan_id,
             status=final_status,
@@ -730,7 +847,8 @@ def run_full_pipeline(
             is_completed=True,
             has_error=has_error,
             error=eff_error_text,
-            tool_status=tool_statuses,
+            tool_status=combined_stage_statuses,
+            stage_output_counts=term_stage_counts,
             log_message=msg,
             stats_update=stats_upd,
             extra_fields=extra_pub or None,
@@ -756,22 +874,28 @@ def run_full_pipeline(
             lease_manager.assert_healthy()
 
         if resume:
-            print(f"[*] [Resume] استئناف فحص النطاق '{domain}' لجلسة الفحص {scan_id} (profile={scan_profile})...\n", flush=True)
+            print(f"[*] [Resume] Resuming scan for domain '{domain}' (session={scan_id}, profile={scan_profile})...\n", flush=True)
+            ui_stage_statuses["assessment"] = "running"
             update_status(
                 scan_id,
                 status="running",
                 stage="resuming",
+                tool="assessment",
                 progress=5,
+                tool_status={"assessment": "running"},
                 log_message=f"▶️ استئناف فحص النطاق '{domain}' من نقطة التوقف مع فحص المخرجات المسبقة...",
                 **_status_kw(),
             )
         else:
-            print(f"[*] بدء عملية الاستطلاع والفحص الأمني الشامل للنطاق: {domain}\n", flush=True)
+            print(f"[*] Starting comprehensive reconnaissance and security scan for domain: {domain}\n", flush=True)
+            ui_stage_statuses["assessment"] = "running"
             update_status(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
-                progress=5,
+                tool="assessment",
+                progress=2,
+                tool_status={"assessment": "running"},
                 log_message=f"بدء تنفيذ خط الفحص الشامل للنطاق المستهدف: {domain}",
                 **_status_kw(),
             )
@@ -809,55 +933,23 @@ def run_full_pipeline(
             validate_target_decision(domain, check_dns=False, verify_lab_network=True)
 
         # -------------------------------------------------------------
-        # Phase 0: WAF Detection & Scope-Guarded Origin IP Discovery Gateway
+        # Phase 1: Discovery (Subfinder -> Post-Subfinder WAF/Origin Recon -> Naabu)
         # -------------------------------------------------------------
         if is_scan_cancelled(scan_id):
             raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
 
-        waf_file = os.path.join(session_dir, "waf_bypass.json")
-        waf_done = False
-        waf_result = None
-        if is_lab or target_kind in ("ipv4", "ipv6", "localhost", "lab_host"):
-            waf_done = True
-            print(f"[*] [Stage 0] تخطي استكشاف WAF/Origin الخارجي للهدف من النوع '{target_kind}' ({'Local Lab' if is_lab else 'Direct IP/Host'}).", flush=True)
-        elif resume and os.path.exists(waf_file) and os.path.getsize(waf_file) > 0:
-            try:
-                with open(waf_file, "r", encoding="utf-8") as wf:
-                    waf_result = json.load(wf)
-                waf_done = True
-                print(f"[*] [Resume] تخطي المرحلة 0: تم استرجاع نتائج فحص جدار الحماية (WAF) السابقة.", flush=True)
-            except Exception:
-                waf_done = False
+        ui_stage_statuses["assessment"] = "success"
+        update_status(
+            scan_id,
+            status="running",
+            stage="phase1_discovery",
+            tool="assessment",
+            progress=4,
+            tool_status={"assessment": "success"},
+            stage_output_counts={"assessment": 1},
+            **_status_kw(),
+        )
 
-        if not waf_done:
-            update_status(
-                scan_id,
-                status="running",
-                stage="stage0_origin_gateway",
-                progress=6,
-                log_message=f"المرحلة 0: فحص جدار الحماية (WAF) وكشف السيرفر الحقيقي للنطاق: {clean_domain}"
-            )
-
-            try:
-                from core.origin_recon import run_origin_recon
-                waf_result = run_origin_recon(clean_domain)
-                with open(waf_file, "w", encoding="utf-8") as wf:
-                    json.dump(waf_result, wf, ensure_ascii=False, indent=2)
-
-                if waf_result.get("waf_bypassed"):
-                    orig_ip = waf_result["verified_origins"][0]["origin_ip"]
-                    prov = waf_result.get("waf_provider", "WAF")
-                    print(f"[+] [WAF Bypass] ✅ تم كشف السيرفر الحقيقي بنجاح: {orig_ip} خلف جدار {prov}", flush=True)
-                elif waf_result.get("is_behind_waf"):
-                    print(f"[*] [WAF Detected] النطاق محمي بجدار حماية ({waf_result.get('waf_provider')})، جاري استكمال الفحص الشامل.", flush=True)
-                else:
-                    print(f"[*] [WAF Check] النطاق مباشر ولا يظهر جدار حماية سحابي وسيط.", flush=True)
-            except Exception as ex:
-                print(f"[!] Warning: Origin recon error in Stage 0: {ex}", flush=True)
-
-        # -------------------------------------------------------------
-        # Phase 1: Discovery & Port Scanning
-        # -------------------------------------------------------------
         _guard_stage_boundary(scan_id, lease_manager, budget_plan, slice_start_mono, "phase1_discovery", "subfinder", made_progress)
 
         # 1. Subfinder
@@ -881,16 +973,18 @@ def run_full_pipeline(
                     subfinder_done = True
                     ok_sub = True
                     tool_statuses["subfinder"] = "not_applicable" if smeta.get("status") == "not_applicable" else ("success" if subdomains else "empty")
-                    print(f"[+] [Resume] ✅ تم تخطي Subfinder: تم العثور على {len(subdomains)} نطاق فرعي من الفحص السابق.", flush=True)
+                    print(f"[+] [Resume] Skipped Subfinder: loaded {len(subdomains)} subdomain(s) from prior run.", flush=True)
                     update_status(
                         scan_id,
+                        progress=10,
                         tool_status={"subfinder": tool_statuses["subfinder"]},
+                        stage_output_counts={"subfinder": len(subdomains)},
                         stats_update={"subdomains_count": len(subdomains)},
                         log_message=f"استرجاع نتائج Subfinder المسبقة ({len(subdomains)} نطاق فرعي).",
                         **_status_kw(),
                     )
             except Exception as ex:
-                print(f"[-] [Resume] تعذر قراءة نتائج Subfinder السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                print(f"[-] [Resume] Could not read prior Subfinder results ({ex}); re-running tool.", flush=True)
                 subfinder_done = False
 
         if not subfinder_done:
@@ -899,7 +993,8 @@ def run_full_pipeline(
                 status="running",
                 stage="phase1_discovery",
                 tool="subfinder",
-                progress=10,
+                progress=6,
+                tool_status={"subfinder": "running"},
                 log_message=f"المرحلة الأولى: تشغيل Subfinder للنطاق: {clean_domain}",
                 **_status_kw(),
             )
@@ -920,14 +1015,107 @@ def run_full_pipeline(
             else:
                 tool_statuses["subfinder"] = "failed"
             current_running_tool = None
+            update_status(
+                scan_id,
+                progress=10,
+                tool_status={"subfinder": tool_statuses["subfinder"]},
+                stage_output_counts={"subfinder": len(subdomains)},
+                stats_update={"subdomains_count": len(subdomains)},
+                **_status_kw(),
+            )
             _record_checkpoint_safe(
                 session_dir, "subfinder", attempt_context, tool_statuses["subfinder"],
                 ["subfinder_metadata.json", "subdomains.txt"],
                 {"count": len(subdomains)},
             )
 
-        # Prepare Naabu targets: Root Domain + valid discovered subdomains (subdomains.txt is untouched)
-        naabu_targets = [clean_domain] + [s for s in subdomains if s.lower() != clean_domain]
+        # Post-Subfinder Passive WAF/CDN Detection & In-Scope Origin Exposure Discovery
+        if is_scan_cancelled(scan_id):
+            raise ScanCancelledException(f"Scan {scan_id} was cancelled.")
+
+        waf_file = os.path.join(session_dir, "waf_bypass.json")
+        waf_done = False
+        waf_result: Optional[Dict[str, Any]] = None
+        if is_lab or target_kind in ("ipv4", "ipv6", "localhost", "lab_host"):
+            waf_done = True
+            print(f"[*] [WAF/Origin Recon] Skipping external WAF/Origin recon for target kind '{target_kind}' ({'Local Lab' if is_lab else 'Direct IP/Host'}).", flush=True)
+        elif resume and os.path.exists(waf_file) and os.path.getsize(waf_file) > 0:
+            try:
+                with open(waf_file, "r", encoding="utf-8") as wf:
+                    waf_result = json.load(wf)
+                waf_done = True
+                print("[*] [Resume] Loaded prior passive WAF/Origin inspection results.", flush=True)
+            except Exception:
+                waf_done = False
+
+        if not waf_done:
+            update_status(
+                scan_id,
+                status="running",
+                stage="phase1_discovery",
+                tool="assessment",
+                progress=11,
+                tool_status={"assessment": "running"},
+                log_message=f"رصد جدار الحماية (WAF/CDN) واستكشاف النطاقات المكشوفة للنطاق: {clean_domain}",
+                **_status_kw(),
+            )
+            try:
+                from core.origin_recon import run_origin_recon
+                waf_result = _invoke_tool_with_profile(
+                    run_origin_recon,
+                    clean_domain,
+                    additional_subdomains=subdomains,
+                )
+                with open(waf_file, "w", encoding="utf-8") as wf:
+                    json.dump(waf_result, wf, ensure_ascii=False, indent=2)
+
+                if waf_result.get("waf_bypassed") and waf_result.get("verified_origins"):
+                    orig_ip = waf_result["verified_origins"][0]["origin_ip"]
+                    prov = waf_result.get("waf_provider", "WAF")
+                    print(f"[+] [Origin Exposure] Verified direct origin server ({orig_ip}) behind {prov} (logged for telemetry; direct scan routing preserved).", flush=True)
+                elif waf_result.get("is_behind_waf"):
+                    print(f"[*] [WAF/CDN Telemetry] Target fronted by {waf_result.get('waf_provider')}; executing full unmodified comprehensive scan.", flush=True)
+                else:
+                    print("[*] [WAF/CDN Telemetry] Direct target; no intermediate cloud WAF/CDN detected.", flush=True)
+            except Exception as ex:
+                print(f"[!] Warning: Origin recon error after Subfinder: {ex}", flush=True)
+
+            ui_stage_statuses["assessment"] = "success"
+            update_status(
+                scan_id,
+                status="running",
+                stage="phase1_discovery",
+                tool="assessment",
+                progress=11,
+                tool_status={"assessment": "success"},
+                stage_output_counts={"assessment": 1},
+                **_status_kw(),
+            )
+
+        # Prepare Naabu targets: Root Domain + Subfinder subdomains + newly uncovered valid in-scope direct subdomains
+        # (subdomains.txt remains untouched to preserve Subfinder provenance)
+        naabu_targets: List[str] = [clean_domain]
+        seen_naabu: Set[str] = {clean_domain.lower()}
+        for s in subdomains:
+            s_low = s.strip().lower()
+            if s_low and s_low not in seen_naabu:
+                seen_naabu.add(s_low)
+                naabu_targets.append(s)
+
+        promoted_direct_count = 0
+        if isinstance(waf_result, dict) and isinstance(waf_result.get("discovered_direct_subdomains"), list):
+            from core.stage1_discovery import normalize_and_validate_subdomain
+            for cand_sub in waf_result["discovered_direct_subdomains"]:
+                if not isinstance(cand_sub, str):
+                    continue
+                norm_sub = normalize_and_validate_subdomain(cand_sub, clean_domain)
+                if norm_sub and norm_sub.lower() not in seen_naabu:
+                    seen_naabu.add(norm_sub.lower())
+                    naabu_targets.append(norm_sub)
+                    promoted_direct_count += 1
+        if promoted_direct_count > 0:
+            print(f"[+] [Origin Exposure] Promoted {promoted_direct_count} verified direct in-scope subdomain(s) into Naabu/HTTPX/Stage 3 discovery.", flush=True)
+
         naabu_targets_file = os.path.join(session_dir, "naabu_targets.txt")
         try:
             with open(naabu_targets_file, "w", encoding="utf-8", newline="\n") as f:
@@ -959,16 +1147,18 @@ def run_full_pipeline(
                     naabu_done = True
                     ok_ports = True
                     tool_statuses["naabu"] = "success" if open_ports else "empty"
-                    print(f"[+] [Resume] ✅ تم تخطي Naabu: تم العثور على {len(open_ports)} منفذ مفتوح من الفحص السابق.", flush=True)
+                    print(f"[+] [Resume] Skipped Naabu: loaded {len(open_ports)} open port(s) from prior run.", flush=True)
                     update_status(
                         scan_id,
+                        progress=20,
                         tool_status={"naabu": tool_statuses["naabu"]},
+                        stage_output_counts={"naabu": len(open_ports)},
                         stats_update={"open_ports_count": len(open_ports)},
                         log_message=f"استرجاع نتائج Naabu المسبقة ({len(open_ports)} منفذ مفتوح).",
                         **_status_kw(),
                     )
             except Exception as ex:
-                print(f"[-] [Resume] تعذر قراءة نتائج Naabu السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                print(f"[-] [Resume] Could not read prior Naabu results ({ex}); re-running tool.", flush=True)
                 naabu_done = False
 
         if not naabu_done:
@@ -977,7 +1167,8 @@ def run_full_pipeline(
                 status="running",
                 stage="phase1_discovery",
                 tool="naabu",
-                progress=20,
+                progress=12,
+                tool_status={"naabu": "running"},
                 log_message=f"المرحلة الأولى: تشغيل Naabu لفحص المنافذ المفتوحة.",
                 **_status_kw(),
             )
@@ -1003,6 +1194,14 @@ def run_full_pipeline(
             else:
                 tool_statuses["naabu"] = "failed"
             current_running_tool = None
+            update_status(
+                scan_id,
+                progress=20,
+                tool_status={"naabu": tool_statuses["naabu"]},
+                stage_output_counts={"naabu": len(open_ports)},
+                stats_update={"open_ports_count": len(open_ports)},
+                **_status_kw(),
+            )
             _record_checkpoint_safe(
                 session_dir, "naabu", attempt_context, tool_statuses["naabu"],
                 ["naabu_metadata.json", "ports.txt"],
@@ -1039,16 +1238,18 @@ def run_full_pipeline(
                     httpx_done = True
                     ok_http = True
                     tool_statuses["httpx"] = "success" if active_urls else "empty"
-                    print(f"[+] [Resume] ✅ تم تخطي HTTPX: تم العثور على {len(active_urls)} خدمة ويب نشطة من الفحص السابق.", flush=True)
+                    print(f"[+] [Resume] Skipped HTTPX: loaded {len(active_urls)} live web service(s) from prior run.", flush=True)
                     update_status(
                         scan_id,
+                        progress=32,
                         tool_status={"httpx": tool_statuses["httpx"]},
+                        stage_output_counts={"httpx": len(active_urls)},
                         stats_update={"live_urls_count": len(active_urls)},
                         log_message=f"استرجاع نتائج HTTPX المسبقة ({len(active_urls)} خدمة ويب نشطة).",
                         **_status_kw(),
                     )
             except Exception as ex:
-                print(f"[-] [Resume] تعذر قراءة نتائج HTTPX السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                print(f"[-] [Resume] Could not read prior HTTPX results ({ex}); re-running tool.", flush=True)
                 httpx_done = False
 
         if not httpx_done:
@@ -1056,8 +1257,8 @@ def run_full_pipeline(
                 scan_id,
                 stage="phase2_web_probing",
                 tool="httpx",
-                progress=40,
-                tool_status=tool_statuses,
+                progress=22,
+                tool_status={**ui_stage_statuses, **tool_statuses, "httpx": "running"},
                 **_status_kw(),
             )
             current_running_tool = "httpx"
@@ -1068,6 +1269,14 @@ def run_full_pipeline(
             else:
                 tool_statuses["httpx"] = "failed"
             current_running_tool = None
+            update_status(
+                scan_id,
+                progress=32,
+                tool_status={"httpx": tool_statuses["httpx"]},
+                stage_output_counts={"httpx": len(active_urls)},
+                stats_update={"live_urls_count": len(active_urls)},
+                **_status_kw(),
+            )
             _record_checkpoint_safe(
                 session_dir, "httpx", attempt_context, tool_statuses["httpx"],
                 ["httpx_metadata.json", "active_urls.txt"],
@@ -1080,7 +1289,8 @@ def run_full_pipeline(
         # ── Pipeline Zero-Target Guard ────────────────────────────────
         # If no open ports and no live web services were discovered on the target
         if not open_ports and not active_urls:
-            print(f"[!] [Zero-Target Guard] لم يتم العثور على أي منافذ مفتوحة أو خدمات ويب نشطة للنطاق {domain}. إيقاف الفحص بأمان لمنع إعلان إكمال وهمي.", flush=True)
+            print(f"[!] [Zero-Target Guard] No open ports or live web services found for {domain}. Stopping safely to avoid false completion.", flush=True)
+            ui_stage_statuses["scope"] = "empty"
             tool_statuses["kiterunner"] = "skipped"
             tool_statuses["nuclei"] = "skipped"
             tool_statuses["wapiti"] = "skipped"
@@ -1100,7 +1310,8 @@ def run_full_pipeline(
 
         # If non-web open ports exist, but zero live web services (HTTP/HTTPS) were discovered
         if open_ports and not active_urls:
-            print(f"[*] [Zero-Target Guard] تم اكتشاف {len(open_ports)} منفذ نشط ولكن لا توجد خدمات ويب. تخطي أدوات فحص الويب.", flush=True)
+            print(f"[*] [Zero-Target Guard] Discovered {len(open_ports)} open port(s) but no live web services. Skipping web scanners.", flush=True)
+            ui_stage_statuses["scope"] = "empty"
             tool_statuses["kiterunner"] = "skipped"
             tool_statuses["nuclei"] = "skipped"
             tool_statuses["wapiti"] = "skipped"
@@ -1129,9 +1340,19 @@ def run_full_pipeline(
 
         if excluded_count > 0:
             print(
-                f"[Scope Guard] ✅ خط الفحص الكامل: استبعاد {excluded_count} أصل تابع لطرف ثالث / تحويل خارجي من فحص واجهات البرمجة (Kiterunner) وفحص الثغرات (DAST & CVEs).",
+                f"[Scope Guard] Full pipeline: excluded {excluded_count} third-party/external-redirect asset(s) from Kiterunner and vulnerability scanning (DAST & CVEs).",
                 flush=True
             )
+        ui_stage_statuses["scope"] = "success" if in_scope_urls else "empty"
+        update_status(
+            scan_id,
+            stage="phase2_web_probing",
+            tool="scope",
+            progress=35,
+            tool_status={"scope": ui_stage_statuses["scope"]},
+            stage_output_counts={"scope": len(in_scope_urls)},
+            **_status_kw(),
+        )
 
         # 4. Kiterunner API Probing (على الأصول المؤهلة الداخلية فقط)
         api_endpoints_json = os.path.join(session_dir, "api_endpoints.json")
@@ -1149,9 +1370,31 @@ def run_full_pipeline(
                     cp_kr_ok, _ = ExecutionManifestStore.validate_stage_checkpoint(
                         session_dir, "kiterunner", ["kiterunner_metadata.json", "api_endpoints.json"]
                     )
+                phase3_already_started = os.path.isfile(
+                    os.path.join(session_dir, "nuclei_batch_checkpoints", "index.json")
+                )
+                if not phase3_already_started and "wapiti" in _cp_map:
+                    phase3_already_started, _ = ExecutionManifestStore.validate_stage_checkpoint(
+                        session_dir, "wapiti", ["wapiti_metadata.json", "wapiti_findings.json"]
+                    )
+                if not phase3_already_started:
+                    _wap_meta_p = os.path.join(session_dir, "wapiti_metadata.json")
+                    _wap_find_p = os.path.join(session_dir, "wapiti_findings.json")
+                    if os.path.isfile(_wap_meta_p) and os.path.isfile(_wap_find_p):
+                        try:
+                            with open(_wap_meta_p, "r", encoding="utf-8") as _wmf:
+                                _wm_st = str((json.load(_wmf) or {}).get("status") or "").strip().lower()
+                            if _wm_st in ("completed", "success"):
+                                phase3_already_started = True
+                        except Exception:
+                            pass
                 if cp_kr_ok:
                     resumed_done, resumed_ok, resumed_eps, resumed_st = _try_resume_kiterunner_stage(
-                        session_dir, scan_id, kiterunner_meta, api_endpoints_json
+                        session_dir,
+                        scan_id,
+                        kiterunner_meta,
+                        api_endpoints_json,
+                        allow_partial_when_phase3_started=phase3_already_started,
                     )
                     if resumed_done:
                         kiterunner_done = True
@@ -1161,6 +1404,14 @@ def run_full_pipeline(
                             tool_statuses["kiterunner"] = resumed_st
 
             if not kiterunner_done:
+                update_status(
+                    scan_id,
+                    stage="phase2_web_probing",
+                    tool="kiterunner",
+                    progress=36,
+                    tool_status={"kiterunner": "running"},
+                    **_status_kw(),
+                )
                 current_running_tool = "kiterunner"
                 ok_api, api_endpoints = run_kiterunner_or_api_probing(in_scope_urls, session_dir, scan_id)
                 made_progress = True
@@ -1184,10 +1435,25 @@ def run_full_pipeline(
                 else:
                     tool_statuses["kiterunner"] = kr_meta_status or "failed"
                 current_running_tool = None
+                update_status(
+                    scan_id,
+                    progress=48,
+                    tool_status={"kiterunner": tool_statuses["kiterunner"]},
+                    stage_output_counts={"kiterunner": len(api_endpoints)},
+                    stats_update={"api_endpoints_count": len(api_endpoints)},
+                    **_status_kw(),
+                )
         else:
-            print("[Scope Guard] Kiterunner: تخطي الفحص — لا توجد أصول داخلية مؤهلة لفحص واجهات البرمجة.", flush=True)
+            print("[Scope Guard] Kiterunner: skipped - no eligible in-scope assets for API discovery.", flush=True)
             tool_statuses["kiterunner"] = "skipped"
             api_endpoints = []
+            update_status(
+                scan_id,
+                progress=48,
+                tool_status={"kiterunner": "skipped"},
+                stage_output_counts={"kiterunner": 0},
+                **_status_kw(),
+            )
         
         # Persist refreshed post-discovery estimate for the NEXT slice without mutating the applied slice budget
         if isinstance(budget_plan, dict):
@@ -1212,8 +1478,9 @@ def run_full_pipeline(
         update_status(
             scan_id,
             stage="phase3_vulnerabilities",
-            progress=70,
-            tool_status=tool_statuses,
+            tool="wapiti",
+            progress=49,
+            tool_status={**ui_stage_statuses, **tool_statuses},
             **_status_kw(),
         )
 
@@ -1245,19 +1512,30 @@ def run_full_pipeline(
                         wapiti_done = True
                         ok_wap = True
                         tool_statuses["wapiti"] = "success" if wapiti_findings else "empty"
-                        print(f"[+] [Resume] ✅ تم تخطي Wapiti: تم العثور على {len(wapiti_findings)} ثغرة DAST مسبقة.", flush=True)
+                        print(f"[+] [Resume] Skipped Wapiti: loaded {len(wapiti_findings)} prior DAST finding(s).", flush=True)
                         update_status(
                             scan_id,
+                            progress=62,
                             tool_status={"wapiti": tool_statuses["wapiti"]},
-                            log_message=f"استرجاع نتائج Wapiti المسبقة ({len(wapiti_findings)} ثغرة DAST).",
+                            stage_output_counts={"wapiti": len(wapiti_findings)},
+                            stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
+                            log_message=f"استرجاع نتائج Wapiti المسبقة ({len(wapiti_findings)} ثغرة DAST أولية — بانتظار التوحيد مع Nuclei).",
                             **_status_kw(),
                         )
                 except Exception as ex:
-                    print(f"[-] [Resume] تعذر قراءة نتائج Wapiti السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                    print(f"[-] [Resume] Could not read prior Wapiti results ({ex}); re-running tool.", flush=True)
                     wapiti_done = False
 
             if not wapiti_done:
                 try:
+                    update_status(
+                        scan_id,
+                        stage="phase3_vulnerabilities",
+                        tool="wapiti",
+                        progress=49,
+                        tool_status={"wapiti": "running"},
+                        **_status_kw(),
+                    )
                     current_running_tool = "wapiti"
                     ok_wap, wapiti_findings = _invoke_tool_with_profile(run_wapiti_dast, session_dir, scan_id, dast_targets, profile=scan_profile, resume=resume)
                     made_progress = True
@@ -1283,24 +1561,47 @@ def run_full_pipeline(
                 except (ScanCancelledException, OwnershipLostError, ScanStalledError, ScanSliceBudgetExceeded, _CelerySoftTimeout):
                     raise
                 except Exception as wap_err:
-                    print(f"[!] تعذر إكمال Wapiti ({wap_err})؛ متابعة الفحص نحو Nuclei.", flush=True)
+                    print(f"[!] Could not complete Wapiti ({wap_err}); continuing to Nuclei.", flush=True)
                     ok_wap = False
                     wapiti_findings = []
                     tool_statuses["wapiti"] = "failed"
                     current_running_tool = None
+                update_status(
+                    scan_id,
+                    progress=62,
+                    tool_status={"wapiti": tool_statuses["wapiti"]},
+                    stage_output_counts={"wapiti": len(wapiti_findings)},
+                    stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
+                    log_message=(
+                        f"اكتمل Wapiti ({tool_statuses['wapiti']}): {len(wapiti_findings)} نتيجة أولية "
+                        "— بانتظار التوحيد وإزالة التكرار مع Nuclei قبل النشر النهائي."
+                    ),
+                    **_status_kw(),
+                )
         else:
             tool_statuses["wapiti"] = "skipped"
             ok_wap = True
+            update_status(
+                scan_id,
+                progress=62,
+                tool_status={"wapiti": "skipped"},
+                stage_output_counts={"wapiti": 0},
+                **_status_kw(),
+            )
 
         # 2. أصول الطرف الثالث وإعادة التوجيه الخارجية — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy)
         if third_party_urls:
             print(
-                f"[Scope Guard] 🛡️ استبعاد كامل: {len(third_party_urls)} أصل تابع لطرف ثالث / إعادة توجيه خارج نطاق الفحص (تم الاكتفاء بالتصنيف وجرد الأصول).",
+                f"[Scope Guard] Excluded {len(third_party_urls)} third-party/out-of-scope redirect asset(s) from scanning (classification and inventory only).",
                 flush=True
             )
 
         # 3. Nuclei — فحص CVEs وDAST الشامل على الأصول الداخلية ومدخلات Unified DAST Input Inventory
-        all_targets = prepare_nuclei_targets(session_dir)
+        all_targets = _invoke_tool_with_profile(
+            prepare_nuclei_targets,
+            session_dir,
+            preserve_batch_checkpoints=bool(resume),
+        )
         if in_scope_urls and all_targets:
             in_scope_origins = {normalize_origin_value(u) for u in in_scope_urls if u}
             in_scope_origins.discard(None)
@@ -1341,15 +1642,18 @@ def run_full_pipeline(
                         nuclei_done = True
                         ok_nuc = True
                         tool_statuses["nuclei"] = "success" if nuclei_findings else "empty"
-                        print(f"[+] [Resume] ✅ تم تخطي Nuclei: تم العثور على {len(nuclei_findings)} ثغرة مكتشفة مسبقاً.", flush=True)
+                        print(f"[+] [Resume] Skipped Nuclei: loaded {len(nuclei_findings)} prior finding(s).", flush=True)
                         update_status(
                             scan_id,
+                            progress=94,
                             tool_status={"nuclei": tool_statuses["nuclei"]},
+                            stage_output_counts={"nuclei": len(nuclei_findings)},
+                            stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
                             log_message=f"استرجاع نتائج Nuclei المسبقة ({len(nuclei_findings)} ثغرة مكتشفة).",
                             **_status_kw(),
                         )
                 except Exception as ex:
-                    print(f"[-] [Resume] تعذر قراءة نتائج Nuclei السابقة ({ex})، سيتم تشغيل الأداة.", flush=True)
+                    print(f"[-] [Resume] Could not read prior Nuclei results ({ex}); re-running tool.", flush=True)
                     nuclei_done = False
 
             if not nuclei_done:
@@ -1359,6 +1663,14 @@ def run_full_pipeline(
                     .lower()
                     not in ("0", "false", "no", "off")
                 )
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=63,
+                    tool_status={"nuclei": "running"},
+                    **_status_kw(),
+                )
                 current_running_tool = "nuclei"
                 ok_nuc, nuclei_findings = _invoke_tool_with_profile(
                     run_nuclei,
@@ -1366,6 +1678,7 @@ def run_full_pipeline(
                     scan_id,
                     scan_profile=scan_profile,
                     use_comprehensive_planner=use_comp_nuclei,
+                    resume=resume,
                 )
                 made_progress = True
                 if ok_nuc:
@@ -1392,9 +1705,24 @@ def run_full_pipeline(
                             pass
                     tool_statuses["nuclei"] = nuc_status_token
                 current_running_tool = None
+                update_status(
+                    scan_id,
+                    progress=94,
+                    tool_status={"nuclei": tool_statuses["nuclei"]},
+                    stage_output_counts={"nuclei": len(nuclei_findings)},
+                    stats_update={"nuclei_preliminary_findings_count": len(nuclei_findings)},
+                    **_status_kw(),
+                )
         else:
             tool_statuses["nuclei"] = "skipped"
             ok_nuc = True
+            update_status(
+                scan_id,
+                progress=94,
+                tool_status={"nuclei": "skipped"},
+                stage_output_counts={"nuclei": 0},
+                **_status_kw(),
+            )
 
         if (all_targets and ok_nuc) or (active_urls and ok_wap) or (not all_targets and not active_urls):
             phase_completed["phase3"] = True
@@ -1457,13 +1785,13 @@ def run_full_pipeline(
 
     except OwnershipLostError as ole:
         # Stale/superseded attempt MUST NOT alter canonical status.json or overwrite outputs!
-        print(f"[!] [OwnershipLost] إيقاف المحاولة القديمة {att_id or ''} للفحص {scan_id} دون الكتابة على النتائج المعتمدة: {ole}", flush=True)
+        print(f"[!] [OwnershipLost] Stopping stale attempt {att_id or ''} for scan {scan_id} without overwriting canonical outputs: {ole}", flush=True)
         cleanup_scan_containers(scan_id, attempt_id=att_id)
         raise
 
     except ScanSliceBudgetExceeded:
         # Clean checkpointed slice handover; preserve partial artifacts and do not mark failed
-        print(f"[*] [AdaptiveSlice] التوقف عند نقطة حفظ مرحلية للجلسة {scan_id} لاستكمال الفحص في شريحة زمنية جديدة.", flush=True)
+        print(f"[*] [AdaptiveSlice] Stopping at checkpoint for session {scan_id} to continue in a new time slice.", flush=True)
         cleanup_scan_containers(scan_id, attempt_id=att_id)
         if lease_manager is None or lease_manager.has_ownership():
             update_status(
@@ -1478,7 +1806,7 @@ def run_full_pipeline(
         raise
 
     except ScanCancelledException as cancel_exc:
-        print(f"[*] [STOPPED] تم إيقاف عملية الفحص للنطاق: {domain} بناءً على طلب المستخدم.\n", flush=True)
+        print(f"[*] [STOPPED] Scan stopped for domain: {domain} per user request.\n", flush=True)
         cleanup_scan_containers(scan_id, attempt_id=att_id)
         cancel_reason = getattr(cancel_exc, "cancellation_reason", None) or "user_requested"
         _finalize_tool_statuses_on_interruption(tool_statuses, current_running_tool, "cancelled")
@@ -1548,11 +1876,15 @@ def run_full_pipeline(
             not is_stall
             and isinstance(budget_plan, dict)
             and global_can_continue
-            and made_progress
+            and (
+                made_progress
+                or bool(getattr(timeout_exc, "batches_executed_count", 0))
+                or bool(getattr(timeout_exc, "verified_executed_count", 0))
+            )
             and not is_scan_cancelled(scan_id)
             and (lease_manager is None or lease_manager.has_ownership())
         ):
-            print(f"[*] [SoftTimeoutHandoff] انتهاء زمن الشريحة الناعم للجلسة {scan_id}؛ حفظ التقدم وإرسال شريحة استكمال.", flush=True)
+            print(f"[*] [SoftTimeoutHandoff] Soft time slice reached for session {scan_id}; saving progress and scheduling continuation.", flush=True)
             update_status(
                 scan_id,
                 status="running",
@@ -1567,7 +1899,7 @@ def run_full_pipeline(
             raise handoff_exc
 
         reason_code = "stall_detected" if is_stall else "soft_time_limit_exceeded"
-        print(f"[!] [TimedOut:{reason_code}] توقف الفحص {scan_id}: {timeout_exc}", flush=True)
+        print(f"[!] [TimedOut:{reason_code}] Scan {scan_id} timed out: {timeout_exc}", flush=True)
         _finalize_tool_statuses_on_interruption(tool_statuses, current_running_tool, "timed_out")
         abort_snap = (
             lease_manager.get_snapshot()

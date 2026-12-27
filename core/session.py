@@ -82,6 +82,7 @@ def create_scan_session(
         "current_tool": "none",
         "progress_percentage": 0,
         "tool_statuses": {},
+        "stage_output_counts": {},
         "stage_labels": {
             "phase1": "الاستكشاف وفحص المنافذ (Discovery & Port Scanning)",
             "phase2": "تحديد خدمات الويب واستكشاف الـ APIs (Web & API Probing)",
@@ -92,6 +93,8 @@ def create_scan_session(
             "open_ports_count": 0,
             "live_urls_count": 0,
             "api_endpoints_count": 0,
+            "wapiti_preliminary_findings_count": 0,
+            "nuclei_preliminary_findings_count": 0,
             "vulnerabilities_count": 0,
             "vuln_by_severity": {
                 "critical": 0,
@@ -151,6 +154,7 @@ def update_status(
     log_message: Optional[str] = None,
     stats_update: Optional[Dict[str, Any]] = None,
     tool_status: Optional[Dict[str, str]] = None,
+    stage_output_counts: Optional[Dict[str, int]] = None,
     is_completed: Optional[bool] = None,
     has_error: Optional[bool] = None,
     error: Optional[str] = None,
@@ -247,8 +251,28 @@ def update_status(
             if "tool_statuses" not in status_dict:
                 status_dict["tool_statuses"] = {}
             status_dict["tool_statuses"].update(tool_status)
+        if stage_output_counts:
+            if "stage_output_counts" not in status_dict or not isinstance(status_dict.get("stage_output_counts"), dict):
+                status_dict["stage_output_counts"] = {}
+            for sk, sv in stage_output_counts.items():
+                if sv is not None:
+                    try:
+                        status_dict["stage_output_counts"][str(sk)] = int(sv)
+                    except (TypeError, ValueError):
+                        pass
         if progress is not None:
-            status_dict["progress_percentage"] = max(0, min(100, progress))
+            new_prog = max(0, min(100, int(progress)))
+            if (
+                not force_transition
+                and current_val in ("running", "resuming")
+                and status in (None, "running", "resuming")
+            ):
+                try:
+                    cur_prog = int(status_dict.get("progress_percentage") or 0)
+                except (TypeError, ValueError):
+                    cur_prog = 0
+                new_prog = max(cur_prog, new_prog)
+            status_dict["progress_percentage"] = new_prog
         if log_message:
             timestamp_str = datetime.now().strftime("%H:%M:%S")
             status_dict["logs"].append(f"[{timestamp_str}] {log_message}")

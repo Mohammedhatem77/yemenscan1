@@ -140,6 +140,14 @@ def validate_seccomp_profile(profile_path: str) -> Dict[str, Any]:
     return data
 
 
+def _default_headless_probe_timeout_seconds() -> int:
+    try:
+        val = int(os.getenv("YEMENSCAN_HEADLESS_PROBE_TIMEOUT_SECONDS", "150"))
+        return max(30, val)
+    except (TypeError, ValueError):
+        return 150
+
+
 @dataclass
 class HeadlessEnvironmentConfig:
     """Immutable hardened runtime configuration for isolated Headless Nuclei containers."""
@@ -155,8 +163,8 @@ class HeadlessEnvironmentConfig:
     pids_limit: int = NUCLEI_HEADLESS_PIDS_LIMIT
     cdp_host: str = NUCLEI_HEADLESS_CDP_HOST
     cdp_port: int = NUCLEI_HEADLESS_CDP_PORT
-    startup_timeout_seconds: int = 20
-    probe_timeout_seconds: int = 90
+    startup_timeout_seconds: int = 30
+    probe_timeout_seconds: int = field(default_factory=_default_headless_probe_timeout_seconds)
     cpu_limit: Optional[float] = 2.0
     diagnostics_dir: Optional[str] = None
 
@@ -267,6 +275,7 @@ def build_chromium_launch_args(
         "--disable-gpu",
         "--use-gl=disabled",
         "--disable-gpu-sandbox",
+        "--disable-crash-reporter",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -346,6 +355,7 @@ def build_hardened_docker_run_args(
         "--tmpfs", cfg.tmpfs_spec,
         "--shm-size", cfg.shm_size,
         "--pids-limit", str(cfg.pids_limit),
+        "--ulimit", "core=0",
         "--memory", cfg.memory_limit,
         "-e", "HOME=/tmp/h",
         "-e", "XDG_CONFIG_HOME=/tmp/cfg",
@@ -1396,6 +1406,10 @@ def _persist_headless_failure_diagnostics(
 # Readiness Service
 # ---------------------------------------------------------------------------
 
+_GLOBAL_HEADLESS_READY_LOCK = threading.Lock()
+_GLOBAL_HEADLESS_READY_CACHE: Dict[Tuple[str, str, str, str], Tuple["HeadlessReadinessReport", float]] = {}
+
+
 class HeadlessReadinessService:
     """
     Shared server-side verifier determining whether Headless Nuclei templates
@@ -1406,19 +1420,57 @@ class HeadlessReadinessService:
         self,
         config: Optional[HeadlessEnvironmentConfig] = None,
         executor: Optional[HeadlessProbeExecutor] = None,
-        cache_ttl_seconds: float = 120.0,
+        cache_ttl_seconds: Optional[float] = None,
     ) -> None:
         self.config = config or HeadlessEnvironmentConfig()
         self.executor: HeadlessProbeExecutor = executor or DockerHeadlessProbeExecutor()
-        self.cache_ttl_seconds = cache_ttl_seconds
+        if cache_ttl_seconds is None:
+            try:
+                cache_ttl_seconds = float(os.getenv("YEMENSCAN_HEADLESS_CACHE_TTL_SECONDS", "900.0"))
+            except (TypeError, ValueError):
+                cache_ttl_seconds = 900.0
+        self.cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
         self._lock = threading.Lock()
         self._cached_report: Optional[HeadlessReadinessReport] = None
         self._cached_at_mono: float = 0.0
+
+    def _global_cache_key(self) -> Optional[Tuple[str, str, str, str]]:
+        # Only share readiness across instances for the real Docker executor;
+        # never share across custom/mock executors used by tests.
+        if not isinstance(self.executor, DockerHeadlessProbeExecutor):
+            return None
+        return (
+            str(self.config.docker_image or ""),
+            str(self.config.engine_digest or ""),
+            os.path.abspath(str(self.config.seccomp_profile_path or "")),
+            str(self.config.browser_path or ""),
+        )
 
     def invalidate_cache(self) -> None:
         with self._lock:
             self._cached_report = None
             self._cached_at_mono = 0.0
+        gkey = self._global_cache_key()
+        if gkey is not None:
+            with _GLOBAL_HEADLESS_READY_LOCK:
+                _GLOBAL_HEADLESS_READY_CACHE.pop(gkey, None)
+
+    def has_fresh_ready_report(self) -> bool:
+        now_m = time.monotonic()
+        with self._lock:
+            if (
+                self._cached_report is not None
+                and bool(getattr(self._cached_report, "ready", False))
+                and (now_m - self._cached_at_mono) < self.cache_ttl_seconds
+            ):
+                return True
+        gkey = self._global_cache_key()
+        if gkey is not None:
+            with _GLOBAL_HEADLESS_READY_LOCK:
+                g_ent = _GLOBAL_HEADLESS_READY_CACHE.get(gkey)
+                if g_ent is not None and bool(getattr(g_ent[0], "ready", False)) and (now_m - g_ent[1]) < self.cache_ttl_seconds:
+                    return True
+        return False
 
     def check_readiness(self, force_refresh: bool = False) -> HeadlessReadinessReport:
         """
@@ -1433,6 +1485,19 @@ class HeadlessReadinessService:
                 and (now_m - self._cached_at_mono) < self.cache_ttl_seconds
             ):
                 return self._cached_report
+        gkey = self._global_cache_key()
+        if not force_refresh and gkey is not None:
+            with _GLOBAL_HEADLESS_READY_LOCK:
+                g_ent = _GLOBAL_HEADLESS_READY_CACHE.get(gkey)
+                if (
+                    g_ent is not None
+                    and bool(getattr(g_ent[0], "ready", False))
+                    and (time.monotonic() - g_ent[1]) < self.cache_ttl_seconds
+                ):
+                    with self._lock:
+                        self._cached_report = g_ent[0]
+                        self._cached_at_mono = g_ent[1]
+                    return g_ent[0]
 
         t0 = time.monotonic()
         try:
@@ -1581,7 +1646,14 @@ class HeadlessReadinessService:
             report.diagnostics["diagnostic_log_path"] = persisted_path
             outcome.diagnostic_log_path = persisted_path
 
+        now_done = time.monotonic()
         with self._lock:
             self._cached_report = report
-            self._cached_at_mono = time.monotonic()
+            self._cached_at_mono = now_done
+        if gkey is not None and ready:
+            with _GLOBAL_HEADLESS_READY_LOCK:
+                _GLOBAL_HEADLESS_READY_CACHE[gkey] = (report, now_done)
+        elif gkey is not None and not ready:
+            with _GLOBAL_HEADLESS_READY_LOCK:
+                _GLOBAL_HEADLESS_READY_CACHE.pop(gkey, None)
         return report

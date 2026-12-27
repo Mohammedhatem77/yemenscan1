@@ -844,7 +844,7 @@ socketserver.ThreadingTCPServer(("0.0.0.0", 8080), LabHandler).serve_forever()
                     egress_controller=handle.spec,
                     work_base_dir=sdir_run,
                 )
-                monkeypatch.setattr("core.nuclei_execution_engine._verify_execution_host", lambda h, c: (True, "test_synthetic_ext"))
+                monkeypatch.setattr("core.nuclei_execution_engine._verify_execution_host", lambda h, c, **kw: (True, "test_synthetic_ext"))
                 monkeypatch.setattr("core.nuclei_shared.os.path.isdir", lambda p: True)
                 engine = NucleiExecutionEngine(
                     headless_service=type("HL", (), {"check_readiness": lambda *a, **kw: type("R", (), {"ready": True, "blocking_reasons": []})()})()

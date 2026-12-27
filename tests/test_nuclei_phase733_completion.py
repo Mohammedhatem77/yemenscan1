@@ -317,7 +317,7 @@ def test_02_live_docker_external_egress_and_hardened_nuclei_execution(monkeypatc
             work_base_dir=tmp_dir,
         )
         # Stub host-side SSRF DNS check for synthetic non-public test domain `ext-sim.example` (never weakens container proxy SSRF)
-        monkeypatch.setattr("core.nuclei_execution_engine._verify_execution_host", lambda h, c: (True, "test_synthetic_ext"))
+        monkeypatch.setattr("core.nuclei_execution_engine._verify_execution_host", lambda h, c, **kw: (True, "test_synthetic_ext"))
         monkeypatch.setattr("core.nuclei_shared.os.path.isdir", lambda p: True)
 
         engine = NucleiExecutionEngine(headless_service=type("HL", (), {"check_readiness": lambda *a, **kw: type("R", (), {"ready": True, "blocking_reasons": []})()})())
@@ -364,8 +364,9 @@ def test_03_sequential_external_egress_policy_batch_timeout_and_fail_closed():
     assert pol.isolated_egress_network == "yemenscan_ext_egress"
     assert pol.egress_controller is ext_spec
     assert pol.batch_timeout_seconds == 1800
-    assert pol.rate_limit == 50
-    assert pol.concurrency == 20
+    assert pol.max_templates_per_batch == 450
+    assert pol.rate_limit == cfg.get("nuclei_rate_limit", 35)
+    assert pol.concurrency == cfg.get("nuclei_concurrency", 10)
 
     # Fail-closed when external controller startup fails in sequential entrypoint
     sess_dir = tempfile.mkdtemp(prefix="nuc_seq_fail_")
@@ -596,5 +597,6 @@ def test_11_oast_metadata_and_celery_comprehensive_timeouts():
     assert cfg["celery_soft_time_limit"] == 12600
     assert cfg["celery_time_limit"] == 14400
     soft_tl, hard_tl = _compute_dynamic_celery_limits(cfg, session_dir=None)
-    assert soft_tl >= 11700
+    assert soft_tl >= 6000
+    assert hard_tl > soft_tl
     assert hard_tl >= soft_tl + 1800

@@ -817,6 +817,7 @@ def parse_wapiti_json_output(
                 "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
                 "cwe_id": wap_cwe_id,
                 "cwe_ids": wap_cwe_ids,
+                "cwe_mapping_source": wapiti_cwe_match.get("mapping_source") if wapiti_cwe_match else None,
                 "cwe_review_notes": wap_cwe_review_notes,
                 "wapiti_module": wapiti_module,
                 "wapiti_wstg": wapiti_wstg,

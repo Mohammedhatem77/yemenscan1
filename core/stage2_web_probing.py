@@ -71,12 +71,13 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
     Does not invent default URLs, synthetic status codes, or use Python requests fallbacks.
     Outputs: httpx_input.txt, httpx_raw.jsonl, active_urls.json, active_urls.txt, httpx_metadata.json.
     """
-    print("[3/4] جاري فحص الخدمات النشطة (HTTPX)...", flush=True)
+    print("[3/4] Probing live web services (HTTPX)...", flush=True)
     update_status(
         scan_id,
         stage="phase2_web_probing",
         tool="httpx",
-        progress=45,
+        progress=22,
+        tool_status={"httpx": "running"},
         log_message="التحقق من خدمات الويب النشطة وبصمات التقنيات (HTTPX)...",
         stats_update={"live_urls_count": 0}
     )
@@ -102,26 +103,11 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
         with open(ports_file, "r", encoding="utf-8", errors="replace") as pf:
             raw_ports = [line.strip() for line in pf if line.strip()]
 
-    # Load session execution context & Stage 0 WAF bypass metadata (skip origin recon in local_lab)
+    # Load session execution context (direct unmodified routing; no raw origin IP override)
     from core.session import get_session_execution_context
     exec_ctx = get_session_execution_context(session_dir)
     is_lab = exec_ctx.get("authorization_mode") == "local_lab"
     eff_network_mode = exec_ctx.get("network_mode")
-
-    origin_ip = None
-    target_root_domain = None
-    if not is_lab:
-        from core.origin_recon import load_waf_bypass_info
-        waf_info = load_waf_bypass_info(session_dir)
-        if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
-            candidate = waf_info["verified_origins"][0].get("origin_ip")
-            from core.target_validator import is_safe_ip_address
-            if candidate and is_safe_ip_address(candidate):
-                origin_ip = candidate
-                target_root_domain = waf_info.get("domain")
-            else:
-                origin_ip = None
-                target_root_domain = None
 
     seen_inputs: Set[str] = set()
     valid_inputs: List[str] = []
@@ -161,9 +147,10 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
 
         update_status(
             scan_id,
-            progress=55,
+            progress=32,
             log_message="اكتمل فحص خدمات الويب: لم يتم العثور على منافذ مفتوحة لفحصها (0 عناوين).",
             tool_status={"httpx": "empty"},
+            stage_output_counts={"httpx": 0},
             stats_update={"live_urls_count": 0}
         )
         return True, [], []
@@ -219,7 +206,7 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
 
     if not ok:
         err_msg = output.strip() if output else "HTTPX tool execution failed"
-        print(f"[!] فشل تشغيل HTTPX: {err_msg}", flush=True)
+        print(f"[!] HTTPX execution failed: {err_msg}", flush=True)
         metadata = {
             "tool": "httpx",
             "status": "failed",
@@ -245,9 +232,10 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
 
         update_status(
             scan_id,
-            progress=55,
+            progress=32,
             log_message=f"فشل فحص خدمات الويب بواسطة HTTPX: {err_msg}",
             tool_status={"httpx": "failed"},
+            stage_output_counts={"httpx": 0},
             stats_update={"live_urls_count": 0}
         )
         return False, [], []
@@ -262,55 +250,6 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
     elif os.path.getsize(httpx_raw_file) == 0 and output and output.strip():
         with open(httpx_raw_file, "w", encoding="utf-8") as f:
             f.write(output.strip() + "\n")
-
-    # Adaptive Origin Probing: probe Origin IP with Host-header for virtual host matching
-    origin_endpoints = [inp for inp in valid_inputs if origin_ip and (inp.startswith(f"{origin_ip}:") or inp == origin_ip)]
-    if origin_endpoints and target_root_domain:
-        orig_inp_file = os.path.join(session_dir, "httpx_origin_input.txt")
-        orig_raw_file = os.path.join(session_dir, "httpx_origin_raw.jsonl")
-        try:
-            with open(orig_inp_file, "w", encoding="utf-8", newline="\n") as oif:
-                for o_inp in origin_endpoints:
-                    oif.write(f"{o_inp}\n")
-            
-            orig_args = [
-                "-l", "/data/httpx_origin_input.txt",
-                "-header", f"Host: {target_root_domain}",
-                "-silent",
-                "-title",
-                "-tech-detect",
-                "-status-code",
-                "-content-length",
-                "-web-server",
-                "-location",
-                "-asn",
-                "-duc",
-                "-favicon",
-                "-tls-grab",
-                "-method",
-                "-fhr",
-                "-timeout", "5",
-                "-retries", "1",
-                "-nf",
-                "-json",
-                "-o", "/data/httpx_origin_raw.jsonl"
-            ]
-            run_docker_tool(
-                image="projectdiscovery/httpx:v1.12.0",
-                args=orig_args,
-                volume_dir=session_dir,
-                timeout=max(60, len(origin_endpoints) * 5),
-                scan_id=scan_id
-            )
-            if os.path.exists(orig_raw_file):
-                with open(orig_raw_file, "r", encoding="utf-8", errors="replace") as orf:
-                    for line in orf:
-                        l = line.strip()
-                        if l and os.path.exists(httpx_raw_file):
-                            with open(httpx_raw_file, "a", encoding="utf-8") as hrf:
-                                hrf.write(f"{l}\n")
-        except Exception as e:
-            print(f"[!] Warning: HTTPX Origin Host-header probe error: {e}", flush=True)
 
     # Read and parse raw JSONL output line by line
     raw_lines: List[str] = []
@@ -439,11 +378,9 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
             cdn_name=cdn_name_val,
             status_code=status_code,
             location=location_val,
-            origin_ip=origin_ip,
+            origin_ip=None,
             tls_info=tls_val if isinstance(tls_val, dict) else None
         )
-
-        is_orig_target = bool(origin_ip and (host == origin_ip or str(data.get("input", "")).startswith(f"{origin_ip}:")))
 
         favicon_val = data.get("favicon") or data.get("favicon_hash") or data.get("favicon_md5")
         if favicon_val is not None:
@@ -476,8 +413,8 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
             "method": method_val,
             "final_url": final_url_val,
             "chain_status_codes": chain_codes_val,
-            "is_origin": is_orig_target,
-            "origin_ip": origin_ip if is_orig_target else None,
+            "is_origin": False,
+            "origin_ip": None,
             "is_third_party": scope_info["is_third_party"],
             "provider": scope_info["provider"],
             "hosting_type": scope_info["hosting_type"],
@@ -527,6 +464,13 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
             except Exception:
                 pass
 
+    if (not is_lab) and web_targets:
+        try:
+            from core.origin_recon import enrich_waf_info_from_httpx
+            enrich_waf_info_from_httpx(session_dir, web_targets)
+        except Exception:
+            pass
+
     metadata = {
         "tool": "httpx",
         "status": "completed",
@@ -542,8 +486,9 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
         "status_code_counts": status_code_counts,
         "favicon_extracted_count": sum(1 for wt in web_targets if wt.get("favicon_hash")),
         "tls_grabbed_count": sum(1 for wt in web_targets if wt.get("tls")),
-        "origin_ip": origin_ip,
-        "origin_live_services": [wt["url"] for wt in web_targets if wt.get("is_origin")],
+        "origin_ip": None,
+        "origin_live_services": [],
+        "waf_routing_policy": "direct_unmodified",
         "engine": "httpx",
         "version": "v1.12.0"
     }
@@ -568,9 +513,10 @@ def run_httpx(session_dir: str, scan_id: str) -> Tuple[bool, List[Dict[str, Any]
 
     update_status(
         scan_id,
-        progress=55,
+        progress=32,
         log_message=log_msg,
         tool_status={"httpx": tool_status},
+        stage_output_counts={"httpx": live_service_count},
         stats_update={"live_urls_count": live_service_count}
     )
 
@@ -3633,7 +3579,7 @@ def run_kiterunner_or_api_probing(
                 filtered_active.append(u)
         excluded_from_kr = len(current_active) - len(filtered_active)
         if excluded_from_kr > 0:
-            print(f"[Scope Guard] Kiterunner Engine: استبعاد {excluded_from_kr} رابط تابع لطرف ثالث / تحويل خارجي من فحص الـ APIs.", flush=True)
+            print(f"[Scope Guard] Kiterunner Engine: excluded {excluded_from_kr} third-party/redirect URL(s) from API discovery.", flush=True)
         current_active = filtered_active
 
     # Target normalization, validation and deduplication (preserving order)
@@ -3714,9 +3660,10 @@ def run_kiterunner_or_api_probing(
 
         update_status(
             scan_id,
-            progress=70,
+            progress=48,
             log_message="اكتمل استكشاف الـ APIs: لم يتم العثور على عناوين ويب نشطة لفحصها (0 مسارات).",
             tool_status={"kiterunner": "empty"},
+            stage_output_counts={"kiterunner": 0},
             stats_update={"api_endpoints_count": 0}
         )
         return True, []
@@ -3750,7 +3697,7 @@ def run_kiterunner_or_api_probing(
                             excluded_targets.append({"url": dropped_u, "reason": "canonical_redirect_duplicate", "stage": "layer1_dedup"})
                     skipped_redirs = len(targets_for_scan) - len(preferred)
                     print(
-                        f"[*] [Layer 1 Pre-Scan] تصفية {skipped_redirs} رابط إعادة توجيه مكرر قبل تشغيل Kiterunner (التركيز على {len(preferred)} وجهة قانونية).",
+                        f"[*] [Layer 1 Pre-Scan] Filtered {skipped_redirs} duplicate redirect URL(s) before Kiterunner (focusing on {len(preferred)} canonical target(s)).",
                         flush=True,
                     )
                     targets_for_scan = preferred
@@ -3762,7 +3709,7 @@ def run_kiterunner_or_api_probing(
                             excluded_targets.append({"url": dropped_u, "reason": "http_redirected_to_https_origin", "stage": "layer1_http_dedup"})
                     skipped_http = len(targets_for_scan) - len(deduped_http)
                     print(
-                        f"[*] [Layer 1 HTTP->HTTPS] اختصار {skipped_http} رابط HTTP محول مسبقاً إلى HTTPS قبل تشغيل Kiterunner.",
+                        f"[*] [Layer 1 HTTP->HTTPS] Collapsed {skipped_http} HTTP URL(s) already redirecting to HTTPS before Kiterunner.",
                         flush=True,
                     )
                     targets_for_scan = deduped_http
@@ -3858,12 +3805,12 @@ def run_kiterunner_or_api_probing(
         for inp in targets_for_scan:
             f.write(f"{inp}\n")
 
-    print("[*] جاري استكشاف مسارات الـ APIs الحقيقية (Assetnote Kiterunner)...", flush=True)
+    print("[*] Discovering API routes (Assetnote Kiterunner)...", flush=True)
     update_status(
         scan_id,
         stage="phase2_web_probing",
         tool="kiterunner",
-        progress=60,
+        progress=36,
         log_message=f"بدء فحص مسارات الـ APIs عبر Kiterunner ضد {len(targets_for_scan)} عنوان ويب نشط...",
         tool_status={"kiterunner": "running"},
         stats_update={"api_endpoints_count": 0}
@@ -3968,15 +3915,6 @@ def run_kiterunner_or_api_probing(
     if exec_ctx.get("authorization_mode") != "local_lab":
         from core.origin_recon import load_waf_bypass_info
         waf_info = load_waf_bypass_info(session_dir)
-        if waf_info.get("waf_bypassed") and waf_info.get("verified_origins"):
-            origin_ip = waf_info["verified_origins"][0]["origin_ip"]
-            root_dom = waf_info.get("domain") or ""
-            if root_dom and origin_ip:
-                origin_extra_hosts = {
-                    root_dom: origin_ip,
-                    f"www.{root_dom}": origin_ip
-                }
-                print(f"[*] تفعيل تجاوز WAF في Kiterunner: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
 
     kr_stage_start = time.monotonic()
     budget = _StageBudgetTracker(kr_total_budget_seconds, kr_budget_reserve_seconds, start_monotonic=kr_stage_start)
@@ -4489,9 +4427,10 @@ def run_kiterunner_or_api_probing(
         )
         update_status(
             scan_id,
-            progress=70,
+            progress=48,
             log_message=fail_msg,
             tool_status={"kiterunner": fail_status},
+            stage_output_counts={"kiterunner": 0},
             stats_update={"api_endpoints_count": 0}
         )
         return False, []
@@ -5768,9 +5707,11 @@ def run_kiterunner_or_api_probing(
         "methods": methods_count,
         "status_code_counts": status_code_counts,
         "engine": "kiterunner",
-        "waf_bypassed": bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins")),
-        "origin_ip": origin_ip if waf_info.get("waf_bypassed") and waf_info.get("verified_origins") else None,
-        "resolved_to_origin": bool(origin_extra_hosts),
+        "waf_bypassed": False,
+        "origin_ip": None,
+        "resolved_to_origin": False,
+        "waf_routing_policy": "direct_unmodified",
+        "waf_provider": waf_info.get("waf_provider", "None detected"),
         "upstream_version": KITERUNNER_UPSTREAM_VERSION,
         "upstream_commit": KITERUNNER_UPSTREAM_COMMIT,
         "build_variant": (
@@ -5830,9 +5771,10 @@ def run_kiterunner_or_api_probing(
 
     update_status(
         scan_id,
-        progress=70,
+        progress=48,
         log_message=log_msg,
         tool_status={"kiterunner": tool_status},
+        stage_output_counts={"kiterunner": candidate_count},
         stats_update={"api_endpoints_count": candidate_count}
     )
 

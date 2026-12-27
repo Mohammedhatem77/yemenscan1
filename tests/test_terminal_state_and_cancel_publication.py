@@ -764,7 +764,7 @@ def test_13_natural_completion_and_partial_reasons(isolated_env):
     assert st_p["has_error"] is True
     assert bool(st_p["error_message"])
     assert "batch-2 timed out" in st_p["error_message"]
-    assert st_p["progress_percentage"] == 70
+    assert st_p["progress_percentage"] == 94
     assert st_p["current_tool"] == "none"
     assert st_p["active_attempt_id"] is None
 

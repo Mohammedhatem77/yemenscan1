@@ -1,6 +1,6 @@
 # Isolated Local Lab Development & Testing Override (YemenScan)
 # Usage:
-#   docker compose -f docker-compose.yml -f docker-compose.lab-dev.yml up -d --no-deps --force-recreate web worker flower
+#   docker compose -f docker-compose.yml -f docker-compose.lab-dev.yml up -d --no-deps --force-recreate web worker beat flower
 # Security guarantees:
 # - Never modifies production defaults in docker-compose.yml or .env
 # - Restricts Web (8000) and Flower (5555) to 127.0.0.1 loopback only
@@ -39,6 +39,15 @@ services:
       YEMENSCAN_LAB_TARGETS: '[{"registration_id":"owasp-juice-shop-local","input_aliases":["juice-shop"],"destination_host":"juice-shop","authorized_ports":[3000],"allowed_schemes":["http"],"network_name":"yemenscan_lab_net","allowed_protocols":["http","network"],"description":"Isolated OWASP Juice Shop dev/test container"}]'
     volumes:
       - ./storage:/app/storage:ro
+
+  beat:
+    environment:
+      YEMENSCAN_ENV: "development"
+    volumes:
+      - ./models.py:/app/models.py:ro
+      - ./models:/app/models:ro
+      - ./database.py:/app/database.py:ro
+      - ./init_db.py:/app/init_db.py:ro
 
   flower:
     ports: !override

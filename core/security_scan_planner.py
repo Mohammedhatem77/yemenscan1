@@ -2,7 +2,7 @@ import os
 import re
 import json
 import hashlib
-from typing import Dict, List, Set, Any, Optional, Tuple
+from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlparse
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -220,7 +220,23 @@ def classify_canonical_vs_redirect_targets(
                 sc_int = int(sc) if sc is not None else 0
             except (TypeError, ValueError):
                 sc_int = 0
-            is_redir = (sc_int in _REDIRECT_CODES) or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
+            chain_codes = rec.get("chain_status_codes")
+            first_chain_code = 0
+            if isinstance(chain_codes, list) and chain_codes:
+                try:
+                    first_chain_code = int(chain_codes[0])
+                except (TypeError, ValueError):
+                    first_chain_code = 0
+            is_chain_http_to_https = (
+                first_chain_code in (301, 308)
+                and str(rec.get("scheme") or "").lower() == "http"
+                and str(rec.get("final_url") or "").lower().startswith("https://")
+            )
+            is_redir = (
+                (sc_int in _REDIRECT_CODES)
+                or is_chain_http_to_https
+                or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
+            )
             dest_raw = str(rec.get("final_url") or rec.get("redirect_url") or rec.get("location") or "").strip()
             dest_orig = _dedup_host_scheme_origin(dest_raw) if dest_raw else ""
 
@@ -272,6 +288,199 @@ def classify_canonical_vs_redirect_targets(
 _PRIORITY_KEYWORDS_HIGH = ("api", "admin", "auth", "sso", "oauth", "gateway", "graphql", "backend", "portal", "login")
 _PRIORITY_KEYWORDS_MED = ("app", "dev", "stage", "staging", "beta", "internal", "dashboard", "panel", "shop", "www")
 _PRIORITY_KEYWORDS_LOW = ("cdn", "static", "assets", "media", "images", "img", "mail", "smtp")
+
+
+def deduplicate_mirror_origins(
+    origins: Sequence[str],
+    active_records: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Conservative Mirror-Origin Unification (Task 3.2):
+      - NEVER merges two ports by guessing or port-number assumptions.
+      - Rule 1: `http://host(:80)` deterministically redirecting (301/308, directly
+        or via `chain_status_codes[0]`) to `https://host(:443)/` (same hostname,
+        canonical HTTPS origin already in `origins`). Preserves the HTTP origin in
+        `http_redirect_transport_check_origins` so Wapiti still validates HSTS /
+        `https_redirect` transport security without duplicating full crawl/scans.
+      - Rule 2: Two origins on the SAME normalized hostname whose HTTPX records
+        share identical strong evidence: `status_code > 0`, non-empty `title`,
+        `content_length > 0`, `webserver`, normalized `tech` signature, and any
+        present `favicon_hash` / `body_hash`. Picks canonical representative
+        preferring HTTPS first, then standard port (`443`/`80`), then sort order.
+      - Distinct status/title/size/tech origins ALWAYS stay separate and independent.
+    """
+    orig_list = [str(o).strip().rstrip("/") for o in (origins or ()) if str(o).strip()]
+    if not orig_list or not active_records:
+        return {
+            "canonical_origins": orig_list,
+            "deduplicated_mirror_origins": [],
+            "mirror_to_canonical": {},
+            "http_redirect_transport_check_origins": [],
+        }
+
+    records_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in active_records:
+        if not isinstance(rec, dict):
+            continue
+        rec_u = str(rec.get("url") or "").strip()
+        if not rec_u:
+            continue
+        rk = _normalize_origin_key(rec_u)
+        if rk:
+            records_by_key.setdefault(rk, []).append(rec)
+
+    orig_by_key: Dict[str, str] = {}
+    for o in orig_list:
+        ok = _normalize_origin_key(o)
+        if ok and ok not in orig_by_key:
+            orig_by_key[ok] = o
+
+    mirror_to_canonical: Dict[str, str] = {}
+    dedup_records: List[Dict[str, Any]] = []
+    http_transport_checks: List[str] = []
+
+    # Rule 1: Deterministic HTTP -> HTTPS 301/308 redirect on SAME hostname
+    for o in orig_list:
+        try:
+            p = urlparse(o)
+            o_scheme = (p.scheme or "").lower()
+            o_host = (p.hostname or "").lower().rstrip(".")
+            o_port = p.port or (443 if o_scheme == "https" else 80)
+        except Exception:
+            continue
+        if o_scheme != "http" or not o_host:
+            continue
+        recs = records_by_key.get(_normalize_origin_key(o), [])
+        for rec in recs:
+            sc_raw = rec.get("status_code")
+            try:
+                sc_int = int(sc_raw) if sc_raw is not None else 0
+            except (TypeError, ValueError):
+                sc_int = 0
+            chain_codes = rec.get("chain_status_codes")
+            first_chain = 0
+            if isinstance(chain_codes, list) and chain_codes:
+                try:
+                    first_chain = int(chain_codes[0])
+                except (TypeError, ValueError):
+                    first_chain = 0
+            is_det_redir = (sc_int in (301, 308)) or (first_chain in (301, 308))
+            if not is_det_redir:
+                continue
+            dest_raw = str(rec.get("final_url") or rec.get("redirect_url") or rec.get("location") or "").strip()
+            if not dest_raw:
+                continue
+            try:
+                dp = urlparse(dest_raw)
+                d_scheme = (dp.scheme or "").lower()
+                d_host = (dp.hostname or "").lower().rstrip(".")
+                d_path = dp.path or "/"
+            except Exception:
+                continue
+            if d_scheme != "https" or d_host != o_host:
+                continue
+            if d_path not in ("/", ""):
+                continue
+            dest_key = _normalize_origin_key(dest_raw)
+            canon_orig = orig_by_key.get(dest_key)
+            if not canon_orig or canon_orig == o:
+                continue
+            # Also require explicit port 80 for Rule 1 unless HTTPX directly returned 301/308
+            if o_port != 80 and sc_int not in (301, 308):
+                continue
+            mirror_to_canonical[o] = canon_orig
+            http_transport_checks.append(o)
+            dedup_records.append({
+                "mirror_origin": o,
+                "canonical_origin": canon_orig,
+                "reason": "deterministic_http_to_https_redirect",
+                "evidence": {
+                    "status_code": sc_int,
+                    "chain_status_codes": list(chain_codes) if isinstance(chain_codes, list) else None,
+                    "final_url": dest_raw,
+                },
+            })
+            break
+
+    # Rule 2: Exact HTTPX fingerprint mirrors on SAME hostname (never cross-host, never guessing)
+    remaining = [o for o in orig_list if o not in mirror_to_canonical]
+    fp_groups: Dict[Tuple[Any, ...], List[Tuple[str, Dict[str, Any]]]] = {}
+    for o in remaining:
+        try:
+            p = urlparse(o)
+            o_host = (p.hostname or "").lower().rstrip(".")
+        except Exception:
+            continue
+        recs = records_by_key.get(_normalize_origin_key(o), [])
+        if not recs or not o_host:
+            continue
+        rec = recs[0]
+        try:
+            sc_int = int(rec.get("status_code") or 0)
+        except (TypeError, ValueError):
+            sc_int = 0
+        try:
+            cl_int = int(rec.get("content_length") or 0)
+        except (TypeError, ValueError):
+            cl_int = 0
+        title_norm = str(rec.get("title") or "").strip().lower()
+        ws_norm = str(rec.get("webserver") or "").strip().lower()
+        tech_list = rec.get("tech") or rec.get("technologies") or []
+        tech_sig = tuple(sorted({str(t).strip().lower() for t in tech_list if str(t).strip()})) if isinstance(tech_list, list) else ()
+        fav_hash = str(rec.get("favicon_hash") or "").strip()
+        body_hash_val = rec.get("body_hash")
+        if not body_hash_val and isinstance(rec.get("hash"), dict):
+            body_hash_val = rec["hash"].get("body_mmh3") or rec["hash"].get("body_sha256")
+        body_hash = str(body_hash_val or "").strip()
+
+        # Require strong non-empty HTTPX evidence: status_code > 0, content_length > 0, non-empty title
+        if sc_int <= 0 or cl_int <= 0 or not title_norm:
+            continue
+
+        fp_key = (o_host, sc_int, title_norm, cl_int, ws_norm, tech_sig, fav_hash, body_hash)
+        fp_groups.setdefault(fp_key, []).append((o, {
+            "status_code": sc_int,
+            "title": str(rec.get("title") or "").strip(),
+            "content_length": cl_int,
+            "webserver": ws_norm,
+            "tech": list(tech_sig),
+            "favicon_hash": fav_hash or None,
+            "body_hash": body_hash or None,
+        }))
+
+    def _canon_rank(orig_str: str) -> Tuple[int, int, str]:
+        try:
+            p = urlparse(orig_str)
+            sc = (p.scheme or "").lower()
+            pt = p.port or (443 if sc == "https" else 80)
+            return (0 if sc == "https" else 1, 0 if pt in (443, 80) else 1, orig_str)
+        except Exception:
+            return (2, 2, orig_str)
+
+    for _fp_key, members in fp_groups.items():
+        if len(members) < 2:
+            continue
+        members_sorted = sorted(members, key=lambda pair: _canon_rank(pair[0]))
+        canon_orig, canon_ev = members_sorted[0]
+        for mirror_orig, mirror_ev in members_sorted[1:]:
+            mirror_to_canonical[mirror_orig] = canon_orig
+            dedup_records.append({
+                "mirror_origin": mirror_orig,
+                "canonical_origin": canon_orig,
+                "reason": "identical_httpx_fingerprint_mirror",
+                "evidence": {
+                    "mirror": mirror_ev,
+                    "canonical": canon_ev,
+                },
+            })
+
+    canonical_origins = [o for o in orig_list if o not in mirror_to_canonical]
+    return {
+        "canonical_origins": canonical_origins,
+        "deduplicated_mirror_origins": dedup_records,
+        "mirror_to_canonical": mirror_to_canonical,
+        "http_redirect_transport_check_origins": http_transport_checks,
+    }
 
 
 def _origin_priority_key(orig: str) -> Tuple[int, int, str]:
@@ -689,10 +898,16 @@ class SecurityScanPlanner:
 
         # Layer 1: Classify Canonical Live Origins vs Pure Redirect Gateways
         target_classification = classify_canonical_vs_redirect_targets(origins, active_records)
-        live_list = target_classification.get("live_canonical_origins", [])
+        # Task 3.2: Conservative Mirror-Origin Unification (never guesses by port number)
+        mirror_info = deduplicate_mirror_origins(origins, active_records)
+        target_classification["deduplicated_mirror_origins"] = mirror_info["deduplicated_mirror_origins"]
+        target_classification["http_redirect_transport_check_origins"] = mirror_info["http_redirect_transport_check_origins"]
+        mirror_excluded_set = set(mirror_info["mirror_to_canonical"].keys())
+
+        live_list = [o for o in target_classification.get("live_canonical_origins", []) if o not in mirror_excluded_set]
         live_set = set(live_list)
         redundant_set = set(target_classification.get("redundant_redirect_origins", []))
-        unfollowed_redir_list = target_classification.get("unfollowed_redirect_origins", [])
+        unfollowed_redir_list = [o for o in target_classification.get("unfollowed_redirect_origins", []) if o not in mirror_excluded_set]
         unfollowed_redir_set = set(unfollowed_redir_list)
         redir_dests = target_classification.get("redirect_destinations", {})
 
@@ -758,9 +973,9 @@ class SecurityScanPlanner:
             "tool": "wapiti",
             "version": "3.3.2",
             "build_variant": "yemscan-safe1",
-            "patches": ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl"],
+            "patches": ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl", "spa-headless-crawl-fix"],
             "docker_image": "yemscan/wapiti:3.3.2",
-            "image_id": "sha256:85494a69364943aa2627f07e75e389a4b434eec85b54e8207397de4f2b889a7c",
+            "image_id": "sha256:c36c0b4cd13ca062d0a6b86c143c8878868169f3dfd73b81fccf70bb509acca6",
             "repository_digest": None,
             "profile": wapiti_profile,
             "crawl_policy": "read_only" if is_read_only else "standard",

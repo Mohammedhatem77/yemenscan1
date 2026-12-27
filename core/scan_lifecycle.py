@@ -138,7 +138,7 @@ COMPLETED_TERMINAL_STATUSES = {
 VISIBILITY_SAFETY_MARGIN = 1800  # 30 minutes buffer below broker visibility_timeout
 QUEUE_WAIT_HEADROOM_DEFAULT = int(os.getenv("YEMENSCAN_QUEUE_WAIT_HEADROOM_SECONDS", "1800"))
 DEFAULT_VISIBILITY_TIMEOUT = int(os.getenv("YEMENSCAN_CELERY_VISIBILITY_TIMEOUT", "28800"))
-DEFAULT_LEASE_TTL = float(os.getenv("YEMENSCAN_SCAN_LEASE_TTL_SECONDS", "120"))
+DEFAULT_LEASE_TTL = float(os.getenv("YEMENSCAN_SCAN_LEASE_TTL_SECONDS", "300"))
 DEFAULT_STALL_TIMEOUT = float(os.getenv("YEMENSCAN_SCAN_STALL_TIMEOUT_SECONDS", "900"))
 DEFAULT_NO_PROGRESS_TIMEOUT = float(os.getenv("YEMENSCAN_SCAN_NO_PROGRESS_TIMEOUT_SECONDS", "900"))
 DEFAULT_MAX_CONTINUATIONS = int(os.getenv("YEMENSCAN_SCAN_MAX_CONTINUATIONS", "4"))
@@ -258,6 +258,39 @@ def _safe_utc_now_iso() -> Optional[str]:
         return None
 
 
+def _parse_utc_dt(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _epoch_to_utc_iso(ts: Any) -> Optional[str]:
+    try:
+        val = float(ts or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0.0:
+        return None
+    try:
+        return datetime.fromtimestamp(val, tz=timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def _calc_elapsed_seconds(started_at: Any, ended_at: Any) -> Optional[float]:
+    st_dt = _parse_utc_dt(started_at)
+    en_dt = _parse_utc_dt(ended_at)
+    if st_dt is None or en_dt is None:
+        return None
+    return round(max(0.0, (en_dt - st_dt).total_seconds()), 3)
+
+
 def _is_lifecycle_exc(exc: BaseException) -> bool:
     try:
         from core.runner import is_lifecycle_abort_exception
@@ -290,6 +323,14 @@ def get_lifecycle_redis_client(redis_url: Optional[str] = None):
     if not redis_url and os.getenv("YEMENSCAN_DISABLE_REDIS", "").strip().lower() in ("1", "true", "yes"):
         return None
     try:
+        connect_timeout = max(0.2, float(os.getenv("YEMENSCAN_REDIS_CONNECT_TIMEOUT_SECONDS", "2.0")))
+    except (TypeError, ValueError):
+        connect_timeout = 2.0
+    try:
+        socket_timeout = max(0.5, float(os.getenv("YEMENSCAN_REDIS_SOCKET_TIMEOUT_SECONDS", "5.0")))
+    except (TypeError, ValueError):
+        socket_timeout = 5.0
+    try:
         import redis
         target_url = redis_url
         if not target_url:
@@ -297,8 +338,8 @@ def get_lifecycle_redis_client(redis_url: Optional[str] = None):
             target_url = REDIS_URL
         client = redis.Redis.from_url(
             target_url,
-            socket_connect_timeout=0.5,
-            socket_timeout=1.0,
+            socket_connect_timeout=connect_timeout,
+            socket_timeout=socket_timeout,
             decode_responses=True,
         )
         client.ping()
@@ -599,6 +640,7 @@ class ExecutionManifestStore:
         status: str,
         reason: Optional[str] = None,
         extra: Optional[Dict[str, Any]] = None,
+        ended_at: Optional[str] = None,
     ) -> None:
         with _interprocess_manifest_lock(session_dir, create_dir=True):
             manifest = cls.load(session_dir)
@@ -608,7 +650,7 @@ class ExecutionManifestStore:
             if reason is not None:
                 rec["reason"] = reason
             if status in TERMINAL_STATUSES or status in ("interrupted", "partial", "ownership_lost", "continued"):
-                rec["ended_at"] = _utc_now_iso()
+                rec["ended_at"] = ended_at or _utc_now_iso()
             if isinstance(extra, dict):
                 rec.update(extra)
             attempts[attempt_id] = rec
@@ -839,11 +881,47 @@ def authorize_manual_resume(
                 "detail": "active_lease_held",
             }
         if manifest.get("active_attempt_id"):
-            return {
-                "eligible": False,
-                "reason": "already_running" if (cur_st == "running" and not stop_pending) else "execution_in_progress",
-                "detail": "active_attempt_present",
-            }
+            active_att = str(manifest["active_attempt_id"])
+            is_dead, dead_reason, last_alive_iso = _is_active_attempt_provably_dead(
+                scan_id=scan_id,
+                session_dir=session_dir,
+                manifest=manifest,
+                active_attempt_id=active_att,
+                status_dict=status_dict,
+                redis_client=redis_client,
+            )
+            if not is_dead:
+                return {
+                    "eligible": False,
+                    "reason": "already_running" if (cur_st == "running" and not stop_pending) else "execution_in_progress",
+                    "detail": "active_attempt_present",
+                }
+            ScanExecutionLease.cleanup_stale_lease(
+                scan_id,
+                session_dir,
+                expected_attempt_id=active_att,
+                redis_client=redis_client,
+            )
+            try:
+                from core.runner import cleanup_scan_containers
+                cleanup_scan_containers(scan_id, attempt_id=active_att)
+            except Exception:
+                pass
+            attempts = dict(manifest.get("attempts") or {})
+            active_rec = dict(attempts.get(active_att) or {"attempt_id": active_att})
+            eff_end = last_alive_iso or _utc_now_iso()
+            active_rec["status"] = "interrupted"
+            active_rec["reason"] = dead_reason or "worker_lease_expired"
+            active_rec["ended_at"] = eff_end
+            if last_alive_iso:
+                active_rec["last_heartbeat_at"] = last_alive_iso
+            calc_elapsed = _calc_elapsed_seconds(active_rec.get("started_at"), eff_end)
+            if calc_elapsed is not None:
+                active_rec["elapsed_seconds"] = calc_elapsed
+            attempts[active_att] = active_rec
+            manifest["attempts"] = attempts
+            manifest["active_attempt_id"] = None
+            ExecutionManifestStore.save(session_dir, manifest)
         if status_dict.get("finalization_in_progress") is True or cur_st in ("stopping", "finalizing"):
             return {"eligible": False, "reason": "finalization_in_progress", "detail": "stop_finalization_active"}
         pc = manifest.get("pending_continuation")
@@ -962,7 +1040,18 @@ def rollback_manual_resume_dispatch(
 # ---------------------------------------------------------------------------
 
 _LUA_RENEW_LEASE = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+    return 0
+end
+local matched = (cur == ARGV[1])
+if not matched and ARGV[4] and ARGV[4] ~= '' then
+    local ok, obj = pcall(cjson.decode, cur)
+    if ok and type(obj) == 'table' and obj['lease_token'] == ARGV[4] then
+        matched = true
+    end
+end
+if matched then
     redis.call('SET', KEYS[1], ARGV[2], 'PX', tonumber(ARGV[3]))
     return 1
 end
@@ -970,7 +1059,18 @@ return 0
 """
 
 _LUA_RELEASE_LEASE = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+    return 0
+end
+local matched = (cur == ARGV[1])
+if not matched and ARGV[2] and ARGV[2] ~= '' then
+    local ok, obj = pcall(cjson.decode, cur)
+    if ok and type(obj) == 'table' and obj['lease_token'] == ARGV[2] then
+        matched = true
+    end
+end
+if matched then
     return redis.call('DEL', KEYS[1])
 end
 return 0
@@ -1021,6 +1121,7 @@ class ScanExecutionLease:
         self._acquired_with_redis = False
         self._ownership_lost = False
         self._loss_reason: Optional[str] = None
+        self._lease_token: str = uuid.uuid4().hex
         self._current_redis_payload: Optional[str] = None
         self._last_redis_ok_mono: Optional[float] = None
 
@@ -1039,6 +1140,7 @@ class ScanExecutionLease:
                 "fencing_token": ident.fencing_token,
                 "owner": ident.owner,
                 "lease_mode": self.lease_mode,
+                "lease_token": self._lease_token,
                 "ttl_seconds": self.ttl_seconds,
                 "acquired_at": ident.started_at,
                 "heartbeat_at": now_epoch,
@@ -1046,6 +1148,32 @@ class ScanExecutionLease:
             },
             sort_keys=True,
         )
+
+    @classmethod
+    def _is_holder_owner_dead_local(cls, holder: Dict[str, Any]) -> bool:
+        """POSIX same-host dead-PID check. Returns True ONLY on ProcessLookupError."""
+        if os.name != "posix":
+            return False
+        owner = str(holder.get("owner") or "")
+        parts = owner.split(":")
+        if len(parts) != 3:
+            return False
+        if parts[0] != socket.gethostname():
+            return False
+        if not parts[1].isdigit():
+            return False
+        pid = int(parts[1])
+        if pid <= 1 or pid == os.getpid():
+            return False
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
 
     @classmethod
     def read_active_lease(
@@ -1068,6 +1196,8 @@ class ScanExecutionLease:
                         ttl = float(holder.get("ttl_seconds") or DEFAULT_LEASE_TTL)
                         hb = float(holder.get("heartbeat_at") or 0.0)
                         stale = (time.time() - hb) > ttl if hb > 0 else False
+                        if not stale and cls._is_holder_owner_dead_local(holder):
+                            stale = True
                         return holder, stale
             except Exception:
                 pass
@@ -1081,10 +1211,65 @@ class ScanExecutionLease:
                     ttl = float(holder.get("ttl_seconds") or DEFAULT_LEASE_TTL)
                     hb = float(holder.get("heartbeat_at") or 0.0)
                     stale = (time.time() - hb) > ttl if hb > 0 else True
+                    if not stale and cls._is_holder_owner_dead_local(holder):
+                        stale = True
                     return holder, stale
             except Exception:
                 return None, True
         return None, False
+
+    @classmethod
+    def cleanup_stale_lease(
+        cls,
+        scan_id: str,
+        session_dir: str,
+        expected_attempt_id: Optional[str] = None,
+        redis_client: Optional[Any] = None,
+    ) -> bool:
+        """Removes a provably stale Redis/filesystem lease without touching live owners."""
+        holder, is_stale = cls.read_active_lease(scan_id, session_dir, redis_client=redis_client)
+        if not holder or not is_stale:
+            return False
+        if expected_attempt_id is not None and holder.get("attempt_id") != expected_attempt_id:
+            return False
+
+        removed = False
+        lease_token = str(holder.get("lease_token") or "")
+        rc = redis_client if redis_client is not None else get_lifecycle_redis_client()
+        if rc is not None:
+            try:
+                redis_key = f"yemenscan:scan:lease:{scan_id}"
+                raw_val = rc.get(redis_key)
+                if raw_val:
+                    res = rc.eval(_LUA_RELEASE_LEASE, 1, redis_key, raw_val, lease_token)
+                    if int(res or 0) == 1:
+                        removed = True
+            except Exception:
+                pass
+
+        fs_path = os.path.join(session_dir, cls.LEASE_FILENAME)
+        with cls._FS_LOCK:
+            if os.path.isfile(fs_path):
+                try:
+                    with open(fs_path, "r", encoding="utf-8") as fh:
+                        cur_fs = json.load(fh)
+                    if isinstance(cur_fs, dict):
+                        att_match = (
+                            cur_fs.get("attempt_id") == holder.get("attempt_id")
+                            if holder.get("attempt_id") is not None
+                            else True
+                        )
+                        tok_match = (not cur_fs.get("lease_token")) or (not lease_token) or (cur_fs.get("lease_token") == lease_token)
+                        if att_match and tok_match:
+                            os.unlink(fs_path)
+                            removed = True
+                except Exception:
+                    try:
+                        os.unlink(fs_path)
+                        removed = True
+                    except OSError:
+                        pass
+        return removed
 
     @classmethod
     def is_actively_locked(
@@ -1134,7 +1319,13 @@ class ScanExecutionLease:
                 holder, _ = self.read_active_lease(self.scan_id, self.session_dir, redis_client=None)
                 if redis_used and self.redis_client is not None and self._current_redis_payload:
                     try:
-                        self.redis_client.eval(_LUA_RELEASE_LEASE, 1, self.redis_key, self._current_redis_payload)
+                        self.redis_client.eval(
+                            _LUA_RELEASE_LEASE,
+                            1,
+                            self.redis_key,
+                            self._current_redis_payload,
+                            self._lease_token,
+                        )
                     except Exception:
                         pass
                 self._current_redis_payload = None
@@ -1167,6 +1358,7 @@ class ScanExecutionLease:
                         self._current_redis_payload or "",
                         new_payload,
                         ttl_ms,
+                        self._lease_token,
                     )
                     if int(res or 0) != 1:
                         self._ownership_lost = True
@@ -1175,8 +1367,8 @@ class ScanExecutionLease:
                     self._current_redis_payload = new_payload
                     self._last_redis_ok_mono = time.monotonic()
                 except Exception as exc:
+                    _reset_redis_after_lifecycle_interrupt(self.redis_client)
                     if _is_lifecycle_exc(exc):
-                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
                         raise
                     self._ownership_lost = True
                     self._loss_reason = f"redis_error_during_identity_upgrade:{exc}"
@@ -1190,7 +1382,9 @@ class ScanExecutionLease:
                 try:
                     with open(self.fs_path, "r", encoding="utf-8") as fh:
                         cur_fs = json.load(fh)
-                    if cur_fs.get("attempt_id") != old_attempt_id:
+                    if cur_fs.get("attempt_id") != old_attempt_id or (
+                        cur_fs.get("lease_token") and cur_fs.get("lease_token") != self._lease_token
+                    ):
                         self._ownership_lost = True
                         self._loss_reason = "fs_lease_stolen_during_identity_upgrade"
                         return False
@@ -1262,6 +1456,7 @@ class ScanExecutionLease:
                         self._current_redis_payload or "",
                         new_payload,
                         ttl_ms,
+                        self._lease_token,
                     )
                     if int(res or 0) != 1:
                         self._ownership_lost = True
@@ -1270,8 +1465,8 @@ class ScanExecutionLease:
                     self._current_redis_payload = new_payload
                     self._last_redis_ok_mono = time.monotonic()
                 except Exception as exc:
+                    _reset_redis_after_lifecycle_interrupt(self.redis_client)
                     if _is_lifecycle_exc(exc):
-                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
                         raise
                     now_m = time.monotonic()
                     last_ok = self._last_redis_ok_mono or now_m
@@ -1291,7 +1486,9 @@ class ScanExecutionLease:
                 try:
                     with open(self.fs_path, "r", encoding="utf-8") as fh:
                         cur_fs = json.load(fh)
-                    if cur_fs.get("attempt_id") != self.identity.attempt_id:
+                    if cur_fs.get("attempt_id") != self.identity.attempt_id or (
+                        cur_fs.get("lease_token") and cur_fs.get("lease_token") != self._lease_token
+                    ):
                         self._ownership_lost = True
                         self._loss_reason = "fs_lease_stolen"
                         return False
@@ -1337,7 +1534,9 @@ class ScanExecutionLease:
                         self._loss_reason = "redis_lease_expired_or_deleted"
                     return False
                 holder = json.loads(raw)
-                if holder.get("attempt_id") != self.identity.attempt_id:
+                if holder.get("attempt_id") != self.identity.attempt_id or (
+                    holder.get("lease_token") and holder.get("lease_token") != self._lease_token
+                ):
                     with self._lock:
                         self._ownership_lost = True
                         self._loss_reason = "redis_lease_owned_by_other"
@@ -1372,23 +1571,37 @@ class ScanExecutionLease:
         with self._lock:
             if not self._acquired:
                 return False
-            if self._acquired_with_redis and self.redis_client is not None and self._current_redis_payload:
-                try:
-                    res = self.redis_client.eval(
-                        _LUA_RELEASE_LEASE,
-                        1,
-                        self.redis_key,
-                        self._current_redis_payload,
-                    )
-                    released_any = released_any or (int(res or 0) == 1)
-                except Exception:
-                    pass
+            if self._acquired_with_redis and self.redis_client is not None and (self._current_redis_payload or self._lease_token):
+                for _attempt in range(2):
+                    try:
+                        res = self.redis_client.eval(
+                            _LUA_RELEASE_LEASE,
+                            1,
+                            self.redis_key,
+                            self._current_redis_payload or "",
+                            self._lease_token,
+                        )
+                        released_any = released_any or (int(res or 0) == 1)
+                        break
+                    except Exception as exc:
+                        _reset_redis_after_lifecycle_interrupt(self.redis_client)
+                        if _is_lifecycle_exc(exc):
+                            raise
+                        if _attempt == 1:
+                            logger.warning(
+                                "[Lifecycle] Failed to release Redis lease for %s (attempt=%s): %s",
+                                self.scan_id,
+                                self.identity.attempt_id,
+                                exc,
+                            )
             with self._FS_LOCK:
                 if os.path.isfile(self.fs_path):
                     try:
                         with open(self.fs_path, "r", encoding="utf-8") as fh:
                             cur = json.load(fh)
-                        if cur.get("attempt_id") == self.identity.attempt_id:
+                        if cur.get("attempt_id") == self.identity.attempt_id and (
+                            not cur.get("lease_token") or cur.get("lease_token") == self._lease_token
+                        ):
                             os.unlink(self.fs_path)
                             released_any = True
                     except Exception:
@@ -2032,11 +2245,21 @@ def evaluate_task_admission(
     if holder and is_stale:
         stale_attempt_id = str(holder.get("attempt_id") or "")
         if stale_attempt_id:
+            hb_iso = _epoch_to_utc_iso(holder.get("heartbeat_at"))
+            stale_extra: Dict[str, Any] = {}
+            if hb_iso:
+                stale_extra["last_heartbeat_at"] = hb_iso
+                stale_rec = (manifest.get("attempts") or {}).get(stale_attempt_id) or {}
+                calc_el = _calc_elapsed_seconds(stale_rec.get("started_at"), hb_iso)
+                if calc_el is not None:
+                    stale_extra["elapsed_seconds"] = calc_el
             ExecutionManifestStore.mark_attempt_status(
                 session_dir,
                 stale_attempt_id,
                 "interrupted",
                 reason="worker_lease_expired",
+                extra=stale_extra or None,
+                ended_at=hb_iso,
             )
         return AdmissionDecision(
             allowed=True,
@@ -2107,6 +2330,13 @@ def _get_accumulated_consumed_seconds(session_dir: Optional[str], manifest: Opti
     """Sums execution wall seconds across all recorded attempts (ended + currently running)."""
     m = manifest or (ExecutionManifestStore.load(session_dir) if session_dir else {})
     attempts = m.get("attempts") or {}
+    applied_b = m.get("applied_slice_budget") if isinstance(m.get("applied_slice_budget"), dict) else {}
+    budget_p = m.get("budget_plan") if isinstance(m.get("budget_plan"), dict) else {}
+    try:
+        slice_hard_cap = float(applied_b.get("hard_time_limit") or budget_p.get("slice_hard_limit") or 0.0)
+    except (TypeError, ValueError):
+        slice_hard_cap = 0.0
+
     now_dt = datetime.now(timezone.utc)
     total = 0.0
     for rec in attempts.values():
@@ -2122,17 +2352,25 @@ def _get_accumulated_consumed_seconds(session_dir: Optional[str], manifest: Opti
         if not st_raw:
             continue
         try:
-            st_dt = datetime.fromisoformat(str(st_raw).replace("Z", "+00:00"))
-            if st_dt.tzinfo is None:
-                st_dt = st_dt.replace(tzinfo=timezone.utc)
-            end_raw = rec.get("ended_at")
+            st_dt = _parse_utc_dt(st_raw)
+            if st_dt is None:
+                continue
+            rec_status = str(rec.get("status") or "").strip().lower()
+            rec_reason = str(rec.get("reason") or "").strip().lower()
+            is_expired_interruption = (rec_status == "interrupted" or rec_reason == "worker_lease_expired")
+            end_raw = (
+                rec.get("last_heartbeat_at") or rec.get("ended_at")
+                if is_expired_interruption
+                else rec.get("ended_at")
+            )
             if end_raw:
-                en_dt = datetime.fromisoformat(str(end_raw).replace("Z", "+00:00"))
-                if en_dt.tzinfo is None:
-                    en_dt = en_dt.replace(tzinfo=timezone.utc)
+                en_dt = _parse_utc_dt(end_raw) or now_dt
             else:
                 en_dt = now_dt
-            total += max(0.0, (en_dt - st_dt).total_seconds())
+            dur = max(0.0, (en_dt - st_dt).total_seconds())
+            if is_expired_interruption and slice_hard_cap > 0.0:
+                dur = min(dur, slice_hard_cap)
+            total += dur
         except Exception:
             continue
     return int(total)
@@ -2167,8 +2405,14 @@ def compute_adaptive_lifecycle_budget(
     base_hard = int(profile_cfg.get("celery_time_limit", 3000))
     max_origins = int(profile_cfg.get("wapiti_max_origins", 10))
     per_origin_scan = int(profile_cfg.get("wapiti_max_scan_time", 240))
+    per_origin_attack = int(profile_cfg.get("wapiti_max_attack_time", 0) or 0)
     nuc_budget = int(profile_cfg.get("nuclei_total_timeout", 0) or 0)
     wap_budget = int(profile_cfg.get("container_timeout_wapiti", 0) or 0)
+    is_uncapped = bool(profile_cfg.get("uncapped_templates", False))
+    consumed_int = max(0, int(consumed_seconds or 0))
+
+    # Reflect real per-origin Wapiti container budget rather than crawl-only scan time
+    per_origin_wapiti = max(wap_budget or 0, per_origin_scan + per_origin_attack) if is_uncapped else max(per_origin_scan, min(wap_budget or per_origin_scan, per_origin_scan + per_origin_attack))
 
     if has_discovered_workload:
         origins_eff = max(1, workload["origins"])
@@ -2179,22 +2423,49 @@ def compute_adaptive_lifecycle_budget(
     endpoints_eff = workload["endpoints"]
     subdomains_eff = workload["subdomains"]
 
+    # Check Nuclei per-batch resume checkpoint index if present
+    nuc_rem_batches_est: Optional[int] = None
+    if session_dir and "nuclei" not in done_set:
+        idx_file = os.path.join(session_dir, "nuclei_batch_checkpoints", "index.json")
+        if os.path.isfile(idx_file):
+            try:
+                with open(idx_file, "r", encoding="utf-8") as _ixf:
+                    _ix_obj = json.load(_ixf) or {}
+                if "remaining_batches" in _ix_obj:
+                    nuc_rem_batches_est = max(0, int(_ix_obj["remaining_batches"]))
+            except Exception:
+                nuc_rem_batches_est = None
+
     stage1_est = 0 if ("subfinder" in done_set and "naabu" in done_set) else (600 + min(1800, subdomains_eff * 15))
     stage2_est = 0 if ("httpx" in done_set and "kiterunner" in done_set) else (900 + min(3600, origins_eff * 180))
     if has_discovered_workload:
-        wap_est = 0 if "wapiti" in done_set else max(wap_budget or 600, origins_eff * per_origin_scan)
-        nuc_est = 0 if "nuclei" in done_set else max(nuc_budget or 900, min(14400, 1800 + origins_eff * 240 + endpoints_eff * 15))
+        wap_est = 0 if "wapiti" in done_set else min(max(3600, abs_wall // 2), max(wap_budget or 600, origins_eff * max(per_origin_scan, per_origin_wapiti)))
+        if "nuclei" in done_set:
+            nuc_est = 0
+        elif nuc_rem_batches_est is not None:
+            nuc_est = max(1800, min(28800, nuc_rem_batches_est * 300 + 900))
+        elif is_uncapped:
+            nuc_est = max(nuc_budget or 14400, min(28800, 3600 + origins_eff * 1800 + endpoints_eff * 30))
+        else:
+            nuc_est = max(nuc_budget or 900, min(14400, 1800 + origins_eff * 240 + endpoints_eff * 15))
     else:
         wap_est = 0 if "wapiti" in done_set else min(wap_budget or 900, origins_eff * per_origin_scan)
         nuc_est = 0 if "nuclei" in done_set else min(nuc_budget or 1800, 1800 + origins_eff * 240)
 
     estimated_remaining = max(600, stage1_est + stage2_est + wap_est + nuc_est + 600)
     if has_discovered_workload:
+        # Include already-consumed seconds when stages have completed or on continuation slices
+        # so Wapiti execution time does NOT eat Nuclei's remaining budget in Slice 2+.
+        effective_need = (
+            consumed_int + estimated_remaining + 1800
+            if (done_set or continuations_used > 0)
+            else estimated_remaining + 1800
+        )
         total_adaptive_ceiling = min(
             abs_wall,
             max(
                 base_hard,
-                estimated_remaining + 1800,
+                effective_need,
                 base_soft + max(0, origins_eff - 5) * per_origin_scan + min(7200, endpoints_eff * 15),
             ),
         )
@@ -2216,7 +2487,6 @@ def compute_adaptive_lifecycle_budget(
     if slice_soft >= slice_hard:
         slice_soft = max(60, slice_hard - 300)
 
-    consumed_int = max(0, int(consumed_seconds or 0))
     remaining_global = max(0, int(total_adaptive_ceiling) - consumed_int)
     if remaining_global <= 0:
         slice_soft = 0
@@ -2722,6 +2992,51 @@ def reconcile_interrupted_publication(
             return {"reconciled": False, "publication_state": "failed", "reason": str(exc)}
 
 
+def _is_active_attempt_provably_dead(
+    scan_id: str,
+    session_dir: str,
+    manifest: Dict[str, Any],
+    active_attempt_id: str,
+    status_dict: Optional[Dict[str, Any]] = None,
+    redis_client: Optional[Any] = None,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Determines whether `manifest['active_attempt_id']` is provably dead based on
+    an expired/dead-PID lease or a missing lease past the grace TTL window.
+    Returns `(is_dead, reason, last_alive_iso)`.
+    """
+    holder, is_stale = ScanExecutionLease.read_active_lease(
+        scan_id, session_dir, redis_client=redis_client
+    )
+    if holder and not is_stale:
+        return False, None, None
+    if holder and is_stale:
+        holder_att = holder.get("attempt_id")
+        if not holder_att or holder_att == active_attempt_id:
+            last_hb_iso = _epoch_to_utc_iso(holder.get("heartbeat_at"))
+            return True, "worker_lease_expired", last_hb_iso
+        return False, None, None
+
+    # holder is None -> check elapsed time since newest known activity timestamp
+    active_rec = (manifest.get("attempts") or {}).get(active_attempt_id) or {}
+    candidates = [
+        _parse_utc_dt(active_rec.get("started_at")),
+        _parse_utc_dt((status_dict or {}).get("updated_at")),
+    ]
+    valid_dts = [dt for dt in candidates if dt is not None]
+    latest_dt = max(valid_dts) if valid_dts else None
+    try:
+        grace_ttl = max(
+            60.0,
+            float((manifest.get("budget_plan") or {}).get("lease_ttl_seconds") or DEFAULT_LEASE_TTL),
+        )
+    except (TypeError, ValueError):
+        grace_ttl = max(60.0, float(DEFAULT_LEASE_TTL))
+    if latest_dt is not None and (datetime.now(timezone.utc) - latest_dt).total_seconds() > grace_ttl:
+        return True, "worker_lease_missing_expired", latest_dt.isoformat()
+    return False, None, None
+
+
 def reconcile_stranded_scan_status(
     session_dir: str,
     scan_id: str,
@@ -2733,11 +3048,13 @@ def reconcile_stranded_scan_status(
     secondary_ownership_loss_reason: Optional[str] = None,
     db_session_factory: Optional[Callable[[], Any]] = None,
     redis_client: Optional[Any] = None,
+    ingest_fn: Optional[Callable[..., Any]] = None,
+    cleanup_containers: bool = True,
 ) -> Dict[str, Any]:
     """
     Safely reconciles a scan left in `running`/`queued`/`pending` when an execution
-    attempt terminated cleanly or lost ownership and NO newer/active attempt holds
-    or supersedes it.
+    attempt terminated cleanly, lost ownership, or crashed with a provably expired/dead
+    lease and NO newer/active attempt holds or supersedes it.
 
     Fail-closed guarantees:
     - Refuses whenever an active lease is held or a continuation is pending.
@@ -2747,6 +3064,9 @@ def reconcile_stranded_scan_status(
     """
     if not session_dir or not os.path.isdir(session_dir):
         return {"reconciled": False, "reason": "missing_session_dir"}
+
+    cleanup_att_id: Optional[str] = None
+    result_payload: Optional[Dict[str, Any]] = None
 
     with _interprocess_manifest_lock(session_dir, create_dir=False):
         if ScanExecutionLease.is_actively_locked(scan_id, session_dir, redis_client=redis_client):
@@ -2786,11 +3106,9 @@ def reconcile_stranded_scan_status(
 
         manifest_active_att = manifest.get("active_attempt_id")
         attempts = dict(manifest.get("attempts") or {})
-        if manifest_active_att:
-            if expected_attempt_id is None or manifest_active_att != expected_attempt_id:
-                active_rec = attempts.get(manifest_active_att) or {}
-                if active_rec.get("status") == "running":
-                    return {"reconciled": False, "reason": "other_attempt_active", "active_attempt_id": manifest_active_att}
+        dead_active_recovered = False
+        last_alive_iso: Optional[str] = None
+        dead_ended_at: Optional[str] = None
 
         cur_tok = int(manifest.get("current_fencing_token") or 0)
         pub_tok = int(manifest.get("published_fencing_token") or 0)
@@ -2811,6 +3129,37 @@ def reconcile_stranded_scan_status(
         eff_cause = primary_cause
         eff_reason = primary_reason
         eff_sec_loss = secondary_ownership_loss_reason
+
+        if manifest_active_att:
+            active_rec = attempts.get(manifest_active_att) or {}
+            if expected_attempt_id is not None:
+                if manifest_active_att != expected_attempt_id and active_rec.get("status") == "running":
+                    return {"reconciled": False, "reason": "other_attempt_active", "active_attempt_id": manifest_active_att}
+            else:
+                is_dead, dead_reason, last_alive_iso = _is_active_attempt_provably_dead(
+                    scan_id=scan_id,
+                    session_dir=session_dir,
+                    manifest=manifest,
+                    active_attempt_id=str(manifest_active_att),
+                    status_dict=status_dict,
+                    redis_client=redis_client,
+                )
+                if not is_dead:
+                    refuse_reason = "other_attempt_active" if active_rec.get("status") == "running" else "active_attempt_present"
+                    return {"reconciled": False, "reason": refuse_reason, "active_attempt_id": manifest_active_att}
+                eff_att_id = str(manifest_active_att)
+                eff_tok = int(active_rec.get("fencing_token") or cur_tok)
+                eff_cause = "worker_crashed"
+                eff_reason = dead_reason
+                eff_sec_loss = dead_reason
+                dead_ended_at = last_alive_iso or _utc_now_iso()
+                dead_active_recovered = True
+                ScanExecutionLease.cleanup_stale_lease(
+                    scan_id,
+                    session_dir,
+                    expected_attempt_id=eff_att_id,
+                    redis_client=redis_client,
+                )
 
         if eff_att_id is None:
             if manifest_active_att is not None:
@@ -2882,6 +3231,12 @@ def reconcile_stranded_scan_status(
 
         eff_progress = _resolve_terminal_progress(session_dir, target_status)
         eff_term_reason = cause_str or reason_str or target_status
+        resume_ok = target_status in ("interrupted", "timed_out", "stopped")
+        running_tool_updates = {
+            t_name: target_status
+            for t_name, t_val in (status_dict.get("tool_statuses") or {}).items()
+            if str(t_val or "").strip().lower() == "running"
+        }
         try:
             from core.session import update_status
             update_status(
@@ -2890,6 +3245,7 @@ def reconcile_stranded_scan_status(
                 stage=target_status,
                 tool="none",
                 progress=eff_progress,
+                tool_status=running_tool_updates or None,
                 is_completed=is_comp,
                 has_error=(target_status != "stopped"),
                 error=msg,
@@ -2903,6 +3259,9 @@ def reconcile_stranded_scan_status(
                     "secondary_ownership_loss_reason": eff_sec_loss,
                     "reconciled_stranded_state": True,
                     "manual_recovery_required": manual_rec,
+                    "execution_finished": True,
+                    "finalization_in_progress": False,
+                    "resume_eligible": resume_ok,
                     "terminal_reason": eff_term_reason,
                 },
                 force_transition=True,
@@ -2928,6 +3287,9 @@ def reconcile_stranded_scan_status(
                             merged_db_stats["active_attempt_id"] = None
                             merged_db_stats["current_tool"] = "none"
                             merged_db_stats["terminal_reason"] = eff_term_reason
+                            merged_db_stats["execution_finished"] = True
+                            merged_db_stats["finalization_in_progress"] = False
+                            merged_db_stats["resume_eligible"] = resume_ok
                             if eff_att_id:
                                 merged_db_stats["last_attempt_id"] = eff_att_id
                             sess.stats_summary = merged_db_stats
@@ -2941,6 +3303,16 @@ def reconcile_stranded_scan_status(
         attempts = dict(manifest.get("attempts") or {})
         if eff_att_id:
             rec = dict(attempts.get(eff_att_id) or {"attempt_id": eff_att_id, "fencing_token": eff_tok_int})
+            if rec.get("status") == "running":
+                rec["status"] = target_status
+                rec["reason"] = reason_str or target_status
+                eff_end = dead_ended_at or _utc_now_iso()
+                rec["ended_at"] = eff_end
+                if last_alive_iso:
+                    rec["last_heartbeat_at"] = last_alive_iso
+                calc_el = _calc_elapsed_seconds(rec.get("started_at"), eff_end)
+                if calc_el is not None:
+                    rec["elapsed_seconds"] = calc_el
             rec["reconciled_status"] = target_status
             if cause_str:
                 rec["original_abort_cause"] = cause_str
@@ -2951,6 +3323,15 @@ def reconcile_stranded_scan_status(
             rec["reconciled_at"] = _utc_now_iso()
             attempts[eff_att_id] = rec
             manifest["attempts"] = attempts
+            if target_status == "interrupted":
+                crashed_tid = rec.get("task_id")
+                if crashed_tid:
+                    superseded = list(manifest.get("superseded_task_ids") or [])
+                    if crashed_tid not in superseded:
+                        superseded.append(crashed_tid)
+                    manifest["superseded_task_ids"] = superseded[-64:]
+                    if manifest.get("expected_task_id") == crashed_tid:
+                        manifest["expected_task_id"] = None
         if manifest.get("active_attempt_id") == eff_att_id:
             manifest["active_attempt_id"] = None
         if target_status == "interrupted":
@@ -2958,7 +3339,75 @@ def reconcile_stranded_scan_status(
             manifest["manual_recovery_reason"] = eff_sec_loss or reason_str or "stranded_attempt_reconciled"
         ExecutionManifestStore.save(session_dir, manifest)
 
-        return {
+        published_partial_count = 0
+        if ingest_fn is not None and db_session_factory is not None:
+            try:
+                from core.pipeline import _collect_verified_findings_for_terminal_publish
+                from core.stage3_vulnerabilities import unify_and_save_vulnerabilities
+                from core.session import update_status as _upd_st_rec
+                v_nuc, v_wap, _prov = _collect_verified_findings_for_terminal_publish(
+                    session_dir=session_dir,
+                    scan_id=scan_id,
+                    att_id=None,
+                    tool_statuses=status_dict.get("tool_statuses") or {},
+                )
+                if v_nuc or v_wap:
+                    unified_rec = unify_and_save_vulnerabilities(
+                        session_dir,
+                        scan_id,
+                        v_nuc,
+                        v_wap,
+                        write_canonical=True,
+                        update_session_status=False,
+                        allow_network_probes=False,
+                    ) or []
+                    published_partial_count = len(unified_rec)
+                    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
+                    for v_item in unified_rec:
+                        sv = str(v_item.get("effective_severity") or v_item.get("severity") or "unknown").lower()
+                        if sv in ("informational", "none"):
+                            sev_counts["info"] += 1
+                        elif sv in sev_counts:
+                            sev_counts[sv] += 1
+                        else:
+                            sev_counts["unknown"] += 1
+                    _upd_st_rec(
+                        scan_id,
+                        status=target_status,
+                        stage=target_status,
+                        tool="none",
+                        progress=eff_progress,
+                        stage_output_counts={
+                            **({"nuclei": len(v_nuc)} if v_nuc else {}),
+                            **({"wapiti": len(v_wap)} if v_wap else {}),
+                            "normalizer": published_partial_count,
+                        },
+                        stats_update={
+                            "vulnerabilities_count": published_partial_count,
+                            "vuln_by_severity": sev_counts,
+                            "nuclei_preliminary_findings_count": len(v_nuc),
+                            "wapiti_preliminary_findings_count": len(v_wap),
+                        },
+                        force_transition=True,
+                    )
+                    target_dom = str(status_dict.get("target_domain") or manifest.get("target_domain") or "")
+                    with db_session_factory() as db_pub:
+                        ingest_fn(
+                            db_pub,
+                            scan_id,
+                            domain=target_dom or None,
+                            session_dir=session_dir,
+                            replace_existing_findings=True,
+                            override_final_status=target_status,
+                            override_stage=target_status,
+                            override_progress=eff_progress,
+                        )
+            except Exception as pub_exc:
+                logger.warning("[Lifecycle] Partial verified findings publication on reconcile failed for %s: %s", scan_id, pub_exc)
+
+        if cleanup_containers and eff_att_id:
+            cleanup_att_id = eff_att_id
+        result_payload = {
             "reconciled": True,
             "status": target_status,
             "attempt_id": eff_att_id,
@@ -2966,7 +3415,379 @@ def reconcile_stranded_scan_status(
             "original_abort_cause": cause_str or None,
             "original_abort_reason": reason_str or None,
             "secondary_ownership_loss_reason": eff_sec_loss,
+            "published_partial_findings_count": published_partial_count,
+            "dead_active_attempt_recovered": dead_active_recovered,
         }
+
+    if cleanup_att_id:
+        try:
+            from core.runner import cleanup_scan_containers
+            cleaned = cleanup_scan_containers(scan_id, attempt_id=cleanup_att_id)
+            if result_payload is not None:
+                result_payload["cleaned_containers"] = cleaned
+        except Exception as c_exc:
+            logger.warning("[Lifecycle] Container cleanup failed for %s attempt=%s: %s", scan_id, cleanup_att_id, c_exc)
+
+    return result_payload or {"reconciled": False, "reason": "unknown"}
+
+
+def cleanup_orphan_ephemeral_containers(
+    scans_dir: str,
+    redis_client: Optional[Any] = None,
+) -> List[str]:
+    """
+    Removes YemScan-managed ephemeral containers whose owning scan/attempt is no longer
+    actively executing (never touches protected containers or live leased attempts).
+    """
+    import subprocess
+    try:
+        from core.runner import get_docker_cmd, _is_protected_container_name
+    except Exception:
+        return []
+
+    docker_cmd = get_docker_cmd()
+    fmt = '{{.ID}}\t{{.Names}}\t{{.Label "yemenscan.scan_id"}}\t{{.Label "yemenscan.attempt_id"}}'
+    try:
+        res = subprocess.run(
+            [
+                docker_cmd,
+                "ps",
+                "-a",
+                "--filter",
+                "label=yemenscan.managed=true",
+                "--filter",
+                "label=yemenscan.ephemeral=true",
+                "--format",
+                fmt,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+    except Exception as exc:
+        logger.warning("[Lifecycle] Orphan container listing failed: %s", exc)
+        return []
+
+    removed: List[str] = []
+    for raw_line in res.stdout.strip().splitlines():
+        parts = raw_line.split("\t")
+        if len(parts) < 2:
+            continue
+        cid = parts[0].strip()
+        cname = parts[1].strip()
+        scan_id = parts[2].strip() if len(parts) > 2 else ""
+        attempt_id = parts[3].strip() if len(parts) > 3 else ""
+        if not cid or not scan_id or _is_protected_container_name(cname):
+            continue
+
+        session_dir = os.path.join(scans_dir, scan_id) if scans_dir else ""
+        holder, is_stale = ScanExecutionLease.read_active_lease(
+            scan_id, session_dir, redis_client=redis_client
+        )
+        if holder and not is_stale:
+            holder_att = str(holder.get("attempt_id") or "")
+            if not (attempt_id and holder_att and attempt_id != holder_att):
+                continue  # Live owner; never touch
+        else:
+            if session_dir and os.path.isdir(session_dir):
+                manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+                active_att = manifest.get("active_attempt_id")
+                status_dict: Dict[str, Any] = {}
+                st_path = os.path.join(session_dir, "status.json")
+                if os.path.isfile(st_path):
+                    try:
+                        with open(st_path, "r", encoding="utf-8") as sf:
+                            status_dict = json.load(sf) or {}
+                    except Exception:
+                        status_dict = {}
+                if active_att and (not attempt_id or attempt_id == str(active_att)):
+                    is_dead, _, _ = _is_active_attempt_provably_dead(
+                        scan_id=scan_id,
+                        session_dir=session_dir,
+                        manifest=manifest,
+                        active_attempt_id=str(active_att),
+                        status_dict=status_dict,
+                        redis_client=redis_client,
+                    )
+                    if not is_dead:
+                        continue  # Active attempt not provably dead; fail closed
+
+        try:
+            rm_res = subprocess.run(
+                [docker_cmd, "rm", "-f", cid],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if rm_res.returncode == 0:
+                removed.append(cname)
+        except Exception:
+            pass
+    return removed
+
+
+def _heal_non_running_scan_artifacts(
+    session_dir: str,
+    scan_id: str,
+    status_dict: Dict[str, Any],
+    *,
+    db_session_factory: Optional[Callable[[], Any]] = None,
+    redis_client: Optional[Any] = None,
+) -> bool:
+    """
+    Heals stale execution artifacts (expired lease file, dead `active_attempt_id`,
+    unsuperseded crashed `expected_task_id`, `tool_statuses` still marked `running`,
+    or `resume_eligible=False` on a finished resumable scan) left behind when a scan
+    was already closed to a non-running state (e.g., by legacy startup/cancel cleanup).
+    """
+    if not session_dir or not os.path.isdir(session_dir):
+        return False
+
+    changed = False
+    cur_st = str((status_dict or {}).get("status") or "").strip().lower()
+    if cur_st in ("running", "queued", "pending", ""):
+        return False
+
+    with _interprocess_manifest_lock(session_dir, create_dir=False):
+        if ScanExecutionLease.is_actively_locked(scan_id, session_dir, redis_client=redis_client):
+            return False
+
+        if ScanExecutionLease.cleanup_stale_lease(scan_id, session_dir, redis_client=redis_client):
+            changed = True
+
+        m_path = ExecutionManifestStore.path_for(session_dir)
+        if os.path.isfile(m_path):
+            manifest = ExecutionManifestStore.load(session_dir, scan_id=scan_id)
+            active_att = manifest.get("active_attempt_id")
+            if active_att:
+                is_dead, dead_reason, last_alive_iso = _is_active_attempt_provably_dead(
+                    scan_id=scan_id,
+                    session_dir=session_dir,
+                    manifest=manifest,
+                    active_attempt_id=str(active_att),
+                    status_dict=status_dict,
+                    redis_client=redis_client,
+                )
+                if is_dead:
+                    attempts = dict(manifest.get("attempts") or {})
+                    rec = dict(attempts.get(str(active_att)) or {"attempt_id": str(active_att)})
+                    target_att_st = "cancelled" if cur_st in ("stopped", "cancelled") else "interrupted"
+                    eff_end = last_alive_iso or _utc_now_iso()
+                    rec["status"] = target_att_st
+                    rec["reason"] = dead_reason or "worker_lease_expired"
+                    rec["ended_at"] = eff_end
+                    if last_alive_iso:
+                        rec["last_heartbeat_at"] = last_alive_iso
+                    calc_el = _calc_elapsed_seconds(rec.get("started_at"), eff_end)
+                    if calc_el is not None:
+                        rec["elapsed_seconds"] = calc_el
+                    attempts[str(active_att)] = rec
+                    manifest["attempts"] = attempts
+                    manifest["active_attempt_id"] = None
+                    crashed_tid = rec.get("task_id")
+                    if crashed_tid:
+                        superseded = list(manifest.get("superseded_task_ids") or [])
+                        if crashed_tid not in superseded:
+                            superseded.append(crashed_tid)
+                        manifest["superseded_task_ids"] = superseded[-64:]
+                        if manifest.get("expected_task_id") == crashed_tid:
+                            manifest["expected_task_id"] = None
+                    ExecutionManifestStore.save(session_dir, manifest)
+                    changed = True
+
+        tool_statuses = (status_dict or {}).get("tool_statuses") or {}
+        running_tools = {
+            t_name: cur_st
+            for t_name, t_val in tool_statuses.items()
+            if str(t_val or "").strip().lower() == "running"
+        }
+        needs_resume_flag = (
+            cur_st in RESUMABLE_SCAN_STATUSES
+            and (status_dict or {}).get("resume_eligible") is False
+            and (status_dict or {}).get("finalization_in_progress") is not True
+        )
+        if running_tools or needs_resume_flag:
+            extra_upd: Dict[str, Any] = {}
+            if cur_st in RESUMABLE_SCAN_STATUSES:
+                extra_upd["resume_eligible"] = True
+                extra_upd["execution_finished"] = True
+                extra_upd["finalization_in_progress"] = False
+            try:
+                from core.session import update_status
+                update_status(
+                    scan_id,
+                    status=cur_st,
+                    stage=str((status_dict or {}).get("current_stage") or cur_st),
+                    tool="none",
+                    tool_status=running_tools or None,
+                    clear_active_attempt=True,
+                    extra_fields=extra_upd or None,
+                    force_transition=True,
+                )
+                changed = True
+            except Exception as exc:
+                logger.warning("[Lifecycle] Healing status.json failed for %s: %s", scan_id, exc)
+
+            if db_session_factory is not None and cur_st in RESUMABLE_SCAN_STATUSES:
+                try:
+                    from models import ScanSessions
+                    with db_session_factory() as db_sess:
+                        sess = db_sess.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
+                        if sess is not None:
+                            merged_stats = dict(sess.stats_summary or {}) if isinstance(sess.stats_summary, dict) else {}
+                            if (
+                                merged_stats.get("resume_eligible") is not True
+                                or merged_stats.get("active_attempt_id") is not None
+                            ):
+                                merged_stats["resume_eligible"] = True
+                                merged_stats["active_attempt_id"] = None
+                                sess.stats_summary = merged_stats
+                                db_sess.commit()
+                except Exception as db_exc:
+                    logger.warning("[Lifecycle] Healing DB stats_summary failed for %s: %s", scan_id, db_exc)
+
+    return changed
+
+
+def reconcile_all_stranded_scans(
+    scans_dir: str,
+    db_session_factory: Optional[Callable[[], Any]] = None,
+    ingest_fn: Optional[Callable[..., Any]] = None,
+    redis_client: Optional[Any] = None,
+    cleanup_orphan_containers: bool = True,
+) -> Dict[str, Any]:
+    """
+    Scans `scans_dir` (and optionally PostgreSQL `scan_sessions`) to reconcile
+    all stranded `running`/`queued`/`pending` scans, heal stale artifacts on already
+    non-running scans, and reap orphaned ephemeral containers.
+    """
+    checked = 0
+    reconciled: List[Dict[str, Any]] = []
+    healed_non_running: List[str] = []
+    db_synced: List[Dict[str, Any]] = []
+    reconciled_ids = set()
+
+    if scans_dir and os.path.isdir(scans_dir):
+        for entry in sorted(os.listdir(scans_dir)):
+            sdir = os.path.join(scans_dir, entry)
+            if not os.path.isdir(sdir):
+                continue
+            st_path = os.path.join(sdir, "status.json")
+            if not os.path.isfile(st_path):
+                continue
+            checked += 1
+            try:
+                with open(st_path, "r", encoding="utf-8") as sf:
+                    st_data = json.load(sf) or {}
+            except Exception:
+                continue
+            cur_st = str(st_data.get("status") or "").strip().lower()
+            scan_id = str(st_data.get("scan_id") or entry)
+            if cur_st not in ("running", "queued", "pending"):
+                try:
+                    if _heal_non_running_scan_artifacts(
+                        sdir,
+                        scan_id,
+                        st_data,
+                        db_session_factory=db_session_factory,
+                        redis_client=redis_client,
+                    ):
+                        healed_non_running.append(scan_id)
+                except Exception as exc:
+                    logger.warning("[Lifecycle] Non-running artifact healing failed for %s: %s", scan_id, exc)
+                continue
+            try:
+                rec = reconcile_stranded_scan_status(
+                    sdir,
+                    scan_id,
+                    db_session_factory=db_session_factory,
+                    redis_client=redis_client,
+                    ingest_fn=ingest_fn,
+                    cleanup_containers=True,
+                )
+                if isinstance(rec, dict) and rec.get("reconciled"):
+                    reconciled_ids.add(scan_id)
+                    reconciled.append({"scan_id": scan_id, **rec})
+            except Exception as exc:
+                logger.warning("[Lifecycle] Startup/periodic reconcile failed for %s: %s", scan_id, exc)
+
+    if db_session_factory is not None:
+        try:
+            from models import ScanSessions
+            with db_session_factory() as db_sess:
+                rows = (
+                    db_sess.query(ScanSessions)
+                    .filter(ScanSessions.status.in_(("running", "queued", "pending")))
+                    .all()
+                )
+                dirty = False
+                for sess in rows:
+                    sid = str(sess.scan_id or "")
+                    if not sid or sid in reconciled_ids:
+                        continue
+                    sdir = os.path.join(scans_dir, sid) if scans_dir else ""
+                    if not sdir or not os.path.isdir(sdir):
+                        continue
+                    if ScanExecutionLease.is_actively_locked(sid, sdir, redis_client=redis_client):
+                        continue
+                    st_path = os.path.join(sdir, "status.json")
+                    if not os.path.isfile(st_path):
+                        continue
+                    try:
+                        with open(st_path, "r", encoding="utf-8") as sf:
+                            disk_st = json.load(sf) or {}
+                    except Exception:
+                        continue
+                    d_status = str(disk_st.get("status") or "").strip().lower()
+                    if d_status in ("running", "queued", "pending", ""):
+                        continue
+                    sess.status = d_status
+                    sess.current_stage = str(disk_st.get("current_stage") or d_status)
+                    try:
+                        raw_p = disk_st.get("progress_percentage", disk_st.get("progress", sess.progress))
+                        if raw_p is not None:
+                            sess.progress = int(raw_p)
+                    except (TypeError, ValueError):
+                        pass
+                    merged_stats = dict(sess.stats_summary or {}) if isinstance(sess.stats_summary, dict) else {}
+                    merged_stats["active_attempt_id"] = None
+                    merged_stats["current_tool"] = str(disk_st.get("current_tool") or "none")
+                    merged_stats["execution_finished"] = bool(disk_st.get("execution_finished", d_status in TERMINAL_STATUSES))
+                    merged_stats["finalization_in_progress"] = bool(disk_st.get("finalization_in_progress", False))
+                    if "resume_eligible" in disk_st:
+                        merged_stats["resume_eligible"] = bool(disk_st.get("resume_eligible"))
+                    if disk_st.get("terminal_reason"):
+                        merged_stats["terminal_reason"] = disk_st.get("terminal_reason")
+                    sess.stats_summary = merged_stats
+                    if d_status in TERMINAL_STATUSES and sess.completed_at is None:
+                        sess.completed_at = datetime.now(timezone.utc)
+                    dirty = True
+                    db_synced.append({"scan_id": sid, "status": d_status})
+                if dirty:
+                    db_sess.commit()
+        except Exception as db_exc:
+            logger.warning("[Lifecycle] DB stranded scan sync failed: %s", db_exc)
+
+    cleaned_containers: List[str] = []
+    if cleanup_orphan_containers and scans_dir:
+        try:
+            cleaned_containers = cleanup_orphan_ephemeral_containers(
+                scans_dir, redis_client=redis_client
+            )
+        except Exception as exc:
+            logger.warning("[Lifecycle] Orphan container cleanup failed: %s", exc)
+
+    return {
+        "checked": checked,
+        "reconciled": reconciled,
+        "healed_non_running": healed_non_running,
+        "db_synced": db_synced,
+        "cleaned_containers": cleaned_containers,
+    }
 
 
 # ---------------------------------------------------------------------------

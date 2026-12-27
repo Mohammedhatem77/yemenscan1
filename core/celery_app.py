@@ -52,6 +52,7 @@ CISA_KEV_SYNC_INTERVAL_SECONDS = float(os.getenv("CISA_KEV_SYNC_INTERVAL_SECONDS
 FIRST_EPSS_SYNC_INTERVAL_SECONDS = float(os.getenv("FIRST_EPSS_SYNC_INTERVAL_SECONDS", "86400"))   # Daily (24h, independent of NVD)
 NVD_REFRESH_INTERVAL_SECONDS = float(os.getenv("NVD_REFRESH_INTERVAL_SECONDS", "43200"))           # Every 12h (fast retry for incomplete + 7d TTL for Analyzed)
 MITRE_CWE_CHECK_INTERVAL_SECONDS = float(os.getenv("MITRE_CWE_CHECK_INTERVAL_SECONDS", "604800"))  # Weekly release version check
+STRANDED_SCAN_RECONCILE_INTERVAL_SECONDS = float(os.getenv("STRANDED_SCAN_RECONCILE_INTERVAL_SECONDS", "180"))  # Every 3m reaper
 
 celery_app = Celery(
     "yemenscan",
@@ -101,6 +102,10 @@ celery_app.conf.update(
         "check-mitre-cwe-release": {
             "task": "yemenscan.tasks.check_mitre_cwe_release",
             "schedule": MITRE_CWE_CHECK_INTERVAL_SECONDS,
+        },
+        "reconcile-stranded-scans-periodic": {
+            "task": "yemenscan.tasks.reconcile_stranded_scans",
+            "schedule": STRANDED_SCAN_RECONCILE_INTERVAL_SECONDS,
         },
     },
 )

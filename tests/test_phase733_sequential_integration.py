@@ -757,7 +757,7 @@ def test_06_egress_controller_positive_and_negative_controls(monkeypatch):
          ):
         ok_inf, msg_inf = probe_docker_egress_controller_live(ctrl, ["http"], ["juice-shop"])
         assert ok_inf is False
-        assert "infra_container_attached_to_lab_network" in msg_inf
+        assert "infra_container_attached_to_egress_network" in msg_inf
 
 
 def test_07_headless_probe_dood_shared_path_and_cleanup(monkeypatch):
@@ -856,7 +856,7 @@ def test_08_unified_comprehensive_sequential_policy_and_wapiti_naabu():
         assert wp["configuration"]["max_parameters"] == 120
         assert wp["configuration"]["max_links_per_page"] == 150
         assert wp["configuration"]["max_files_per_dir"] == 120
-        assert wp["configuration"]["timeout_seconds"] == 15
+        assert wp["configuration"]["timeout_seconds"] == 10
         for deep_mod in ("http_headers", "csp", "cookieflags", "csrf", "redirect", "sql", "xss", "file", "ssrf", "crlf", "ldap"):
             assert deep_mod in wp["enabled_modules"]
         assert len(jp["coverage_ownership"]["wapiti"]["capabilities"]) >= 10
@@ -950,7 +950,7 @@ def test_08_unified_comprehensive_sequential_policy_and_wapiti_naabu():
             ("--max-parameters", "120"),
             ("--max-links-per-page", "150"),
             ("--max-files-per-dir", "120"),
-            ("-t", "15"),
+            ("-t", "10"),
             ("-l", "2"),
             ("-dr", "2"),
         ):

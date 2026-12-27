@@ -196,7 +196,7 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
             "description": meta.get("description"),
             "abstraction": meta.get("abstraction"),
             "status": meta.get("status"),
-            "cwe_version": CWE_CONTENT_VERSION,
+            "cwe_version": cwe_kb.CWE_CONTENT_VERSION,
             "mapping_usage": meta.get("mapping_usage"),
             "mapping_rationale": meta.get("mapping_rationale"),
             "owasp_2025": ow25,
@@ -239,12 +239,12 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
         db=db,
         source_name="mitre_cwe",
         source_url="https://cwe-api.mitre.org/api/v1/",
-        source_version=CWE_CONTENT_VERSION,
-        source_published_at=CWE_CONTENT_DATE,
+        source_version=cwe_kb.CWE_CONTENT_VERSION,
+        source_published_at=cwe_kb.CWE_CONTENT_DATE,
         record_count=len(rows),
         status="VERIFIED",
         succeeded=True,
-        details=REFERENCE_METADATA,
+        details=cwe_kb.REFERENCE_METADATA,
     )
     _record_sync_metadata(
         db=db,
@@ -676,7 +676,7 @@ def ensure_cwe_definition(
             description=kb_meta.get("description"),
             abstraction=kb_meta.get("abstraction"),
             status=kb_meta.get("status"),
-            cwe_version=CWE_CONTENT_VERSION,
+            cwe_version=cwe_kb.CWE_CONTENT_VERSION,
             mapping_usage=kb_meta.get("mapping_usage"),
             mapping_rationale=kb_meta.get("mapping_rationale"),
             owasp_2025=ow25,
@@ -714,7 +714,7 @@ def ensure_cwe_definition(
         description=remote.get("description"),
         abstraction=remote.get("abstraction"),
         status=remote.get("status"),
-        cwe_version=CWE_CONTENT_VERSION,
+        cwe_version=cwe_kb.CWE_CONTENT_VERSION,
         mapping_usage=remote.get("mapping_usage"),
         mapping_rationale=remote.get("mapping_rationale"),
         owasp_2025=ow_direct["owasp_2025_categories"],
@@ -1640,9 +1640,9 @@ def enrich_cve_batch(
                 prov["mitre_cwe"] = {
                     "source_name": "MITRE CWE",
                     "source_url": (cwe_meta or {}).get("source_url") or f"https://cwe.mitre.org/data/definitions/{primary_cwe.split('-')[1]}.html",
-                    "source_version": CWE_CONTENT_VERSION,
+                    "source_version": cwe_kb.CWE_CONTENT_VERSION,
                     "source_record_id": primary_cwe,
-                    "source_last_modified": CWE_CONTENT_DATE,
+                    "source_last_modified": cwe_kb.CWE_CONTENT_DATE,
                     "fetched_at": now_iso,
                     "last_successful_sync": now_iso,
                     "verification_status": cat.cwe_status,
@@ -1662,8 +1662,8 @@ def enrich_cve_batch(
                     cat.cwe_status = cwe_policy["cwe_status"]
                     prov["mitre_cwe"] = {
                         "source_name": "MITRE CWE",
-                        "source_version": CWE_CONTENT_VERSION,
-                        "source_last_modified": CWE_CONTENT_DATE,
+                        "source_version": cwe_kb.CWE_CONTENT_VERSION,
+                        "source_last_modified": cwe_kb.CWE_CONTENT_DATE,
                         "fetched_at": now_iso,
                         "verification_status": cat.cwe_status,
                         "cwe_mapping_usage": cwe_policy["cwe_mapping_usage"],
@@ -1766,6 +1766,37 @@ def enrich_cve_batch(
                 record_count=nvd_records_ok,
                 status="VERIFIED",
                 succeeded=True,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    if epss_map and not epss_api_failed:
+        try:
+            latest_epss_date: Optional[str] = None
+            epss_ver: Optional[str] = None
+            for ev in epss_map.values():
+                if not isinstance(ev, dict):
+                    continue
+                d_val = ev.get("epss_date")
+                if d_val and (latest_epss_date is None or str(d_val)[:10] > latest_epss_date):
+                    latest_epss_date = str(d_val)[:10]
+                if not epss_ver and ev.get("source_version"):
+                    epss_ver = str(ev["source_version"])
+            _record_sync_metadata(
+                db=db,
+                source_name="first_epss",
+                source_url=FIRST_EPSS_API_URL,
+                source_version=epss_ver or "1.0",
+                source_published_at=latest_epss_date,
+                record_count=len(epss_map),
+                status="VERIFIED",
+                succeeded=True,
+                details={
+                    "source_trigger": "enrich_cve_batch",
+                    "requested": len(to_process),
+                    "updated": len(epss_map),
+                },
             )
             db.commit()
         except Exception:

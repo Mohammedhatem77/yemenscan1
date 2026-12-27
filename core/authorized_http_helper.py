@@ -152,17 +152,36 @@ def _default_direct_http_get(
     url: str,
     timeout: float = 5.0,
     verify_ssl: bool = False,
+    max_body_bytes: int = 2097152,
 ) -> Optional[Tuple[int, Dict[str, str], str]]:
+    cap = max(1024, min(4194304, int(max_body_bytes or 2097152)))
     resp = requests.get(
         url,
         timeout=timeout,
         verify=verify_ssl,
         allow_redirects=False,
         headers=_DEFAULT_HEADERS,
+        stream=True,
     )
     try:
         hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-        return int(resp.status_code), hdrs, resp.text or ""
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                break
+            remaining = cap - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                total += remaining
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        enc = resp.encoding or "utf-8"
+        return int(resp.status_code), hdrs, raw.decode(enc, errors="replace")
     finally:
         resp.close()
 
@@ -188,6 +207,7 @@ class AuthorizedHttpFetcher:
         timeout: float = 5.0,
         scan_id: Optional[str] = None,
         custom_http_get_fn: Optional[Callable[[str, float, bool], Optional[Tuple[int, Dict[str, str], str]]]] = None,
+        max_body_bytes: int = 2097152,
     ) -> None:
         self.origin = (origin or "").strip().rstrip("/")
         self.authorized_scopes = [str(s).strip() for s in authorized_scopes if str(s).strip()]
@@ -199,6 +219,7 @@ class AuthorizedHttpFetcher:
         self.timeout = max(1.0, float(timeout or 5.0))
         self.scan_id = scan_id
         self.custom_http_get_fn = custom_http_get_fn
+        self.max_body_bytes = max(1024, min(4194304, int(max_body_bytes or 2097152)))
         self._cache: Dict[str, HelperFetchResult] = {}
 
         sp = urlsplit(self.origin)
@@ -358,7 +379,7 @@ class AuthorizedHttpFetcher:
                         "authorized_ports": auth_ports,
                         "verify_ssl": self.verify_ssl,
                         "timeout": self.timeout,
-                        "max_body_bytes": 2097152,
+                        "max_body_bytes": self.max_body_bytes,
                         "urls": urls,
                     },
                     rf,
@@ -591,7 +612,12 @@ class AuthorizedHttpFetcher:
                 self.scan_id,
                 state="running_silent",
             )
-            res = _default_direct_http_get(u, timeout=self.timeout, verify_ssl=self.verify_ssl)
+            res = _default_direct_http_get(
+                u,
+                timeout=self.timeout,
+                verify_ssl=self.verify_ssl,
+                max_body_bytes=self.max_body_bytes,
+            )
             if not res or len(res) < 3:
                 out = HelperFetchResult(
                     url=u,

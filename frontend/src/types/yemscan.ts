@@ -38,6 +38,9 @@ export type ScanStageStatus =
   | 'Pending'
   | 'Running'
   | 'Completed'
+  | 'Partial'
+  | 'Not Applicable'
+  | 'Timed Out'
   | 'Failed'
   | 'Blocked'
   | 'Skipped'
@@ -125,6 +128,9 @@ export interface FindingItem {
   cveIds?: string[];
   cweId?: string;
   cweIds?: string[];
+  cweStatus?: string;
+  cweMappingSource?: string;
+  cweReviewNotes?: string[];
   owaspCategory?: string;
   owasp2025Categories?: string[];
   owasp2021Categories?: string[];

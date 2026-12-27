@@ -341,6 +341,7 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp_category ON vulnerability_catalog (owasp_category);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_refs_gin ON vulnerability_catalog USING gin (reference_links);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cwe_ids_gin ON vulnerability_catalog USING gin (cwe_ids);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_identity_key ON vulnerability_catalog ((source_provenance->>'catalog_identity_key')) WHERE cve_id IS NULL;",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_finding_id ON finding_cve_links (finding_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_catalog_id ON finding_cve_links (catalog_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_cve_id ON finding_cve_links (cve_id);",

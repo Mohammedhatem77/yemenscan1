@@ -29,6 +29,37 @@ NUCLEI_VERSIONS_DIR = os.path.join(NUCLEI_STORAGE_DIR, "versions")
 NUCLEI_STAGING_DIR = os.path.join(NUCLEI_STORAGE_DIR, "staging")
 NUCLEI_OFFICIAL_REPO_URL = "https://github.com/projectdiscovery/nuclei-templates.git"
 
+
+def resolve_writable_nuclei_cache_dir() -> str:
+    """
+    Returns a writable directory OUTSIDE immutable template snapshots for
+    tamper-evident verification & readiness caches.
+    Supports read-only `./storage:ro` mounts (e.g. docker-compose.lab-dev.yml)
+    by falling back cleanly to `scans/.nuclei_cache`.
+    """
+    env_dir = (os.getenv("YEMENSCAN_NUCLEI_CACHE_DIR") or "").strip()
+    candidates = [env_dir] if env_dir else []
+    candidates.extend([
+        os.path.join(NUCLEI_STORAGE_DIR, ".cache"),
+        os.path.join(BASE_DIR, "scans", ".nuclei_cache"),
+    ])
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, f".write_probe_{os.getpid()}")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            return cand
+        except OSError:
+            continue
+    return os.path.join(BASE_DIR, "scans", ".nuclei_cache")
+
+
+NUCLEI_CACHE_DIR = resolve_writable_nuclei_cache_dir()
+
 # Pinned Container Image and Versioning Identifiers
 NUCLEI_DOCKER_IMAGE = "projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
 NUCLEI_ENGINE_VERSION = "v3.11.1"

@@ -143,14 +143,14 @@ def _run_nuclei_takeover_check(
                         except Exception:
                             pass
         if not ok and output:
-            print(f"[Scope Guard] ⚠️ Nuclei Takeover تنبيه تشغيل: {output.strip()[:200]}", flush=True)
+            print(f"[Scope Guard] [!] Nuclei Takeover execution warning: {output.strip()[:200]}", flush=True)
         print(
-            f"[Scope Guard] ✅ Nuclei Takeover: وجد {len(findings)} ثغرة محتملة في الأصول الخارجية.",
+            f"[Scope Guard] [+] Nuclei Takeover: found {len(findings)} potential finding(s) on external assets.",
             flush=True
         )
         return ok, findings
     except Exception as exc:
-        print(f"[Scope Guard] ⚠️ Nuclei Takeover فشل: {exc}", flush=True)
+        print(f"[Scope Guard] [!] Nuclei Takeover failed: {exc}", flush=True)
         return False, []
 
 # ---------------------------------------------------------------------------
@@ -224,17 +224,6 @@ def run_stage1_pipeline(scan_id: str, domain: Optional[str] = None) -> Dict[str,
     clean_domain = decision.effective_host
     is_local_lab = decision.authorization.authorization_mode == "local_lab"
 
-    # ── Stage 0: WAF Detection & Scope-Guarded Origin IP Discovery ──────────
-    waf_file = os.path.join(session_dir, "waf_bypass.json")
-    if (not is_local_lab) and decision.parsed.target_kind == "domain" and (not os.path.exists(waf_file)):
-        try:
-            from core.origin_recon import run_origin_recon
-            waf_result = run_origin_recon(clean_domain)
-            with open(waf_file, "w", encoding="utf-8") as wf:
-                json.dump(waf_result, wf, ensure_ascii=False, indent=2)
-        except Exception as ex:
-            print(f"[!] Warning: Origin recon error in Stage 0: {ex}", flush=True)
-
     update_status(
         scan_id,
         status="running",
@@ -247,8 +236,47 @@ def run_stage1_pipeline(scan_id: str, domain: Optional[str] = None) -> Dict[str,
     sub_input = target_domain if (is_local_lab or decision.parsed.target_kind != "domain") else clean_domain
     ok_sub, subdomains = run_subfinder(sub_input, session_dir, scan_id)
 
-    # 2. Naabu
-    naabu_targets = [clean_domain] + [s for s in subdomains if s.lower() != clean_domain.lower()]
+    # ── Post-Subfinder Passive WAF/CDN Detection & Origin Exposure Discovery ──────────
+    waf_file = os.path.join(session_dir, "waf_bypass.json")
+    waf_result: Optional[Dict[str, Any]] = None
+    if (not is_local_lab) and decision.parsed.target_kind == "domain":
+        if os.path.exists(waf_file):
+            try:
+                with open(waf_file, "r", encoding="utf-8") as wf:
+                    waf_result = json.load(wf)
+            except Exception:
+                waf_result = None
+        else:
+            try:
+                from core.origin_recon import run_origin_recon
+                waf_result = _invoke_with_supported_kwargs(
+                    run_origin_recon,
+                    clean_domain,
+                    additional_subdomains=subdomains,
+                )
+                with open(waf_file, "w", encoding="utf-8") as wf:
+                    json.dump(waf_result, wf, ensure_ascii=False, indent=2)
+            except Exception as ex:
+                print(f"[!] Warning: Origin recon error after Subfinder: {ex}", flush=True)
+
+    # 2. Naabu (root + Subfinder subdomains + newly uncovered direct in-scope subdomains)
+    naabu_targets: List[str] = [clean_domain]
+    seen_naabu = {clean_domain.lower()}
+    for s in subdomains:
+        s_low = str(s).strip().lower()
+        if s_low and s_low not in seen_naabu:
+            seen_naabu.add(s_low)
+            naabu_targets.append(s)
+
+    if isinstance(waf_result, dict) and isinstance(waf_result.get("discovered_direct_subdomains"), list):
+        from core.stage1_discovery import normalize_and_validate_subdomain
+        for cand_sub in waf_result["discovered_direct_subdomains"]:
+            if not isinstance(cand_sub, str):
+                continue
+            norm_sub = normalize_and_validate_subdomain(cand_sub, clean_domain)
+            if norm_sub and norm_sub.lower() not in seen_naabu:
+                seen_naabu.add(norm_sub.lower())
+                naabu_targets.append(norm_sub)
     target_ports_list: Optional[List[int]] = None
     if decision.effective_port:
         target_ports_list = [int(decision.effective_port)]
@@ -381,7 +409,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
 
     if excluded_count > 0:
         print(
-            f"[Scope Guard] 🛡️ استبعاد كامل: تم استبعاد {excluded_count} أصل تابع لطرف ثالث من كافة الفحوصات الأمنية (سياسة Zero-Touch).",
+            f"[Scope Guard] Excluded {excluded_count} third-party asset(s) from all security checks (Zero-Touch policy).",
             flush=True
         )
 
@@ -399,7 +427,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
             cleanup_scan_containers(scan_id)
             raise
         except Exception as wap_err:
-            print(f"[!] تعذر إكمال Wapiti DAST ({wap_err})؛ المتابعة نحو Unified DAST Input Inventory وNuclei دون توقف.", flush=True)
+            print(f"[!] Could not complete Wapiti DAST ({wap_err}); continuing to Unified DAST Input Inventory and Nuclei.", flush=True)
             ok_wap = False
             wapiti_findings = []
             w_meta_fallback = os.path.join(session_dir, "wapiti_metadata.json")
@@ -410,14 +438,14 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
                 except Exception:
                     pass
     else:
-        print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Wapiti DAST.", flush=True)
+        print("[Scope Guard] [!] No in-scope assets found - skipping Wapiti DAST.", flush=True)
 
     # ── 2. أصول الطرف الثالث — مستبعدة كلياً من أي فحص شبكي (Zero-Touch Policy) ─────
     takeover_findings: List[Dict[str, Any]] = []
 
     if third_party_urls:
         print(
-            f"[Scope Guard] 🛡️ استبعاد كامل: تم استبعاد {len(third_party_urls)} أصل تابع لطرف ثالث من الفحص الأمني (اكتفاء بالتصنيف وجرد الأصول).",
+            f"[Scope Guard] Excluded {len(third_party_urls)} third-party asset(s) from security scanning (classification and inventory only).",
             flush=True
         )
 
@@ -459,7 +487,7 @@ def run_stage3_pipeline(scan_id: str, scan_profile: str = "comprehensive") -> Di
                 cleanup_scan_containers(scan_id)
                 raise
     else:
-        print("[Scope Guard] ⚠️ لا توجد أصول داخلية — تخطي فحص Nuclei CVE.", flush=True)
+        print("[Scope Guard] [!] No in-scope assets found - skipping Nuclei CVE scan.", flush=True)
 
     # ── 4. توحيد النتائج وحفظها ──────────────────────────────────────────────
     unify_and_save_vulnerabilities(session_dir, scan_id, nuclei_findings, wapiti_findings)
@@ -652,8 +680,8 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
             active_urls = scoped["in_scope_urls"]
             if scoped["excluded_count"] > 0:
                 print(
-                    f"[Scope Guard] Kiterunner: استبعاد {scoped['excluded_count']} "
-                    f"أصل تابع لطرف ثالث — الفحص على {scoped['in_scope_count']} أصل داخلي فقط.",
+                    f"[Scope Guard] Kiterunner: excluded {scoped['excluded_count']} "
+                    f"third-party asset(s) - scanning {scoped['in_scope_count']} in-scope asset(s) only.",
                     flush=True
                 )
         if not active_urls:
@@ -699,7 +727,7 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
         third_party_urls = scoped["third_party_urls"]
         if scoped["excluded_count"] > 0:
             print(
-                f"[Scope Guard] Nuclei: استبعاد {scoped['excluded_count']} أصل تابع لطرف ثالث من الفحص (سياسة Zero-Touch).",
+                f"[Scope Guard] Nuclei: excluded {scoped['excluded_count']} third-party asset(s) from scan (Zero-Touch policy).",
                 flush=True
             )
 
@@ -732,8 +760,8 @@ def run_tool_in_session(scan_id: str, tool_name: str, options: Optional[Dict[str
             active_urls = scoped["in_scope_urls"]
             if scoped["excluded_count"] > 0:
                 print(
-                    f"[Scope Guard] Wapiti: استبعاد {scoped['excluded_count']} "
-                    f"أصل تابع لطرف ثالث — DAST على {scoped['in_scope_count']} أصل داخلي فقط.",
+                    f"[Scope Guard] Wapiti: excluded {scoped['excluded_count']} "
+                    f"third-party asset(s) - DAST on {scoped['in_scope_count']} in-scope asset(s) only.",
                     flush=True
                 )
         if not active_urls:

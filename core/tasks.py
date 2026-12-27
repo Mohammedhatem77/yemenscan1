@@ -248,7 +248,7 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
         task_id=task_id,
         owner=default_worker_owner(),
         domain=domain,
-        ttl_seconds=float(budget_plan.get("lease_ttl_seconds") or 120.0),
+        ttl_seconds=float(budget_plan.get("lease_ttl_seconds") or 300.0),
         db_session_factory=SessionLocal,
     )
     if not acquired or identity is None or lease is None:
@@ -563,7 +563,7 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
     finally:
         if reconcile_ctx is not None:
             try:
-                reconcile_stranded_scan_status(
+                rec_res = reconcile_stranded_scan_status(
                     session_dir,
                     scan_id,
                     expected_attempt_id=identity.attempt_id,
@@ -572,7 +572,18 @@ def celery_run_full_pipeline(self, domain: str, scan_id: str, scan_profile: str 
                     primary_reason=reconcile_ctx.get("primary_reason"),
                     secondary_ownership_loss_reason=reconcile_ctx.get("secondary_ownership_loss_reason"),
                     db_session_factory=SessionLocal,
+                    ingest_fn=ingest_scan_from_directory,
                 )
+                if isinstance(rec_res, dict) and rec_res.get("reconciled"):
+                    logger.info(
+                        "[Celery Worker] Reconciled stranded scan %s attempt=%s -> status=%s",
+                        scan_id, identity.attempt_id, rec_res.get("status"),
+                    )
+                else:
+                    logger.warning(
+                        "[Celery Worker] Stranded scan reconciliation skipped for %s attempt=%s: %s",
+                        scan_id, identity.attempt_id, rec_res,
+                    )
             except Exception as rec_exc:
                 logger.warning("[Celery Worker] Stranded scan reconciliation skipped/failed for %s: %s", scan_id, rec_exc)
 
@@ -720,7 +731,7 @@ def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
         clear_active_execution_context(scan_id)
         if stage_reconcile_ctx is not None:
             try:
-                reconcile_stranded_scan_status(
+                rec_res = reconcile_stranded_scan_status(
                     session_dir,
                     scan_id,
                     expected_attempt_id=identity.attempt_id,
@@ -730,8 +741,18 @@ def _run_stage_with_lease(scan_id: str, task_obj: Any, fn) -> Any:
                     secondary_ownership_loss_reason=stage_reconcile_ctx.get("secondary_ownership_loss_reason"),
                     db_session_factory=SessionLocal,
                 )
-            except Exception:
-                pass
+                if isinstance(rec_res, dict) and rec_res.get("reconciled"):
+                    logger.info(
+                        "[Celery Worker] Reconciled stranded scan %s attempt=%s -> status=%s",
+                        scan_id, identity.attempt_id, rec_res.get("status"),
+                    )
+                else:
+                    logger.warning(
+                        "[Celery Worker] Stranded scan reconciliation skipped for %s attempt=%s: %s",
+                        scan_id, identity.attempt_id, rec_res,
+                    )
+            except Exception as rec_exc:
+                logger.warning("[Celery Worker] Stranded scan reconciliation skipped/failed for %s: %s", scan_id, rec_exc)
 
 
 @celery_app.task(bind=True, name="yemenscan.tasks.stage1_discovery")
@@ -807,10 +828,11 @@ def celery_run_standalone_tool(
         if os.path.isfile(os.path.join(session_dir, "status.json")):
             get_session_execution_context(session_dir)
     except TargetValidationError as ve:
-        err = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
-        logger.error("[Celery Worker] %s", err)
-        update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err, log_message=err)
-        raise ValueError(err)
+        err_ui = f"فشل التحقق الأمني داخل عامل Celery للهدف: {str(ve)}"
+        err_console = f"Target security validation failed inside Celery worker: {str(ve)}"
+        logger.error("[Celery Worker] %s", err_console)
+        update_status(scan_id, status="failed", stage="failed", is_completed=True, has_error=True, error=err_ui, log_message=err_ui)
+        raise ValueError(err_ui)
 
     from core.runner import ScanCancelledException, is_scan_cancelled
     if is_scan_cancelled(scan_id):
@@ -1608,4 +1630,84 @@ def dispatch_cve_enrichment(
     return "deferred"
 
 
+@celery_app.task(
+    bind=True,
+    name="yemenscan.tasks.reconcile_stranded_scans",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def celery_reconcile_stranded_scans(self) -> Dict[str, Any]:
+    """Periodic reaper for stranded scans and orphaned ephemeral containers."""
+    from core.session import SCANS_DIR
+    from core.scan_lifecycle import reconcile_all_stranded_scans
 
+    summary = reconcile_all_stranded_scans(
+        SCANS_DIR,
+        db_session_factory=SessionLocal,
+        ingest_fn=ingest_scan_from_directory,
+    )
+    if summary.get("reconciled") or summary.get("db_synced") or summary.get("cleaned_containers"):
+        logger.warning(
+            "[Celery Reaper] Reconciled=%d db_synced=%d cleaned_containers=%d",
+            len(summary.get("reconciled") or []),
+            len(summary.get("db_synced") or []),
+            len(summary.get("cleaned_containers") or []),
+        )
+    return summary
+
+
+def _register_worker_lifecycle_signals() -> None:
+    try:
+        from celery.signals import worker_process_shutdown, worker_ready
+    except Exception:
+        return
+
+    @worker_ready.connect(weak=False)
+    def _on_worker_ready(sender=None, **kwargs):
+        if os.getenv("YEMENSCAN_DISABLE_STARTUP_RECONCILE", "").strip().lower() in ("1", "true", "yes"):
+            return
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return
+
+        import threading
+
+        def _startup_reconcile():
+            try:
+                from core.session import SCANS_DIR
+                from core.scan_lifecycle import reconcile_all_stranded_scans
+
+                summary = reconcile_all_stranded_scans(
+                    SCANS_DIR,
+                    db_session_factory=SessionLocal,
+                    ingest_fn=ingest_scan_from_directory,
+                )
+                logger.info(
+                    "[Celery Startup Reconcile] checked=%d reconciled=%d db_synced=%d cleaned_containers=%d",
+                    summary.get("checked", 0),
+                    len(summary.get("reconciled") or []),
+                    len(summary.get("db_synced") or []),
+                    len(summary.get("cleaned_containers") or []),
+                )
+            except Exception as exc:
+                logger.warning("[Celery Startup Reconcile] Failed: %s", exc)
+
+        t = threading.Thread(target=_startup_reconcile, name="ys-startup-reconcile", daemon=True)
+        t.start()
+
+    @worker_process_shutdown.connect(weak=False)
+    def _on_worker_process_shutdown(pid=None, exitcode=None, **kwargs):
+        try:
+            from core import runner as _runner_mod
+
+            with _runner_mod._LOCK:
+                scan_ids = set(_runner_mod._ACTIVE_PROCS.keys()) | set(_runner_mod._ACTIVE_CONTAINERS.keys())
+            for sid in scan_ids:
+                try:
+                    _runner_mod.cleanup_scan_containers(sid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+_register_worker_lifecycle_signals()

@@ -50,11 +50,14 @@ or modifying scan runners (`stage3_vulnerabilities.py`, `nuclei_standalone.py`):
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
@@ -66,9 +69,18 @@ try:
 except ImportError:
     from yaml import SafeLoader as _FastYAMLLoader
 
+from core.fs_utils import atomic_write_json
+from core.nuclei_shared import NUCLEI_CACHE_DIR
 from core.target_validator import extract_normalized_host, is_safe_host_or_ip
 
 logger = logging.getLogger("yemenscan.auth_vars_readiness")
+
+_AUTH_VARS_CACHE_SCHEMA_VERSION = "1.4"
+_AUTH_VARS_CACHE_MTIME_SAFETY_NS = 2_000_000_000
+_READINESS_CACHE_DIR = os.path.join(NUCLEI_CACHE_DIR, "readiness")
+_GLOBAL_AUTH_VARS_LOCK = threading.Lock()
+# snap_key -> {rel_norm: {"size": int, "mtime_ns": int, "sig": str, "data": dict}}
+_GLOBAL_AUTH_VARS_CACHE: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +134,13 @@ _NON_NUCLEI_EXPLOIT_LITERALS = re.compile(
     r"^(?:var\s+this\.|global\.process|7\*7|__builtins__|eval\(|require\(|cat\$IFS|wget\s|curl\s|nslookup\s)",
     re.IGNORECASE,
 )
+_EMBEDDED_PAYLOAD_EXPLOIT_RE = re.compile(
+    r"(?:\balert\s*\(|\bvalue\.alert\b|\.reduce\s*\(\s*value\.|__init__|__globals__|\bcycler\.|"
+    r"\bos\.system\s*\(|\bProcessBuilder\b|\bScriptEngineManager\b|\bIOUtils\b|\bRuntime\b|"
+    r"\bjava\.lang\.|\borg\.apache\.|\bconstructors\b|\bNull\b[\s\S]{0,40}\bcat\b|"
+    r"\bcat\b[\s\S]{0,40}\bNull\b|\bSRV\b[\s\S]{0,40}\bTYPE\b|\b__import__\s*\()",
+    re.IGNORECASE,
+)
 
 # Sensitive header / variable name heuristics for automatic redaction
 _SENSITIVE_KEY_RE = re.compile(
@@ -150,7 +169,7 @@ _ACTIVE_CMD_CODE_EXEC_RE = re.compile(
     r"|\bInvoke-Expression\b|\bDownloadString\b|\bFromBase64String\b"
     r"|\bos\.system\s*\(|\bsubprocess\.(?:Popen|run|call|check_output)|__import__\s*\(\s*[\"']os[\"']\s*\)"
     r"|\b(?:shell_exec|passthru|proc_open|popen|pcntl_exec|create_function|file_put_contents|move_uploaded_file)\s*\("
-    r"|\b(?:system|eval|assert)\s*\(\s*(?:[\"'][^\"']{1,120}[\"']|\$_(?:GET|POST|REQUEST|COOKIE)|base64_decode|compile\()"
+    r"|\b(?:system|eval|assert)\s*\(\s*(?:[\"'][^\"']{1,120}[\"']|\$_(?:GET|POST|REQUEST|COOKIE)|base64_decode|compile\(|id\b|whoami\b|uname\b)"
     r"|<\?(?:php|=)\b[\s\S]{0,240}\b(?:system|exec|shell_exec|passthru|eval|phpinfo|echo|print|unlink|file_put_contents|fopen|move_uploaded_file|md5)\b"
     r"|\bphpinfo\s*\(\s*\)|<%[\s\S]{0,200}(?:Runtime\.getRuntime|ProcessBuilder|eval\(|Execute\()"
     r"|\b(?:utilCmdArgs|bsh\.script|groovyProgram)\s*[\"']?\s*[:=]"
@@ -158,13 +177,19 @@ _ACTIVE_CMD_CODE_EXEC_RE = re.compile(
     r"|\b(?:cmd\.exe|powershell(?:\.exe)?)\s*(?:/c|-c|-e|-enc|-encodedcommand|&|\|)"
     r"|\$\{system\(|\$\{T\s*\(\s*java\.lang\.Runtime|\{\{(?:groovy|python)\}\}"
     r"|#(?:_memberAccess|context\.get\(|dm=@ognl\.OgnlContext)|\bfilter\[\]=system\b"
-    r"|\bCommand=sysCommand\b|/webshell/|\bservice\s+ssh\s+disable\b"
+    r"|\bCommand=sysCommand\b|/webshell/|\bservice\s+ssh\s+disable\b|\bopen-files-in-pager\b|\bEXEC_CMD\b|\brun_cmd\b|\bworkContext\b"
+    r"|/bin/(?:cat|ls|id|whoami|uname|curl|wget)\b|\$\{IFS\}"
+    r"|(?:\bcat\s+/etc/(?:passwd|shadow)|\bcat(?:\+|%20)+/etc/(?:passwd|shadow))"
+    r"|\bpillar_roots\.write\b"
     r"|(?:[;&|`]\s*(?:/(?:usr/)?bin/)?(?:id|whoami|uname(?:\s+-[a-z]+)?|ifconfig|ipconfig|cat\s+/etc/(?:passwd|shadow)|netstat|systeminfo)\b)(?!\s*=)"
     r"|(?:(?:[;`]|(?<=[\s'\"])[|&])\s*(?:/(?:usr/)?bin/)?pwd\b)(?!\s*=)"
     r"|\$\(\s*(?:id|whoami|uname|cat\s+/etc/|echo\s+|pwd|ls)\b[^)]*\)"
     r"|`\s*(?:id|whoami|uname|cat\s+/etc/|pwd|ls)\b[^`]*`"
     r"|\b-[ca]\s*['\"]?\s*(?:echo\s+\S+.*?\|\s*(?:rev|md5|md5sum|sha|base64)|id\b|whoami\b|uname\b|cat\s+/etc/)"
     r"|\becho\s+[A-Za-z0-9_\-\"']+\s*\|\s*(?:rev|md5sum|sha1sum|sha256sum|base64|tr)\b"
+    r"|\becho(?:\s|\+|%20)+(?:md5|sha1|sha256)\s*\(|\becho(?:\s|\+|%20)+\{\{\s*(?:md5|sha1|sha256)\s*\("
+    r"|\|\s*base64\s+-d\b|\bwidget_php\b"
+    r"|(?:%0a|%0d|\n|;|&|\|)\s*(?:url_encode\(\s*['\"])?(?:cat|id|whoami|uname|echo|curl|wget|nc|sh|bash)(?:\s|\+|%20|/)"
     r"|\bcertutil\b[^&\n]{0,80}-urlcache\b|\bnc\s+-e\b|\bbash\s+-i\b"
     r")"
 )
@@ -180,6 +205,11 @@ _STATE_MUTATING_SQL_RE = re.compile(
     r"|INTO\s+(?:OUTFILE|DUMPFILE)\b"
     r")"
 )
+_TIME_DELAY_MAX_SAFE_SECONDS: float = 10.0
+_TIME_DELAY_BENCHMARK_RE = re.compile(r"(?i)\bbenchmark\s*\(")
+_TIME_DELAY_SLEEP_CALL_RE = re.compile(r"(?i)\b(?:pg_)?sleep\s*\(\s*([^)\s,;]+)")
+_TIME_DELAY_WAITFOR_LITERAL_RE = re.compile(r"(?i)\bwaitfor\s+delay\s*[\"'](\d+):(\d+):(\d+(?:\.\d+)?)[\"']")
+_TIME_DELAY_WAITFOR_ANY_RE = re.compile(r"(?i)\bwaitfor\s+delay\b")
 _TIME_DELAY_SQL_RE = re.compile(
     r"(?i)(?:\bpg_sleep\s*\(\s*\d|\bsleep\s*\(\s*[2-9]\d*|\bbenchmark\s*\(\s*\d|\bwaitfor\s+delay\s*[\"']0:0:)"
 )
@@ -188,14 +218,54 @@ _ACTIVE_WRITE_UPLOAD_RE = re.compile(
     r"filename\s*=\s*[\"'][^\"'\n]+\.(?:php\d*|phtml|phar|jsp|jspx|asp|aspx|cer|asa|war|cfm|sh|py|pl|cgi|exe|dll|jspf)[\"']"
     r"|Content-Disposition:\s*form-data[\s\S]{0,300}<\?(?:php|=)"
     r"|\bfile_put_contents\s*\(|\busers_can_register\b|\boutpath\s*=\s*[\./]|\bcms_changeDeviceContext\b"
+    r"|\brank_math_capabilities\b|\bwp_capabilities\b|\buser_role\b|\b(?:adduser|useradd|create_user)\b"
     r"|/wp-comments-post\.php\b|\"base64\"\s*:\s*\"[^\"]+\"[\s\S]{0,120}\"filename\"\s*:"
     r")"
 )
 _ACTIVE_GADGET_RE = re.compile(
     r"(?:rO0AB|H4sIAAAAAAAA|AAEAAAD/////|"
     r"CommonsCollections\d*|BeanComparator|InvokerTransformer|AnnotationInvocationHandler|"
-    r"TypeConfuseDelegate|ObjectDataProvider|WindowsPrincipal)"
+    r"TypeConfuseDelegate|ObjectDataProvider|WindowsPrincipal|"
+    r"java\.beans\.XMLDecoder|javax\.script\.ScriptEngineManager|ObjectInputStream|__reduce__|"
+    r"O:\d+:\"[A-Za-z0-9_\\\\]+\":\d+:\{)"
 )
+_SAFE_SSTI_MATH_PROBE_RE = re.compile(
+    r"(?:\{\{|\$\{|#\{|<%)\s*\d+\s*[\*\+\-]\s*\d+\s*(?:\}\}|\}|%>)"
+)
+_ACTIVE_ALWAYS_BLOCK_POST_TAGS: frozenset[str] = frozenset({
+    "file-upload", "deserialization", "priv-esc", "backdoor",
+})
+
+
+def _has_unsafe_time_delay_payload(joined_blob: str) -> bool:
+    """
+    Task 3.3: Distinguish bounded non-destructive Blind SQLi timing probes
+    (`sleep(<=10)`, `pg_sleep(<=10)`, `WAITFOR DELAY '0:0:<=10'`) from DoS-risk
+    delays (`> 10s`, dynamic/unbounded duration, or MySQL CPU-DoS `benchmark()`).
+    """
+    if not joined_blob:
+        return False
+    if _TIME_DELAY_BENCHMARK_RE.search(joined_blob):
+        return True
+    for m_sleep in _TIME_DELAY_SLEEP_CALL_RE.finditer(joined_blob):
+        arg = m_sleep.group(1).strip().strip("'\"")
+        try:
+            secs = float(arg)
+        except (TypeError, ValueError):
+            # Unbounded/dynamic expression (e.g. sleep({{delay}})) -> fail closed
+            return True
+        if secs > _TIME_DELAY_MAX_SAFE_SECONDS:
+            return True
+    wf_any_count = len(_TIME_DELAY_WAITFOR_ANY_RE.findall(joined_blob))
+    wf_lit_matches = list(_TIME_DELAY_WAITFOR_LITERAL_RE.finditer(joined_blob))
+    if wf_any_count > len(wf_lit_matches):
+        # Non-literal / unparseable WAITFOR DELAY -> fail closed
+        return True
+    for m_wf in wf_lit_matches:
+        secs = int(m_wf.group(1)) * 3600 + int(m_wf.group(2)) * 60 + float(m_wf.group(3))
+        if secs > _TIME_DELAY_MAX_SAFE_SECONDS:
+            return True
+    return False
 _ACTIVE_COMMAND_VAR_RE = re.compile(
     r"(?i)\{\{[^}]*\b(?:cmd|command|os_cmd|shell_cmd|exploit|rce_payload|payload)\b[^}]*\}\}"
 )
@@ -248,7 +318,11 @@ def _extract_vars_from_text_exprs(text_val: str) -> Tuple[Set[str], bool]:
     def _scan_expr(expr: str) -> None:
         nonlocal used_funcs
         trimmed = expr.strip()
-        if not trimmed or _NON_NUCLEI_EXPLOIT_LITERALS.search(trimmed):
+        if (
+            not trimmed
+            or _NON_NUCLEI_EXPLOIT_LITERALS.search(trimmed)
+            or _EMBEDDED_PAYLOAD_EXPLOIT_RE.search(trimmed)
+        ):
             return
         m_simple = _SIMPLE_VAR_RE.match(trimmed)
         if m_simple:
@@ -401,16 +475,16 @@ def _classify_destination_authority(
 
     val = _expand_static_vars(val, static_vars)
 
-    toks, _ = _extract_vars_from_text_exprs(val)
-    if toks & PLATFORM_TARGET_SCOPE_VARS:
+    scheme_stripped = re.sub(r"^[A-Za-z][A-Za-z0-9+\-.]*://", "", val)
+    authority = scheme_stripped.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+
+    auth_toks, _ = _extract_vars_from_text_exprs(authority)
+    if auth_toks & PLATFORM_TARGET_SCOPE_VARS:
         return None, True
 
     # Relative path after variable expansion means target-bound
     if val.startswith("/") or _HTTP_VERSION_TOKEN_RE.match(val):
         return None, False
-
-    scheme_stripped = re.sub(r"^[A-Za-z][A-Za-z0-9+\-.]*://", "", val)
-    authority = scheme_stripped.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
     if "@" in authority and "{{" not in authority.split("@", 1)[0]:
         authority = authority.rsplit("@", 1)[1]
     # Strip trailing :port carefully (preserve IPv6 brackets if present)
@@ -1241,6 +1315,19 @@ def build_nuclei_auth_var_args(
 # Template Auth & Variables Analyzer (All 12,113 Eligible Templates)
 # ---------------------------------------------------------------------------
 
+_HTTP_REQ_LINE_RE = re.compile(
+    r"^(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+\S+\s+HTTP/\d",
+    re.IGNORECASE,
+)
+_HTTP_PORT_PATH_RE = re.compile(
+    r"^(?:https?://)?(?:\{\{(?:BaseURL|RootURL|Host|Hostname)\}\}):(\d{1,5})(?:[/\?#]|$)",
+    re.IGNORECASE,
+)
+_HTTP_AT_HOST_PORT_RE = re.compile(
+    r"(?im)^@host:\s*(?:https?://)?(?:\{\{(?:Host|Hostname|BaseURL|RootURL)\}\}):(\d{1,5})\b"
+)
+
+
 @dataclass
 class TemplateAuthVarsRequirements:
     """Comprehensive auth and variable classification extracted from a template YAML."""
@@ -1272,6 +1359,9 @@ class TemplateAuthVarsRequirements:
     hardcoded_destination_hosts: List[str] = field(default_factory=list)
     uses_target_placeholder: bool = False
     unresolved_destination_scope: bool = False
+    is_global_matcher: bool = False
+    has_malformed_raw_http: bool = False
+    http_explicit_only_ports: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1299,7 +1389,77 @@ class TemplateAuthVarsRequirements:
             "hardcoded_destination_hosts": list(self.hardcoded_destination_hosts),
             "uses_target_placeholder": self.uses_target_placeholder,
             "unresolved_destination_scope": self.unresolved_destination_scope,
+            "is_global_matcher": self.is_global_matcher,
+            "has_malformed_raw_http": self.has_malformed_raw_http,
+            "http_explicit_only_ports": list(self.http_explicit_only_ports),
         }
+
+    def to_cache_dict(self) -> Dict[str, Any]:
+        return {
+            "template_id": self.template_id,
+            "relative_path": self.relative_path,
+            "builtin_engine_vars": list(self.builtin_engine_vars),
+            "platform_provided_vars": list(self.platform_provided_vars),
+            "template_defined_static_vars": list(self.template_defined_static_vars),
+            "constants_and_default_vars": list(self.constants_and_default_vars),
+            "payload_defined_vars": list(self.payload_defined_vars),
+            "runtime_generated_vars": list(self.runtime_generated_vars),
+            "extractor_generated_vars": list(self.extractor_generated_vars),
+            "external_required_vars": list(self.external_required_vars),
+            "optional_defaulted_vars": list(self.optional_defaulted_vars),
+            "unresolved_ambiguous_vars": list(self.unresolved_ambiguous_vars),
+            "auth_category": self.auth_category,
+            "requires_external_auth": bool(self.requires_external_auth),
+            "is_self_contained_auth": bool(self.is_self_contained_auth),
+            "is_unresolved_auth": bool(self.is_unresolved_auth),
+            "accepts_optional_auth_context": bool(self.accepts_optional_auth_context),
+            "required_auth_input_types": list(self.required_auth_input_types),
+            "required_var_input_types": list(self.required_var_input_types),
+            "has_skip_variables_check": bool(self.has_skip_variables_check),
+            "is_self_contained": bool(self.is_self_contained),
+            "restricted_policy_tags": list(self.restricted_policy_tags),
+            "operational_safety_violations": list(self.operational_safety_violations),
+            "hardcoded_destination_hosts": list(self.hardcoded_destination_hosts),
+            "uses_target_placeholder": bool(self.uses_target_placeholder),
+            "unresolved_destination_scope": bool(self.unresolved_destination_scope),
+            "is_global_matcher": bool(self.is_global_matcher),
+            "has_malformed_raw_http": bool(self.has_malformed_raw_http),
+            "http_explicit_only_ports": list(self.http_explicit_only_ports),
+        }
+
+    @classmethod
+    def from_cache_dict(cls, d: Dict[str, Any]) -> "TemplateAuthVarsRequirements":
+        return cls(
+            template_id=str(d["template_id"]),
+            relative_path=str(d["relative_path"]),
+            builtin_engine_vars=list(d.get("builtin_engine_vars") or []),
+            platform_provided_vars=list(d.get("platform_provided_vars") or []),
+            template_defined_static_vars=list(d.get("template_defined_static_vars") or []),
+            constants_and_default_vars=list(d.get("constants_and_default_vars") or []),
+            payload_defined_vars=list(d.get("payload_defined_vars") or []),
+            runtime_generated_vars=list(d.get("runtime_generated_vars") or []),
+            extractor_generated_vars=list(d.get("extractor_generated_vars") or []),
+            external_required_vars=list(d.get("external_required_vars") or []),
+            optional_defaulted_vars=list(d.get("optional_defaulted_vars") or []),
+            unresolved_ambiguous_vars=list(d.get("unresolved_ambiguous_vars") or []),
+            auth_category=str(d.get("auth_category") or "none"),
+            requires_external_auth=bool(d.get("requires_external_auth", False)),
+            is_self_contained_auth=bool(d.get("is_self_contained_auth", False)),
+            is_unresolved_auth=bool(d.get("is_unresolved_auth", False)),
+            accepts_optional_auth_context=bool(d.get("accepts_optional_auth_context", False)),
+            required_auth_input_types=list(d.get("required_auth_input_types") or []),
+            required_var_input_types=list(d.get("required_var_input_types") or []),
+            has_skip_variables_check=bool(d.get("has_skip_variables_check", False)),
+            is_self_contained=bool(d.get("is_self_contained", False)),
+            restricted_policy_tags=list(d.get("restricted_policy_tags") or []),
+            operational_safety_violations=list(d.get("operational_safety_violations") or []),
+            hardcoded_destination_hosts=list(d.get("hardcoded_destination_hosts") or []),
+            uses_target_placeholder=bool(d.get("uses_target_placeholder", False)),
+            unresolved_destination_scope=bool(d.get("unresolved_destination_scope", False)),
+            is_global_matcher=bool(d.get("is_global_matcher", False)),
+            has_malformed_raw_http=bool(d.get("has_malformed_raw_http", False)),
+            http_explicit_only_ports=[int(p) for p in (d.get("http_explicit_only_ports") or [])],
+        )
 
 
 def _decode_request_views(expanded: str) -> List[str]:
@@ -1403,26 +1563,46 @@ def _analyze_operational_safety(
         violations.append("operational_policy_active_command_execution")
     if _STATE_MUTATING_SQL_RE.search(joined_blob):
         violations.append("operational_policy_mutating_sql_payload")
-    if _TIME_DELAY_SQL_RE.search(joined_blob):
+    if _has_unsafe_time_delay_payload(joined_blob):
         violations.append("operational_policy_time_delay_payload")
     if _ACTIVE_WRITE_UPLOAD_RE.search(joined_blob):
         violations.append("operational_policy_file_or_state_mutation")
     if _ACTIVE_GADGET_RE.search(joined_blob):
         violations.append("operational_policy_active_deserialization")
 
-    # Precautionary gate: block unresolved exploit-tagged templates with dynamic command/exploit vars
-    # or non-empty mutating-candidate POST/arbitrary bodies, while keeping passive GET/HEAD checks allowed.
+    # Task 3.3 refined precautionary gate (strict fail-closed on active RCE/upload/deser/priv-esc):
+    # - Always block dynamic command/exploit vars (`{{cmd}}`, `{{exploit}}`, etc.).
+    # - Always allow explicit `passive` / `login` / `default-login` / `auth-bypass` checks.
+    # - Always allow safe mathematical/reflection SSTI detection probes (e.g. `{{7*7}}`, `#{16*8787}`)
+    #   that passed every explicit command/code/upload/SQL-mutation/gadget check above.
+    # - Block non-empty non-RO bodies on active-exploit tags UNLESS it is clearly a safe math/reflection
+    #   or benign status/version probe (no raw exploit/exec/path-traversal/hex-payload/SOAP-action indicators).
     if not violations and (tags_set & _ACTIVE_EXPLOIT_BEHAVIOR_TAGS):
         if _ACTIVE_COMMAND_VAR_RE.search(joined_blob):
             violations.append("operational_policy_unresolved_active_safety")
         elif (methods - _READONLY_HTTP_METHODS):
-            non_trivial = any(
-                b.strip() not in ("", "{}")
-                and not ({"login", "default-login", "auth-bypass"} & tags_set)
-                for b in non_ro_bodies
-            )
-            if non_trivial:
-                violations.append("operational_policy_unresolved_active_safety")
+            exempt_tags = {"passive", "login", "default-login", "auth-bypass"}
+            if not (exempt_tags & tags_set):
+                is_always_block_cat = bool(tags_set & _ACTIVE_ALWAYS_BLOCK_POST_TAGS)
+                is_multipart_upload = bool(re.search(r"(?i)Content-Disposition:\s*form-data|multipart/form-data", joined_blob))
+                non_trivial_bodies = [b.strip() for b in non_ro_bodies if b.strip() not in ("", "{}")]
+                if non_trivial_bodies and (is_always_block_cat or is_multipart_upload):
+                    violations.append("operational_policy_unresolved_active_safety")
+                elif non_trivial_bodies and _SAFE_SSTI_MATH_PROBE_RE.search(joined_blob):
+                    pass  # Safe mathematical/reflection SSTI probe allowed (all explicit exec checks already passed)
+                elif non_trivial_bodies:
+                    # Keep fail-closed for arbitrary exploit POST bodies; allow only clearly benign read-only probes
+                    has_read_only_probe_hint = all(
+                        bool(re.search(r"(?i)^(?:action(?:_step)?|query|verify|check|status|ping|version|info|method|op)=|^\{?\s*[\"']?(?:method|action|op|query|status|version)[\"']?\s*:", b))
+                        for b in non_trivial_bodies
+                    )
+                    has_suspicious_payload = bool(re.search(
+                        r"(?i)(?:etc/passwd|win\.ini|hex_decode|base64|soapenv|xmldecoder|workcontext|"
+                        r"SAMLRequest|UNION\s+SELECT|\.\./|\b(?:cmd|command|exec|shell|system|eval|script|php|write|upload|delete|drop|remove|kill)\b)",
+                        "\n".join(non_trivial_bodies),
+                    ))
+                    if not (has_read_only_probe_hint and not has_suspicious_payload):
+                        violations.append("operational_policy_unresolved_active_safety")
 
     return sorted(set(violations))
 
@@ -1490,6 +1670,19 @@ def analyze_template_auth_and_vars(
     auth_headers: List[str] = []
     cookie_headers: List[str] = []
     has_skip_var_check = False
+    is_global_matcher = False
+    has_malformed_raw_http = False
+    http_explicit_ports_found: Set[int] = set()
+    has_dynamic_http_port = False
+
+    # Inspect non-self-referential variable values for nested external references (e.g. auth_code: "{{password}}")
+    for vk, vv in raw_vars.items():
+        svk = str(vk)
+        if svk not in self_ref_or_empty and isinstance(vv, str) and "{{" in vv:
+            vtoks, vuf = _extract_vars_from_text_exprs(vv)
+            exec_tokens.update(vtoks)
+            if vuf:
+                has_func_calls = True
 
     proto_sections = (
         "http", "requests", "headless", "dns", "network", "tcp",
@@ -1506,6 +1699,49 @@ def analyze_template_auth_and_vars(
                 has_skip_var_check = True
             if isinstance(entry.get("payloads"), dict):
                 payload_vars.update(str(pk) for pk in entry["payloads"].keys())
+                for _pk, _pv in entry["payloads"].items():
+                    _pitems = _pv if isinstance(_pv, list) else [_pv]
+                    for _pit in _pitems:
+                        if isinstance(_pit, str) and "{{" in _pit:
+                            _ptoks, _puf = _extract_vars_from_text_exprs(_pit)
+                            exec_tokens.update(_ptoks)
+                            if _puf:
+                                has_func_calls = True
+
+            if sec in ("http", "requests"):
+                if bool(entry.get("global-matchers")):
+                    is_global_matcher = True
+                for _p in (entry.get("path") or []):
+                    _ps = str(_p or "").strip()
+                    if not _ps:
+                        continue
+                    _mp = _HTTP_PORT_PATH_RE.match(_ps)
+                    if _mp:
+                        _pv_int = int(_mp.group(1))
+                        if 1 <= _pv_int <= 65535:
+                            http_explicit_ports_found.add(_pv_int)
+                        else:
+                            has_dynamic_http_port = True
+                    else:
+                        has_dynamic_http_port = True
+                for _rr in (entry.get("raw") or []):
+                    _rs = str(_rr or "")
+                    _lines = [ln.strip() for ln in _rs.splitlines()]
+                    _req_idxs = [idx for idx, ln in enumerate(_lines) if _HTTP_REQ_LINE_RE.match(ln)]
+                    if len(_req_idxs) >= 2:
+                        for _a, _b in zip(_req_idxs, _req_idxs[1:]):
+                            if "" not in _lines[_a:_b]:
+                                has_malformed_raw_http = True
+                                break
+                    _mr = _HTTP_AT_HOST_PORT_RE.search(_rs)
+                    if _mr:
+                        _pv_int = int(_mr.group(1))
+                        if 1 <= _pv_int <= 65535:
+                            http_explicit_ports_found.add(_pv_int)
+                        else:
+                            has_dynamic_http_port = True
+                    else:
+                        has_dynamic_http_port = True
 
             for ext in (entry.get("extractors") or []):
                 if isinstance(ext, dict):
@@ -1717,6 +1953,12 @@ def analyze_template_auth_and_vars(
         is_self_contained and not uses_target_placeholder and not hardcoded_destination_hosts
     )
 
+    http_explicit_only_ports = (
+        sorted(http_explicit_ports_found)
+        if http_explicit_ports_found and not has_dynamic_http_port
+        else []
+    )
+
     return TemplateAuthVarsRequirements(
         template_id=template_id,
         relative_path=rel_norm,
@@ -1744,6 +1986,9 @@ def analyze_template_auth_and_vars(
         hardcoded_destination_hosts=hardcoded_destination_hosts,
         uses_target_placeholder=uses_target_placeholder,
         unresolved_destination_scope=unresolved_destination_scope,
+        is_global_matcher=is_global_matcher,
+        has_malformed_raw_http=has_malformed_raw_http,
+        http_explicit_only_ports=http_explicit_only_ports,
     )
 
 
@@ -1802,6 +2047,12 @@ def load_template_auth_vars_requirements(
     protos_set = {str(p).lower() for p in (protocols or [])}
     tags_set = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
     restricted_tags = sorted(t for t in tags_set if t in OPERATIONAL_RESTRICTED_TAGS)
+    http_explicit_only_ports = (
+        sorted(http_explicit_ports_found)
+        if http_explicit_ports_found and not has_dynamic_http_port
+        else []
+    )
+
     return TemplateAuthVarsRequirements(
         template_id=template_id,
         relative_path=(relative_path or "").replace("\\", "/"),
@@ -1837,6 +2088,11 @@ def evaluate_template_auth_and_vars(
     Returns `(ready, blocking_reasons, meta)`.
     """
     reasons: List[str] = []
+
+    if req.is_global_matcher:
+        reasons.append("incompatible_protocol_global_matchers_disabled")
+    if req.has_malformed_raw_http:
+        reasons.append("incompatible_protocol_malformed_raw_request")
 
     # Operational policy safety gate (matches NUCLEI_SAFE_FLAGS / build_standalone_nuclei_args + semantic behavior checks)
     restricted_tags = [
@@ -1942,16 +2198,93 @@ def evaluate_template_auth_and_vars(
         "operational_safety_violations": list(req.operational_safety_violations),
         "hardcoded_destination_hosts": list(req.hardcoded_destination_hosts),
         "unresolved_destination_scope": req.unresolved_destination_scope,
+        "is_global_matcher": req.is_global_matcher,
+        "has_malformed_raw_http": req.has_malformed_raw_http,
+        "http_explicit_only_ports": list(req.http_explicit_only_ports),
     }
     return (len(unique_reasons) == 0), unique_reasons, meta
+
+
+def _auth_vars_snap_key(snapshot_dir: Optional[str]) -> Optional[str]:
+    if not snapshot_dir:
+        return None
+    real = os.path.realpath(snapshot_dir)
+    return hashlib.sha256(real.encode("utf-8")).hexdigest()[:24]
+
+
+def _auth_vars_input_sig(
+    template_id: str,
+    protocols: Optional[Sequence[str]],
+    tags: Optional[Sequence[str]],
+    policy_details: Optional[Dict[str, Any]],
+) -> str:
+    payload = {
+        "tid": str(template_id or ""),
+        "p": sorted({str(x).lower() for x in (protocols or []) if str(x).strip()}),
+        "t": sorted({str(x).lower() for x in (tags or []) if str(x).strip()}),
+        "pd": policy_details if isinstance(policy_details, dict) else {},
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 class AuthVarsReadinessService:
     """Shared service evaluating authentication & variable readiness across all templates."""
 
-    def __init__(self, snapshot_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        snapshot_dir: Optional[str] = None,
+        precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
+    ) -> None:
         self.snapshot_dir = snapshot_dir
+        self._precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = precomputed_stat_map
         self._cache: Dict[Tuple[Optional[str], str], TemplateAuthVarsRequirements] = {}
+        self._snap_key: Optional[str] = _auth_vars_snap_key(snapshot_dir)
+        self._disk_dirty: bool = False
+        self._shared_bucket: Optional[Dict[str, Dict[str, Any]]] = self._load_shared_bucket()
+
+    def _load_shared_bucket(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        if not self._snap_key:
+            return None
+        with _GLOBAL_AUTH_VARS_LOCK:
+            existing = _GLOBAL_AUTH_VARS_CACHE.get(self._snap_key)
+            if existing is not None:
+                return existing
+            cache_file = os.path.join(_READINESS_CACHE_DIR, f"auth_vars_{self._snap_key}.json")
+            bucket: Dict[str, Dict[str, Any]] = {}
+            if os.path.isfile(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("schema_version") == _AUTH_VARS_CACHE_SCHEMA_VERSION
+                        and isinstance(loaded.get("entries"), dict)
+                    ):
+                        bucket = loaded["entries"]
+                except Exception:
+                    bucket = {}
+            _GLOBAL_AUTH_VARS_CACHE[self._snap_key] = bucket
+            return bucket
+
+    def flush_disk_cache(self) -> None:
+        """Persist newly analyzed template metadata once via atomic write outside snapshot dir."""
+        if not self._snap_key or not self._disk_dirty or self._shared_bucket is None:
+            return
+        try:
+            os.makedirs(_READINESS_CACHE_DIR, exist_ok=True)
+            cache_file = os.path.join(_READINESS_CACHE_DIR, f"auth_vars_{self._snap_key}.json")
+            with _GLOBAL_AUTH_VARS_LOCK:
+                snapshot_copy = dict(self._shared_bucket)
+            atomic_write_json(
+                cache_file,
+                {"schema_version": _AUTH_VARS_CACHE_SCHEMA_VERSION, "entries": snapshot_copy},
+                ensure_ascii=False,
+            )
+            self._disk_dirty = False
+        except Exception as exc:
+            logger.debug("Could not persist auth_vars readiness cache: %s", type(exc).__name__)
 
     def inspect_template(
         self,
@@ -1961,12 +2294,55 @@ class AuthVarsReadinessService:
         tags: Optional[Sequence[str]] = None,
         policy_details: Optional[Dict[str, Any]] = None,
         raw_yaml_doc: Optional[Dict[str, Any]] = None,
+        precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> TemplateAuthVarsRequirements:
+        rel_norm = (relative_path or "").replace("\\", "/")
+        ck = (self.snapshot_dir, rel_norm)
         if raw_yaml_doc is None:
-            ck = (self.snapshot_dir, (relative_path or "").replace("\\", "/"))
             cached = self._cache.get(ck)
             if cached is not None and cached.template_id == template_id:
                 return cached
+
+        stat_map = precomputed_stat_map if precomputed_stat_map is not None else self._precomputed_stat_map
+        st_size: Optional[int] = None
+        st_mtime_ns: Optional[int] = None
+        is_mtime_safe = False
+        sig: Optional[str] = None
+        if (
+            raw_yaml_doc is None
+            and self.snapshot_dir
+            and self._shared_bucket is not None
+            and rel_norm
+            and not os.path.isabs(rel_norm)
+            and ".." not in rel_norm.split("/")
+        ):
+            full_path = os.path.normpath(os.path.join(self.snapshot_dir, relative_path))
+            snap_norm = os.path.normpath(self.snapshot_dir)
+            if full_path.startswith(snap_norm + os.sep):
+                try:
+                    if stat_map is not None and rel_norm in stat_map:
+                        st_size, st_mtime_ns = stat_map[rel_norm]
+                    else:
+                        st = os.stat(full_path)
+                        st_size = int(st.st_size)
+                        st_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                    is_mtime_safe = (time.time_ns() - st_mtime_ns) > _AUTH_VARS_CACHE_MTIME_SAFETY_NS
+                    sig = _auth_vars_input_sig(template_id, protocols, tags, policy_details)
+                    if is_mtime_safe:
+                        ent = self._shared_bucket.get(rel_norm)
+                        if (
+                            isinstance(ent, dict)
+                            and ent.get("size") == st_size
+                            and ent.get("mtime_ns") == st_mtime_ns
+                            and ent.get("sig") == sig
+                            and isinstance(ent.get("data"), dict)
+                        ):
+                            res = TemplateAuthVarsRequirements.from_cache_dict(ent["data"])
+                            self._cache[ck] = res
+                            return res
+                except OSError:
+                    pass
+
         res = load_template_auth_vars_requirements(
             template_id=template_id,
             relative_path=relative_path,
@@ -1977,7 +2353,22 @@ class AuthVarsReadinessService:
             raw_yaml_doc=raw_yaml_doc,
         )
         if raw_yaml_doc is None:
-            self._cache[(self.snapshot_dir, (relative_path or "").replace("\\", "/"))] = res
+            self._cache[ck] = res
+            if (
+                self._shared_bucket is not None
+                and is_mtime_safe
+                and st_size is not None
+                and st_mtime_ns is not None
+                and sig is not None
+            ):
+                with _GLOBAL_AUTH_VARS_LOCK:
+                    self._shared_bucket[rel_norm] = {
+                        "size": st_size,
+                        "mtime_ns": st_mtime_ns,
+                        "sig": sig,
+                        "data": res.to_cache_dict(),
+                    }
+                self._disk_dirty = True
         return res
 
     def evaluate_template_readiness(

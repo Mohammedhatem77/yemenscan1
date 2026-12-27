@@ -844,3 +844,1019 @@ def extract_original_wapiti_inputs(
 
     stats["unique_urls_count"] = len(unique_urls)
     return extracted, stats
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI 2.0 / 3.x Spec -> Unified DAST Input Inventory Extractor (Task 3.1)
+# ---------------------------------------------------------------------------
+
+_OPENAPI_DAST_METHODS: Tuple[str, ...] = ("get", "post", "put", "patch", "delete")
+_SKIP_OPENAPI_HEADERS: frozenset[str] = frozenset({
+    "host", "content-length", "connection", "accept-encoding", "user-agent",
+    "authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token",
+    "x-csrf-token", "private-token",
+})
+
+
+def _resolve_json_ref(
+    node: Any,
+    spec_doc: Dict[str, Any],
+    visited: Optional[Set[str]] = None,
+    depth: int = 0,
+) -> Any:
+    """Resolve local JSON Pointer `$ref` (`#/...`) safely with cycle & depth guards."""
+    if not isinstance(node, dict) or "$ref" not in node or depth >= 6:
+        return node
+    ref = str(node.get("$ref") or "").strip()
+    if not ref.startswith("#/"):
+        return node
+    seen = set(visited or ())
+    if ref in seen:
+        return {}
+    seen.add(ref)
+    cur: Any = spec_doc
+    for seg in ref[2:].split("/"):
+        seg_dec = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and seg_dec in cur:
+            cur = cur[seg_dec]
+        elif isinstance(cur, list):
+            try:
+                cur = cur[int(seg_dec)]
+            except Exception:
+                return {}
+        else:
+            return {}
+    if isinstance(cur, dict) and "$ref" in cur:
+        return _resolve_json_ref(cur, spec_doc, visited=seen, depth=depth + 1)
+    return cur
+
+
+def _sample_value_for_schema(
+    schema: Any,
+    param_name: str,
+    spec_doc: Dict[str, Any],
+    origin: str = "",
+    depth: int = 0,
+    visited: Optional[Set[str]] = None,
+) -> Any:
+    """Generate a benign, realistic, type-matched sample value for OpenAPI 2.0/3.x schemas."""
+    if depth >= 5:
+        return "test"
+    if _is_sensitive_param_name(param_name):
+        return REDACTED_SENSITIVE_VALUE
+    sch = _resolve_json_ref(schema, spec_doc, visited=visited, depth=depth) if isinstance(schema, dict) else {}
+    if not isinstance(sch, dict):
+        return "test"
+
+    # Prefer non-empty explicit example / default / enum when safe
+    for k in ("example", "default"):
+        if k in sch and sch[k] is not None:
+            return sch[k]
+    enum_vals = sch.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        return enum_vals[0]
+
+    # Combine allOf / oneOf / anyOf conservatively
+    for comb_key in ("oneOf", "anyOf"):
+        branches = sch.get(comb_key)
+        if isinstance(branches, list) and branches:
+            return _sample_value_for_schema(branches[0], param_name, spec_doc, origin=origin, depth=depth + 1, visited=visited)
+    if isinstance(sch.get("allOf"), list) and sch["allOf"]:
+        merged_obj: Dict[str, Any] = {}
+        for sub in sch["allOf"]:
+            sub_r = _resolve_json_ref(sub, spec_doc, visited=visited, depth=depth + 1)
+            if isinstance(sub_r, dict) and isinstance(sub_r.get("properties"), dict):
+                for pk, pv in sub_r["properties"].items():
+                    merged_obj[str(pk)] = _sample_value_for_schema(pv, str(pk), spec_doc, origin=origin, depth=depth + 1, visited=visited)
+        if merged_obj:
+            return merged_obj
+        return _sample_value_for_schema(sch["allOf"][0], param_name, spec_doc, origin=origin, depth=depth + 1, visited=visited)
+
+    s_type = str(sch.get("type") or "").strip().lower()
+    if isinstance(sch.get("type"), list):
+        non_null = [str(t).strip().lower() for t in sch["type"] if str(t).strip().lower() != "null"]
+        s_type = non_null[0] if non_null else "string"
+    if not s_type and isinstance(sch.get("properties"), dict):
+        s_type = "object"
+    s_fmt = str(sch.get("format") or "").strip().lower()
+    low_name = (param_name or "").strip().lower()
+
+    if s_type == "integer":
+        return 1
+    if s_type == "number":
+        return 1.5
+    if s_type == "boolean":
+        return True
+    if s_type == "array":
+        items = sch.get("items") or {"type": "string"}
+        return [_sample_value_for_schema(items, param_name, spec_doc, origin=origin, depth=depth + 1, visited=visited)]
+    if s_type == "object":
+        props = sch.get("properties")
+        if isinstance(props, dict) and props:
+            out_obj: Dict[str, Any] = {}
+            for pk, pv in props.items():
+                out_obj[str(pk)] = _sample_value_for_schema(pv, str(pk), spec_doc, origin=origin, depth=depth + 1, visited=visited)
+            return out_obj
+        return {"id": 1}
+
+    # String (or untyped fallback)
+    if s_fmt == "email" or "email" in low_name:
+        return "test@example.invalid"
+    if s_fmt == "uuid" or low_name.endswith("uuid"):
+        return "00000000-0000-4000-8000-000000000001"
+    if s_fmt == "date":
+        return "2026-01-01"
+    if s_fmt in ("date-time", "datetime"):
+        return "2026-01-01T00:00:00Z"
+    if s_fmt in ("uri", "url"):
+        return origin or "https://example.invalid/"
+    if low_name == "id" or low_name.endswith("_id") or low_name.endswith("id"):
+        return "1"
+    return "test"
+
+
+def _stringify_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def extract_dast_inputs_from_openapi_spec(
+    spec_doc: Dict[str, Any],
+    origin: str,
+    authorized_scopes: Sequence[str] = (),
+    allow_loopback_for_tests: bool = False,
+    target_domain: str = "",
+    session_dir: Optional[str] = None,
+    exec_ctx: Optional[Dict[str, Any]] = None,
+    verify_lab_network: bool = True,
+    allow_mutating_methods: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Convert an OpenAPI 2.0 (Swagger) or 3.x document into strictly in-scope DAST
+    input records (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`, `query`, `path`, `header`,
+    and JSON/form `requestBody`).
+
+    Enforces SSRF + Scope Guard strictly against `origin` and drops any
+    out-of-scope `servers[]` entries. Sensitive parameters/headers are redacted.
+    """
+    stats: Dict[str, Any] = {
+        "openapi_version": "",
+        "operations_inspected": 0,
+        "records_extracted": 0,
+        "parameterized_records": 0,
+        "body_records": 0,
+        "json_body_records": 0,
+        "form_body_records": 0,
+        "methods_breakdown": {},
+        "out_of_scope_servers_skipped": 0,
+        "mutating_methods_skipped": 0,
+        "sensitive_values_redacted": 0,
+        "duplicates_skipped": 0,
+    }
+    if not isinstance(spec_doc, dict):
+        return [], stats
+    paths_obj = spec_doc.get("paths")
+    if not isinstance(paths_obj, dict) or not paths_obj:
+        return [], stats
+    norm_origin = (origin or "").strip().rstrip("/")
+    if not norm_origin:
+        return [], stats
+
+    try:
+        sp_orig = urlsplit(norm_origin)
+        orig_scheme = (sp_orig.scheme or "http").lower()
+        orig_host = (sp_orig.hostname or "").lower().rstrip(".")
+        orig_port = sp_orig.port
+    except Exception:
+        return [], stats
+    if orig_scheme not in ("http", "https") or not orig_host:
+        return [], stats
+
+    scopes = [str(s).strip() for s in authorized_scopes if str(s).strip()] or [orig_host]
+    eff_target_domain = target_domain or orig_host
+    ok_auth, _ = is_host_authorized_for_session_assets(
+        orig_host,
+        target_domain=eff_target_domain,
+        authorized_scopes=scopes,
+        session_dir=session_dir,
+        exec_ctx=exec_ctx,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        verify_lab_network=verify_lab_network,
+        ssrf_check_fn=is_safe_host_or_ip,
+    )
+    if not ok_auth:
+        return [], stats
+
+    stats["openapi_version"] = str(spec_doc.get("openapi") or spec_doc.get("swagger") or "")
+    host_fmt = f"[{orig_host}]" if ":" in orig_host else orig_host
+    if orig_port and not ((orig_scheme == "http" and orig_port == 80) or (orig_scheme == "https" and orig_port == 443)):
+        netloc_norm = f"{host_fmt}:{orig_port}"
+    else:
+        netloc_norm = host_fmt
+    canon_origin = f"{orig_scheme}://{netloc_norm}"
+
+    # Determine strictly same-origin base path prefixes
+    base_prefixes: List[str] = []
+    raw_base_path = str(spec_doc.get("basePath") or "").strip()
+    if raw_base_path.startswith("/"):
+        bp_clean = raw_base_path.rstrip("/")
+        if bp_clean not in base_prefixes:
+            base_prefixes.append(bp_clean)
+
+    servers = spec_doc.get("servers")
+    if isinstance(servers, list):
+        for srv in servers:
+            if not isinstance(srv, dict):
+                continue
+            surl = str(srv.get("url") or "").strip()
+            if not surl:
+                continue
+            if surl.startswith("/"):
+                sp_clean = surl.rstrip("/")
+                if sp_clean not in base_prefixes:
+                    base_prefixes.append(sp_clean)
+            elif "://" in surl:
+                if _same_origin(surl, canon_origin):
+                    sp_clean = urlsplit(surl).path.rstrip("/")
+                    if sp_clean not in base_prefixes:
+                        base_prefixes.append(sp_clean)
+                else:
+                    stats["out_of_scope_servers_skipped"] += 1
+            # ignore template/non-same-origin servers
+    if not base_prefixes:
+        base_prefixes = [""]
+
+    mutating_set = {"PUT", "PATCH", "DELETE"}
+    records: List[Dict[str, Any]] = []
+    seen_keys: Set[Tuple[str, str, str]] = set()
+
+    for raw_path, raw_path_item in paths_obj.items():
+        path_item = _resolve_json_ref(raw_path_item, spec_doc)
+        if not isinstance(path_item, dict):
+            continue
+        path_level_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+        p_norm = "/" + str(raw_path or "").lstrip("/")
+
+        for m_low in _OPENAPI_DAST_METHODS:
+            op_raw = path_item.get(m_low)
+            if not isinstance(op_raw, dict):
+                continue
+            op = _resolve_json_ref(op_raw, spec_doc)
+            if not isinstance(op, dict):
+                continue
+            method = m_low.upper()
+            stats["operations_inspected"] += 1
+            if (not allow_mutating_methods) and method in mutating_set:
+                stats["mutating_methods_skipped"] += 1
+                continue
+
+            # Merge path-level and operation-level parameters; operation overrides same (name, in)
+            merged_params: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for p_list in (path_level_params, op.get("parameters") if isinstance(op.get("parameters"), list) else []):
+                for p_raw in p_list:
+                    p_obj = _resolve_json_ref(p_raw, spec_doc)
+                    if not isinstance(p_obj, dict):
+                        continue
+                    pname = str(p_obj.get("name") or "").strip()
+                    p_in = str(p_obj.get("in") or "").strip().lower()
+                    if pname and p_in:
+                        merged_params[(pname, p_in)] = p_obj
+
+            path_subs: Dict[str, str] = {}
+            query_pairs: List[Tuple[str, str]] = []
+            headers_out: Dict[str, str] = {}
+            form_pairs: List[Tuple[str, str]] = []
+            body_str = ""
+            enctype = ""
+            param_names: List[str] = []
+
+            for (pname, p_in), p_obj in merged_params.items():
+                if pname not in param_names:
+                    param_names.append(pname)
+                p_schema = p_obj.get("schema") if isinstance(p_obj.get("schema"), dict) else p_obj
+                if p_in == "path":
+                    val = _sample_value_for_schema(p_schema, pname, spec_doc, origin=canon_origin)
+                    if val == REDACTED_SENSITIVE_VALUE:
+                        stats["sensitive_values_redacted"] += 1
+                        val = "1"
+                    path_subs[pname] = _stringify_scalar(val)
+                elif p_in == "query":
+                    val = _sample_value_for_schema(p_schema, pname, spec_doc, origin=canon_origin)
+                    if val == REDACTED_SENSITIVE_VALUE:
+                        stats["sensitive_values_redacted"] += 1
+                    query_pairs.append((pname, _stringify_scalar(val)))
+                elif p_in == "header":
+                    if pname.lower() in _SKIP_OPENAPI_HEADERS or _is_sensitive_param_name(pname):
+                        if _is_sensitive_param_name(pname):
+                            stats["sensitive_values_redacted"] += 1
+                        continue
+                    val = _sample_value_for_schema(p_schema, pname, spec_doc, origin=canon_origin)
+                    headers_out[pname] = _stringify_scalar(val)
+                elif p_in == "body":
+                    # OpenAPI 2.0 body parameter
+                    b_val = _sample_value_for_schema(p_schema, pname, spec_doc, origin=canon_origin)
+                    body_str = json.dumps(b_val, ensure_ascii=False)
+                    enctype = "application/json"
+                    headers_out.setdefault("Content-Type", enctype)
+                elif p_in == "formdata":
+                    # OpenAPI 2.0 formData parameter
+                    val = _sample_value_for_schema(p_schema, pname, spec_doc, origin=canon_origin)
+                    if val == REDACTED_SENSITIVE_VALUE:
+                        stats["sensitive_values_redacted"] += 1
+                    form_pairs.append((pname, _stringify_scalar(val)))
+
+            # OpenAPI 3.x requestBody
+            req_body_raw = op.get("requestBody")
+            if not body_str and isinstance(req_body_raw, dict):
+                req_body = _resolve_json_ref(req_body_raw, spec_doc)
+                content = req_body.get("content") if isinstance(req_body, dict) and isinstance(req_body.get("content"), dict) else {}
+                if content:
+                    json_ct = next((k for k in content.keys() if "json" in str(k).lower()), None)
+                    form_ct = next((k for k in content.keys() if "x-www-form-urlencoded" in str(k).lower()), None)
+                    mp_ct = next((k for k in content.keys() if "multipart/form-data" in str(k).lower()), None)
+                    if json_ct:
+                        media = content.get(json_ct) if isinstance(content.get(json_ct), dict) else {}
+                        if "example" in media and media["example"] is not None:
+                            raw_ex = media["example"]
+                            if isinstance(raw_ex, dict):
+                                sanitized_ex = {}
+                                for ek, ev in raw_ex.items():
+                                    if _is_sensitive_param_name(str(ek)) and ev not in ("", None):
+                                        sanitized_ex[str(ek)] = REDACTED_SENSITIVE_VALUE
+                                        stats["sensitive_values_redacted"] += 1
+                                    else:
+                                        sanitized_ex[str(ek)] = ev
+                                    if str(ek) not in param_names:
+                                        param_names.append(str(ek))
+                                body_str = json.dumps(sanitized_ex, ensure_ascii=False)
+                            else:
+                                body_str = _stringify_scalar(raw_ex)
+                        else:
+                            m_schema = media.get("schema") or {"type": "object"}
+                            m_val = _sample_value_for_schema(m_schema, "body", spec_doc, origin=canon_origin)
+                            if isinstance(m_val, dict):
+                                for mk in m_val.keys():
+                                    if str(mk) not in param_names:
+                                        param_names.append(str(mk))
+                            body_str = json.dumps(m_val, ensure_ascii=False)
+                        enctype = "application/json"
+                        headers_out.setdefault("Content-Type", enctype)
+                    elif form_ct or mp_ct:
+                        chosen_ct = form_ct or mp_ct
+                        media = content.get(chosen_ct) if isinstance(content.get(chosen_ct), dict) else {}
+                        m_schema = _resolve_json_ref(media.get("schema") or {}, spec_doc)
+                        props = m_schema.get("properties") if isinstance(m_schema, dict) and isinstance(m_schema.get("properties"), dict) else {}
+                        for pk, pv in props.items():
+                            if str(pk) not in param_names:
+                                param_names.append(str(pk))
+                            val = _sample_value_for_schema(pv, str(pk), spec_doc, origin=canon_origin)
+                            if val == REDACTED_SENSITIVE_VALUE:
+                                stats["sensitive_values_redacted"] += 1
+                            form_pairs.append((str(pk), _stringify_scalar(val)))
+                        enctype = "application/x-www-form-urlencoded" if form_ct else "multipart/form-data"
+
+            if not body_str and form_pairs:
+                body_str = urlencode(form_pairs, doseq=True)
+                enctype = enctype or "application/x-www-form-urlencoded"
+                headers_out.setdefault("Content-Type", enctype)
+
+            expanded_path = p_norm
+            for pk, pv in path_subs.items():
+                expanded_path = expanded_path.replace("{" + pk + "}", pv)
+            # Replace any remaining undeclared `{param}` placeholders safely
+            expanded_path = re.sub(r"\{[^/}]+\}", "1", expanded_path)
+
+            final_query = urlencode(query_pairs, doseq=True) if query_pairs else ""
+            has_query = bool(final_query)
+            has_body = bool(body_str.strip())
+            has_form = bool(form_pairs)
+            if is_static_asset_url(f"{canon_origin}{expanded_path}", method=method, has_body=has_body):
+                continue
+
+            for pref in base_prefixes:
+                joined_path = (pref.rstrip("/") + expanded_path) if pref else expanded_path
+                norm_url = urlunsplit((orig_scheme, netloc_norm, joined_path, final_query, ""))
+                dk = (method, norm_url, body_str)
+                if dk in seen_keys:
+                    stats["duplicates_skipped"] += 1
+                    continue
+                seen_keys.add(dk)
+
+                rec = {
+                    "url": norm_url,
+                    "method": method,
+                    "origin": canon_origin,
+                    "path": joined_path,
+                    "headers": dict(headers_out),
+                    "body": body_str,
+                    "enctype": enctype,
+                    "depth": 0,
+                    "status_code": None,
+                    "has_query_params": has_query,
+                    "has_body": has_body,
+                    "has_form": has_form,
+                    "has_file_upload": False,
+                    "param_names": list(param_names),
+                    "discovery_source": "openapi_spec",
+                    "input_kind": "openapi_operation",
+                    "classification": "Confirmed",
+                    "confidence": 0.95,
+                    "evil": False,
+                }
+                records.append(rec)
+                stats["records_extracted"] += 1
+                stats["methods_breakdown"][method] = stats["methods_breakdown"].get(method, 0) + 1
+                if has_query or has_body or param_names:
+                    stats["parameterized_records"] += 1
+                if has_body:
+                    stats["body_records"] += 1
+                    if "json" in enctype.lower():
+                        stats["json_body_records"] += 1
+                    elif has_form:
+                        stats["form_body_records"] += 1
+
+    return records, stats
+
+
+# ---------------------------------------------------------------------------
+# Axis 3A: Safe In-Scope SPA / JS Bundle Endpoint & Parameter Analyzer
+# ---------------------------------------------------------------------------
+
+_SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_SPA_BUNDLE_PRIORITY_HINTS: Tuple[Tuple[str, int], ...] = (
+    ("main", 0),
+    ("app", 1),
+    ("bundle", 2),
+    ("index", 3),
+    ("chunk", 4),
+    ("runtime", 5),
+    ("vendor", 8),
+    ("polyfill", 9),
+)
+_JS_HTTP_CALL_RE = re.compile(
+    r"""(?:\.(?:get|post|put|patch|delete)\s*(?:<[^>]{0,60}>)?\s*\(\s*[`'"]([^`'"]{2,180})[`'"]"""
+    r"""|\bfetch\s*\(\s*[`'"]([^`'"]{2,180})[`'"])""",
+    re.IGNORECASE,
+)
+_JS_HTTP_METHOD_PREFIX_RE = re.compile(
+    r"""\.(get|post|put|patch|delete)\s*(?:<[^>]{0,60}>)?\s*\(\s*[`'"]([^`'"]{2,180})[`'"](?:\s*,\s*\{([^}]{0,260})\})?""",
+    re.IGNORECASE,
+)
+_JS_API_PATH_LIT_RE = re.compile(
+    r"""[`'"](/(?:api|rest|b2b|graphql|v[0-9]+|auth|oauth|admin|ftp|encryptionkeys|metrics|profile|redirect|file-server|assets/public)(?:[/?][A-Za-z0-9._\-~:/?#\[\]@!$&'()*+,;=%${}]{0,120})?)[`'"]""",
+    re.IGNORECASE,
+)
+_JS_TEMPLATE_API_PATH_RE = re.compile(
+    r"""\$\{[^}]{1,40}\}(/(?:api|rest|b2b|graphql|v[0-9]+|auth|oauth|admin|ftp|encryptionkeys|metrics|profile|redirect|file-server)[A-Za-z0-9._\-~:/?#\[\]@!$&'()*+,;=%${}]{0,120})""",
+    re.IGNORECASE,
+)
+_JS_NG_ROUTE_RE = re.compile(
+    r"""\bpath\s*:\s*["']([A-Za-z0-9][A-Za-z0-9_\-/:]{0,60})["']"""
+)
+_JS_HASH_ROUTE_RE = re.compile(r"""#/([A-Za-z0-9][A-Za-z0-9_\-/]{0,60})""")
+_JS_OBJ_KEY_RE = re.compile(r"""(?:^|[,{\s])["']?([A-Za-z_][A-Za-z0-9_]{1,32})["']?\s*:""")
+_JS_HTTP_PARAMS_SET_RE = re.compile(r"""\.set\s*\(\s*["']([A-Za-z_][A-Za-z0-9_\-]{0,32})["']""")
+_SAFE_JS_PATH_CHARS_RE = re.compile(r"""^/[A-Za-z0-9._\-~/%{}:]+$""")
+
+
+def _rank_js_bundle_url(url: str) -> Tuple[int, str]:
+    name = os.path.basename(urlsplit(url).path or "").lower()
+    for hint, score in _SPA_BUNDLE_PRIORITY_HINTS:
+        if hint in name:
+            return (score, url)
+    return (6, url)
+
+
+def _clean_js_endpoint_path(raw_path: str) -> Tuple[Optional[str], List[str]]:
+    """
+    Normalize a raw JS-extracted path or template literal into `(clean_path, query_keys)`.
+    Rejects fragments containing JS syntax noise, whitespace, or static assets.
+    """
+    s = (raw_path or "").strip()
+    if not s:
+        return None, []
+    if s.startswith(("http://", "https://", "//")):
+        return None, []
+    if s.startswith("${"):
+        idx = s.find("/")
+        if idx < 0:
+            return None, []
+        s = s[idx:]
+    if not s.startswith("/"):
+        return None, []
+    # Drop trailing fragment and split query BEFORE checking for `://` in path
+    s = s.split("#", 1)[0]
+    query_part = ""
+    if "?" in s:
+        s, query_part = s.split("?", 1)
+    if "://" in s:
+        return None, []
+    # Replace `${expr}` path interpolations with benign id placeholder
+    s = re.sub(r"\$\{[^}]{0,60}\}", "1", s)
+    # Remove trailing slash noise except root
+    s = re.sub(r"/{2,}", "/", s)
+    if len(s) > 1:
+        s = s.rstrip("/")
+    if not s or s == "/" or not _SAFE_JS_PATH_CHARS_RE.match(s):
+        return None, []
+    # Reject obvious non-route placeholders or wildcards
+    if any(tok in s for tok in ("/*", "{{", "}}", "<", ">", "\\")):
+        return None, []
+    # Normalize `:id` style route params
+    s = re.sub(r"/:[A-Za-z_][A-Za-z0-9_]*", "/1", s)
+    s = re.sub(r"/\{[A-Za-z_][A-Za-z0-9_]*\}", "/1", s)
+    if _STATIC_ASSET_EXT_RE.search(s):
+        return None, []
+
+    q_keys: List[str] = []
+    if query_part:
+        for pair in query_part.split("&"):
+            if not pair:
+                continue
+            k = pair.split("=", 1)[0].strip()
+            k = re.sub(r"\$\{[^}]*\}", "", k).strip()
+            if k and re.match(r"^[A-Za-z_][A-Za-z0-9_\-\[\]]{0,32}$", k) and k not in q_keys:
+                q_keys.append(k)
+    return s, q_keys
+
+
+def _sample_query_value_for_key(key: str, origin: str) -> str:
+    low = (key or "").strip().lower()
+    if low in ("to", "url", "redirect", "next", "return", "returnurl", "dest", "target"):
+        return f"{origin.rstrip('/')}/" if origin else "https://example.invalid/"
+    if low in ("id", "uid", "pid", "user_id", "userid", "productid", "basketid", "page", "limit", "offset"):
+        return "1"
+    if "email" in low:
+        return "test@example.invalid"
+    return "test"
+
+
+def _sample_json_body_for_keys(keys: Sequence[str], path: str = "") -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    for k in keys:
+        kl = k.strip().lower()
+        if not kl or len(body) >= 10:
+            continue
+        if "email" in kl:
+            body[k] = "test@example.invalid"
+        elif "pass" in kl or "pwd" in kl:
+            body[k] = "test"
+        elif kl in ("id", "uid", "pid", "rating", "quantity", "amount", "price", "user_id", "productid"):
+            body[k] = 1
+        elif kl in ("url", "to", "redirect"):
+            body[k] = "https://example.invalid/"
+        else:
+            body[k] = "test"
+    if not body:
+        p_low = (path or "").lower()
+        if any(tok in p_low for tok in ("login", "signin", "auth")):
+            return {"email": "test@example.invalid", "password": "test"}
+        return {"test": "1"}
+    return body
+
+
+def _infer_known_spa_query_keys(path: str) -> List[str]:
+    p_low = (path or "").lower()
+    if p_low.endswith("/search") or "/search/" in p_low:
+        return ["q"]
+    if p_low == "/redirect" or p_low.endswith("/redirect"):
+        return ["to"]
+    return []
+
+
+def discover_spa_inputs_from_js_bundles(
+    origin: str,
+    *,
+    authorized_scopes: Sequence[str] = (),
+    target_domain: str = "",
+    session_dir: Optional[str] = None,
+    exec_ctx: Optional[Dict[str, Any]] = None,
+    verify_ssl: bool = False,
+    timeout: float = 8.0,
+    allow_loopback_for_tests: bool = False,
+    http_get_fn: Optional[Callable[[str, float, bool], Optional[Tuple[int, Dict[str, str], str]]]] = None,
+    scan_id: Optional[str] = None,
+    allow_mutating_methods: bool = False,
+    max_js_files: int = 6,
+    max_bytes_per_js: int = 3_000_000,
+    max_records: int = 80,
+    max_spa_routes: int = 25,
+) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
+    """
+    Safely fetch same-origin root HTML and core JS bundles (bounded count/size)
+    via `AuthorizedHttpFetcher`, extracting SPA/API paths, HTTP methods, query
+    parameters, benign JSON POST body shapes, and client hash routes (`#/...`).
+
+    Strict safety guarantees:
+      - In-scope & same-origin only; zero cross-origin or third-party fetches.
+      - Uses isolated lab Docker transport when `authorization_mode == "local_lab"`.
+      - Drops PUT/PATCH/DELETE unless `allow_mutating_methods=True` (always False on public).
+      - Uses benign placeholder values; never stores or fabricates real credentials.
+    """
+    from core.authorized_http_helper import AuthorizedHttpFetcher
+
+    stats: Dict[str, Any] = {
+        "origin": origin,
+        "root_fetched": False,
+        "script_urls_discovered": 0,
+        "js_bundles_fetched": 0,
+        "js_bytes_inspected": 0,
+        "endpoints_extracted": 0,
+        "parameterized_endpoints": 0,
+        "post_json_endpoints": 0,
+        "spa_routes_extracted": 0,
+        "mutating_methods_dropped": 0,
+        "transport": "blocked",
+    }
+    norm_origin = (origin or "").strip().rstrip("/")
+    if not norm_origin:
+        return [], [], stats
+    sp_orig = urlsplit(norm_origin)
+    orig_scheme = (sp_orig.scheme or "http").lower()
+    orig_host = (sp_orig.hostname or "").lower().rstrip(".")
+    orig_port = sp_orig.port
+    if orig_scheme not in ("http", "https") or not orig_host:
+        return [], [], stats
+
+    fetcher = AuthorizedHttpFetcher(
+        origin=norm_origin,
+        authorized_scopes=authorized_scopes,
+        allow_loopback_for_tests=allow_loopback_for_tests,
+        target_domain=target_domain or orig_host,
+        session_dir=session_dir,
+        exec_ctx=exec_ctx,
+        verify_ssl=verify_ssl,
+        timeout=timeout,
+        scan_id=scan_id,
+        custom_http_get_fn=http_get_fn,
+        max_body_bytes=max(65536, min(4_194_304, int(max_bytes_per_js))),
+    )
+    stats["transport"] = fetcher.transport_mode
+    if not fetcher.origin_authorized:
+        stats["blocked_reason"] = fetcher.auth_block_reason or "target_policy_rejected"
+        return [], [], stats
+
+    root_url = f"{norm_origin}/"
+    root_res = fetcher.fetch(root_url)
+    if not root_res.ok or not root_res.body:
+        stats["root_error"] = root_res.error_reason or "root_fetch_failed"
+        return [], [], stats
+    stats["root_fetched"] = True
+
+    script_urls: List[str] = []
+    seen_scripts: Set[str] = set()
+    for m in _SCRIPT_SRC_RE.finditer(root_res.body):
+        raw_src = m.group(1).strip()
+        if not raw_src or raw_src.startswith(("data:", "javascript:")):
+            continue
+        abs_src = urljoin(root_url, raw_src)
+        if not _same_origin(abs_src, norm_origin):
+            continue
+        if abs_src not in seen_scripts:
+            seen_scripts.add(abs_src)
+            script_urls.append(abs_src)
+
+    stats["script_urls_discovered"] = len(script_urls)
+    script_urls.sort(key=_rank_js_bundle_url)
+    selected_scripts = script_urls[: max(1, int(max_js_files))]
+
+    if fetcher.transport_mode == "isolated_lab_docker" and selected_scripts:
+        fetcher.prefetch(selected_scripts)
+
+    host_fmt = f"[{orig_host}]" if ":" in orig_host else orig_host
+    if orig_port and not ((orig_scheme == "http" and orig_port == 80) or (orig_scheme == "https" and orig_port == 443)):
+        netloc_norm = f"{host_fmt}:{orig_port}"
+    else:
+        netloc_norm = host_fmt
+    canon_origin = f"{orig_scheme}://{netloc_norm}"
+
+    mutating_methods = {"PUT", "PATCH", "DELETE"}
+    # (method, path) -> {"query_keys": set, "body_keys": list}
+    discovered_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    mutating_call_paths: Set[str] = set()
+    explicit_get_paths: Set[str] = set()
+    spa_routes: List[str] = []
+    seen_routes: Set[str] = set()
+
+    def _record_endpoint(method: str, raw_path: str, extra_q: Sequence[str] = (), body_keys: Sequence[str] = (), explicit_call: bool = False) -> None:
+        m_up = (method or "GET").strip().upper()
+        if m_up not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            return
+        clean_p, q_keys = _clean_js_endpoint_path(raw_path)
+        if not clean_p:
+            return
+        if explicit_call and m_up in mutating_methods:
+            mutating_call_paths.add(clean_p)
+        if explicit_call and m_up == "GET":
+            explicit_get_paths.add(clean_p)
+        if (not allow_mutating_methods) and m_up in mutating_methods:
+            stats["mutating_methods_dropped"] += 1
+            return
+        ek = (m_up, clean_p)
+        if ek not in discovered_map and len(discovered_map) >= max_records:
+            return
+        entry = discovered_map.setdefault(ek, {"query_keys": [], "body_keys": []})
+        for qk in list(q_keys) + list(extra_q):
+            if qk and qk not in entry["query_keys"]:
+                entry["query_keys"].append(qk)
+        for bk in body_keys:
+            if bk and bk not in entry["body_keys"]:
+                entry["body_keys"].append(bk)
+
+    def _record_route(raw_route: str) -> None:
+        rt = (raw_route or "").strip().lstrip("/#")
+        if not rt or len(rt) > 60 or any(ch in rt for ch in ("*", ":", "{", "}", "?", " ", "<", ">")):
+            return
+        if _STATIC_ASSET_EXT_RE.search(rt):
+            return
+        if rt not in seen_routes and len(spa_routes) < max_spa_routes:
+            seen_routes.add(rt)
+            spa_routes.append(rt)
+
+    # Extract any direct inline links/routes from root HTML too
+    for m_hr in _JS_HASH_ROUTE_RE.finditer(root_res.body[:200_000]):
+        _record_route(m_hr.group(1))
+
+    for s_url in selected_scripts:
+        s_res = fetcher.fetch(s_url)
+        if not s_res.ok or not s_res.body:
+            continue
+        js_text = s_res.body[:max_bytes_per_js]
+        stats["js_bundles_fetched"] += 1
+        stats["js_bytes_inspected"] += len(js_text.encode("utf-8", errors="ignore"))
+
+        # 1. Explicit HTTP client calls (`.get`/`.post`/`.put`/`.patch`/`.delete`)
+        for m_call in _JS_HTTP_METHOD_PREFIX_RE.finditer(js_text):
+            m_name = m_call.group(1).upper()
+            raw_p = m_call.group(2)
+            obj_snip = m_call.group(3) or ""
+            b_keys: List[str] = []
+            if m_name in ("POST", "PUT", "PATCH") and obj_snip:
+                for mk in _JS_OBJ_KEY_RE.findall(obj_snip):
+                    if mk not in b_keys and mk not in ("headers", "params", "withCredentials", "responseType"):
+                        b_keys.append(mk)
+            _record_endpoint(m_name, raw_p, body_keys=b_keys, explicit_call=True)
+
+        # 2. Fetch calls (default GET)
+        for m_fc in _JS_HTTP_CALL_RE.finditer(js_text):
+            raw_p = m_fc.group(2)
+            if raw_p:
+                _record_endpoint("GET", raw_p)
+
+        # 3. API/resource path literals & template literals
+        for m_lit in _JS_API_PATH_LIT_RE.finditer(js_text):
+            raw_p = m_lit.group(1)
+            q_hint = _infer_known_spa_query_keys(raw_p.split("?", 1)[0])
+            _record_endpoint("GET", raw_p, extra_q=q_hint)
+
+        for m_tl in _JS_TEMPLATE_API_PATH_RE.finditer(js_text):
+            raw_p = m_tl.group(1)
+            q_hint = _infer_known_spa_query_keys(raw_p.split("?", 1)[0])
+            _record_endpoint("GET", raw_p, extra_q=q_hint)
+
+        # 4. Angular/SPA route definitions & hash links
+        for m_rt in _JS_NG_ROUTE_RE.finditer(js_text):
+            _record_route(m_rt.group(1))
+        for m_hr in _JS_HASH_ROUTE_RE.finditer(js_text):
+            _record_route(m_hr.group(1))
+
+    # Build normalized records aligned with `wapiti_discovered_inputs.json`
+    records: List[Dict[str, Any]] = []
+    for (method, clean_p), meta in sorted(discovered_map.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if method == "GET" and clean_p in mutating_call_paths and clean_p not in explicit_get_paths:
+            continue
+        q_keys = list(meta["query_keys"]) or (_infer_known_spa_query_keys(clean_p) if method == "GET" else [])
+        q_pairs = [(qk, _sample_query_value_for_key(qk, canon_origin)) for qk in q_keys]
+        query_str = urlencode(q_pairs, doseq=True) if q_pairs else ""
+        has_query = bool(query_str)
+
+        body_str = ""
+        enctype = ""
+        headers_out: Dict[str, str] = {}
+        param_names: List[str] = list(q_keys)
+        if method in ("POST", "PUT", "PATCH"):
+            sample_obj = _sample_json_body_for_keys(meta["body_keys"], path=clean_p)
+            body_str = json.dumps(sample_obj, ensure_ascii=False)
+            enctype = "application/json"
+            headers_out["Content-Type"] = enctype
+            for bk in sample_obj.keys():
+                if bk not in param_names:
+                    param_names.append(bk)
+
+        has_body = bool(body_str)
+        norm_url = urlunsplit((orig_scheme, netloc_norm, clean_p, query_str, ""))
+        rec = {
+            "url": norm_url,
+            "method": method,
+            "origin": canon_origin,
+            "path": clean_p,
+            "headers": headers_out,
+            "body": body_str,
+            "enctype": enctype,
+            "depth": 0,
+            "status_code": None,
+            "has_query_params": has_query,
+            "has_body": has_body,
+            "has_form": False,
+            "has_file_upload": False,
+            "param_names": param_names,
+            "discovery_source": "spa_js_analyzer",
+            "input_kind": "spa_js_endpoint",
+            "classification": "Uncertain",
+            "confidence": 0.72 if (has_query or has_body) else 0.55,
+            "evil": False,
+        }
+        records.append(rec)
+        if has_query or has_body:
+            stats["parameterized_endpoints"] += 1
+        if method == "POST" and has_body:
+            stats["post_json_endpoints"] += 1
+
+    stats["endpoints_extracted"] = len(records)
+    stats["spa_routes_extracted"] = len(spa_routes)
+    return records, spa_routes, stats
+
+
+# ---------------------------------------------------------------------------
+# Axis 3B: Synthetic Merged OpenAPI 3.0 Spec Builder (Kiterunner + JS -> Wapiti)
+# ---------------------------------------------------------------------------
+
+def build_synthetic_openapi_spec(
+    origin: str,
+    *,
+    base_openapi_doc: Optional[Dict[str, Any]] = None,
+    kiterunner_endpoints: Sequence[Dict[str, Any]] = (),
+    spa_js_inputs: Sequence[Dict[str, Any]] = (),
+    allow_mutating_methods: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Merge any discovered real OpenAPI spec with confirmed/POST Kiterunner routes
+    and JS-extracted SPA/API endpoints into a single same-origin OpenAPI 3.0.0
+    document for `wapiti --swagger`, preserving HTTP methods (`POST`), query
+    parameters, and JSON request bodies.
+
+    Strictly respects `allow_mutating_methods=False` (always False on public targets).
+    """
+    norm_origin = (origin or "").strip().rstrip("/")
+    if not norm_origin:
+        return None
+
+    doc: Dict[str, Any] = {}
+    if isinstance(base_openapi_doc, dict) and isinstance(base_openapi_doc.get("paths"), dict):
+        doc = json.loads(json.dumps(base_openapi_doc))
+    else:
+        doc = {
+            "openapi": "3.0.0",
+            "info": {"title": "YemScan Discovered API Inventory", "version": "1.0.0"},
+            "servers": [{"url": "/"}],
+            "paths": {},
+        }
+
+    paths_obj: Dict[str, Any] = doc.setdefault("paths", {})
+    mutating_methods = {"put", "patch", "delete"}
+    added_ops = 0
+
+    def _ensure_operation(
+        raw_url_or_path: str,
+        method: str,
+        query_pairs: Sequence[Tuple[str, str]] = (),
+        body_obj: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        nonlocal added_ops
+        m_low = (method or "GET").strip().lower()
+        if m_low not in _OPENAPI_DAST_METHODS:
+            return
+        if (not allow_mutating_methods) and m_low in mutating_methods:
+            return
+        s = (raw_url_or_path or "").strip()
+        if "://" in s:
+            if not _same_origin(s, norm_origin):
+                return
+            sp = urlsplit(s)
+            path = sp.path or "/"
+            if not query_pairs and sp.query:
+                query_pairs = parse_qsl(sp.query, keep_blank_values=True)
+        else:
+            path = "/" + s.lstrip("/")
+        if not path or path == "/" or _STATIC_ASSET_EXT_RE.search(path):
+            return
+        if any(tok in path for tok in (" ", "<", ">", "\\")):
+            return
+
+        path_item = paths_obj.setdefault(path, {})
+        if not isinstance(path_item, dict):
+            return
+        if m_low in path_item:
+            # Merge query params if missing on existing operation
+            existing_op = path_item[m_low]
+            if isinstance(existing_op, dict) and query_pairs:
+                existing_params = existing_op.setdefault("parameters", [])
+                known_q = {
+                    str(p.get("name") or "")
+                    for p in existing_params
+                    if isinstance(p, dict) and str(p.get("in") or "").lower() == "query"
+                }
+                for qk, qv in query_pairs:
+                    if qk and qk not in known_q:
+                        existing_params.append({
+                            "name": qk,
+                            "in": "query",
+                            "required": False,
+                            "schema": {"type": "string", "example": str(qv or "test")},
+                        })
+                        known_q.add(qk)
+            return
+
+        op: Dict[str, Any] = {
+            "summary": f"Discovered {m_low.upper()} {path}",
+            "responses": {"200": {"description": "OK"}},
+        }
+        if query_pairs:
+            op["parameters"] = [
+                {
+                    "name": qk,
+                    "in": "query",
+                    "required": False,
+                    "schema": {"type": "string", "example": str(qv or "test")},
+                }
+                for qk, qv in query_pairs
+                if qk
+            ]
+        if m_low in ("post", "put", "patch"):
+            eff_body = body_obj if isinstance(body_obj, dict) and body_obj else _sample_json_body_for_keys((), path=path)
+            props = {
+                str(k): {
+                    "type": "integer" if isinstance(v, int) and not isinstance(v, bool) else ("boolean" if isinstance(v, bool) else "string"),
+                    "example": v,
+                }
+                for k, v in eff_body.items()
+            }
+            op["requestBody"] = {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"type": "object", "properties": props},
+                        "example": eff_body,
+                    }
+                },
+            }
+        path_item[m_low] = op
+        added_ops += 1
+
+    # Index JS-extracted body/query hints by (method, path) so Kiterunner POST routes inherit exact schemas
+    js_hints: Dict[Tuple[str, str], Tuple[List[Tuple[str, str]], Optional[Dict[str, Any]]]] = {}
+    for s_item in spa_js_inputs or ():
+        if not isinstance(s_item, dict):
+            continue
+        s_url = str(s_item.get("url") or "").strip()
+        if not s_url or not _same_origin(s_url, norm_origin):
+            continue
+        s_method = str(s_item.get("method") or "GET").strip().upper()
+        sp = urlsplit(s_url)
+        q_list = parse_qsl(sp.query, keep_blank_values=True) if sp.query else []
+        b_obj: Optional[Dict[str, Any]] = None
+        raw_b = str(s_item.get("body") or "").strip()
+        if raw_b.startswith("{"):
+            try:
+                parsed_b = json.loads(raw_b)
+                if isinstance(parsed_b, dict):
+                    b_obj = parsed_b
+            except Exception:
+                b_obj = None
+        js_hints[(s_method, sp.path or "/")] = (q_list, b_obj)
+        _ensure_operation(s_url, s_method, query_pairs=q_list, body_obj=b_obj)
+
+    for kr_ep in kiterunner_endpoints or ():
+        if not isinstance(kr_ep, dict):
+            continue
+        cls_val = str(kr_ep.get("classification") or "").strip().lower()
+        if cls_val == "rejected":
+            continue
+        kr_url = str(kr_ep.get("url") or "").strip()
+        if not kr_url or not _same_origin(kr_url, norm_origin):
+            continue
+        kr_method = str(kr_ep.get("method") or "GET").strip().upper()
+        sp = urlsplit(kr_url)
+        hint_q, hint_b = js_hints.get((kr_method, sp.path or "/"), ([], None))
+        q_list = parse_qsl(sp.query, keep_blank_values=True) if sp.query else list(hint_q)
+        if not q_list and kr_method == "GET":
+            inferred_q = _infer_known_spa_query_keys(sp.path or "/")
+            if inferred_q:
+                q_list = [(qk, _sample_query_value_for_key(qk, norm_origin)) for qk in inferred_q]
+        b_obj = hint_b
+        raw_kr_b = kr_ep.get("body")
+        if b_obj is None and raw_kr_b:
+            try:
+                pb = raw_kr_b if isinstance(raw_kr_b, dict) else json.loads(str(raw_kr_b))
+                if isinstance(pb, dict):
+                    b_obj = pb
+            except Exception:
+                b_obj = None
+        _ensure_operation(kr_url, kr_method, query_pairs=q_list, body_obj=b_obj)
+
+    if not paths_obj or (added_ops == 0 and base_openapi_doc is None):
+        return None
+    return doc

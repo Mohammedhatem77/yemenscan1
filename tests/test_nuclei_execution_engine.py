@@ -692,7 +692,9 @@ def test_09_errors_retries_timeouts_and_shared_cancellation():
                 verify_live_headless=False,
             )
             assert r_retry.status == ExecutionRunStatus.COMPLETED
-            assert attempt_counts["grp-001-dns-list--b001"] == 2
+            grp1_batches = [bid for bid in attempt_counts if bid.startswith("grp-001")]
+            assert len(grp1_batches) == 1
+            assert attempt_counts[grp1_batches[0]] == 2
 
             # 2) Batch 2 timeout -> PARTIAL_SUCCESS while preserving Batch 1 valid finding!
             def _timeout_handler(req: ContainerRunRequest, call_num: int) -> ContainerRunResult:

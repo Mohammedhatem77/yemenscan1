@@ -41,6 +41,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -74,7 +75,14 @@ from core.headless_readiness import (
     build_cdp_container_entrypoint_script,
     build_hardened_docker_run_args,
 )
-from core.nuclei_repository_service import get_version, verify_snapshot_integrity
+from core.nuclei_repository_service import (
+    _SNAPSHOT_CACHE_MTIME_SAFETY_NS,
+    get_verified_snapshot_stat_map,
+    get_version,
+    is_snapshot_recently_verified,
+    scan_snapshot_live_stat_map,
+    verify_snapshot_integrity,
+)
 from core.nuclei_shared import (
     BASE_DIR,
     NUCLEI_DOCKER_IMAGE,
@@ -107,6 +115,7 @@ from core.runner import (
     report_lifecycle_progress,
 )
 from core.scan_lifecycle import OwnershipLostError, ScanStalledError
+from core.session import update_status
 from core.runtime_diagnostics import (
     GLOBAL_RESOURCE_MANAGER,
     classify_operational_error,
@@ -181,6 +190,7 @@ ALLOWED_ENGINE_CLI_FLAGS: frozenset[str] = frozenset({
     "-irt",
     "-mhe",
     "-dc",
+    "-ud",
 })
 
 # Explicitly rejected flags (dangerous local code/file execution, sandbox bypass, env leak, unapproved OAST/proxy/AI).
@@ -252,7 +262,7 @@ MAX_SAFE_HEADLESS_CONCURRENCY = 5
 MAX_SAFE_HEADLESS_BULK_SIZE = 5
 MAX_SAFE_REQUEST_TIMEOUT_SECONDS = 60
 MAX_SAFE_BATCH_TIMEOUT_SECONDS = 1800
-MAX_SAFE_TOTAL_TIMEOUT_SECONDS = 14400
+MAX_SAFE_TOTAL_TIMEOUT_SECONDS = 43200
 MAX_SAFE_CONCURRENT_BATCHES = 4
 
 
@@ -1284,6 +1294,8 @@ class ExecutionBatchPolicy:
     max_templates_per_batch: int = 250
     max_targets_per_batch: int = 100
     max_pairs_per_batch: int = 5000
+    max_headless_templates_per_batch: int = 25
+    max_headless_pairs_per_batch: int = 350
     rate_limit: int = 10
     concurrency: int = 5
     bulk_size: int = 5
@@ -1317,6 +1329,8 @@ class ExecutionBatchPolicy:
             ("max_templates_per_batch", self.max_templates_per_batch, MAX_SAFE_TEMPLATES_PER_BATCH),
             ("max_targets_per_batch", self.max_targets_per_batch, MAX_SAFE_TARGETS_PER_BATCH),
             ("max_pairs_per_batch", self.max_pairs_per_batch, MAX_SAFE_PAIRS_PER_BATCH),
+            ("max_headless_templates_per_batch", self.max_headless_templates_per_batch, MAX_SAFE_TEMPLATES_PER_BATCH),
+            ("max_headless_pairs_per_batch", self.max_headless_pairs_per_batch, MAX_SAFE_PAIRS_PER_BATCH),
             ("rate_limit", self.rate_limit, MAX_SAFE_RATE_LIMIT),
             ("concurrency", self.concurrency, MAX_SAFE_CONCURRENCY),
             ("bulk_size", self.bulk_size, MAX_SAFE_BULK_SIZE),
@@ -1455,6 +1469,98 @@ class BatchExecutionEvidence:
         if self.operational_error is not None:
             out["operational_error"] = dict(self.operational_error)
         return out
+
+    def to_checkpoint_dict(self) -> Dict[str, Any]:
+        """Full lossless serialization for per-batch resume checkpointing."""
+        return {
+            "batch_id": self.batch_id,
+            "parent_group_id": self.parent_group_id,
+            "status": self.status.value,
+            "attempts": self.attempts,
+            "submitted_template_ids": list(self.submitted_template_ids),
+            "submitted_target_count": self.submitted_target_count,
+            "submitted_pairs_count": self.submitted_pairs_count,
+            "verified_executed_template_ids": list(self.verified_executed_template_ids),
+            "verified_errored_template_ids": list(self.verified_errored_template_ids),
+            "matched_template_ids": list(self.matched_template_ids),
+            "unverified_template_ids": list(self.unverified_template_ids),
+            "runtime_blocked_inputs": list(self.runtime_blocked_inputs),
+            "loaded_templates_reported": self.loaded_templates_reported,
+            "requests_reported": self.requests_reported,
+            "container_exit_code": self.container_exit_code,
+            "duration_seconds": self.duration_seconds,
+            "finding_count": self.finding_count,
+            "artifact_classification": self.artifact_classification,
+            "redacted_artifact_paths": dict(self.redacted_artifact_paths),
+            "raw_artifact_paths": dict(self.raw_artifact_paths),
+            "artifact_metadata": dict(self.artifact_metadata),
+            "errors": list(self.errors),
+            "evidence_complete": bool(self.evidence_complete),
+            "container_termination": dict(self.container_termination) if self.container_termination is not None else None,
+            "operational_error": dict(self.operational_error) if self.operational_error is not None else None,
+        }
+
+    @classmethod
+    def from_checkpoint_dict(cls, d: Dict[str, Any]) -> "BatchExecutionEvidence":
+        return cls(
+            batch_id=str(d["batch_id"]),
+            parent_group_id=str(d["parent_group_id"]),
+            status=BatchExecutionStatus(str(d["status"])),
+            attempts=int(d.get("attempts") or 0),
+            submitted_template_ids=list(d.get("submitted_template_ids") or []),
+            submitted_target_count=int(d.get("submitted_target_count") or 0),
+            submitted_pairs_count=int(d.get("submitted_pairs_count") or 0),
+            verified_executed_template_ids=list(d.get("verified_executed_template_ids") or []),
+            verified_errored_template_ids=list(d.get("verified_errored_template_ids") or []),
+            matched_template_ids=list(d.get("matched_template_ids") or []),
+            unverified_template_ids=list(d.get("unverified_template_ids") or []),
+            runtime_blocked_inputs=list(d.get("runtime_blocked_inputs") or []),
+            loaded_templates_reported=d.get("loaded_templates_reported"),
+            requests_reported=d.get("requests_reported"),
+            container_exit_code=d.get("container_exit_code"),
+            duration_seconds=float(d.get("duration_seconds") or 0.0),
+            finding_count=int(d.get("finding_count") or 0),
+            artifact_classification=str(d.get("artifact_classification") or "ephemeral_only"),
+            redacted_artifact_paths=dict(d.get("redacted_artifact_paths") or {}),
+            raw_artifact_paths=dict(d.get("raw_artifact_paths") or {}),
+            artifact_metadata=dict(d.get("artifact_metadata") or {}),
+            errors=list(d.get("errors") or []),
+            evidence_complete=bool(d.get("evidence_complete", False)),
+            container_termination=dict(d["container_termination"]) if isinstance(d.get("container_termination"), dict) else None,
+            operational_error=dict(d["operational_error"]) if isinstance(d.get("operational_error"), dict) else None,
+        )
+
+
+def _is_readonly_filesystem(path: str) -> bool:
+    """Returns True strictly on POSIX read-only mounts (never skips live scan on Windows or writable FS)."""
+    if not hasattr(os, "statvfs") or not hasattr(os, "ST_RDONLY"):
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except Exception:
+        return False
+
+
+def _compute_batch_resume_fingerprint(
+    batch: "ExecutionBatchSpec",
+    contract: "NucleiExecutionContract",
+) -> str:
+    """Deterministic SHA-256 fingerprint binding a batch checkpoint to exact template hashes, flags & targets."""
+    payload = {
+        "repository_version_id": str(contract.repository_version_id or ""),
+        "repository_snapshot_hash": str(contract.repository_snapshot_hash or ""),
+        "protocols": sorted(str(p).lower() for p in (batch.protocols or [])),
+        "input_type": str(batch.input_type or ""),
+        "nuclei_input_mode": str(batch.nuclei_input_mode or ""),
+        "is_dast": bool(batch.is_dast),
+        "requires_headless": bool(batch.requires_headless),
+        "required_flags": list(batch.required_flags or []),
+        "template_hashes": sorted((str(k), str(v)) for k, v in (batch.template_hashes or {}).items()),
+        "target_input_keys": sorted(str(ti.get("input_key") or ti.get("input") or "") for ti in (batch.target_inputs or [])),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    import hashlib as _hashlib
+    return _hashlib.sha256(raw).hexdigest()
 
 
 @dataclass
@@ -1922,18 +2028,49 @@ class ExecutionSecurityValidator:
                 )
 
         # Verify DB ScanSessions ownership and cancellation status when available
+        # Retry once after rollback on transient idle-connection disconnects (pool_pre_ping re-checks out a fresh socket).
         session_row = None
-        try:
-            session_row = db.execute(
-                select(ScanSessions).where(ScanSessions.scan_id == ctx.scan_job_id)
-            ).scalar_one_or_none()
-        except Exception as exc:
-            if is_lifecycle_abort_exception(exc):
-                raise
-            if ctx.require_db_scan_session:
-                raise ExecutionAuthorizationError(
-                    f"Failed verifying trusted DB ScanSessions record for {ctx.scan_job_id!r}: {exc}"
-                ) from exc
+        for _db_attempt in range(2):
+            try:
+                session_row = db.execute(
+                    select(ScanSessions).where(ScanSessions.scan_id == ctx.scan_job_id)
+                ).scalar_one_or_none()
+                break
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
+                _is_transient_db = False
+                try:
+                    from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError
+                    if isinstance(exc, (OperationalError, DisconnectionError)):
+                        _is_transient_db = True
+                    elif isinstance(exc, DBAPIError) and bool(getattr(exc, "connection_invalidated", False)):
+                        _is_transient_db = True
+                except Exception:
+                    _is_transient_db = False
+                if not _is_transient_db:
+                    _msg_low = str(exc).lower()
+                    _is_transient_db = any(
+                        tok in _msg_low
+                        for tok in (
+                            "server closed the connection unexpectedly",
+                            "connection already closed",
+                            "connection reset by peer",
+                            "broken pipe",
+                            "ssl syscall error",
+                        )
+                    )
+                if _db_attempt == 0 and _is_transient_db:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    continue
+                if ctx.require_db_scan_session:
+                    raise ExecutionAuthorizationError(
+                        f"Failed verifying trusted DB ScanSessions record for {ctx.scan_job_id!r}: {exc}"
+                    ) from exc
+                break
 
         if ctx.require_db_scan_session and session_row is None:
             raise ExecutionAuthorizationError(
@@ -1965,6 +2102,14 @@ class ExecutionSecurityValidator:
                 )
 
         # Independently check every planned group template path and target host against trusted context scopes & SSRF
+        cached_seq_exec_ctx: Optional[Dict[str, Any]] = None
+        if ctx.scan_mode == ScanMode.SEQUENTIAL.value and ctx.session_dir and os.path.isdir(ctx.session_dir):
+            try:
+                from core.session import get_session_execution_context
+                cached_seq_exec_ctx = get_session_execution_context(ctx.session_dir)
+            except Exception:
+                cached_seq_exec_ctx = None
+        checked_hosts: Set[str] = set()
         for grp in contract.planned_execution_groups:
             for tid, tp in (grp.template_paths or {}).items():
                 tp_s = str(tp or "")
@@ -1983,15 +2128,16 @@ class ExecutionSecurityValidator:
                             f"Control characters in target input field {fk!r} rejected pre-execution."
                         )
                     h = _extract_host(raw_s)
-                    if not h:
+                    if not h or h in checked_hosts:
                         continue
                     if not _host_matches_scope(h, trusted_scopes):
                         raise ExecutionSecurityError(
                             f"Target host {h!r} unauthorized under trusted ExecutionContext.authorized_scopes."
                         )
-                    ok_s, s_msg = _verify_execution_host(h, ctx)
+                    ok_s, s_msg = _verify_execution_host(h, ctx, cached_exec_ctx=cached_seq_exec_ctx)
                     if not ok_s:
                         raise ExecutionSecurityError(f"Live SSRF validation blocked host {h!r}: {s_msg}")
+                    checked_hosts.add(h)
                 for nep in (ti.get("network_endpoints") or []):
                     nep_s = str(nep)
                     if any(ch in nep_s for ch in ("\n", "\r", "\x00")):
@@ -1999,14 +2145,15 @@ class ExecutionSecurityValidator:
                             "Control characters in multi-protocol network_endpoints rejected pre-execution."
                         )
                     nh = _extract_host(nep_s)
-                    if nh:
+                    if nh and nh not in checked_hosts:
                         if not _host_matches_scope(nh, trusted_scopes):
                             raise ExecutionSecurityError(
                                 f"Multi-protocol endpoint host {nh!r} outside trusted authorized_scopes."
                             )
-                        ok_s, s_msg = _verify_execution_host(nh, ctx)
+                        ok_s, s_msg = _verify_execution_host(nh, ctx, cached_exec_ctx=cached_seq_exec_ctx)
                         if not ok_s:
                             raise ExecutionSecurityError(f"Live SSRF validation blocked endpoint {nh!r}: {s_msg}")
+                        checked_hosts.add(nh)
 
     def validate(
         self,
@@ -2086,7 +2233,15 @@ class ExecutionSecurityValidator:
                     None,
                 )
                 # Pre-execution operational safety, scope & active-exploitation recheck (Correction B parity)
-                seq_av_svc = AuthVarsReadinessService(snapshot_dir=str(trusted_seq_snap))
+                seq_verified_stat_map = get_verified_snapshot_stat_map(
+                    contract.repository_version_id,
+                    contract.repository_snapshot_hash,
+                    str(trusted_seq_snap),
+                )
+                seq_av_svc = AuthVarsReadinessService(
+                    snapshot_dir=str(trusted_seq_snap),
+                    precomputed_stat_map=seq_verified_stat_map,
+                )
                 seq_auth_ctx = ctx.auth_vars_context or AuthVarsContext(
                     scan_mode=ScanMode.SEQUENTIAL.value,
                     owner_id=ctx.owner_id,
@@ -2138,6 +2293,130 @@ class ExecutionSecurityValidator:
         finally:
             if owns_db and active_db is not None:
                 active_db.close()
+
+    def verify_post_egress_integrity(
+        self,
+        contract: NucleiExecutionContract,
+        trusted_snapshot_dir: str,
+        db: Optional[Session] = None,
+        verify_template_hashes: bool = True,
+        verify_full_snapshot_tree: bool = False,
+        verify_live_headless: bool = True,
+    ) -> None:
+        """
+        Run only the heavy post-egress integrity checks (snapshot tree, template SHA-256 hashes,
+        and live headless readiness) WITHOUT repeating the full DB/manifest/AuthVars validation pass.
+        """
+        ctx = contract.context
+        trusted_snap = os.path.realpath(trusted_snapshot_dir)
+
+        if verify_full_snapshot_tree:
+            ok_snap, snap_info = verify_snapshot_integrity(contract.repository_version_id, db=db)
+            if not ok_snap:
+                raise PlanIntegrityError(f"Snapshot tree integrity verification failed: {snap_info}")
+
+        if verify_template_hashes:
+            verified_stat_map = get_verified_snapshot_stat_map(
+                contract.repository_version_id,
+                contract.repository_snapshot_hash,
+                trusted_snap,
+            )
+            live_stat_map: Optional[Dict[str, Tuple[int, int]]] = None
+            if verified_stat_map is not None:
+                if verify_full_snapshot_tree:
+                    live_stat_map = verified_stat_map
+                elif (
+                    len(contract.planned_templates) > 64
+                    and _is_readonly_filesystem(trusted_snap)
+                    and is_snapshot_recently_verified(
+                        contract.repository_version_id,
+                        contract.repository_snapshot_hash,
+                        trusted_snap,
+                        max_age_seconds=600.0,
+                    )
+                ):
+                    live_stat_map = verified_stat_map
+                elif len(contract.planned_templates) > 64:
+                    live_stat_map = scan_snapshot_live_stat_map(trusted_snap)
+            hash_candidates: List[Tuple[str, str, str]] = []
+            for entry in contract.planned_templates:
+                rel_norm = (entry.relative_path or "").replace("\\", "/")
+                if (
+                    not rel_norm
+                    or any(ch in rel_norm for ch in ("\x00", "\r", "\n"))
+                    or os.path.isabs(rel_norm)
+                    or ".." in rel_norm.split("/")
+                ):
+                    raise PlanIntegrityError(f"Unsafe template relative_path: {entry.relative_path!r}")
+                matched_verified = False
+                if live_stat_map is not None and verified_stat_map is not None:
+                    cur_stat = live_stat_map.get(rel_norm)
+                    if cur_stat is None:
+                        full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                        if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                            raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                        hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+                        continue
+                    expected_stat = verified_stat_map.get(rel_norm)
+                    is_aged = (time.time_ns() - cur_stat[1]) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                    if expected_stat is not None and cur_stat == expected_stat and is_aged:
+                        matched_verified = True
+                    else:
+                        full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                        if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                            raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                        hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+                    continue
+
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                if verified_stat_map is not None:
+                    expected_stat = verified_stat_map.get(rel_norm)
+                    if expected_stat is not None:
+                        try:
+                            st = os.stat(full_t)
+                            cur_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                            cur_stat = (int(st.st_size), cur_mtime_ns)
+                            is_aged = (time.time_ns() - cur_mtime_ns) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                            if cur_stat == expected_stat and is_aged:
+                                matched_verified = True
+                        except OSError:
+                            matched_verified = False
+                if not matched_verified:
+                    hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+
+            if hash_candidates:
+                max_workers = min(8, os.cpu_count() or 4)
+                if len(hash_candidates) <= 32 or max_workers <= 1:
+                    for tid, full_t, exp_h in hash_candidates:
+                        actual_h = _compute_sha256_file_local(full_t)
+                        if actual_h != exp_h:
+                            raise PlanIntegrityError(
+                                f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                            )
+                else:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        paths = [fp for _, fp, _ in hash_candidates]
+                        for (tid, _, exp_h), actual_h in zip(hash_candidates, pool.map(_compute_sha256_file_local, paths)):
+                            if actual_h != exp_h:
+                                raise PlanIntegrityError(
+                                    f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                                )
+
+        any_group_requires_headless = any(bool(g.requires_headless) for g in contract.planned_execution_groups)
+        if any_group_requires_headless and verify_live_headless:
+            if not bool(contract.execution_requirements.get("headless_available", False)):
+                raise PlanIntegrityError("Plan includes headless execution group while headless_available=False.")
+            check_active_lifecycle(ctx.scan_job_id)
+            hl_svc = self._headless_service
+            has_fresh_hl = bool(hasattr(hl_svc, "has_fresh_ready_report") and hl_svc.has_fresh_ready_report())
+            hl_rep = hl_svc.check_readiness(force_refresh=not has_fresh_hl)
+            check_active_lifecycle(ctx.scan_job_id)
+            if not bool(getattr(hl_rep, "ready", False)):
+                raise PlanIntegrityError(
+                    f"Headless runtime readiness failed at execution time: {getattr(hl_rep, 'blocking_reasons', [])}"
+                )
 
     def _validate_independent_contract(
         self,
@@ -2205,8 +2484,25 @@ class ExecutionSecurityValidator:
         ).scalars().all()
         db_map = {str(r.template_id): r for r in rows}
 
-        auth_svc = AuthVarsReadinessService(snapshot_dir=trusted_snap)
-        dast_svc = DastReadinessService(snapshot_dir=trusted_snap)
+        ind_verified_stat_map = get_verified_snapshot_stat_map(
+            contract.repository_version_id,
+            contract.repository_snapshot_hash,
+            trusted_snap,
+        )
+        ind_live_stat_map: Optional[Dict[str, Tuple[int, int]]] = None
+        if verify_template_hashes and ind_verified_stat_map is not None:
+            if verify_full_snapshot_tree:
+                ind_live_stat_map = ind_verified_stat_map
+            elif len(planned_map) > 64:
+                ind_live_stat_map = scan_snapshot_live_stat_map(trusted_snap)
+        auth_svc = AuthVarsReadinessService(
+            snapshot_dir=trusted_snap,
+            precomputed_stat_map=ind_verified_stat_map,
+        )
+        dast_svc = DastReadinessService(
+            snapshot_dir=trusted_snap,
+            precomputed_stat_map=ind_verified_stat_map,
+        )
         ind_auth_ctx = contract.context.auth_vars_context or AuthVarsContext(
             scan_mode=ScanMode.INDEPENDENT.value,
             owner_id=contract.context.owner_id,
@@ -2232,15 +2528,34 @@ class ExecutionSecurityValidator:
                 raise ExecutionSecurityError(f"Catalog tags on {tid!r} contain restricted operational tag.")
 
             rel_norm = (entry.relative_path or "").replace("\\", "/")
-            if not rel_norm or os.path.isabs(rel_norm) or ".." in rel_norm.split("/"):
+            if (
+                not rel_norm
+                or any(ch in rel_norm for ch in ("\x00", "\r", "\n"))
+                or os.path.isabs(rel_norm)
+                or ".." in rel_norm.split("/")
+            ):
                 raise PlanIntegrityError(f"Unsafe template relative_path: {entry.relative_path!r}")
-            full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
-            if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
-                raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
-            if verify_template_hashes:
-                h_actual = _compute_sha256_file_local(full_t)
-                if h_actual != entry.content_hash:
-                    raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
+            if ind_live_stat_map is not None and ind_verified_stat_map is not None:
+                cur_stat = ind_live_stat_map.get(rel_norm)
+                exp_stat = ind_verified_stat_map.get(rel_norm)
+                if cur_stat is not None and exp_stat is not None and cur_stat == exp_stat and (time.time_ns() - cur_stat[1]) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS:
+                    pass
+                else:
+                    full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                    if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                        raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
+                    if verify_template_hashes:
+                        h_actual = _compute_sha256_file_local(full_t)
+                        if h_actual != entry.content_hash:
+                            raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
+            else:
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
+                if verify_template_hashes:
+                    h_actual = _compute_sha256_file_local(full_t)
+                    if h_actual != entry.content_hash:
+                        raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
 
             # Shared Auth/Vars, Scope & Safety readiness check (exact parity with Sequential mode)
             auth_req = auth_svc.inspect_template(
@@ -2383,13 +2698,26 @@ class BatchPlanner:
             if not t_ids or not t_inputs:
                 continue
 
-            max_t = policy.max_templates_per_batch
+            if grp.requires_headless:
+                # Headless/DAST-headless batches run real Chromium per target; cap pairs tightly so every batch finishes
+                # and checkpoints well inside `batch_timeout_seconds`, while leaving small groups (<=350 pairs) untouched.
+                eff_max_pairs = min(policy.max_pairs_per_batch, policy.max_headless_pairs_per_batch)
+                eff_target_span = min(len(t_inputs), policy.max_targets_per_batch)
+                pairs_bounded_templates = max(1, eff_max_pairs // max(1, eff_target_span))
+                max_t = min(
+                    policy.max_templates_per_batch,
+                    policy.max_headless_templates_per_batch,
+                    pairs_bounded_templates,
+                )
+            else:
+                eff_max_pairs = policy.max_pairs_per_batch
+                max_t = policy.max_templates_per_batch
             t_chunks = [t_ids[i : i + max_t] for i in range(0, len(t_ids), max_t)]
 
             batch_num = 0
             for t_chunk in t_chunks:
-                # Choose target slice size so `len(t_chunk) * len(tgt_chunk) <= max_pairs_per_batch`
-                pairs_bounded_targets = max(1, policy.max_pairs_per_batch // len(t_chunk))
+                # Choose target slice size so `len(t_chunk) * len(tgt_chunk) <= eff_max_pairs`
+                pairs_bounded_targets = max(1, eff_max_pairs // len(t_chunk))
                 max_u = min(policy.max_targets_per_batch, pairs_bounded_targets)
                 u_chunks = [t_inputs[j : j + max_u] for j in range(0, len(t_inputs), max_u)]
 
@@ -3294,6 +3622,7 @@ class RuntimeEnvironmentManager:
         runnable_inputs: Sequence[Dict[str, Any]],
         in_dir: str,
         trusted_snapshot_dir: str,
+        verified_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Tuple[str, str, str]:
         """
         Write read-only template list (`tpls.txt`) and input file (`targets.txt` or
@@ -3304,11 +3633,17 @@ class RuntimeEnvironmentManager:
         with open(tpl_file, "w", encoding="utf-8", newline="\n") as tf:
             for tid in batch.template_ids:
                 rel = batch.template_paths[tid].replace("\\", "/").lstrip("/")
-                if any(ch in rel for ch in ("\n", "\r", "\x00")):
-                    raise ExecutionSecurityError(f"Control characters in template path rejected: {tid!r}")
-                full_t = os.path.realpath(os.path.join(snap_real, rel))
-                if not full_t.startswith(snap_real + os.sep) or not os.path.isfile(full_t):
-                    raise ExecutionSecurityError(f"Template path outside trusted snapshot boundary: {rel!r}")
+                if (
+                    not rel
+                    or any(ch in rel for ch in ("\n", "\r", "\x00"))
+                    or os.path.isabs(rel)
+                    or ".." in rel.split("/")
+                ):
+                    raise ExecutionSecurityError(f"Control characters or unsafe template path rejected: {tid!r}")
+                if verified_stat_map is None or rel not in verified_stat_map:
+                    full_t = os.path.realpath(os.path.join(snap_real, rel))
+                    if not full_t.startswith(snap_real + os.sep) or not os.path.isfile(full_t):
+                        raise ExecutionSecurityError(f"Template path outside trusted snapshot boundary: {rel!r}")
                 tf.write(f"{_CONTAINER_TEMPLATES_MOUNT}/{rel}\n")
         _prepare_container_input_path(tpl_file, is_dir=False)
 
@@ -3347,6 +3682,7 @@ class RuntimeEnvironmentManager:
         auth_cfg_container_path: Optional[str] = None,
         timeout_seconds_override: Optional[int] = None,
         egress_verification: Optional[EgressVerificationResult] = None,
+        verified_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> ContainerRunRequest:
         """Assemble a complete hardened `docker run` invocation for `batch`."""
         c_tpl_list, c_targets, _ = self._write_batch_files(
@@ -3354,6 +3690,7 @@ class RuntimeEnvironmentManager:
             runnable_inputs=runnable_inputs,
             in_dir=in_dir,
             trusted_snapshot_dir=trusted_snapshot_dir,
+            verified_stat_map=verified_stat_map,
         )
 
         # Build explicit, bounded CLI flags
@@ -3361,10 +3698,16 @@ class RuntimeEnvironmentManager:
         if not batch.requires_headless:
             nuclei_args.extend(["-no-stdin", "-duc", "-nc"])
 
+        cli_protocols = sorted({
+            "tcp" if str(p).strip().lower() == "network" else str(p).strip().lower()
+            for p in (batch.protocols or [])
+            if str(p).strip()
+        })
         nuclei_args.extend([
+            "-ud", _CONTAINER_TEMPLATES_MOUNT,
             "-l", c_targets,
             "-t", c_tpl_list,
-            "-pt", ",".join(batch.protocols),
+            "-pt", ",".join(cli_protocols),
             "-etags", ",".join(sorted(OPERATIONAL_RESTRICTED_TAGS)),
             "-ni",
             "-iv", "4",
@@ -3463,7 +3806,7 @@ class RuntimeEnvironmentManager:
                 chosen_proxy = http_ep or socks_ep
             if chosen_proxy:
                 nuclei_args.extend(["-p", chosen_proxy, "-pi"])
-            if "dns" in batch_protos and dns_ep:
+            if (batch_protos & {"dns", "ssl", "network", "javascript", "whois"}) and dns_ep:
                 res_path = os.path.join(in_dir, "resolvers.txt")
                 with open(res_path, "w", encoding="utf-8", newline="\n") as rf:
                     rf.write(f"{dns_ep}\n")
@@ -3742,7 +4085,8 @@ class ResultEvidenceCollector:
 
         # 2. Parse individual `-tlog` execution traces
         trace_ok_tids: Set[str] = set()
-        trace_err_tids: Set[str] = set()
+        trace_hard_err_tids: Set[str] = set()
+        trace_port_closed_tids: Set[str] = set()
         tpl_lookup = self._build_template_lookup(batch)
         if os.path.isfile(trace_path):
             with open(trace_path, "r", encoding="utf-8", errors="replace") as tf:
@@ -3767,11 +4111,16 @@ class ResultEvidenceCollector:
                     t_err = str(t_obj.get("error") or "none").strip().lower()
                     if t_err in ("", "none"):
                         trace_ok_tids.add(mapped_tid)
+                    elif "port closed or filtered" in t_err:
+                        trace_port_closed_tids.add(mapped_tid)
                     else:
-                        trace_err_tids.add(mapped_tid)
+                        trace_hard_err_tids.add(mapped_tid)
 
         # Findings constitute confirmed proof that a matched template executed cleanly.
-        trace_err_only = trace_err_tids - matched_tids
+        # Dual-path HTTP templates that succeeded on the open target port (`trace_ok_tids`)
+        # and only hit `port closed or filtered` on an optional closed fallback port count as
+        # `verified_executed`, whereas hard errors or 100%-port-closed templates stay errored.
+        trace_err_only = (trace_hard_err_tids | (trace_port_closed_tids - trace_ok_tids)) - matched_tids
         verified_executed_tids = (trace_ok_tids - trace_err_only) | matched_tids
 
         # 3. Parse `-elog` / stderr error records & aggregate stats
@@ -3961,6 +4310,7 @@ class NucleiExecutionEngine:
         verify_template_hashes: bool = True,
         verify_full_snapshot_tree: bool = False,
         verify_live_headless: bool = True,
+        resume_checkpoints: bool = False,
     ) -> ExecutionRunResult:
         """
         Validate `contract`, partition execution groups into bounded batches,
@@ -4137,8 +4487,9 @@ class NucleiExecutionEngine:
 
         if verify_template_hashes or verify_full_snapshot_tree or verify_live_headless:
             try:
-                trusted_snapshot_dir, _ = self._validator.validate(
+                self._validator.verify_post_egress_integrity(
                     contract=contract,
+                    trusted_snapshot_dir=trusted_snapshot_dir,
                     db=db,
                     verify_template_hashes=verify_template_hashes,
                     verify_full_snapshot_tree=verify_full_snapshot_tree,
@@ -4184,6 +4535,11 @@ class NucleiExecutionEngine:
                     cleanup_completed=True,
                 )
 
+        exec_verified_stat_map = get_verified_snapshot_stat_map(
+            contract.repository_version_id,
+            contract.repository_snapshot_hash,
+            trusted_snapshot_dir,
+        )
         run_egress_mode = egress_res.egress_isolation_mode
         run_egress_enforced = egress_res.verified
 
@@ -4236,7 +4592,38 @@ class NucleiExecutionEngine:
             os.makedirs(preserve_dir, exist_ok=True)
             _restrict_owner_only_acl(preserve_dir, is_dir=True)
 
-        # 4. Execute batches sequentially with strict budget tracking and guaranteed cleanup
+        # 4. Execute batches sequentially with strict budget tracking, per-batch resume checkpoints, and guaranteed cleanup
+        checkpoint_dir: Optional[str] = (
+            os.path.join(ctx.session_dir, "nuclei_batch_checkpoints")
+            if ctx.session_dir
+            else None
+        )
+        resumed_batches_count = 0
+        executed_batches_this_run = 0
+        if checkpoint_dir:
+            if not resume_checkpoints and os.path.isdir(checkpoint_dir):
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            os.makedirs(checkpoint_dir, exist_ok=True)
+
+        def _update_checkpoint_index(completed_n: int) -> None:
+            if not checkpoint_dir:
+                return
+            try:
+                idx_payload = {
+                    "repository_version_id": contract.repository_version_id,
+                    "repository_snapshot_hash": contract.repository_snapshot_hash,
+                    "total_batches": len(batches),
+                    "completed_batches": completed_n,
+                    "remaining_batches": max(0, len(batches) - completed_n),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                idx_tmp = os.path.join(checkpoint_dir, f"index_{uuid.uuid4().hex[:6]}.tmp")
+                with open(idx_tmp, "w", encoding="utf-8") as _ixf:
+                    json.dump(idx_payload, _ixf, ensure_ascii=False, indent=2)
+                os.replace(idx_tmp, os.path.join(checkpoint_dir, "index.json"))
+            except Exception:
+                pass
+
         planned_map = {t.template_id: t for t in contract.planned_templates}
         auto_work_parent: Optional[str] = None
         created_auto_parent = False
@@ -4254,12 +4641,93 @@ class NucleiExecutionEngine:
         _restrict_owner_only_acl(work_root, is_dir=True)
 
         try:
+            completed_cp_total = 0
+            logged_resume_handoff = False
             for b_idx, batch in enumerate(batches):
                 is_canc, c_msg = _abort_or_cancel_check()
                 if is_canc:
                     cancelled_flag = True
                     cancel_reason = c_msg or "cancelled"
                     break
+
+                batch_fp = _compute_batch_resume_fingerprint(batch, contract)
+                cp_file = os.path.join(checkpoint_dir, f"batch_{batch_fp[:24]}.json") if checkpoint_dir else None
+
+                # Task 3.5: Per-Batch Checkpointing / Resume
+                if resume_checkpoints and cp_file and os.path.isfile(cp_file):
+                    try:
+                        with open(cp_file, "r", encoding="utf-8") as _cpf:
+                            cp_obj = json.load(_cpf) or {}
+                        cp_ev_raw = cp_obj.get("evidence") or {}
+                        if (
+                            cp_obj.get("batch_fingerprint") == batch_fp
+                            and cp_obj.get("repository_version_id") == contract.repository_version_id
+                            and cp_obj.get("repository_snapshot_hash") == contract.repository_snapshot_hash
+                            and str(cp_ev_raw.get("status") or "") == BatchExecutionStatus.COMPLETED.value
+                            and bool(cp_ev_raw.get("evidence_complete", False))
+                        ):
+                            ev_cp = BatchExecutionEvidence.from_checkpoint_dict(cp_ev_raw)
+                            # Keep current batch_id for accurate manifest alignment
+                            ev_cp.batch_id = batch.batch_id
+                            ev_cp.parent_group_id = batch.parent_group_id
+                            b_cp_findings = list(cp_obj.get("findings") or [])
+                            b_cp_counts = dict(cp_obj.get("parser_counts") or {})
+                            batch_evidences.append(ev_cp)
+                            submitted_ids_all.update(ev_cp.submitted_template_ids or batch.template_ids)
+                            submitted_pairs_total += int(ev_cp.submitted_pairs_count or 0)
+                            verified_exec_ids_all.update(ev_cp.verified_executed_template_ids)
+                            verified_err_ids_all.update(ev_cp.verified_errored_template_ids)
+                            matched_ids_all.update(ev_cp.matched_template_ids)
+                            unverified_ids_all.update(ev_cp.unverified_template_ids)
+                            if ev_cp.loaded_templates_reported is not None:
+                                loaded_agg_total += int(ev_cp.loaded_templates_reported)
+                            if ev_cp.errors:
+                                run_errors.extend(ev_cp.errors)
+                            for ck, cv in b_cp_counts.items():
+                                total_parser_counts[ck] = total_parser_counts.get(ck, 0) + int(cv)
+                            for f_item in b_cp_findings:
+                                fk = (
+                                    str(f_item.get("template_id") or ""),
+                                    str(f_item.get("matched_at") or ""),
+                                    str(f_item.get("matcher_name") or ""),
+                                )
+                                if fk not in seen_finding_keys:
+                                    seen_finding_keys.add(fk)
+                                    all_findings.append(f_item)
+                            resumed_batches_count += 1
+                            completed_cp_total += 1
+                            print(
+                                f"[+] [Resume] Skipped Nuclei batch {b_idx + 1}/{len(batches)} "
+                                f"({batch.batch_id}) - already verified ({len(b_cp_findings)} findings).",
+                                flush=True,
+                            )
+                            if ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                                try:
+                                    batch_prog = 70 + int(((b_idx + 1) / max(1, len(batches))) * 23)
+                                    update_status(
+                                        ctx.scan_job_id,
+                                        stage="phase3_vulnerabilities",
+                                        tool="nuclei",
+                                        progress=min(93, batch_prog),
+                                        log_message=(
+                                            f"[Resume] تم تخطي دفعة Nuclei {b_idx + 1}/{len(batches)} "
+                                            f"— مكتملة وموثقة مسبقاً ({len(b_cp_findings)} نتيجة)."
+                                        ),
+                                    )
+                                except Exception:
+                                    pass
+                            report_lifecycle_progress(
+                                ctx.scan_job_id,
+                                stage="phase3_vulnerabilities",
+                                tool="nuclei",
+                                work_done=len(verified_exec_ids_all),
+                                work_total=len(contract.planned_templates),
+                                state="progressing",
+                            )
+                            continue
+                    except Exception:
+                        # Any corrupted/unreadable checkpoint falls back to re-executing the batch cleanly
+                        pass
 
                 elapsed_total = time.monotonic() - run_started_mono
                 if elapsed_total >= eff_policy.total_execution_timeout_seconds:
@@ -4323,6 +4791,44 @@ class NucleiExecutionEngine:
                 )
 
                 try:
+                    if resumed_batches_count > 0 and not logged_resume_handoff:
+                        logged_resume_handoff = True
+                        _handoff_console_msg = (
+                            f"[Resume] Restored {resumed_batches_count} completed batch(es) from checkpoints; "
+                            f"resuming directly from batch {b_idx + 1}/{len(batches)}..."
+                        )
+                        _handoff_ui_msg = (
+                            f"✅ [Resume] تم استرجاع {resumed_batches_count} دفعة مكتملة من نقاط الحفظ؛ "
+                            f"استكمال التنفيذ مباشرةً من الدفعة {b_idx + 1}/{len(batches)}..."
+                        )
+                        print(f"[+] {_handoff_console_msg}", flush=True)
+                        if batches and ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                            try:
+                                _handoff_prog = 70 + int((b_idx / max(1, len(batches))) * 23)
+                                update_status(
+                                    ctx.scan_job_id,
+                                    stage="phase3_vulnerabilities",
+                                    tool="nuclei",
+                                    progress=min(93, _handoff_prog),
+                                    log_message=_handoff_ui_msg,
+                                )
+                            except Exception:
+                                pass
+                    if batches and ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                        try:
+                            batch_prog = 70 + int((b_idx / max(1, len(batches))) * 23)
+                            update_status(
+                                ctx.scan_job_id,
+                                stage="phase3_vulnerabilities",
+                                tool="nuclei",
+                                progress=min(93, batch_prog),
+                                log_message=(
+                                    f"جاري تنفيذ دفعة Nuclei {b_idx + 1}/{len(batches)} "
+                                    f"({batch.template_count} قالبًا × {len(runnable_inputs)} هدفًا)..."
+                                ),
+                            )
+                        except Exception:
+                            pass
                     max_attempts = 1 + eff_policy.max_batch_retries
                     last_run_res: Optional[ContainerRunResult] = None
                     attempts_used = 0
@@ -4369,6 +4875,7 @@ class NucleiExecutionEngine:
                                     auth_cfg_container_path=c_cfg_path,
                                     timeout_seconds_override=batch_timeout_capped,
                                     egress_verification=egress_res,
+                                    verified_stat_map=exec_verified_stat_map,
                                 )
                                 last_run_res = self._backend.execute_batch(req, coordinator)
                         else:
@@ -4383,6 +4890,7 @@ class NucleiExecutionEngine:
                                 auth_cfg_container_path=None,
                                 timeout_seconds_override=batch_timeout_capped,
                                 egress_verification=egress_res,
+                                verified_stat_map=exec_verified_stat_map,
                             )
                             last_run_res = self._backend.execute_batch(req, coordinator)
 
@@ -4471,6 +4979,7 @@ class NucleiExecutionEngine:
                         or len(b_findings) > 0
                         or ev.status == BatchExecutionStatus.COMPLETED
                     ):
+                        executed_batches_this_run += 1
                         report_lifecycle_progress(
                             ctx.scan_job_id,
                             stage="phase3_vulnerabilities",
@@ -4482,12 +4991,41 @@ class NucleiExecutionEngine:
                     elif ev.status in (BatchExecutionStatus.FAILED, BatchExecutionStatus.TIMED_OUT):
                         report_lifecycle_error_noise(ctx.scan_job_id)
 
+                    if (
+                        ev.status == BatchExecutionStatus.COMPLETED
+                        and ev.evidence_complete
+                        and not cancelled_flag
+                        and cp_file
+                        and checkpoint_dir
+                    ):
+                        try:
+                            cp_payload = {
+                                "schema_version": "1.0",
+                                "batch_fingerprint": batch_fp,
+                                "batch_id": batch.batch_id,
+                                "repository_version_id": contract.repository_version_id,
+                                "repository_snapshot_hash": contract.repository_snapshot_hash,
+                                "evidence": ev.to_checkpoint_dict(),
+                                "findings": b_findings,
+                                "parser_counts": b_counts,
+                                "saved_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            cp_tmp = os.path.join(checkpoint_dir, f"batch_{batch_fp[:24]}_{uuid.uuid4().hex[:6]}.tmp")
+                            with open(cp_tmp, "w", encoding="utf-8") as _cpf:
+                                json.dump(cp_payload, _cpf, ensure_ascii=False)
+                            os.replace(cp_tmp, cp_file)
+                            completed_cp_total += 1
+                            _update_checkpoint_index(completed_cp_total)
+                        except Exception:
+                            pass
+
                     if cancelled_flag:
                         break
                 except Exception as se:
                     if isinstance(se, ScanStalledError) or is_soft_time_limit_exception(se):
                         setattr(se, "partial_findings", list(all_findings))
                         setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+                        setattr(se, "batches_executed_count", executed_batches_this_run)
                     raise
                 finally:
                     # Securely shred temp batch inputs AND outputs before deleting directories
@@ -4501,6 +5039,8 @@ class NucleiExecutionEngine:
                     setattr(se, "partial_findings", list(all_findings))
                 if not hasattr(se, "verified_executed_count"):
                     setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+                if not hasattr(se, "batches_executed_count"):
+                    setattr(se, "batches_executed_count", executed_batches_this_run)
             raise
         finally:
             _shred_dir_files(work_root)

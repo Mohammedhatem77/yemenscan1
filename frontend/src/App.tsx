@@ -69,8 +69,8 @@ const SEQUENTIAL_STAGES_TEMPLATE: Array<{ id: string; name: string; tool: string
   { id: 'st-3', name: 'Web Probing & Tech Fingerprinting', tool: 'HTTPX', key: 'httpx' },
   { id: 'st-4', name: 'Scope Classification', tool: 'ScopeGuard', key: 'scope' },
   { id: 'st-5', name: 'API Route Discovery', tool: 'Kiterunner', key: 'kiterunner' },
-  { id: 'st-6', name: 'Nuclei Vulnerability Scan', tool: 'Nuclei', key: 'nuclei' },
-  { id: 'st-7', name: 'Wapiti DAST Assessment', tool: 'Wapiti', key: 'wapiti' },
+  { id: 'st-6', name: 'Wapiti DAST Assessment', tool: 'Wapiti', key: 'wapiti' },
+  { id: 'st-7', name: 'Nuclei Vulnerability Scan', tool: 'Nuclei', key: 'nuclei' },
   { id: 'st-8', name: 'Result Processing & Normalization', tool: 'Normalizer', key: 'normalizer' },
 ];
 
@@ -88,20 +88,90 @@ function buildInitialStages(): ScanStageItem[] {
 
 function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
   const toolStatuses = data.tool_statuses || {};
+  const stageCounts = data.stage_output_counts || {};
+  const stats = data.stats || {};
   const currentTool = (data.current_tool || '').toLowerCase();
   const rawScanStatus = String(data.status || '').toLowerCase().trim();
   const isCompletedCleanly = rawScanStatus === 'completed';
   const isCancelledScan = rawScanStatus === 'stopped' || rawScanStatus === 'cancelled' || rawScanStatus === 'canceled';
+  const normRawStat = String(toolStatuses['normalizer'] || '').toLowerCase().trim();
+  const unificationDone =
+    isCompletedCleanly ||
+    ['completed', 'success', 'partial'].includes(normRawStat) ||
+    ['partial', 'stopped', 'cancelled', 'timed_out', 'failed'].includes(rawScanStatus);
+
   const doneSet = new Set(['success', 'empty', 'completed']);
+  const partialSet = new Set(['partial', 'partial_success']);
+  const naSet = new Set(['not_applicable', 'unsupported']);
+  const timeoutSet = new Set(['timed_out', 'timeout']);
+  const failSet = new Set(['failed', 'error']);
+  const blockedSet = new Set(['blocked', 'blocked_pre_execution', 'blocked_no_eligible_templates']);
+  const cancelSet = new Set(['cancelled', 'canceled', 'stopped']);
 
   return SEQUENTIAL_STAGES_TEMPLATE.map((tpl) => {
-    const tStat = (toolStatuses[tpl.key] || '').toLowerCase();
+    const tStat = (toolStatuses[tpl.key] || '').toLowerCase().trim();
     let status: ScanStageItem['status'] = 'Pending';
-    if (isCompletedCleanly || doneSet.has(tStat)) status = 'Completed';
-    else if (tStat === 'failed') status = 'Failed';
+
+    if (doneSet.has(tStat)) status = 'Completed';
+    else if (partialSet.has(tStat)) status = 'Partial';
+    else if (naSet.has(tStat)) status = 'Not Applicable';
     else if (tStat === 'skipped') status = 'Skipped';
-    else if (isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Cancelled';
-    else if (!isCancelledScan && (currentTool === tpl.key || tStat === 'running')) status = 'Running';
+    else if (timeoutSet.has(tStat)) status = 'Timed Out';
+    else if (failSet.has(tStat)) status = 'Failed';
+    else if (blockedSet.has(tStat)) status = 'Blocked';
+    else if (cancelSet.has(tStat)) status = 'Cancelled';
+    else if (tStat === 'running') status = isCancelledScan ? 'Cancelled' : 'Running';
+    else if (isCancelledScan && currentTool === tpl.key) status = 'Cancelled';
+    else if (!isCancelledScan && currentTool === tpl.key) status = 'Running';
+    else if (isCompletedCleanly) status = 'Completed';
+
+    let outputCount = 0;
+    const explicitCount = stageCounts[tpl.key];
+    if (typeof explicitCount === 'number' && !Number.isNaN(explicitCount)) {
+      outputCount = explicitCount;
+    } else if (tpl.key === 'assessment') {
+      outputCount = status === 'Completed' ? 1 : 0;
+    } else if (tpl.key === 'subfinder') {
+      outputCount = Number(stats.subdomains_count ?? 0);
+    } else if (tpl.key === 'naabu') {
+      outputCount = Number(stats.open_ports_count ?? 0);
+    } else if (tpl.key === 'httpx' || tpl.key === 'scope') {
+      outputCount = Number(stats.live_urls_count ?? 0);
+    } else if (tpl.key === 'kiterunner') {
+      outputCount = Number(stats.api_endpoints_count ?? 0);
+    } else if (tpl.key === 'wapiti') {
+      outputCount = Number(stats.wapiti_preliminary_findings_count ?? 0);
+    } else if (tpl.key === 'nuclei') {
+      outputCount = Number(stats.nuclei_preliminary_findings_count ?? 0);
+    } else if (tpl.key === 'normalizer') {
+      outputCount = Number(stats.vulnerabilities_count ?? 0);
+    }
+
+    let outputSummary = 'Pending';
+    if (tpl.key === 'wapiti' && (status === 'Completed' || status === 'Partial') && !unificationDone) {
+      outputSummary =
+        outputCount > 0
+          ? `${outputCount} preliminary DAST finding(s) — awaiting unification with Nuclei`
+          : 'Completed (0 preliminary findings) — awaiting Nuclei';
+    } else if (status === 'Completed') {
+      outputSummary = tStat === 'empty' ? 'Completed (0 outputs)' : 'Stage completed';
+    } else if (status === 'Partial') {
+      outputSummary = 'Partially completed';
+    } else if (status === 'Not Applicable') {
+      outputSummary = 'Not applicable for target';
+    } else if (status === 'Timed Out') {
+      outputSummary = 'Stage timed out';
+    } else if (status === 'Blocked') {
+      outputSummary = 'Blocked by policy/readiness';
+    } else if (status === 'Running') {
+      outputSummary = 'Executing...';
+    } else if (status === 'Cancelled') {
+      outputSummary = 'Cancelled by user';
+    } else if (status === 'Failed') {
+      outputSummary = 'Stage failed';
+    } else if (status === 'Skipped') {
+      outputSummary = 'Skipped';
+    }
 
     return {
       id: tpl.id,
@@ -109,19 +179,8 @@ function mapStatusToStages(data: BackendScanStatusData): ScanStageItem[] {
       tool: tpl.tool,
       status,
       attemptCount: status === 'Pending' ? 0 : 1,
-      outputSummary:
-        status === 'Completed'
-          ? 'Stage completed'
-          : status === 'Running'
-          ? 'Executing...'
-          : status === 'Cancelled'
-          ? 'Cancelled by user'
-          : status === 'Failed'
-          ? 'Stage failed'
-          : status === 'Skipped'
-          ? 'Skipped'
-          : 'Pending',
-      outputCount: 0,
+      outputSummary,
+      outputCount,
     };
   });
 }
@@ -531,7 +590,7 @@ export function App() {
   };
 
   const handleStartSequential = async (domain: string) => {
-    const resp = await startBackendScan(domain, 'safe');
+    const resp = await startBackendScan(domain, 'comprehensive');
     const newScan: ScanJobItem = {
       scanId: resp.scan_id,
       target: resp.target_domain || domain,
@@ -866,7 +925,9 @@ export function App() {
             />
           )}
 
-          {activePage === 'adminSettings' && authUser.role === 'admin' && <AdminSettingsPage />}
+          {activePage === 'adminSettings' && authUser.role === 'admin' && (
+            <AdminSettingsPage userRole={authUser.role} />
+          )}
 
           {activePage === 'adminLogs' && authUser.role === 'admin' && (
             <AdminLogsPage logs={adminLogs} />

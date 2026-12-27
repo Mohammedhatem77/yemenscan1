@@ -17,10 +17,16 @@ import { AdminLogRecord, AdminUserRecord, NucleiTemplateItem, PageId, UserRole }
 import { NUCLEI_CATALOG_ITEMS } from '../components/modals/NucleiTemplateSelection';
 import { SeverityBadge } from '../components/common/Badges';
 import {
+  checkMitreCweVersion,
+  EnrichmentStatusResponseDto,
   fetchBackendHealth,
   fetchBackendTemplatesStatus,
   fetchBackendTemplateVersions,
+  fetchEnrichmentStatus,
   queryNucleiTemplates,
+  syncCisaKev,
+  syncCweOwaspDataset,
+  syncFirstEpss,
   triggerBackendTemplatesUpdate,
 } from '../services/yemscanApi';
 
@@ -93,6 +99,13 @@ export const AdminOverviewPage: React.FC<{
             className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
           >
             View Template Repository
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('adminSettings')}
+            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+          >
+            Security Enrichment &amp; Settings
           </button>
         </div>
       </div>
@@ -391,14 +404,298 @@ export const AdminUsersPage: React.FC<{
 };
 
 /* -------------------------------------------------------------------------- */
-/* 3. System Settings (/admin/settings)                                       */
+/* 3. System Settings & Security Enrichment (/admin/settings)                 */
 /* -------------------------------------------------------------------------- */
-export const AdminSettingsPage: React.FC = () => {
+const ENRICHMENT_SOURCE_LABELS: Record<string, string> = {
+  nist_nvd: 'NIST NVD API v2.0',
+  cisa_kev: 'CISA KEV Catalog',
+  first_epss: 'FIRST.org EPSS API',
+  mitre_cwe: 'MITRE CWE Catalog',
+  owasp_web_2025: 'OWASP Top 10:2025 (Final)',
+  owasp_web_2021: 'OWASP Top 10:2021 (Historical)',
+  owasp_api_2023: 'OWASP API Security Top 10:2023',
+};
+
+const ENRICHMENT_SOURCE_ORDER = [
+  'nist_nvd',
+  'cisa_kev',
+  'first_epss',
+  'mitre_cwe',
+  'owasp_web_2025',
+  'owasp_web_2021',
+  'owasp_api_2023',
+];
+
+const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ userRole }) => {
+  const [enrichment, setEnrichment] = useState<EnrichmentStatusResponseDto | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [activeAction, setActiveAction] = useState<'kev' | 'epss' | 'cwe_check' | 'cwe_sync' | null>(null);
+  const [actionResult, setActionResult] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  const loadStatus = async () => {
+    setLoading(true);
+    try {
+      const data = await fetchEnrichmentStatus();
+      setEnrichment(data);
+    } catch (err) {
+      setActionResult({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to load enrichment status.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (userRole === 'admin') {
+      void loadStatus();
+    }
+  }, [userRole]);
+
+  if (userRole !== 'admin') {
+    return null;
+  }
+
+  const runAction = async (
+    key: 'kev' | 'epss' | 'cwe_check' | 'cwe_sync',
+    label: string,
+    fn: () => Promise<Record<string, unknown>>
+  ) => {
+    setActiveAction(key);
+    setActionResult(null);
+    try {
+      const res = await fn();
+      let detail = `${label} completed (${String(res.status || 'VERIFIED')}).`;
+      if (key === 'kev' && typeof res.synced_entries === 'number') {
+        detail = `CISA KEV synced: ${res.synced_entries} active entries (withdrawn: ${Number(res.withdrawn_entries ?? 0)}, version: ${String(res.catalog_version || 'N/A')}).`;
+      } else if (key === 'epss' && typeof res.updated === 'number') {
+        detail = `FIRST EPSS synced: ${res.updated} updated, ${Number(res.unavailable ?? 0)} unavailable (latest date: ${String(res.latest_epss_date || 'N/A')}).`;
+      } else if (key === 'cwe_check') {
+        detail = `MITRE CWE check: local v${String(res.local_version || '?')} vs upstream v${String(res.upstream_version || '?')} — ${res.update_available ? 'Update available' : 'Up to date'}.`;
+      } else if (key === 'cwe_sync' && typeof res.weaknesses_synced === 'number') {
+        detail = `MITRE CWE/OWASP atomic sync completed: v${String(res.cwe_version || '?')}, ${res.weaknesses_synced} weaknesses synced.`;
+      }
+      setActionResult({ kind: 'success', text: detail });
+      await loadStatus();
+    } catch (err) {
+      setActionResult({
+        kind: 'error',
+        text: err instanceof Error ? err.message : `${label} failed.`,
+      });
+    } finally {
+      setActiveAction(null);
+    }
+  };
+
+  const badgeClass = (st: string) => {
+    const up = st.toUpperCase();
+    if (up === 'VERIFIED') return 'bg-green-50 text-[#16A34A] border-green-200';
+    if (up === 'STALE' || up === 'PENDING' || up === 'PARTIAL') return 'bg-amber-50 text-amber-700 border-amber-200';
+    if (up === 'ERROR' || up === 'CONFLICT') return 'bg-red-50 text-[#DC2626] border-red-200';
+    return 'bg-slate-100 text-slate-600 border-slate-300';
+  };
+
+  const fmtTs = (ts?: string | null) =>
+    ts ? ts.replace('T', ' ').slice(0, 19) + ' UTC' : 'Never';
+
+  const sourceKeys = enrichment
+    ? [
+        ...ENRICHMENT_SOURCE_ORDER.filter((k) => k in enrichment.sources),
+        ...Object.keys(enrichment.sources).filter((k) => !ENRICHMENT_SOURCE_ORDER.includes(k)),
+      ]
+    : ENRICHMENT_SOURCE_ORDER;
+
+  return (
+    <div className="enterprise-card p-4 space-y-4 text-xs">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+        <div>
+          <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#2563EB]" />
+            <span>Reference Security Enrichment Administration (Admin Only)</span>
+          </div>
+          <p className="text-slate-500 mt-0.5">
+            {enrichment?.policy || 'Official Reference Data First — Zero Fabricated Scores, Zero Custom Risk Formulas'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadStatus()}
+          disabled={loading || activeAction !== null}
+          className="px-2.5 py-1.5 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1 disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <span>Refresh Status</span>
+        </button>
+      </div>
+
+      {actionResult && (
+        <div
+          className={`p-3 rounded-[6px] border flex items-center gap-2 ${
+            actionResult.kind === 'success'
+              ? 'bg-green-50 border-green-200 text-[#16A34A]'
+              : 'bg-red-50 border-red-200 text-[#DC2626]'
+          }`}
+        >
+          {actionResult.kind === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+          )}
+          <span>{actionResult.text}</span>
+        </div>
+      )}
+
+      {/* KPI Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+          <div className="text-slate-500">NVD API Key / Rate Tier</div>
+          <div className={`font-bold mt-1 ${enrichment?.nvd_api_key_configured ? 'text-[#16A34A]' : 'text-amber-700'}`}>
+            {enrichment ? (enrichment.nvd_api_key_configured ? 'Configured' : 'Public Mode (No Key)') : 'Loading...'}
+          </div>
+          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+            {enrichment?.nvd_rate_tier || '—'}
+          </div>
+        </div>
+        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+          <div className="text-slate-500">CISA KEV Mirror</div>
+          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+            {enrichment ? `${enrichment.cisa_kev_entries_count} Active` : 'Loading...'}
+          </div>
+          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+            Withdrawn: {enrichment?.cisa_kev_withdrawn_count ?? 0} • v{enrichment?.cisa_kev_catalog_version || '—'}
+          </div>
+        </div>
+        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+          <div className="text-slate-500">MITRE CWE Reference</div>
+          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+            {enrichment ? `v${enrichment.cwe_reference_version} (${enrichment.cwe_definitions_count})` : 'Loading...'}
+          </div>
+          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+            Release: {enrichment?.cwe_reference_date || '—'}
+          </div>
+        </div>
+        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+          <div className="text-slate-500">Vulnerability Catalog</div>
+          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+            {enrichment ? `${enrichment.vulnerability_catalog.total} Operational` : 'Loading...'}
+          </div>
+          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+            KEV: {enrichment?.vulnerability_catalog.kev_true ?? 0} True / {enrichment?.vulnerability_catalog.kev_false ?? 0} False / {enrichment?.vulnerability_catalog.kev_unknown_or_na ?? 0} N/A
+          </div>
+        </div>
+      </div>
+
+      {/* Reference Sources Table */}
+      <div className="overflow-x-auto border border-[#E2E8F0] rounded-[6px]">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+              <th className="py-2 px-3">Reference Source</th>
+              <th className="py-2 px-3">Status</th>
+              <th className="py-2 px-3">Version</th>
+              <th className="py-2 px-3">Records</th>
+              <th className="py-2 px-3">Last Successful Sync</th>
+              <th className="py-2 px-3">Last Error</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#E2E8F0]">
+            {sourceKeys.map((key) => {
+              const src = enrichment?.sources[key];
+              const st = src?.status || 'PENDING';
+              return (
+                <tr key={key} className="hover:bg-slate-50">
+                  <td className="py-2 px-3 font-semibold text-[#0F1E36]">
+                    {ENRICHMENT_SOURCE_LABELS[key] || key}
+                  </td>
+                  <td className="py-2 px-3">
+                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-[4px] border ${badgeClass(st)}`}>
+                      {st}
+                    </span>
+                  </td>
+                  <td className="py-2 px-3 tabular-tech text-slate-700">{src?.source_version || '—'}</td>
+                  <td className="py-2 px-3 tabular-tech text-slate-700">
+                    {src?.record_count !== undefined && src?.record_count !== null ? src.record_count : '—'}
+                  </td>
+                  <td className="py-2 px-3 tabular-tech text-slate-500">{fmtTs(src?.last_successful_sync)}</td>
+                  <td className="py-2 px-3 text-[#DC2626] max-w-[200px] truncate" title={src?.last_error || ''}>
+                    {src?.last_error || '—'}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Catalog Status Breakdown */}
+      {enrichment && (
+        <div className="space-y-1.5">
+          <div className="font-semibold text-slate-700">Catalog Verification Status Breakdown</div>
+          <div className="flex flex-wrap gap-1.5">
+            {Object.entries(enrichment.vulnerability_catalog.by_status)
+              .filter(([, count]) => count > 0)
+              .map(([st, count]) => (
+                <span
+                  key={st}
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border tabular-tech ${badgeClass(st)}`}
+                >
+                  {st}: {count}
+                </span>
+              ))}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Sync Controls */}
+      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E2E8F0]">
+        <button
+          type="button"
+          disabled={activeAction !== null}
+          onClick={() => void runAction('kev', 'CISA KEV Sync', () => syncCisaKev(false))}
+          className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px] hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${activeAction === 'kev' ? 'animate-spin' : ''}`} />
+          <span>{activeAction === 'kev' ? 'Syncing KEV...' : 'Sync CISA KEV'}</span>
+        </button>
+        <button
+          type="button"
+          disabled={activeAction !== null}
+          onClick={() => void runAction('epss', 'FIRST EPSS Sync', () => syncFirstEpss(false))}
+          className="px-3 py-1.5 font-semibold text-white bg-[#0F1E36] rounded-[4px] hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${activeAction === 'epss' ? 'animate-spin' : ''}`} />
+          <span>{activeAction === 'epss' ? 'Syncing EPSS...' : 'Sync FIRST EPSS'}</span>
+        </button>
+        <button
+          type="button"
+          disabled={activeAction !== null}
+          onClick={() => void runAction('cwe_check', 'MITRE CWE Version Check', () => checkMitreCweVersion())}
+          className="px-3 py-1.5 font-semibold border border-[#E2E8F0] bg-white text-[#0F1E36] rounded-[4px] hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${activeAction === 'cwe_check' ? 'animate-spin' : ''}`} />
+          <span>{activeAction === 'cwe_check' ? 'Checking...' : 'Check MITRE CWE Version'}</span>
+        </button>
+        <button
+          type="button"
+          disabled={activeAction !== null}
+          onClick={() => void runAction('cwe_sync', 'CWE/OWASP Atomic Update', () => syncCweOwaspDataset(false))}
+          className="px-3 py-1.5 font-semibold border border-[#2563EB] bg-blue-50 text-[#2563EB] rounded-[4px] hover:bg-blue-100 disabled:opacity-50 inline-flex items-center gap-1.5"
+        >
+          <Database className={`w-3.5 h-3.5 ${activeAction === 'cwe_sync' ? 'animate-spin' : ''}`} />
+          <span>{activeAction === 'cwe_sync' ? 'Updating CWE/OWASP...' : 'Update CWE/OWASP Dataset (Atomic)'}</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole = 'admin' }) => {
   const [queueConcurrency, setQueueConcurrency] = useState('2');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   return (
-    <div className="space-y-4 max-w-3xl">
+    <div className="space-y-4 max-w-5xl">
       <div>
         <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
           <Sliders className="w-5 h-5 text-[#2563EB]" />
@@ -457,6 +754,8 @@ export const AdminSettingsPage: React.FC = () => {
           Artifact Encryption: <strong className="tabular-tech">AES-256-GCM</strong> • Key management isolated on backend (KEK/DEK never sent to browser).
         </div>
       </div>
+
+      <AdminEnrichmentManagementSection userRole={userRole} />
 
       <div className="flex gap-2 text-xs">
         <button

@@ -241,19 +241,53 @@ _ORPHANED_SCAN_MAX_AGE_SECONDS: Final[int] = 4200  # Exceeds Celery 3600s hard t
 
 def _reconcile_orphaned_scans_on_startup() -> None:
     """
-    Safely closes orphaned non-terminal scan sessions older than Celery's hard task_time_limit
-    (70 minutes) so stale sessions from previous crashes/restarts do not appear as active scans
-    or trigger endless polling on startup. Preserves all findings, assets, logs, and historical
-    terminal statuses (including completed, failed, partial, timed_out, interrupted, cancelled).
+    Runs lifecycle-aware reconciliation for all tracked scans and orphaned ephemeral
+    containers first, then falls back to closing legacy untracked scans (without
+    `execution_manifest.json`) older than `_ORPHANED_SCAN_MAX_AGE_SECONDS`.
     """
+    if os.getenv("YEMENSCAN_DISABLE_STARTUP_RECONCILE", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+
     from datetime import timedelta, timezone
     from core.fs_utils import atomic_replace
     from core.session import _STATUS_LOCK, SCANS_DIR, get_session_dir
 
     try:
-        from core.scan_lifecycle import ScanExecutionLease
+        from core.scan_lifecycle import (
+            ExecutionManifestStore,
+            ScanExecutionLease,
+            reconcile_all_stranded_scans,
+        )
     except Exception:
+        ExecutionManifestStore = None  # type: ignore[assignment]
         ScanExecutionLease = None  # type: ignore[assignment]
+        reconcile_all_stranded_scans = None  # type: ignore[assignment]
+
+    if reconcile_all_stranded_scans is not None:
+        try:
+            summary = reconcile_all_stranded_scans(
+                SCANS_DIR,
+                db_session_factory=SessionLocal,
+                ingest_fn=ingest_scan_from_directory,
+            )
+            if (
+                summary.get("reconciled")
+                or summary.get("healed_non_running")
+                or summary.get("db_synced")
+                or summary.get("cleaned_containers")
+            ):
+                print(
+                    "[*] Lifecycle startup reconcile: "
+                    f"reconciled={len(summary.get('reconciled') or [])}, "
+                    f"healed={len(summary.get('healed_non_running') or [])}, "
+                    f"db_synced={len(summary.get('db_synced') or [])}, "
+                    f"cleaned_containers={len(summary.get('cleaned_containers') or [])}.",
+                    flush=True,
+                )
+        except Exception as lc_err:
+            print(f"[!] Note: Lifecycle startup reconciliation skipped: {redact_target_string(str(lc_err))}", flush=True)
 
     def _has_active_lease(sid: str, sdir: str) -> bool:
         if ScanExecutionLease is None:
@@ -263,6 +297,11 @@ def _reconcile_orphaned_scans_on_startup() -> None:
         except Exception:
             return False
 
+    def _has_manifest(sdir: str) -> bool:
+        if ExecutionManifestStore is None:
+            return os.path.isfile(os.path.join(sdir, "execution_manifest.json"))
+        return os.path.isfile(ExecutionManifestStore.path_for(sdir))
+
     protected_terminal = frozenset(set(_TERMINAL_SCAN_STATUSES) | {"timed_out"})
     reconcilable_active = frozenset({"running", "queued", "pending", "resuming"})
 
@@ -270,7 +309,7 @@ def _reconcile_orphaned_scans_on_startup() -> None:
     cutoff_utc = now_utc - timedelta(seconds=_ORPHANED_SCAN_MAX_AGE_SECONDS)
     cutoff_ts = cutoff_utc.timestamp()
 
-    # 1. Reconcile stale DB scan_sessions rows (active/non-terminal only; never overwrite history or live scans)
+    # 1. Fallback: reconcile stale UNTRACKED DB scan_sessions rows only
     try:
         with SessionLocal() as db:
             stale_rows = (
@@ -287,6 +326,8 @@ def _reconcile_orphaned_scans_on_startup() -> None:
                 if row_st in protected_terminal or row_st not in reconcilable_active:
                     continue
                 sdir = get_session_dir(row.scan_id)
+                if _has_manifest(sdir):
+                    continue
                 if _has_active_lease(row.scan_id, sdir):
                     continue
                 status_path = os.path.join(sdir, "status.json")
@@ -303,18 +344,20 @@ def _reconcile_orphaned_scans_on_startup() -> None:
             if reconciled_db > 0:
                 db.commit()
                 print(
-                    f"[*] Startup reconciliation closed {reconciled_db} orphaned DB scan session(s).",
+                    f"[*] Startup reconciliation closed {reconciled_db} untracked orphaned DB scan session(s).",
                     flush=True,
                 )
     except Exception as db_rec_err:
         print(f"[!] Note: DB orphaned-scan reconciliation skipped: {redact_target_string(str(db_rec_err))}", flush=True)
 
-    # 2. Reconcile stale disk scans/*/status.json files (active/non-terminal only; never overwrite history or live scans)
+    # 2. Fallback: reconcile stale UNTRACKED disk scans/*/status.json files only
     try:
         if os.path.isdir(SCANS_DIR):
             reconciled_disk = 0
             for entry in os.listdir(SCANS_DIR):
                 entry_dir = os.path.join(SCANS_DIR, entry)
+                if _has_manifest(entry_dir):
+                    continue
                 status_path = os.path.join(entry_dir, "status.json")
                 if not os.path.isfile(status_path):
                     continue
@@ -343,6 +386,12 @@ def _reconcile_orphaned_scans_on_startup() -> None:
                         data["is_completed"] = True
                         data["execution_finished"] = True
                         data["finalization_in_progress"] = False
+                        data["resume_eligible"] = True
+                        if isinstance(data.get("tool_statuses"), dict):
+                            data["tool_statuses"] = {
+                                k: ("stopped" if str(v or "").strip().lower() == "running" else v)
+                                for k, v in data["tool_statuses"].items()
+                            }
                         data["updated_at"] = datetime.now().isoformat()
                         with open(tmp_path, "w", encoding="utf-8") as fh:
                             json.dump(data, fh, ensure_ascii=False, indent=2)
@@ -357,7 +406,7 @@ def _reconcile_orphaned_scans_on_startup() -> None:
                     continue
             if reconciled_disk:
                 print(
-                    f"[*] Startup reconciliation closed {reconciled_disk} orphaned disk scan session(s).",
+                    f"[*] Startup reconciliation closed {reconciled_disk} untracked orphaned disk scan session(s).",
                     flush=True,
                 )
     except Exception as disk_rec_err:
@@ -374,6 +423,18 @@ def on_startup():
                 if db.query(CWEDefinition).count() == 0:
                     from core.enrichment_service import seed_cwe_definitions_to_db
                     seed_cwe_definitions_to_db(db)
+                if not os.getenv("PYTEST_CURRENT_TEST"):
+                    active_kev_count = (
+                        db.query(CISAKEVEntry)
+                        .filter(CISAKEVEntry.is_active.is_(True))
+                        .count()
+                    )
+                    if active_kev_count == 0:
+                        from core.celery_app import is_celery_broker_reachable
+                        if is_celery_broker_reachable():
+                            from core.tasks import celery_sync_cisa_kev
+                            celery_sync_cisa_kev.apply_async(ignore_result=True)
+                            print("[*] Scheduled non-blocking initial CISA KEV mirror sync via Celery.", flush=True)
         except Exception as seed_err:
             print(f"[!] Note: Enrichment seed skipped on startup: {seed_err}", flush=True)
         _reconcile_orphaned_scans_on_startup()
@@ -496,6 +557,38 @@ def get_system_health(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/system/target-policy", include_in_schema=False)
+def get_system_target_policy():
+    """
+    Returns safe, read-only target validation policy metadata for the UI.
+    Never exposes platform infrastructure hostnames, DB/Redis URLs, Docker internals, or secrets.
+    In production (`local_lab_enabled=False`), `registered_lab_targets` is always empty.
+    """
+    from core.target_validator import get_lab_environment_config
+
+    cfg = get_lab_environment_config()
+    lab_targets: List[Dict[str, Any]] = []
+    if cfg.is_local_lab_active:
+        for entry in cfg.registered_targets:
+            scheme = entry.allowed_schemes[0] if entry.allowed_schemes else "http"
+            port = entry.authorized_ports[0] if entry.authorized_ports else None
+            display_target = f"{scheme}://{entry.destination_host}:{port}" if port is not None else f"{scheme}://{entry.destination_host}"
+            lab_targets.append({
+                "id": entry.registration_id,
+                "description": entry.description,
+                "aliases": list(entry.input_aliases),
+                "allowed_schemes": list(entry.allowed_schemes),
+                "authorized_ports": list(entry.authorized_ports),
+                "display_target": display_target,
+            })
+
+    return {
+        "environment": cfg.environment,
+        "local_lab_enabled": bool(cfg.is_local_lab_active),
+        "registered_lab_targets": lab_targets,
+    }
+
+
 def _owned_disk_scans(current_user: User) -> List[Dict[str, Any]]:
     """Disk scan summaries strictly owned by current_user (legacy/unowned never returned)."""
     try:
@@ -580,7 +673,7 @@ def start_scan(
     except Exception as e:
         print(f"[!] Warning: Could not register scan session in DB: {e}", flush=True)
 
-    print(f"\n[*] تم التحقق بنجاح من الهدف ({clean_domain} -> {resolved_ips}, mode={decision.authorization.authorization_mode}). تشغيل أدوات الفحص في الخلفية (profile={effective_profile})...", flush=True)
+    print(f"\n[*] Target validated ({clean_domain} -> {resolved_ips}, mode={decision.authorization.authorization_mode}). Starting background scan pipeline (profile={effective_profile})...", flush=True)
     
     # 3. Pass to distributed execution (Celery worker with BackgroundTasks fallback)
     dispatch_scan_pipeline(clean_domain, scan_id, scan_profile=effective_profile, background_tasks=background_tasks)
@@ -1394,6 +1487,35 @@ def get_all_scans(
     except Exception as disk_err:
         print(f"[!] Warning: failed to list disk scans: {disk_err}", flush=True)
 
+    def _maybe_reconcile_listed_scan(sid: str) -> bool:
+        try:
+            from core.scan_lifecycle import reconcile_stranded_scan_status
+            from core.db_service import ingest_scan_from_directory
+            _rec = reconcile_stranded_scan_status(
+                get_session_dir(sid),
+                sid,
+                db_session_factory=SessionLocal,
+                ingest_fn=ingest_scan_from_directory,
+            )
+            return bool(isinstance(_rec, dict) and _rec.get("reconciled"))
+        except Exception:
+            return False
+
+    reconciled_ids: Set[str] = set()
+    for ds in disk_scans:
+        sid = ds.get("scan_id")
+        if sid and str(ds.get("status") or "").strip().lower() in ("running", "queued", "pending"):
+            if _maybe_reconcile_listed_scan(sid):
+                reconciled_ids.add(sid)
+                refreshed = get_status(sid)
+                if isinstance(refreshed, dict):
+                    ds["status"] = refreshed.get("status", ds.get("status"))
+                    ds["current_stage"] = refreshed.get("current_stage", ds.get("current_stage"))
+                    ds["progress"] = refreshed.get("progress_percentage", ds.get("progress"))
+                    ds["is_completed"] = refreshed.get("is_completed", ds.get("is_completed"))
+                    ds["has_error"] = refreshed.get("has_error", ds.get("has_error"))
+                    ds["stats"] = refreshed.get("stats", ds.get("stats"))
+
     def _read_disk_full(sid: str, summary: Dict[str, Any]) -> Dict[str, Any]:
         """Full status.json (read-only) so execution flags / attempt ids are available; summary as fallback."""
         try:
@@ -1467,6 +1589,14 @@ def get_all_scans(
                 }
 
         for s in db_sessions:
+            if s.scan_id in reconciled_ids or (
+                str(s.status or "").strip().lower() in ("running", "queued", "pending")
+                and _maybe_reconcile_listed_scan(s.scan_id)
+            ):
+                try:
+                    db.refresh(s)
+                except Exception:
+                    pass
             disk_info = disk_by_id.get(s.scan_id)
             disk_full = _read_disk_full(s.scan_id, disk_info) if disk_info else None
             db_stats_raw = s.stats_summary if isinstance(s.stats_summary, dict) else None
@@ -1596,10 +1726,12 @@ def get_scan_status(
     if isinstance(status, dict) and str(status.get("status") or "").strip().lower() in ("running", "queued", "pending"):
         try:
             from core.scan_lifecycle import reconcile_stranded_scan_status
+            from core.db_service import ingest_scan_from_directory
             _rec = reconcile_stranded_scan_status(
                 get_session_dir(scan_id),
                 scan_id,
                 db_session_factory=SessionLocal,
+                ingest_fn=ingest_scan_from_directory,
             )
             if isinstance(_rec, dict) and _rec.get("reconciled"):
                 status = get_status(scan_id) or status
@@ -1856,6 +1988,7 @@ def _serialize_finding_with_catalog(
         validate_scanner_published_cvss,
     )
     from core.cwe_owasp_kb import (
+        NUCLEI_DAST_CWE_REVIEW_NOTES,
         WAPITI_CWE_REVIEW_NOTES,
         evaluate_cwe_mapping_policy,
         evaluate_official_cwe_definition_review,
@@ -1904,14 +2037,16 @@ def _serialize_finding_with_catalog(
     cwe_context_text = " ".join(
         str(p).strip() for p in (title, desc, catalog.description if catalog else None) if p and str(p).strip()
     )
+    approved_review_ser = None
+    if str(cwe_mapping_source or "").startswith("wapiti_") or "wapiti" in str(finding.source or "").lower():
+        approved_review_ser = set(WAPITI_CWE_REVIEW_NOTES.keys())
+    elif cwe_mapping_source == "nuclei_dast_verified_definition":
+        approved_review_ser = set(NUCLEI_DAST_CWE_REVIEW_NOTES.keys())
+
     cwe_policy = evaluate_cwe_mapping_policy(
         raw_cwe_ids,
         mapping_source=cwe_mapping_source,
-        approved_review_cwes=(
-            set(WAPITI_CWE_REVIEW_NOTES.keys())
-            if str(cwe_mapping_source or "").startswith("wapiti_") or "wapiti" in str(finding.source or "").lower()
-            else None
-        ),
+        approved_review_cwes=approved_review_ser,
         trust_allowed_with_review=bool(cve_id),
         extra_review_notes=list(raw.get("cwe_review_notes") or cwe_prov.get("cwe_review_notes") or []),
         context_text=cwe_context_text,
@@ -2913,7 +3048,7 @@ def get_enrichment_status(
     state breakdown. Never exposes any user-owned scan findings.
     """
     from core.cvss_validator import CVSS_SELECTION_POLICY
-    from core.cwe_owasp_kb import CWE_CONTENT_DATE, CWE_CONTENT_VERSION
+    import core.cwe_owasp_kb as cwe_kb
     from core.threat_intel_client import get_nvd_api_key
 
     cwe_count = db.query(CWEDefinition).count()
@@ -2962,8 +3097,8 @@ def get_enrichment_status(
         "database_dialect": db.get_bind().dialect.name if db.get_bind() is not None else "unknown",
         "nvd_api_key_configured": nvd_key_configured,
         "nvd_rate_tier": "50 req / 30s (API Key)" if nvd_key_configured else "5 req / 30s (Public)",
-        "cwe_reference_version": CWE_CONTENT_VERSION,
-        "cwe_reference_date": CWE_CONTENT_DATE,
+        "cwe_reference_version": cwe_kb.CWE_CONTENT_VERSION,
+        "cwe_reference_date": cwe_kb.CWE_CONTENT_DATE,
         "cwe_definitions_count": cwe_count,
         "cisa_kev_entries_count": kev_active_count,
         "cisa_kev_withdrawn_count": kev_withdrawn_count,

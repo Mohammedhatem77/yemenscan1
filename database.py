@@ -176,13 +176,21 @@ def _resolve_database_engine():
     DATABASE_URL = db_url
 
     # PostgreSQL Connection Pool and Timeout configuration
+    connect_args = {"connect_timeout": 10}
+    if "postgresql+psycopg2://" in db_url:
+        connect_args.update({
+            "keepalives": 1,
+            "keepalives_idle": 60,
+            "keepalives_interval": 15,
+            "keepalives_count": 5,
+        })
     engine_kwargs = {
         "echo": False,
         "pool_pre_ping": True,
         "pool_size": 10,
         "max_overflow": 20,
         "pool_recycle": 1800,
-        "connect_args": {"connect_timeout": 10},
+        "connect_args": connect_args,
     }
 
     try:

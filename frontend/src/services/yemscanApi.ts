@@ -99,22 +99,47 @@ export function getAuthHeaders(extra: Record<string, string> = {}): Record<strin
   return headers;
 }
 
+let _refreshInFlight: Promise<string | null> | null = null;
+
 export async function refreshAuthToken(): Promise<string | null> {
+  if (_refreshInFlight) return _refreshInFlight;
   const refresh = getRefreshToken();
   if (!refresh) return null;
-  const res = await fetch('/api/auth/refresh', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refresh_token: refresh }),
+  _refreshInFlight = (async () => {
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refresh }),
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json().catch(() => ({}))) as Partial<LoginResponseDto>;
+    if (payload.access_token) {
+      setAuthToken(payload.access_token);
+      if (payload.refresh_token) setRefreshToken(payload.refresh_token);
+      return payload.access_token;
+    }
+    return null;
+  })().finally(() => {
+    _refreshInFlight = null;
   });
-  if (!res.ok) return null;
-  const payload = (await res.json().catch(() => ({}))) as Partial<LoginResponseDto>;
-  if (payload.access_token) {
-    setAuthToken(payload.access_token);
-    if (payload.refresh_token) setRefreshToken(payload.refresh_token);
-    return payload.access_token;
+  return _refreshInFlight;
+}
+
+async function fetchWithAuthRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, {
+    ...init,
+    headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
+  });
+  if (res.status === 401) {
+    const refreshed = await refreshAuthToken().catch(() => null);
+    if (refreshed) {
+      return fetch(input, {
+        ...init,
+        headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
+      });
+    }
   }
-  return null;
+  return res;
 }
 
 export interface BackendUserDto {
@@ -199,9 +224,7 @@ export async function registerWithBackend(
 }
 
 export async function fetchCurrentUser(): Promise<BackendUserDto> {
-  const res = await fetch('/api/auth/me', {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry('/api/auth/me');
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(payload.detail || `HTTP ${res.status}`);
@@ -226,11 +249,14 @@ export interface BackendScanStatusData {
   current_tool: string;
   progress_percentage: number;
   tool_statuses?: Record<string, string>;
+  stage_output_counts?: Record<string, number>;
   stats?: {
     subdomains_count?: number;
     open_ports_count?: number;
     live_urls_count?: number;
     api_endpoints_count?: number;
+    wapiti_preliminary_findings_count?: number;
+    nuclei_preliminary_findings_count?: number;
     vulnerabilities_count?: number;
     vuln_by_severity?: {
       critical?: number;
@@ -246,13 +272,53 @@ export interface BackendScanStatusData {
   error_message?: string | null;
 }
 
+export interface RegisteredLabTarget {
+  id: string;
+  description: string;
+  aliases: string[];
+  allowed_schemes: string[];
+  authorized_ports: number[];
+  display_target: string;
+}
+
+export interface TargetPolicyInfo {
+  environment: string;
+  local_lab_enabled: boolean;
+  registered_lab_targets: RegisteredLabTarget[];
+}
+
+export async function fetchTargetPolicy(): Promise<TargetPolicyInfo> {
+  const fallback: TargetPolicyInfo = {
+    environment: 'production',
+    local_lab_enabled: false,
+    registered_lab_targets: [],
+  };
+  try {
+    const res = await fetchWithAuthRetry('/api/system/target-policy');
+    if (!res.ok) return fallback;
+    const payload = (await res.json().catch(() => null)) as Partial<TargetPolicyInfo> | null;
+    if (!payload || typeof payload !== 'object') return fallback;
+    const enabled = payload.local_lab_enabled === true;
+    const targets = enabled && Array.isArray(payload.registered_lab_targets)
+      ? payload.registered_lab_targets
+      : [];
+    return {
+      environment: typeof payload.environment === 'string' ? payload.environment : 'production',
+      local_lab_enabled: enabled,
+      registered_lab_targets: targets,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export async function startBackendScan(
   domain: string,
-  scanProfile: 'safe' | 'dast_light' | 'deep' = 'safe'
+  scanProfile: 'comprehensive' | 'safe' | 'dast_light' | 'deep' = 'comprehensive'
 ): Promise<StartScanResponse> {
-  const res = await fetch('/api/scans/start', {
+  const res = await fetchWithAuthRetry('/api/scans/start', {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ domain, scan_profile: scanProfile }),
   });
   const payload = await res.json().catch(() => ({}));
@@ -275,9 +341,9 @@ export async function runBackendIndependentTool(
     nuclei: { target_url: targetInput },
     wapiti: { target_url: targetInput, ...(options.wapitiModules ? { modules: options.wapitiModules } : {}) },
   };
-  const res = await fetch(`/api/tools/${tool}`, {
+  const res = await fetchWithAuthRetry(`/api/tools/${tool}`, {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(bodyMap[tool]),
   });
   const payload = await res.json().catch(() => ({}));
@@ -292,31 +358,12 @@ export async function runBackendIndependentTool(
 }
 
 export async function fetchBackendScanStatus(scanId: string): Promise<BackendScanStatusData> {
-  const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}/status`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/status`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok || !payload.data) {
     throw new Error(payload.detail || `HTTP ${res.status}`);
   }
   return payload.data as BackendScanStatusData;
-}
-
-async function fetchWithAuthRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const res = await fetch(input, {
-    ...init,
-    headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
-  });
-  if (res.status === 401) {
-    const refreshed = await refreshAuthToken().catch(() => null);
-    if (refreshed) {
-      return fetch(input, {
-        ...init,
-        headers: getAuthHeaders((init?.headers as Record<string, string>) || {}),
-      });
-    }
-  }
-  return res;
 }
 
 export async function stopBackendScan(scanId: string): Promise<void> {
@@ -343,9 +390,9 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
   const seenKeys = new Set<string>();
 
   const [discRes, epRes, resFallback] = await Promise.all([
-    fetch(`/api/scans/${encodeURIComponent(scanId)}/discovery`, { headers: getAuthHeaders() }).catch(() => null),
-    fetch(`/api/scans/${encodeURIComponent(scanId)}/endpoints`, { headers: getAuthHeaders() }).catch(() => null),
-    fetch(`/api/scans/${encodeURIComponent(scanId)}/results`, { headers: getAuthHeaders() }).catch(() => null),
+    fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/discovery`).catch(() => null),
+    fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/endpoints`).catch(() => null),
+    fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/results`).catch(() => null),
   ]);
 
   if (discRes && discRes.ok) {
@@ -459,9 +506,7 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
 }
 
 export async function fetchBackendFindings(scanId: string): Promise<FindingItem[]> {
-  const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}/vulnerabilities`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/vulnerabilities`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(payload.detail || `HTTP ${res.status}`);
@@ -517,10 +562,13 @@ export async function fetchBackendFindings(scanId: string): Promise<FindingItem[
       effectiveSeverity: optStr(item.effective_severity),
       severitySource: optStr(item.severity_source),
       isCisaKev: typeof item.is_cisa_kev === 'boolean' ? item.is_cisa_kev : undefined,
-      kevDateAdded: optStr(item.kev_date_added),
-      kevDueDate: optStr(item.kev_due_date),
-      kevRansomwareUse: optStr(item.kev_ransomware_use),
+      kevDateAdded: optStr(item.cisa_kev_date_added ?? item.kev_date_added),
+      kevDueDate: optStr(item.cisa_kev_due_date ?? item.kev_due_date),
+      kevRansomwareUse: optStr(item.cisa_ransomware_use ?? item.kev_ransomware_use),
       kevStatus: optStr(item.kev_status),
+      cweStatus: optStr(item.cwe_status),
+      cweMappingSource: optStr(item.cwe_mapping_source),
+      cweReviewNotes: strList(item.cwe_review_notes),
       epssScore: optNum(item.epss_score),
       epssPercentile: optNum(item.epss_percentile),
       epssDate: optStr(item.epss_date),
@@ -546,7 +594,7 @@ export function mapBackendScanStatus(rawStatus: unknown, isCompleted?: boolean, 
   }
   if (s === 'scheduling_failed') return 'Scheduling Failed';
   if (s === 'blocked' || s === 'blocked_no_targets') return 'Blocked — No Targets';
-  if (s === 'failed' || s === 'error' || s === 'timeout') return 'Failed';
+  if (s === 'failed' || s === 'error' || s === 'timeout' || s === 'timed_out') return 'Failed';
   if (s === 'partial' || s === 'partially_completed') return 'Partially Completed';
   if (s === 'completed' || isCompleted) return hasError ? 'Partially Completed' : 'Completed';
   if (s === 'pending' || s === 'scheduled' || s === 'queued') return 'Scheduled';
@@ -574,7 +622,7 @@ export async function fetchAllBackendScans(): Promise<ScanJobItem[]> {
   const results: ScanJobItem[] = [];
 
   try {
-    const res = await fetch('/api/scans', { headers: getAuthHeaders() });
+    const res = await fetchWithAuthRetry('/api/scans');
     if (res.ok) {
       const payload = await res.json().catch(() => ({}));
       const list: Array<Record<string, unknown>> = Array.isArray(payload.scans) ? payload.scans : [];
@@ -617,7 +665,7 @@ export async function fetchAllBackendScans(): Promise<ScanJobItem[]> {
   }
 
   try {
-    const nRes = await fetch('/api/tools/nuclei/scans', { headers: getAuthHeaders() });
+    const nRes = await fetchWithAuthRetry('/api/tools/nuclei/scans');
     if (nRes.ok) {
       const nPayload = await nRes.json().catch(() => ({}));
       const nList: Array<Record<string, unknown>> = Array.isArray(nPayload.scans)
@@ -664,7 +712,7 @@ export interface NucleiFiltersResponseDto {
 }
 
 export async function fetchNucleiCatalogFilters(): Promise<NucleiFiltersResponseDto> {
-  const res = await fetch('/api/tools/nuclei/filters', { headers: getAuthHeaders() });
+  const res = await fetchWithAuthRetry('/api/tools/nuclei/filters');
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
@@ -692,9 +740,9 @@ export interface NucleiTemplateQueryResult {
 export async function queryNucleiTemplates(
   params: NucleiTemplateQueryParams
 ): Promise<NucleiTemplateQueryResult> {
-  const res = await fetch('/api/tools/nuclei/templates/query', {
+  const res = await fetchWithAuthRetry('/api/tools/nuclei/templates/query', {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       page: params.page ?? 1,
       page_size: params.page_size ?? 50,
@@ -767,9 +815,9 @@ export async function startBackendNucleiScan(
     const filters = await fetchNucleiCatalogFilters();
     resolvedVersionId = filters.version_id;
   }
-  const res = await fetch('/api/tools/nuclei/scans', {
+  const res = await fetchWithAuthRetry('/api/tools/nuclei/scans', {
     method: 'POST',
-    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       version_id: resolvedVersionId,
       target,
@@ -791,9 +839,7 @@ export async function startBackendNucleiScan(
 }
 
 export async function fetchBackendNucleiScanStatus(scanId: string): Promise<Record<string, unknown>> {
-  const res = await fetch(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/status`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/status`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
@@ -802,9 +848,7 @@ export async function fetchBackendNucleiScanStatus(scanId: string): Promise<Reco
 }
 
 export async function fetchBackendNucleiScanResults(scanId: string): Promise<FindingItem[]> {
-  const res = await fetch(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/results`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/tools/nuclei/scans/${encodeURIComponent(scanId)}/results`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) return [];
   const rawList: Array<Record<string, unknown>> =
@@ -830,9 +874,7 @@ export async function fetchBackendNucleiScanResults(scanId: string): Promise<Fin
 }
 
 export async function fetchStandaloneToolStatus(scanId: string): Promise<Record<string, unknown>> {
-  const res = await fetch(`/api/tools/${encodeURIComponent(scanId)}/status`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/tools/${encodeURIComponent(scanId)}/status`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
@@ -841,9 +883,7 @@ export async function fetchStandaloneToolStatus(scanId: string): Promise<Record<
 }
 
 export async function fetchStandaloneToolResults(scanId: string): Promise<Record<string, unknown>> {
-  const res = await fetch(`/api/tools/${encodeURIComponent(scanId)}/results`, {
-    headers: getAuthHeaders(),
-  });
+  const res = await fetchWithAuthRetry(`/api/tools/${encodeURIComponent(scanId)}/results`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
@@ -862,9 +902,8 @@ export async function stopBackendNucleiScan(scanId: string): Promise<void> {
 }
 
 export async function deleteBackendScan(scanId: string): Promise<void> {
-  const res = await fetch(`/api/scans/${encodeURIComponent(scanId)}`, {
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}`, {
     method: 'DELETE',
-    headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const payload = await res.json().catch(() => ({}));
@@ -888,8 +927,8 @@ export async function fetchBackendHealth(): Promise<{
   dbHealthy: boolean;
 }> {
   const [healthRes, toolsRes] = await Promise.all([
-    fetch('/api/health', { headers: getAuthHeaders() }).catch(() => null),
-    fetch('/api/tools/status', { headers: getAuthHeaders() }).catch(() => null),
+    fetchWithAuthRetry('/api/health').catch(() => null),
+    fetchWithAuthRetry('/api/tools/status').catch(() => null),
   ]);
   const toolsData = toolsRes && toolsRes.ok ? await toolsRes.json().catch(() => ({})) : {};
   const healthData = healthRes && healthRes.ok ? await healthRes.json().catch(() => ({})) : {};
@@ -901,26 +940,124 @@ export async function fetchBackendHealth(): Promise<{
 }
 
 export async function fetchBackendTemplateVersions(): Promise<Array<Record<string, unknown>>> {
-  const res = await fetch('/api/tools/nuclei/versions', { headers: getAuthHeaders() });
+  const res = await fetchWithAuthRetry('/api/tools/nuclei/versions');
   if (!res.ok) return [];
   const payload = await res.json().catch(() => ({}));
   return Array.isArray(payload.versions) ? payload.versions : Array.isArray(payload) ? payload : [];
 }
 
 export async function fetchBackendTemplatesStatus(): Promise<Record<string, unknown>> {
-  const res = await fetch('/api/templates/status', { headers: getAuthHeaders() });
+  const res = await fetchWithAuthRetry('/api/templates/status');
   if (!res.ok) return {};
   return (await res.json().catch(() => ({}))) as Record<string, unknown>;
 }
 
 export async function triggerBackendTemplatesUpdate(): Promise<Record<string, unknown>> {
-  const res = await fetch('/api/templates/update', {
+  const res = await fetchWithAuthRetry('/api/templates/update', {
     method: 'POST',
-    headers: getAuthHeaders(),
   });
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
   }
   return payload as Record<string, unknown>;
+}
+
+export interface EnrichmentSourceStatusDto {
+  source_url?: string | null;
+  source_version?: string | null;
+  source_published_at?: string | null;
+  last_successful_sync?: string | null;
+  last_attempt_at?: string | null;
+  record_count?: number | null;
+  status: string;
+  last_error?: string | null;
+}
+
+export interface EnrichmentStatusResponseDto {
+  status: string;
+  policy: string;
+  cvss_selection_policy?: string;
+  database_dialect: string;
+  nvd_api_key_configured: boolean;
+  nvd_rate_tier: string;
+  cwe_reference_version: string;
+  cwe_reference_date: string;
+  cwe_definitions_count: number;
+  cisa_kev_entries_count: number;
+  cisa_kev_withdrawn_count: number;
+  cisa_kev_catalog_version?: string | null;
+  cisa_kev_last_synced_at?: string | null;
+  sources: Record<string, EnrichmentSourceStatusDto>;
+  vulnerability_catalog: {
+    total: number;
+    total_including_quarantined_test?: number;
+    quarantined_test_count?: number;
+    by_status: Record<string, number>;
+    kev_true: number;
+    kev_false: number;
+    kev_unknown_or_na: number;
+  };
+}
+
+export interface EnrichmentSyncActionResponseDto {
+  status: string;
+  mode?: string;
+  task_id?: string;
+  triggered_by?: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export async function fetchEnrichmentStatus(): Promise<EnrichmentStatusResponseDto> {
+  const res = await fetchWithAuthRetry('/api/enrichment/status');
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentStatusResponseDto;
+}
+
+export async function syncCisaKev(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await fetchWithAuthRetry(`/api/enrichment/sync-kev?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function syncFirstEpss(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await fetchWithAuthRetry(`/api/enrichment/sync-epss?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function checkMitreCweVersion(): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await fetchWithAuthRetry('/api/enrichment/check-cwe-version', {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
+}
+
+export async function syncCweOwaspDataset(asyncMode = false): Promise<EnrichmentSyncActionResponseDto> {
+  const res = await fetchWithAuthRetry(`/api/enrichment/sync-cwe-owasp?async_mode=${asyncMode ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return payload as EnrichmentSyncActionResponseDto;
 }

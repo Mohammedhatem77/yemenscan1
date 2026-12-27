@@ -27,18 +27,26 @@ Empirical Guarantees Verified Against Nuclei v3.11.1 (`projectdiscovery/nuclei:v
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yaml
+try:
+    from yaml import CSafeLoader as _FastYAMLLoader
+except ImportError:
+    from yaml import SafeLoader as _FastYAMLLoader
 
-from core.nuclei_shared import NUCLEI_VERSIONS_DIR
+from core.fs_utils import atomic_write_json
+from core.nuclei_shared import NUCLEI_CACHE_DIR, NUCLEI_VERSIONS_DIR
 from core.target_validator import (
     TargetValidationError,
     extract_normalized_host,
@@ -47,6 +55,12 @@ from core.target_validator import (
 )
 
 logger = logging.getLogger("yemenscan.dast_readiness")
+
+_DAST_CACHE_SCHEMA_VERSION = "1.1"
+_DAST_CACHE_MTIME_SAFETY_NS = 2_000_000_000
+_DAST_READINESS_CACHE_DIR = os.path.join(NUCLEI_CACHE_DIR, "readiness")
+_GLOBAL_DAST_CACHE_LOCK = threading.Lock()
+_GLOBAL_DAST_CACHE: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
 # Nuclei v3.11.1 runtime built-ins & helper expressions (never supplied by user `-var`)
 NUCLEI_BUILTIN_PLACEHOLDERS: frozenset[str] = frozenset({
@@ -89,6 +103,10 @@ class DastTemplateRequirements:
     checks_non_empty_query: bool
     self_generated_variables: List[str] = field(default_factory=list)
     external_required_variables: List[str] = field(default_factory=list)
+    fuzz_key_filters: List[str] = field(default_factory=list)
+    fuzz_key_regexes: List[str] = field(default_factory=list)
+    fuzz_value_regexes: List[str] = field(default_factory=list)
+    all_fuzz_blocks_key_or_value_filtered: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -104,7 +122,52 @@ class DastTemplateRequirements:
             "checks_non_empty_query": self.checks_non_empty_query,
             "self_generated_variables": list(self.self_generated_variables),
             "external_required_variables": list(self.external_required_variables),
+            "fuzz_key_filters": list(self.fuzz_key_filters),
+            "fuzz_key_regexes": list(self.fuzz_key_regexes),
+            "fuzz_value_regexes": list(self.fuzz_value_regexes),
+            "all_fuzz_blocks_key_or_value_filtered": self.all_fuzz_blocks_key_or_value_filtered,
         }
+
+    def to_cache_dict(self) -> Dict[str, Any]:
+        return {
+            "template_id": self.template_id,
+            "relative_path": self.relative_path,
+            "is_dast": bool(self.is_dast),
+            "protocols": list(self.protocols),
+            "required_fuzz_parts": sorted(self.required_fuzz_parts),
+            "accepted_methods": sorted(self.accepted_methods),
+            "requires_headless": bool(self.requires_headless),
+            "requires_oast": bool(self.requires_oast),
+            "requires_auth": bool(self.requires_auth),
+            "checks_non_empty_query": bool(self.checks_non_empty_query),
+            "self_generated_variables": list(self.self_generated_variables),
+            "external_required_variables": list(self.external_required_variables),
+            "fuzz_key_filters": list(self.fuzz_key_filters),
+            "fuzz_key_regexes": list(self.fuzz_key_regexes),
+            "fuzz_value_regexes": list(self.fuzz_value_regexes),
+            "all_fuzz_blocks_key_or_value_filtered": bool(self.all_fuzz_blocks_key_or_value_filtered),
+        }
+
+    @classmethod
+    def from_cache_dict(cls, d: Dict[str, Any]) -> "DastTemplateRequirements":
+        return cls(
+            template_id=str(d["template_id"]),
+            relative_path=str(d["relative_path"]),
+            is_dast=bool(d.get("is_dast", False)),
+            protocols=list(d.get("protocols") or []),
+            required_fuzz_parts=set(d.get("required_fuzz_parts") or []),
+            accepted_methods=set(d.get("accepted_methods") or []),
+            requires_headless=bool(d.get("requires_headless", False)),
+            requires_oast=bool(d.get("requires_oast", False)),
+            requires_auth=bool(d.get("requires_auth", False)),
+            checks_non_empty_query=bool(d.get("checks_non_empty_query", False)),
+            self_generated_variables=list(d.get("self_generated_variables") or []),
+            external_required_variables=list(d.get("external_required_variables") or []),
+            fuzz_key_filters=list(d.get("fuzz_key_filters") or []),
+            fuzz_key_regexes=list(d.get("fuzz_key_regexes") or []),
+            fuzz_value_regexes=list(d.get("fuzz_value_regexes") or []),
+            all_fuzz_blocks_key_or_value_filtered=bool(d.get("all_fuzz_blocks_key_or_value_filtered", False)),
+        )
 
 
 def analyze_dast_template_doc(
@@ -140,6 +203,11 @@ def analyze_dast_template_doc(
     accepted_methods: Set[str] = set()
     checks_non_empty_query = False
     has_headless_block = bool(doc.get("headless"))
+    fuzz_key_filters: Set[str] = set()
+    fuzz_key_regexes: List[str] = []
+    fuzz_value_regexes: List[str] = []
+    fuzz_blocks_total = 0
+    fuzz_blocks_filtered = 0
 
     for section_key in ("http", "requests", "headless"):
         entries = doc.get(section_key)
@@ -173,6 +241,38 @@ def analyze_dast_template_doc(
             for fz in (entry.get("fuzzing") or []):
                 if not isinstance(fz, dict):
                     continue
+                fuzz_blocks_total += 1
+                f_keys = fz.get("keys")
+                f_kregex = fz.get("keys-regex")
+                f_vals = fz.get("values")
+                has_kv_filter = False
+                if isinstance(f_keys, list):
+                    for kv in f_keys:
+                        if str(kv).strip():
+                            fuzz_key_filters.add(str(kv).strip().lower())
+                            has_kv_filter = True
+                elif isinstance(f_keys, str) and f_keys.strip():
+                    fuzz_key_filters.add(f_keys.strip().lower())
+                    has_kv_filter = True
+                if isinstance(f_kregex, list):
+                    for rv in f_kregex:
+                        if str(rv).strip():
+                            fuzz_key_regexes.append(str(rv).strip())
+                            has_kv_filter = True
+                elif isinstance(f_kregex, str) and f_kregex.strip():
+                    fuzz_key_regexes.append(f_kregex.strip())
+                    has_kv_filter = True
+                if isinstance(f_vals, list):
+                    for vv in f_vals:
+                        if str(vv).strip():
+                            fuzz_value_regexes.append(str(vv).strip())
+                            has_kv_filter = True
+                elif isinstance(f_vals, str) and f_vals.strip():
+                    fuzz_value_regexes.append(f_vals.strip())
+                    has_kv_filter = True
+                if has_kv_filter:
+                    fuzz_blocks_filtered += 1
+
                 p_single = fz.get("part")
                 p_multi = fz.get("parts")
                 extracted: List[str] = []
@@ -218,6 +318,10 @@ def analyze_dast_template_doc(
         checks_non_empty_query=checks_non_empty_query,
         self_generated_variables=self_gen_vars,
         external_required_variables=ext_vars,
+        fuzz_key_filters=sorted(fuzz_key_filters),
+        fuzz_key_regexes=list(dict.fromkeys(fuzz_key_regexes)),
+        fuzz_value_regexes=list(dict.fromkeys(fuzz_value_regexes)),
+        all_fuzz_blocks_key_or_value_filtered=(fuzz_blocks_total > 0 and fuzz_blocks_filtered == fuzz_blocks_total),
     )
 
 
@@ -240,7 +344,7 @@ def load_dast_template_requirements(
         if full_path.startswith(snap_norm + os.sep) and os.path.isfile(full_path):
             try:
                 with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
-                    doc = yaml.safe_load(fh)
+                    doc = yaml.load(fh, Loader=_FastYAMLLoader)
                 if isinstance(doc, dict):
                     return analyze_dast_template_doc(
                         doc=doc,
@@ -946,13 +1050,22 @@ class DastInputCollector:
                                 "reason": "mutating_http_method_excluded_for_safe_dast",
                             })
                             continue
-                        key = (method, url, "")
+                        body_raw = ep.get("body")
+                        body_str = (
+                            body_raw
+                            if isinstance(body_raw, str)
+                            else (json.dumps(body_raw) if body_raw is not None else "")
+                        )
+                        hdrs = ep.get("headers") if isinstance(ep.get("headers"), dict) else None
+                        key = (method, url, body_str)
                         if url:
                             _ingest_unique(
                                 key,
                                 str(ep.get("discovery_source") or ep.get("source") or "kiterunner"),
                                 url=url,
                                 method=method,
+                                headers=hdrs,
+                                body=body_str,
                                 authorized_scopes=authorized_scopes,
                                 allow_loopback_for_tests=allow_loopback_for_tests,
                                 target_domain=eff_target_domain,
@@ -1059,6 +1172,173 @@ class DastInputCollector:
             except Exception as exc:
                 logger.warning("Failed reading wapiti_discovered_inputs.json in %s: %s", session_dir, exc)
 
+        # 4b. SPA/JS bundle discovered inputs (`spa_discovered_inputs.json`)
+        spa_inputs_json = os.path.join(session_dir, "spa_discovered_inputs.json")
+        if os.path.isfile(spa_inputs_json):
+            try:
+                with open(spa_inputs_json, "r", encoding="utf-8", errors="replace") as fh:
+                    s_data = json.load(fh)
+                s_entries = s_data.get("inputs") if isinstance(s_data, dict) else (s_data if isinstance(s_data, list) else [])
+                for s_item in (s_entries or []):
+                    if not isinstance(s_item, dict):
+                        continue
+                    if s_item.get("evil"):
+                        continue
+                    url = str(s_item.get("url") or "").strip()
+                    method = str(s_item.get("method") or "GET").strip().upper()
+                    if (not allow_mutating_methods) and method in _MUTATING_DAST_METHODS:
+                        ctx.rejected_mutating_methods.append({
+                            "url": url,
+                            "method": method,
+                            "reason": "mutating_http_method_excluded_for_safe_dast",
+                        })
+                        continue
+                    body_raw = s_item.get("body")
+                    body_str = body_raw if isinstance(body_raw, str) else (json.dumps(body_raw) if body_raw is not None else "")
+                    hdrs = s_item.get("headers") if isinstance(s_item.get("headers"), dict) else None
+                    key = (method, url, body_str)
+                    if url:
+                        _ingest_unique(
+                            key,
+                            str(s_item.get("discovery_source") or s_item.get("source") or "spa_js_analyzer"),
+                            url=url,
+                            method=method,
+                            headers=hdrs,
+                            body=body_str,
+                            authorized_scopes=authorized_scopes,
+                            allow_loopback_for_tests=allow_loopback_for_tests,
+                            target_domain=eff_target_domain,
+                            session_dir=session_dir,
+                            exec_ctx=session_exec_ctx,
+                            verify_lab_network=verify_lab_network,
+                            origin=s_item.get("origin"),
+                            classification=s_item.get("classification") or "Uncertain",
+                            confidence=s_item.get("confidence"),
+                        )
+            except Exception as exc:
+                logger.warning("Failed reading spa_discovered_inputs.json in %s: %s", session_dir, exc)
+
+        # 5. Saved OpenAPI/Swagger specs (`discovered_openapi_specs/wapiti_swagger_*.json` & metadata refs)
+        try:
+            import glob as _dast_glob
+            from core.wapiti_session_extractor import extract_dast_inputs_from_openapi_spec
+
+            spec_candidates: List[Tuple[str, str]] = []
+            seen_spec_real: Set[str] = set()
+
+            def _add_spec_candidate(raw_path: str, raw_origin: str) -> None:
+                rp = str(raw_path or "").strip()
+                if not rp:
+                    return
+                abs_p = rp if os.path.isabs(rp) else os.path.join(session_dir, rp)
+                if not os.path.isfile(abs_p):
+                    return
+                real_p = os.path.realpath(abs_p)
+                if real_p in seen_spec_real:
+                    return
+                seen_spec_real.add(real_p)
+                spec_candidates.append((real_p, str(raw_origin or "").strip()))
+
+            # Check wapiti_metadata.json -> swagger_specs_used
+            w_meta_file = os.path.join(session_dir, "wapiti_metadata.json")
+            if os.path.isfile(w_meta_file):
+                try:
+                    with open(w_meta_file, "r", encoding="utf-8", errors="replace") as wmf:
+                        wm_obj = json.load(wmf) or {}
+                    for s_ent in (wm_obj.get("swagger_specs_used") or []):
+                        if isinstance(s_ent, dict):
+                            _add_spec_candidate(str(s_ent.get("spec_file") or ""), str(s_ent.get("origin") or ""))
+                except Exception:
+                    pass
+
+            # Check wapiti_discovered_inputs.json -> openapi_specs
+            if os.path.isfile(wapiti_inputs_json):
+                try:
+                    with open(wapiti_inputs_json, "r", encoding="utf-8", errors="replace") as wif:
+                        wi_obj = json.load(wif) or {}
+                    if isinstance(wi_obj, dict):
+                        for s_ent in (wi_obj.get("openapi_specs") or []):
+                            if isinstance(s_ent, dict):
+                                _add_spec_candidate(str(s_ent.get("spec_file") or ""), str(s_ent.get("origin") or ""))
+                except Exception:
+                    pass
+
+            # Fallback glob for persisted or root swagger files
+            fallback_origin = ""
+            if ctx.records:
+                fallback_origin = str(ctx.records[0].origin or "")
+            for pattern in (
+                os.path.join(session_dir, "discovered_openapi_specs", "wapiti_swagger_*.json"),
+                os.path.join(session_dir, "wapiti_swagger_*.json"),
+            ):
+                for gp in sorted(_dast_glob.glob(pattern)):
+                    _add_spec_candidate(gp, fallback_origin)
+
+            for spec_path, spec_origin in spec_candidates:
+                try:
+                    with open(spec_path, "r", encoding="utf-8", errors="replace") as spf:
+                        spec_doc = json.load(spf)
+                    if not isinstance(spec_doc, dict):
+                        continue
+                    eff_orig = spec_origin
+                    if not eff_orig:
+                        srvs = spec_doc.get("servers")
+                        if isinstance(srvs, list):
+                            for sv in srvs:
+                                if isinstance(sv, dict) and str(sv.get("url") or "").startswith(("http://", "https://")):
+                                    sp_sv = urlsplit(str(sv["url"]))
+                                    eff_orig = urlunsplit((sp_sv.scheme.lower(), sp_sv.netloc.lower(), "", "", ""))
+                                    break
+                    if not eff_orig and fallback_origin:
+                        eff_orig = fallback_origin
+                    if not eff_orig:
+                        continue
+                    oa_recs, _oa_stats = extract_dast_inputs_from_openapi_spec(
+                        spec_doc=spec_doc,
+                        origin=eff_orig,
+                        authorized_scopes=authorized_scopes,
+                        allow_loopback_for_tests=allow_loopback_for_tests,
+                        target_domain=eff_target_domain,
+                        session_dir=session_dir,
+                        exec_ctx=session_exec_ctx,
+                        verify_lab_network=verify_lab_network,
+                        allow_mutating_methods=True,
+                    )
+                    for o_item in oa_recs:
+                        o_url = str(o_item.get("url") or "").strip()
+                        o_method = str(o_item.get("method") or "GET").strip().upper()
+                        if (not allow_mutating_methods) and o_method in _MUTATING_DAST_METHODS:
+                            ctx.rejected_mutating_methods.append({
+                                "url": o_url,
+                                "method": o_method,
+                                "reason": "mutating_http_method_excluded_for_safe_dast",
+                            })
+                            continue
+                        o_body = str(o_item.get("body") or "")
+                        o_hdrs = o_item.get("headers") if isinstance(o_item.get("headers"), dict) else None
+                        if o_url:
+                            _ingest_unique(
+                                (o_method, o_url, o_body),
+                                "openapi_spec",
+                                url=o_url,
+                                method=o_method,
+                                headers=o_hdrs,
+                                body=o_body,
+                                authorized_scopes=authorized_scopes,
+                                allow_loopback_for_tests=allow_loopback_for_tests,
+                                target_domain=eff_target_domain,
+                                session_dir=session_dir,
+                                exec_ctx=session_exec_ctx,
+                                verify_lab_network=verify_lab_network,
+                                origin=o_item.get("origin"),
+                                classification=o_item.get("classification") or "Confirmed",
+                                confidence=o_item.get("confidence"),
+                            )
+                except Exception as oa_err:
+                    logger.warning("Failed parsing OpenAPI spec %s in %s: %s", spec_path, session_dir, oa_err)
+        except Exception as exc:
+            logger.warning("Failed scanning saved OpenAPI specs in %s: %s", session_dir, exc)
+
         return ctx
 
 
@@ -1118,9 +1398,80 @@ def _record_matches_template_part(rec: DastInputRecord, part: str) -> bool:
     return False
 
 
+def record_matches_dast_key_value_filters(
+    rec: DastInputRecord,
+    req: DastTemplateRequirements,
+) -> bool:
+    """
+    Check whether a candidate `DastInputRecord` has at least one query or body
+    parameter key/value matching the template's `keys`, `keys-regex`, or `values`
+    fuzzing filters. Always returns True when the template is not strictly filtered.
+    """
+    if not req.all_fuzz_blocks_key_or_value_filtered:
+        return True
+
+    keys_low: Set[str] = set()
+    values_list: List[str] = []
+
+    for k, vs in (rec.query_params or {}).items():
+        ks = str(k or "").strip()
+        if ks:
+            keys_low.add(ks.lower())
+        if isinstance(vs, list):
+            values_list.extend(str(v) for v in vs if v is not None)
+        elif vs is not None:
+            values_list.append(str(vs))
+
+    body_s = (rec.body or "").strip()
+    if body_s:
+        if body_s.startswith("{"):
+            try:
+                parsed_json = json.loads(body_s)
+                if isinstance(parsed_json, dict):
+                    for jk, jv in parsed_json.items():
+                        jks = str(jk or "").strip()
+                        if jks:
+                            keys_low.add(jks.lower())
+                        if jv is not None and not isinstance(jv, (dict, list)):
+                            values_list.append(str(jv))
+            except Exception:
+                pass
+        elif "=" in body_s:
+            try:
+                for bk, bvs in parse_qs(body_s, keep_blank_values=True).items():
+                    bks = str(bk or "").strip()
+                    if bks:
+                        keys_low.add(bks.lower())
+                    values_list.extend(str(v) for v in bvs if v is not None)
+            except Exception:
+                pass
+
+    if req.fuzz_key_filters and (keys_low & {fk.lower() for fk in req.fuzz_key_filters}):
+        return True
+
+    for pat in req.fuzz_key_regexes:
+        try:
+            rx = re.compile(pat, re.IGNORECASE)
+            if any(rx.search(k) for k in keys_low):
+                return True
+        except re.error:
+            continue
+
+    for pat in req.fuzz_value_regexes:
+        try:
+            rx = re.compile(pat, re.IGNORECASE)
+            if any(rx.search(v) for v in values_list):
+                return True
+        except re.error:
+            continue
+
+    return False
+
+
 def evaluate_dast_template_inputs(
     req: DastTemplateRequirements,
     dast_context: DastInputContext,
+    enforce_key_value_filters: bool = False,
 ) -> Tuple[bool, List[str]]:
     """
     Determine whether `dast_context` provides at least one in-scope input record
@@ -1149,9 +1500,16 @@ def evaluate_dast_template_inputs(
         method_candidates = query_candidates
 
     # 3. Check fuzzing parts (OR alternatives across query / body / path / header / cookie / request)
-    for rec in method_candidates:
-        if any(_record_matches_template_part(rec, part) for part in req.required_fuzz_parts):
-            return True, []
+    part_candidates = [
+        rec for rec in method_candidates
+        if any(_record_matches_template_part(rec, part) for part in req.required_fuzz_parts)
+    ]
+    if part_candidates:
+        if enforce_key_value_filters and req.all_fuzz_blocks_key_or_value_filtered:
+            if any(record_matches_dast_key_value_filters(rec, req) for rec in part_candidates):
+                return True, []
+            return False, ["dast_missing_matching_parameter_keys"]
+        return True, []
 
     # 4. Report the exact missing requirement reason based on candidate-method deficits
     return False, [resolve_missing_dast_input_reason(req)]
@@ -1219,8 +1577,62 @@ class DastReadinessService:
     Headless readiness, OAST availability, and target scope.
     """
 
-    def __init__(self, snapshot_dir: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        snapshot_dir: Optional[str] = None,
+        precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
+    ) -> None:
         self.snapshot_dir = snapshot_dir
+        self._precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = precomputed_stat_map
+        self._cache: Dict[str, DastTemplateRequirements] = {}
+        self._snap_key: Optional[str] = (
+            hashlib.sha256(os.path.realpath(snapshot_dir).encode("utf-8")).hexdigest()[:24]
+            if snapshot_dir
+            else None
+        )
+        self._disk_dirty: bool = False
+        self._shared_bucket: Optional[Dict[str, Dict[str, Any]]] = self._load_shared_bucket()
+
+    def _load_shared_bucket(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        if not self._snap_key:
+            return None
+        with _GLOBAL_DAST_CACHE_LOCK:
+            existing = _GLOBAL_DAST_CACHE.get(self._snap_key)
+            if existing is not None:
+                return existing
+            cache_file = os.path.join(_DAST_READINESS_CACHE_DIR, f"dast_{self._snap_key}.json")
+            bucket: Dict[str, Dict[str, Any]] = {}
+            if os.path.isfile(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("schema_version") == _DAST_CACHE_SCHEMA_VERSION
+                        and isinstance(loaded.get("entries"), dict)
+                    ):
+                        bucket = loaded["entries"]
+                except Exception:
+                    bucket = {}
+            _GLOBAL_DAST_CACHE[self._snap_key] = bucket
+            return bucket
+
+    def flush_disk_cache(self) -> None:
+        if not self._snap_key or not self._disk_dirty or self._shared_bucket is None:
+            return
+        try:
+            os.makedirs(_DAST_READINESS_CACHE_DIR, exist_ok=True)
+            cache_file = os.path.join(_DAST_READINESS_CACHE_DIR, f"dast_{self._snap_key}.json")
+            with _GLOBAL_DAST_CACHE_LOCK:
+                snapshot_copy = dict(self._shared_bucket)
+            atomic_write_json(
+                cache_file,
+                {"schema_version": _DAST_CACHE_SCHEMA_VERSION, "entries": snapshot_copy},
+                ensure_ascii=False,
+            )
+            self._disk_dirty = False
+        except Exception as exc:
+            logger.debug("Could not persist DAST readiness cache: %s", type(exc).__name__)
 
     def inspect_template(
         self,
@@ -1229,8 +1641,65 @@ class DastReadinessService:
         protocols: Optional[Sequence[str]] = None,
         tags: Optional[Sequence[str]] = None,
         policy_details: Optional[Dict[str, Any]] = None,
+        precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> DastTemplateRequirements:
-        return load_dast_template_requirements(
+        rel_norm = (relative_path or "").replace("\\", "/")
+        cached = self._cache.get(rel_norm)
+        if cached is not None and cached.template_id == template_id:
+            return cached
+
+        stat_map = precomputed_stat_map if precomputed_stat_map is not None else self._precomputed_stat_map
+        st_size: Optional[int] = None
+        st_mtime_ns: Optional[int] = None
+        is_mtime_safe = False
+        sig: Optional[str] = None
+        if (
+            self.snapshot_dir
+            and self._shared_bucket is not None
+            and rel_norm
+            and not os.path.isabs(rel_norm)
+            and ".." not in rel_norm.split("/")
+        ):
+            full_path = os.path.normpath(os.path.join(self.snapshot_dir, relative_path))
+            snap_norm = os.path.normpath(self.snapshot_dir)
+            if full_path.startswith(snap_norm + os.sep):
+                try:
+                    if stat_map is not None and rel_norm in stat_map:
+                        st_size, st_mtime_ns = stat_map[rel_norm]
+                    else:
+                        st = os.stat(full_path)
+                        st_size = int(st.st_size)
+                        st_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                    is_mtime_safe = (time.time_ns() - st_mtime_ns) > _DAST_CACHE_MTIME_SAFETY_NS
+                    sig = hashlib.sha256(
+                        json.dumps(
+                            {
+                                "tid": str(template_id or ""),
+                                "p": sorted({str(x).lower() for x in (protocols or []) if str(x).strip()}),
+                                "t": sorted({str(x).lower() for x in (tags or []) if str(x).strip()}),
+                                "pd": policy_details if isinstance(policy_details, dict) else {},
+                            },
+                            sort_keys=True,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    if is_mtime_safe:
+                        ent = self._shared_bucket.get(rel_norm)
+                        if (
+                            isinstance(ent, dict)
+                            and ent.get("size") == st_size
+                            and ent.get("mtime_ns") == st_mtime_ns
+                            and ent.get("sig") == sig
+                            and isinstance(ent.get("data"), dict)
+                        ):
+                            res = DastTemplateRequirements.from_cache_dict(ent["data"])
+                            self._cache[rel_norm] = res
+                            return res
+                except OSError:
+                    pass
+
+        res = load_dast_template_requirements(
             template_id=template_id,
             relative_path=relative_path,
             snapshot_dir=self.snapshot_dir,
@@ -1238,6 +1707,23 @@ class DastReadinessService:
             tags=tags,
             policy_details=policy_details,
         )
+        self._cache[rel_norm] = res
+        if (
+            self._shared_bucket is not None
+            and is_mtime_safe
+            and st_size is not None
+            and st_mtime_ns is not None
+            and sig is not None
+        ):
+            with _GLOBAL_DAST_CACHE_LOCK:
+                self._shared_bucket[rel_norm] = {
+                    "size": st_size,
+                    "mtime_ns": st_mtime_ns,
+                    "sig": sig,
+                    "data": res.to_cache_dict(),
+                }
+            self._disk_dirty = True
+        return res
 
     def evaluate_template_readiness(
         self,

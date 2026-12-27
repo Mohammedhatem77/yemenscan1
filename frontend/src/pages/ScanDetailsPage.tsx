@@ -251,6 +251,11 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center gap-3">
+                        {st.outputSummary.includes('awaiting unification') && (
+                          <span className="px-2 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200 rounded-[4px]">
+                            Awaiting unification with Nuclei
+                          </span>
+                        )}
                         <span className="tabular-tech text-slate-500">
                           Outputs: <strong className="text-[#0F1E36]">{st.outputCount}</strong>
                         </span>

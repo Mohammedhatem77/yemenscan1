@@ -173,9 +173,14 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                     <td className="py-2.5 px-3 tabular-tech">
                       <div className="flex flex-wrap items-center gap-1">
                         <span>{f.cveId || 'Not Available'}</span>
-                        {f.isCisaKev && (
+                        {f.isCisaKev === true && (
                           <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 text-[#DC2626] border border-red-200">
                             KEV
+                          </span>
+                        )}
+                        {f.cveId && f.isCisaKev === undefined && f.kevStatus === 'PENDING' && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800 border border-amber-200">
+                            KEV Pending
                           </span>
                         )}
                       </div>
@@ -301,6 +306,11 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                         ? drawerFinding.cweIds.join(', ')
                         : drawerFinding.cweId || 'Not Available'}
                     </span>
+                    {drawerFinding.cweStatus && (
+                      <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-700">
+                        {drawerFinding.cweStatus}
+                      </span>
+                    )}
                   </div>
                   <div>
                     <strong>OWASP Top 10 (2025):</strong>{' '}
@@ -348,15 +358,29 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                   )}
                   <div>
                     <strong>CISA KEV:</strong>{' '}
-                    {drawerFinding.isCisaKev ? (
+                    {drawerFinding.isCisaKev === true ? (
                       <span className="font-bold text-[#DC2626]">
-                        Listed (Known Exploited){drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
+                        Listed (Known Exploited)
+                        {drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
+                        {drawerFinding.kevDueDate ? ` — Due (BOD 22-01): ${drawerFinding.kevDueDate}` : ''}
                         {drawerFinding.kevRansomwareUse ? ` — Ransomware: ${drawerFinding.kevRansomwareUse}` : ''}
                       </span>
+                    ) : drawerFinding.isCisaKev === false ? (
+                      <span className="font-semibold text-[#16A34A]">Not Listed (Verified)</span>
+                    ) : drawerFinding.cveId && drawerFinding.kevStatus === 'PENDING' ? (
+                      <span className="font-semibold text-amber-700">Pending Verification (Sync Required)</span>
                     ) : (
-                      <span>{drawerFinding.kevStatus || 'Not Listed'}</span>
+                      <span>{drawerFinding.kevStatus || 'Not Applicable'}</span>
                     )}
                   </div>
+                  {drawerFinding.cweReviewNotes && drawerFinding.cweReviewNotes.length > 0 && (
+                    <div className="p-2 rounded bg-blue-50 border border-blue-200 text-slate-700 space-y-1">
+                      <div className="font-bold text-[#0F1E36]">CWE Mapping Review Notes:</div>
+                      {drawerFinding.cweReviewNotes.map((note, idx) => (
+                        <div key={idx} className="leading-snug">{note}</div>
+                      ))}
+                    </div>
+                  )}
                   <div>
                     <strong>EPSS:</strong>{' '}
                     <span className="tabular-tech">

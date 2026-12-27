@@ -31,6 +31,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
 from core.ai_analysis.enums import ExecutionStatus
 from core.ai_analysis.integration.data_protection import DataProtectionStorageGuard
@@ -289,7 +290,7 @@ class TestISAERuntimeActivation(unittest.TestCase):
         from database import Base, SessionLocal, engine
         from core.db_service import create_target_and_session, ingest_vulnerabilities
         from core.security import create_access_token, get_password_hash
-        from models.scan import AIReports, Assets
+        from models.scan import AIReports, Assets, FindingCVELink, ScanSessions, Targets, VulnerabilityFindings
         from models.user import User
 
         Base.metadata.create_all(bind=engine)
@@ -299,10 +300,77 @@ class TestISAERuntimeActivation(unittest.TestCase):
         cls.User = User
         cls.AIReports = AIReports
         cls.Assets = Assets
+        cls.FindingCVELink = FindingCVELink
+        cls.ScanSessions = ScanSessions
+        cls.Targets = Targets
+        cls.VulnerabilityFindings = VulnerabilityFindings
         cls.create_target_and_session = staticmethod(create_target_and_session)
         cls.ingest_vulnerabilities = staticmethod(ingest_vulnerabilities)
         cls.create_access_token = staticmethod(create_access_token)
         cls.get_password_hash = staticmethod(get_password_hash)
+        cls._cleanup_test_records()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._cleanup_test_records()
+
+    @classmethod
+    def _cleanup_test_records(cls) -> None:
+        db = cls.SessionLocal()
+        try:
+            test_scans = (
+                db.query(cls.ScanSessions)
+                .filter(cls.ScanSessions.scan_id.like("isae_rt_scan_%"))
+                .all()
+            )
+            test_scan_ids = [s.scan_id for s in test_scans]
+            if test_scan_ids:
+                fids = [
+                    f.id
+                    for f in db.query(cls.VulnerabilityFindings)
+                    .filter(cls.VulnerabilityFindings.scan_id.in_(test_scan_ids))
+                    .all()
+                ]
+                if fids:
+                    db.query(cls.FindingCVELink).filter(cls.FindingCVELink.finding_id.in_(fids)).delete(
+                        synchronize_session=False
+                    )
+                db.query(cls.VulnerabilityFindings).filter(
+                    cls.VulnerabilityFindings.scan_id.in_(test_scan_ids)
+                ).delete(synchronize_session=False)
+                db.query(cls.Assets).filter(cls.Assets.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(cls.AIReports).filter(cls.AIReports.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(cls.ScanSessions).filter(cls.ScanSessions.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+
+            tgt = (
+                db.query(cls.Targets)
+                .filter(cls.Targets.domain_name == "secret-target.internal.test")
+                .first()
+            )
+            if tgt is not None:
+                remaining_sessions = (
+                    db.query(cls.ScanSessions).filter(cls.ScanSessions.target_id == tgt.id).count()
+                )
+                if remaining_sessions == 0:
+                    db.delete(tgt)
+
+            db.query(cls.User).filter(
+                (cls.User.username.like("isae_owner_%"))
+                | (cls.User.username.like("isae_other_%"))
+                | (cls.User.username.like("isae_admin_%"))
+                | (cls.User.email.like("isae_%@example.test"))
+            ).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
 
     def _create_user_and_scan(self, suffix: str) -> Dict[str, Any]:
         db = self.SessionLocal()
@@ -347,22 +415,23 @@ class TestISAERuntimeActivation(unittest.TestCase):
             db.add(asset)
             db.commit()
 
-            self.ingest_vulnerabilities(
-                db,
-                scan_id,
-                [
-                    {
-                        "id": "CVE-2024-0204",
-                        "title": "Admin Onboarding Auth Bypass Exposure",
-                        "severity": "CRITICAL",
-                        "source": "nuclei",
-                        "url": "https://secret-target.internal.test/admin",
-                        "cve_id": "CVE-2024-0204",
-                        "cwe_id": "CWE-425",
-                        "evidence": "Internal host 10.22.33.44 leaked api_key=sk-liveSecretToken9999999999",
-                    }
-                ],
-            )
+            with patch.dict(os.environ, {"AUTO_CVE_ENRICHMENT": "false"}):
+                self.ingest_vulnerabilities(
+                    db,
+                    scan_id,
+                    [
+                        {
+                            "id": "CVE-2024-0204",
+                            "title": "Admin Onboarding Auth Bypass Exposure",
+                            "severity": "CRITICAL",
+                            "source": "nuclei",
+                            "url": "https://secret-target.internal.test/admin",
+                            "cve_id": "CVE-2024-0204",
+                            "cwe_id": "CWE-425",
+                            "evidence": "Internal host 10.22.33.44 leaked api_key=sk-liveSecretToken9999999999",
+                        }
+                    ],
+                )
 
             def _snap(u) -> Dict[str, Any]:
                 return {"id": int(u.id), "username": str(u.username), "role": str(u.role), "email": str(u.email)}
@@ -411,6 +480,13 @@ class TestISAERuntimeActivation(unittest.TestCase):
                 self.assertEqual(snapshot.analysis_input.scan_id, scan_id)
                 self.assertGreaterEqual(len(snapshot.analysis_input.findings), 1)
                 self.assertIsInstance(pseudo.mapping, PseudonymizationMap)
+                for eref in snapshot.analysis_input.enrichment_references:
+                    self.assertNotIn("@", eref.cvss_source or "")
+                    self.assertNotIn("@", eref.enrichment_source or "")
+                    for ca in eref.cvss_assessments:
+                        self.assertNotIn("@", ca.source)
+                for f_item in snapshot.analysis_input.findings:
+                    self.assertNotIn("@", f_item.severity_source or "")
 
             # 2. Fail-closed privacy gate MUST deny unverified default config with exact reason codes & 0 transport calls
             spy = _SpyGeminiTransport()

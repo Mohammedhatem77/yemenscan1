@@ -43,10 +43,13 @@ from core.scan_lifecycle import (
     ScanSliceBudgetExceeded,
     ScanStalledError,
     VISIBILITY_SAFETY_MARGIN,
+    _LUA_RELEASE_LEASE,
+    _LUA_RENEW_LEASE,
     compute_adaptive_lifecycle_budget,
     evaluate_task_admission,
     inspect_pending_and_unacked_tasks,
     reconcile_interrupted_publication,
+    reconcile_stranded_scan_status,
 )
 from database import Base
 from models import (
@@ -957,3 +960,157 @@ def test_rel_26_recovery_from_mid_publication_crash(isolated_env):
     assert rec["publication_state"] == "committed"
     with SessionLocal() as db:
         assert db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == sid).count() == 1
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: Redis read-timeout payload desync & lease_token CAS
+# ---------------------------------------------------------------------------
+
+class _ProxyRedis:
+    """Thin proxy around a real redis.Redis client allowing controlled eval() faults."""
+
+    def __init__(self, real_rc, eval_hook):
+        self._real = real_rc
+        self._eval_hook = eval_hook
+
+    def eval(self, script, numkeys, *keys_and_args):
+        return self._eval_hook(self._real, script, numkeys, *keys_and_args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_rel_redis_timeout_after_server_apply_does_not_cause_false_ownership_loss(isolated_env):
+    sid, sdir = _mk_session(isolated_env)
+    rc = isolated_env["redis"]
+    ident = ExecutionManifestStore.allocate_attempt(sdir, sid, "task-timeout-desync", owner="worker-1")
+
+    state = {"renew_calls": 0}
+
+    def _eval_hook(real_rc, script, numkeys, *keys_and_args):
+        if script == _LUA_RENEW_LEASE:
+            state["renew_calls"] += 1
+            res = real_rc.eval(script, numkeys, *keys_and_args)
+            if state["renew_calls"] == 1:
+                raise redis.exceptions.TimeoutError("Timeout reading from redis:6379")
+            return res
+        return real_rc.eval(script, numkeys, *keys_and_args)
+
+    proxy_rc = _ProxyRedis(rc, _eval_hook)
+    lease = ScanExecutionLease(sid, sdir, ident, ttl_seconds=10.0, redis_client=proxy_rc)
+    assert lease.acquire()[0] is True
+    p_old = lease._current_redis_payload
+    assert p_old is not None
+
+    # 1st renew applies on Redis (updating key to P_new) then raises TimeoutError
+    assert lease.renew() is True
+    assert lease.ownership_lost is False
+    assert lease._current_redis_payload == p_old
+    p_in_redis = rc.get(lease.redis_key)
+    assert p_in_redis is not None and p_in_redis != p_old
+
+    # 2nd renew recovers seamlessly via immutable lease_token match
+    assert lease.renew() is True
+    assert lease.ownership_lost is False
+    assert lease._current_redis_payload is not None and lease._current_redis_payload != p_old
+
+    assert lease.release() is True
+    assert rc.get(lease.redis_key) is None
+
+
+def test_rel_release_after_payload_desync_enables_stranded_reconciliation(isolated_env):
+    sid, sdir = _mk_session(isolated_env)
+    rc = isolated_env["redis"]
+    ident = ExecutionManifestStore.allocate_attempt(sdir, sid, "task-desync-reconcile", owner="worker-1")
+
+    state = {"renew_calls": 0}
+
+    def _eval_hook(real_rc, script, numkeys, *keys_and_args):
+        if script == _LUA_RENEW_LEASE:
+            state["renew_calls"] += 1
+            res = real_rc.eval(script, numkeys, *keys_and_args)
+            if state["renew_calls"] == 1:
+                raise redis.exceptions.TimeoutError("Timeout reading from redis:6379")
+            return res
+        return real_rc.eval(script, numkeys, *keys_and_args)
+
+    proxy_rc = _ProxyRedis(rc, _eval_hook)
+    lease = ScanExecutionLease(sid, sdir, ident, ttl_seconds=30.0, redis_client=proxy_rc)
+    assert lease.acquire()[0] is True
+    sess_mod.update_status(
+        sid,
+        status="running",
+        stage="phase3_vulnerabilities",
+        tool="nuclei",
+        progress=80,
+        attempt_id=ident.attempt_id,
+        fencing_token=ident.fencing_token,
+    )
+
+    # Simulate timeout after server apply -> payload desync
+    assert lease.renew() is True
+    ExecutionManifestStore.mark_attempt_status(sdir, ident.attempt_id, "ownership_lost", reason="simulated_abort")
+
+    assert lease.release() is True
+    assert rc.get(lease.redis_key) is None
+
+    rec = reconcile_stranded_scan_status(
+        sdir,
+        sid,
+        expected_attempt_id=ident.attempt_id,
+        expected_fencing_token=ident.fencing_token,
+        primary_cause="ownership_lost",
+        redis_client=rc,
+    )
+    assert rec["reconciled"] is True
+    assert rec["status"] == "interrupted"
+    assert sess_mod.get_status(sid)["status"] == "interrupted"
+
+
+def test_rel_foreign_lease_cannot_renew_or_release_with_different_lease_token(isolated_env):
+    sid, sdir = _mk_session(isolated_env)
+    rc = isolated_env["redis"]
+    ident = ExecutionManifestStore.allocate_attempt(sdir, sid, "task-same-att", owner="worker-A")
+
+    lease_a = ScanExecutionLease(sid, sdir, ident, ttl_seconds=15.0, redis_client=rc)
+    assert lease_a.acquire()[0] is True
+    raw_a = rc.get(lease_a.redis_key)
+    assert raw_a is not None
+
+    # Same scan_id and attempt_id, but distinct _lease_token
+    lease_b = ScanExecutionLease(sid, sdir, ident, ttl_seconds=15.0, redis_client=rc)
+    assert lease_b._lease_token != lease_a._lease_token
+    lease_b._acquired = True
+    lease_b._acquired_with_redis = True
+
+    assert lease_b.renew() is False
+    assert lease_b.ownership_lost is True
+    assert lease_b.loss_reason == "redis_lease_lost_or_superseded"
+    assert lease_b.release() is False
+    assert rc.get(lease_a.redis_key) == raw_a
+
+    assert lease_a.release() is True
+    assert rc.get(lease_a.redis_key) is None
+
+
+def test_rel_release_retries_once_after_transient_redis_error(isolated_env):
+    sid, sdir = _mk_session(isolated_env)
+    rc = isolated_env["redis"]
+    ident = ExecutionManifestStore.allocate_attempt(sdir, sid, "task-release-retry", owner="worker-1")
+
+    state = {"release_calls": 0}
+
+    def _eval_hook(real_rc, script, numkeys, *keys_and_args):
+        if script == _LUA_RELEASE_LEASE:
+            state["release_calls"] += 1
+            if state["release_calls"] == 1:
+                raise redis.exceptions.TimeoutError("Timeout reading from redis:6379")
+        return real_rc.eval(script, numkeys, *keys_and_args)
+
+    proxy_rc = _ProxyRedis(rc, _eval_hook)
+    lease = ScanExecutionLease(sid, sdir, ident, ttl_seconds=15.0, redis_client=proxy_rc)
+    assert lease.acquire()[0] is True
+
+    assert lease.release() is True
+    assert state["release_calls"] == 2
+    assert rc.get(lease.redis_key) is None

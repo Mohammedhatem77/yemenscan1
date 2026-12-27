@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from core.session import get_status
 from core.standalone_tools.origin_standalone import (
+    detect_waf_presence,
     is_ip_in_cdn,
     run_standalone_origin_recon,
     verify_origin_ip,
@@ -249,6 +250,34 @@ class TestStandaloneOriginRecon(unittest.TestCase):
             check=True,
         )
         self.assertEqual(proc.stdout.strip(), "[]", f"Forbidden imports loaded: {proc.stdout}")
+
+    def test_08_expanded_passive_waf_detection_and_hardened_verify(self):
+        in_cf6, prov_cf6 = is_ip_in_cdn("2606:4700:4700::1111")
+        self.assertTrue(in_cf6)
+        self.assertEqual(prov_cf6, "Cloudflare")
+
+        with patch("core.standalone_tools.origin_standalone.is_safe_host_or_ip", return_value=(True, "")), \
+             patch("core.standalone_tools.origin_standalone.resolve_domain_ips", return_value=["203.0.113.10"]), \
+             patch("socket.gethostbyname_ex", side_effect=OSError("no dns")), \
+             patch("core.standalone_tools.origin_standalone.requests.get") as mock_get:
+            mock_get.return_value = MagicMock(headers={"x-azure-ref": "0xyz", "server": "Microsoft-Azure"})
+            res_az = detect_waf_presence("example.com")
+            self.assertTrue(res_az["is_behind_waf"])
+            self.assertTrue(res_az["waf_detected"])
+            self.assertEqual(res_az["waf_provider"], "Azure Front Door / WAF")
+
+            mock_get.return_value = MagicMock(headers={"server": "Apache mod_security"})
+            res_mod = detect_waf_presence("example.com")
+            self.assertTrue(res_mod["waf_detected"])
+            self.assertEqual(res_mod["waf_provider"], "ModSecurity")
+
+        with patch("core.standalone_tools.origin_standalone.requests.get") as mock_get:
+            mock_get.return_value = MagicMock(
+                status_code=200,
+                text="<html><title>Welcome to nginx!</title><body>" + ("x" * 300) + "</body></html>",
+            )
+            ok_gen, _ = verify_origin_ip("93.184.216.34", "example.com", baseline_title="Example Portal")
+            self.assertFalse(ok_gen)
 
 
 if __name__ == "__main__":

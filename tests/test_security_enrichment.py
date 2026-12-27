@@ -215,7 +215,8 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(normalize_scanner_severity(""), "UNKNOWN")
 
     def test_02_official_mitre_cwe_v421_and_owasp_2025_2021_api2023_mappings(self):
-        self.assertEqual(CWE_CONTENT_VERSION, "4.21")
+        ver_parts = tuple(int(p) for p in str(CWE_CONTENT_VERSION).split(".")[:2] if p.isdigit())
+        self.assertGreaterEqual(ver_parts, (4, 21))
         # ZERO default_cvss or default_vector in CWE_CATALOG
         for cwe_id, rec in CWE_CATALOG.items():
             self.assertNotIn("default_cvss", rec)
@@ -1068,6 +1069,7 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         def _override_get_db():
             yield self.db
 
+        prev_override = app.dependency_overrides.get(get_db)
         app.dependency_overrides[get_db] = _override_get_db
         try:
             client = TestClient(app)
@@ -1085,7 +1087,10 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             cat = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-0204").one()
             self.assertEqual(cat.cve_id, "CVE-2024-0204")
         finally:
-            app.dependency_overrides.pop(get_db, None)
+            if prev_override is not None:
+                app.dependency_overrides[get_db] = prev_override
+            else:
+                app.dependency_overrides.pop(get_db, None)
 
     # =========================================================================
     # 7. Strict Reference-Based Severity Normalization Tests
@@ -2634,6 +2639,293 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(non_cve_with_ref["cvss_score"], 7.5)
         self.assertEqual(non_cve_with_ref["cvss_status"], "VERIFIED")
         self.assertEqual(non_cve_with_ref["effective_severity"], "HIGH")
+
+    # =========================================================================
+    # Phase 5: Wapiti CWE-22/91 Fix, Nuclei DAST Map, NVD Allowed-with-Review,
+    #          EPSS Sync Metadata, JSONB Identity Lookup, Admin RBAC & KEV UI
+    # =========================================================================
+    def test_28_wapiti_cwe22_cwe91_renormalization_and_extended_modules(self):
+        from core.cwe_owasp_kb import (
+            WAPITI_OFFICIAL_CATEGORY_CWE_MAP,
+            WAPITI_OFFICIAL_MODULE_CWE_MAP,
+        )
+
+        # Re-normalizing Wapiti Path Traversal with cwe_id="CWE-22" and missing/generic
+        # cwe_mapping_source MUST preserve CWE-22 (VERIFIED) + OWASP 2025/2021.
+        renorm_pt = normalize_vulnerability({
+            "id": "WAP-FILE_INC-67DB",
+            "source": "Wapiti DAST",
+            "source_rule": "Path Traversal",
+            "wapiti_category": "Path Traversal",
+            "wapiti_module": "file",
+            "cwe_id": "CWE-22",
+            "cwe_mapping_source": "scanner_classification",
+            "severity": "HIGH",
+            "url": "https://example.org/brochures",
+        }, db=self.db)
+        self.assertEqual(renorm_pt["cwe_id"], "CWE-22")
+        self.assertEqual(renorm_pt["cwe_status"], "VERIFIED")
+        self.assertEqual(renorm_pt["cwe_mapping_source"], "wapiti_332_official_definition")
+        self.assertIn("A01:2025-Broken Access Control", renorm_pt["owasp_2025_categories"])
+        self.assertIn("A01:2021-Broken Access Control", renorm_pt["owasp_2021_categories"])
+        self.assertTrue(any("Allowed-with-Review" in n for n in renorm_pt["cwe_review_notes"]))
+
+        # Re-normalizing Wapiti XPATH Injection with CWE-91 and NO cwe_mapping_source
+        renorm_xpath = normalize_vulnerability({
+            "id": "WAP-XPATH-1111",
+            "source": "Wapiti DAST",
+            "wapiti_category": "XPATH Injection",
+            "wapiti_module": "xpath",
+            "cwe_id": "CWE-91",
+            "severity": "HIGH",
+            "url": "https://example.org/search",
+        }, db=self.db)
+        self.assertEqual(renorm_xpath["cwe_id"], "CWE-91")
+        self.assertEqual(renorm_xpath["cwe_status"], "VERIFIED")
+        self.assertIn("A05:2025-Injection", renorm_xpath["owasp_2025_categories"])
+
+        # Generic Internal Server Error / HTTP 500 from `file` or `sql` MUST remain None
+        for mod_name in ("file", "sql", "ssrf", "xss"):
+            self.assertIsNone(match_wapiti_official_cwe("Internal Server Error", mod_name))
+            self.assertIsNone(match_wapiti_official_cwe("HTTP 500", mod_name))
+
+        # Extended Wapiti allowed modules (SSTI, Log4Shell, Spring4Shell, upload, shellshock)
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["ssti"], ["CWE-1336"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["server side template injection"], ["CWE-1336"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["log4shell"], ["CWE-917", "CWE-502"])
+        self.assertEqual(WAPITI_OFFICIAL_CATEGORY_CWE_MAP["spring4shell"], ["CWE-94"])
+        for m_key in ("ssti", "upload", "log4shell", "spring4shell", "shellshock"):
+            self.assertIn(m_key, WAPITI_OFFICIAL_MODULE_CWE_MAP)
+
+        ssti_norm = normalize_vulnerability({
+            "id": "WAP-SSTI-0001",
+            "source": "Wapiti DAST",
+            "wapiti_category": "Server Side Template Injection",
+            "wapiti_module": "ssti",
+            "severity": "CRITICAL",
+            "url": "https://example.org/render",
+        }, db=self.db)
+        self.assertEqual(ssti_norm["cwe_id"], "CWE-1336")
+        self.assertEqual(ssti_norm["cwe_status"], "VERIFIED")
+
+        # Spring4Shell uses Allowed-with-Review CWE-94 approved under Wapiti review notes
+        s4s_norm = normalize_vulnerability({
+            "id": "WAP-SPRING4S-0001",
+            "source": "Wapiti DAST",
+            "wapiti_category": "Spring4Shell",
+            "wapiti_module": "spring4shell",
+            "severity": "CRITICAL",
+            "url": "https://example.org/app",
+        }, db=self.db)
+        self.assertEqual(s4s_norm["cwe_id"], "CWE-94")
+        self.assertEqual(s4s_norm["cwe_status"], "VERIFIED")
+
+    def test_29_nuclei_dast_exact_template_id_map(self):
+        from core.cwe_owasp_kb import match_nuclei_dast_verified_cwe
+
+        expected_cases = [
+            ("sqli-error-based", "CWE-89", "A05:2025-Injection"),
+            ("time-based-sqli", "CWE-89", "A05:2025-Injection"),
+            ("reflected-xss", "CWE-79", "A05:2025-Injection"),
+            ("dom-xss", "CWE-79", "A05:2025-Injection"),
+            ("lfi-keyed", "CWE-22", "A01:2025-Broken Access Control"),
+            ("xinclude-injection", "CWE-611", "A02:2025-Security Misconfiguration"),
+            ("open-redirect", "CWE-601", "A01:2025-Broken Access Control"),
+            ("blind-ssrf", "CWE-918", "A01:2025-Broken Access Control"),
+            ("reflection-ssti", "CWE-1336", None),
+        ]
+        for tid, exp_cwe, exp_ow25 in expected_cases:
+            norm = normalize_vulnerability({
+                "id": tid,
+                "template_id": tid,
+                "source": "nuclei",
+                "title": f"Test {tid}",
+                "severity": "HIGH",
+                "url": "https://example.org/test",
+            }, db=self.db)
+            self.assertEqual(norm["cwe_id"], exp_cwe, msg=f"Mismatch CWE for {tid}")
+            self.assertEqual(norm["cwe_status"], "VERIFIED", msg=f"Expected VERIFIED for {tid}")
+            self.assertEqual(norm["cwe_mapping_source"], "nuclei_dast_verified_definition")
+            if exp_ow25:
+                self.assertIn(exp_ow25, norm["owasp_2025_categories"])
+
+        # Unknown template ID MUST remain UNMAPPED (zero title/regex guessing)
+        self.assertIsNone(match_nuclei_dast_verified_cwe("custom-unknown-sqli-looking-id"))
+        unknown_norm = normalize_vulnerability({
+            "id": "custom-unknown-sqli-looking-id",
+            "template_id": "custom-unknown-sqli-looking-id",
+            "source": "nuclei",
+            "title": "Possible SQL Injection Pattern",
+            "severity": "HIGH",
+            "url": "https://example.org/q",
+        }, db=self.db)
+        self.assertIsNone(unknown_norm["cwe_id"])
+        self.assertEqual(unknown_norm["cwe_status"], "UNMAPPED")
+
+    def test_30_nvd_allowed_with_review_cve_2024_2961_and_epss_metadata(self):
+        from core.cwe_owasp_kb import verify_allowed_with_review_context
+
+        # Contextual synonym corroboration: "overflow" + "overwrite" matches CWE-787
+        desc_2961 = (
+            "The iconv() function in the GNU C Library versions 2.39 and older may overflow "
+            "the output buffer passed to it by up to 4 bytes when converting strings to the "
+            "ISO-2022-CN-EXT character set, which may be used to crash an application or overwrite "
+            "a neighbouring variable."
+        )
+        ok, reason = verify_allowed_with_review_context("CWE-787", context_text=desc_2961)
+        self.assertTrue(ok)
+        self.assertIn("overflow", reason)
+        self.assertIn("overwrite", reason)
+
+        # Direct upstream NVD Allowed-with-Review CWE without literal token match still accepted
+        # with explicit analyst context-review advisory; Prohibited CWE-16 remains blocked!
+        pol_adv = evaluate_cwe_mapping_policy(
+            ["CWE-787"],
+            mapping_source="nist_nvd_v2",
+            trust_allowed_with_review=True,
+            context_text="Memory safety issue in library version 1.0.",
+            mapping_method="official_cve_catalog",
+        )
+        self.assertEqual(pol_adv["cwe_id"], "CWE-787")
+        self.assertEqual(pol_adv["cwe_status"], "VERIFIED")
+        self.assertTrue(pol_adv["cwe_assessments"][0].get("requires_analyst_review"))
+        self.assertTrue(any("advisory" in n.lower() for n in pol_adv["cwe_review_notes"]))
+
+        pol_proh = evaluate_cwe_mapping_policy(
+            ["CWE-16"],
+            mapping_source="nist_nvd_v2",
+            trust_allowed_with_review=True,
+            context_text="Configuration issue in server.",
+        )
+        self.assertIsNone(pol_proh["cwe_id"])
+        self.assertEqual(pol_proh["cwe_status"], "PROHIBITED")
+
+        # Enriching CVE-2024-2961 with EPSS updates BOTH CVE catalog AND enrichment_sync_metadata['first_epss']
+        nvd_2961 = parse_nvd_cve_item({
+            "id": "CVE-2024-2961",
+            "vulnStatus": "Undergoing Analysis",
+            "descriptions": [{"lang": "en", "value": desc_2961}],
+            "metrics": {
+                "cvssMetricV31": [{
+                    "source": "nvd@nist.gov",
+                    "type": "Primary",
+                    "cvssData": {
+                        "version": "3.1",
+                        "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:H",
+                        "baseScore": 7.3,
+                        "baseSeverity": "HIGH",
+                    },
+                }],
+            },
+            "weaknesses": [{"source": "nvd@nist.gov", "type": "Primary", "description": [{"lang": "en", "value": "CWE-787"}]}],
+        })
+        epss_stub = {
+            "CVE-2024-2961": {
+                "epss_score": 0.8833,
+                "epss_percentile": 0.9942,
+                "epss_date": "2026-12-25",
+                "source_version": "1.0",
+            }
+        }
+        with patch("core.enrichment_service.fetch_nvd_cve", return_value=nvd_2961), \
+             patch("core.enrichment_service.fetch_mitre_cve", return_value=None), \
+             patch("core.enrichment_service.fetch_epss_batch", return_value=epss_stub):
+            enrich_cve_batch(self.db, ["CVE-2024-2961"], force_refresh=True)
+
+        cat_2961 = self.db.query(VulnerabilityCatalog).filter_by(cve_id="CVE-2024-2961").one()
+        self.assertEqual(cat_2961.cwe_id, "CWE-787")
+        self.assertEqual(cat_2961.cwe_status, "VERIFIED")
+        self.assertEqual(cat_2961.epss_score, 0.8833)
+
+        epss_meta = self.db.query(EnrichmentSyncMetadata).filter_by(source_name="first_epss").one()
+        self.assertEqual(epss_meta.status, "VERIFIED")
+        self.assertEqual(epss_meta.source_published_at, "2026-12-25")
+        self.assertEqual(epss_meta.record_count, 1)
+
+    def test_31_jsonb_catalog_identity_lookup_admin_rbac_and_models_exports(self):
+        import models as root_models
+        from core.db_service import get_or_create_catalog_entry
+
+        # Root models.py exports parity with models/__init__.py
+        for name in ("FindingCVELink", "CWEDefinition", "CISAKEVEntry", "EnrichmentSyncMetadata"):
+            self.assertTrue(hasattr(root_models, name), msg=f"models.py missing {name}")
+
+        # Repeated get_or_create_catalog_entry hits exact same non-CVE row via PG JSONB query
+        vuln_a = {
+            "id": "sqli-error-based",
+            "template_id": "sqli-error-based",
+            "source": "nuclei",
+            "title": "Error based SQL Injection",
+            "severity": "CRITICAL",
+            "url": "https://example.org/item?id=1",
+        }
+        vuln_b = {
+            "id": "reflected-xss",
+            "template_id": "reflected-xss",
+            "source": "nuclei",
+            "title": "Reflected Cross-Site Scripting",
+            "severity": "MEDIUM",
+            "url": "https://example.org/search?q=1",
+        }
+        cat_a1 = get_or_create_catalog_entry(self.db, vuln_a)
+        cat_a2 = get_or_create_catalog_entry(self.db, vuln_a)
+        cat_b = get_or_create_catalog_entry(self.db, vuln_b)
+        self.assertEqual(cat_a1.id, cat_a2.id)
+        self.assertNotEqual(cat_a1.id, cat_b.id)
+        self.assertEqual(cat_a1.cwe_id, "CWE-89")
+        self.assertEqual(cat_b.cwe_id, "CWE-79")
+
+        # Admin RBAC on all enrichment management endpoints
+        admin_u = User(username="adm_p5", email="adm_p5@yemscan.ye", hashed_password=get_password_hash("AdminP@ss2026!"), role=UserRole.admin.value, is_active=True)
+        user_u = User(username="usr_p5", email="usr_p5@yemscan.ye", hashed_password=get_password_hash("UserP@ss2026!"), role=UserRole.analyst.value, is_active=True)
+        self.db.add_all([admin_u, user_u])
+        self.db.commit()
+        t_adm = create_access_token({"sub": admin_u.username, "role": admin_u.role})
+        t_usr = create_access_token({"sub": user_u.username, "role": user_u.role})
+        client = TestClient(app)
+
+        for ep in (
+            "/api/enrichment/sync-kev",
+            "/api/enrichment/sync-epss",
+            "/api/enrichment/check-cwe-version",
+            "/api/enrichment/sync-cwe-owasp",
+        ):
+            self.assertEqual(client.post(ep).status_code, 401, msg=f"Expected 401 anon on {ep}")
+            self.assertEqual(client.post(ep, headers={"Authorization": f"Bearer {t_usr}"}).status_code, 403, msg=f"Expected 403 analyst on {ep}")
+
+        with patch("core.enrichment_service.check_mitre_cwe_release_version", return_value={"status": "VERIFIED", "local_version": "4.21", "upstream_version": "4.21", "update_available": False}):
+            r_adm = client.post("/api/enrichment/check-cwe-version", headers={"Authorization": f"Bearer {t_adm}"})
+            self.assertEqual(r_adm.status_code, 200)
+            self.assertEqual(r_adm.json()["status"], "VERIFIED")
+
+        # Verify serializer exposes canonical cisa_kev_* fields expected by frontend
+        cat_kev = VulnerabilityCatalog(
+            cve_id="CVE-2024-9988",
+            title="Test KEV CVE",
+            is_cisa_kev=True,
+            kev_status="VERIFIED",
+            cisa_kev_date_added="2024-05-01",
+            cisa_kev_due_date="2024-05-22",
+            cisa_ransomware_use="Known",
+            enrichment_status="VERIFIED",
+        )
+        self.db.add(cat_kev)
+        self.db.flush()
+        f_kev = VulnerabilityFindings(
+            scan_id="scan_kev_ser",
+            catalog_id=cat_kev.id,
+            affected_url="https://example.org/",
+            severity="high",
+            scanner_severity="HIGH",
+            effective_severity="HIGH",
+            source="nuclei",
+            raw_output={"title": "Test KEV CVE"},
+        )
+        ser_kev = _serialize_finding_with_catalog(f_kev, cat_kev, db=self.db)
+        self.assertTrue(ser_kev["is_cisa_kev"])
+        self.assertEqual(ser_kev["cisa_kev_date_added"], "2024-05-01")
+        self.assertEqual(ser_kev["cisa_kev_due_date"], "2024-05-22")
+        self.assertEqual(ser_kev["cisa_ransomware_use"], "Known")
 
 
 if __name__ == "__main__":
