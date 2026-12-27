@@ -3059,6 +3059,136 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
             self.assertEqual(body_fb["weaknesses_synced"], 330)
             mock_sync.assert_called_once()
 
+    def test_34_mitre_cwe_resilient_get_retries_ssl_eof_and_splits_categories(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        import requests
+        import core.cwe_owasp_kb as cwe_kb
+        from core.enrichment_service import sync_official_cwe_owasp_dataset
+        from core.threat_intel_client import resilient_get
+
+        # 1) resilient_get retries transient SSLEOFError and succeeds on 3rd attempt
+        call_count = {"n": 0}
+
+        class _DummySession:
+            def __init__(self):
+                self.adapters = {"https://": SimpleNamespace(close=lambda: None)}
+
+            def get(self, url, headers=None, timeout=30):
+                call_count["n"] += 1
+                if call_count["n"] < 3:
+                    raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
+                return SimpleNamespace(status_code=200, text="ok", json=lambda: {"ok": True})
+
+        with patch("core.threat_intel_client.time.sleep") as mock_sleep:
+            resp = resilient_get("https://cwe-api.mitre.org/api/v1/cwe/version", session=_DummySession())
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(call_count["n"], 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+        # 2) sync_official_cwe_owasp_dataset separates Categories from Weaknesses in batches
+        tmp_dir = tempfile.mkdtemp(prefix="yemenscan_cwe_split_")
+        orig_data_file = cwe_kb._DATA_FILE
+        orig_ver = cwe_kb.CWE_CONTENT_VERSION
+        requested_urls = []
+        try:
+            raw = json.loads(orig_data_file.read_text(encoding="utf-8"))
+            tmp_json = Path(tmp_dir) / "mitre_cwe_owasp_official.json"
+            tmp_json.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            cwe_kb._DATA_FILE = tmp_json
+            cwe_kb.reload_official_dataset()
+
+            known_cats = {
+                k for k, v in (raw.get("weaknesses") or {}).items()
+                if str(v.get("abstraction") or "").strip().lower() == "category"
+            }
+            self.assertIn("CWE-16", known_cats)
+
+            # Build fake OWASP markdown containing the exact real CWE lists from raw
+            owasp_2025_md = {
+                v["source_url"]: "## List of Mapped CWEs\n" + "\n".join(f"- {c}" for c in v["cwes"])
+                for v in (raw.get("owasp_2025_categories") or {}).values()
+            }
+            owasp_2021_md = {
+                v["source_url"]: "## List of Mapped CWEs\n" + "\n".join(f"- {c}" for c in v["cwes"])
+                for v in (raw.get("owasp_2021_categories") or {}).values()
+            }
+            owasp_api_md = {
+                v["source_url"]: "### External\n" + "\n".join(f"- {c}" for c in v["cwes"])
+                for v in (raw.get("owasp_api_2023_categories") or {}).values()
+            }
+            all_md = {**owasp_2025_md, **owasp_2021_md, **owasp_api_md}
+
+            class _FakeResp:
+                def __init__(self, status_code=200, text="", data=None):
+                    self.status_code = status_code
+                    self.text = text
+                    self._data = data or {}
+
+                def raise_for_status(self):
+                    if self.status_code >= 400:
+                        raise requests.HTTPError(f"HTTP {self.status_code}")
+
+                def json(self):
+                    return self._data
+
+            def _fake_get(url, headers=None, timeout=30, session=None):
+                requested_urls.append(url)
+                if url in all_md:
+                    return _FakeResp(200, text=all_md[url])
+                if "/cwe/weakness/" in url:
+                    nums = [n for n in url.rsplit("/", 1)[1].split(",") if n]
+                    # Assert NO known Category ID is ever mixed into a /weakness/ batch!
+                    for n in nums:
+                        self.assertNotIn(f"CWE-{n}", known_cats, msg=f"Category CWE-{n} leaked into weakness batch {url}")
+                    return _FakeResp(200, data={
+                        "Weaknesses": [
+                            {
+                                "ID": int(n),
+                                "Name": f"Weakness {n}",
+                                "Abstraction": "Base",
+                                "Status": "Stable",
+                                "Description": f"Desc {n}",
+                                "MappingNotes": {"Usage": "Allowed"},
+                            }
+                            for n in nums
+                        ]
+                    })
+                if "/cwe/category/" in url:
+                    nums = [n for n in url.rsplit("/", 1)[1].split(",") if n]
+                    return _FakeResp(200, data={
+                        "Categories": [
+                            {
+                                "ID": int(n),
+                                "Name": f"Category {n}",
+                                "Summary": f"Cat {n}",
+                                "Status": "Incomplete",
+                                "MappingNotes": {"Usage": "Prohibited"},
+                            }
+                            for n in nums
+                        ]
+                    })
+                return _FakeResp(404, text="not found")
+
+            with patch("core.enrichment_service.fetch_mitre_cwe_version", return_value={"content_version": "4.22", "content_date": "2026-12-16"}), \
+                 patch("core.enrichment_service.resilient_get", side_effect=_fake_get), \
+                 patch("core.enrichment_service.fetch_mitre_cwe", return_value=None):
+                res = sync_official_cwe_owasp_dataset(self.db)
+
+            self.assertEqual(res["status"], "VERIFIED")
+            self.assertEqual(res["cwe_version"], "4.22")
+            self.assertTrue(any("/cwe/category/" in u for u in requested_urls))
+            self.assertTrue(any("/cwe/weakness/" in u for u in requested_urls))
+            cat_batches = [u for u in requested_urls if "/cwe/category/" in u]
+            weak_batches = [u for u in requested_urls if "/cwe/weakness/" in u]
+            # Batching keeps total MITRE API calls tiny (~14 weakness batches + 1 category batch)
+            self.assertLessEqual(len(weak_batches) + len(cat_batches), 20)
+        finally:
+            cwe_kb._DATA_FILE = orig_data_file
+            cwe_kb.reload_official_dataset()
+            self.assertEqual(cwe_kb.CWE_CONTENT_VERSION, orig_ver)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

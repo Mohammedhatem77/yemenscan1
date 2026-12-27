@@ -13,6 +13,8 @@ import uuid
 import logging
 from typing import Optional, Dict, Any
 
+from requests.exceptions import RequestException
+
 from core.celery_app import celery_app, is_celery_broker_reachable
 from core.runner import cleanup_scan_containers, ScanCancelledException
 
@@ -1774,12 +1776,12 @@ def celery_check_mitre_cwe_release(self) -> Dict[str, Any]:
 @celery_app.task(
     bind=True,
     name="yemenscan.tasks.sync_cwe_owasp",
-    autoretry_for=(RuntimeError, ConnectionError, TimeoutError),
+    autoretry_for=(RuntimeError, ConnectionError, TimeoutError, RequestException),
     retry_backoff=True,
     retry_backoff_max=600,
     max_retries=2,
-    soft_time_limit=600,
-    time_limit=900,
+    soft_time_limit=900,
+    time_limit=1200,
 )
 def celery_sync_cwe_owasp(self) -> Dict[str, Any]:
     """
@@ -1793,7 +1795,7 @@ def celery_sync_cwe_owasp(self) -> Dict[str, Any]:
     lock = None
     if r_client is not None:
         try:
-            lock = r_client.lock("yemenscan:lock:cwe_owasp_sync", timeout=900, blocking=False)
+            lock = r_client.lock("yemenscan:lock:cwe_owasp_sync", timeout=1200, blocking=False)
             if not lock.acquire(blocking=False):
                 return {"status": "skipped", "reason": "locked_by_peer"}
         except Exception:

@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from core.cvss_validator import (
     select_preferred_cvss_assessment,
@@ -85,6 +87,76 @@ def get_nvd_api_key() -> Optional[str]:
     """Reads NVD_API_KEY dynamically from environment."""
     key = (os.getenv("NVD_API_KEY") or "").strip()
     return key or None
+
+
+def build_resilient_http_session(max_retries: int = 3, backoff_factor: float = 0.8) -> requests.Session:
+    """
+    Creates a requests.Session with HTTP/TLS connection pooling and urllib3 Retry
+    backoff for transient upstream failures (e.g., 429/5xx, handshake resets).
+    """
+    session = requests.Session()
+    retry = Retry(
+        total=max_retries,
+        connect=max_retries,
+        read=max_retries,
+        status=max_retries,
+        backoff_factor=backoff_factor,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET", "HEAD"]),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def resilient_get(
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 30,
+    session: Optional[requests.Session] = None,
+    attempts: int = 4,
+    backoff_base: float = 0.8,
+) -> requests.Response:
+    """
+    Executes a GET request with exponential backoff retries on transient TLS/EOF,
+    connection, and timeout failures. Drops stale pooled sockets on the session
+    between retries so broken keep-alive TLS connections are never reused.
+    Uses `requests.get` when `session` is None to preserve mock compatibility.
+    """
+    total_attempts = max(1, int(attempts))
+    for attempt in range(total_attempts):
+        try:
+            if session is not None:
+                resp = session.get(url, headers=headers, timeout=timeout)
+            else:
+                resp = requests.get(url, headers=headers, timeout=timeout)
+            if session is None and resp.status_code in (429, 500, 502, 503, 504) and attempt < total_attempts - 1:
+                time.sleep(min(backoff_base * (2 ** attempt), 8.0))
+                continue
+            return resp
+        except (requests.exceptions.SSLError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            if attempt >= total_attempts - 1:
+                raise
+            if session is not None:
+                for adapter in session.adapters.values():
+                    try:
+                        adapter.close()
+                    except Exception:
+                        pass
+            delay = min(backoff_base * (2 ** attempt), 8.0)
+            logger.warning(
+                "Transient HTTP/TLS error fetching %s (attempt %d/%d): %s — retrying in %.1fs",
+                url,
+                attempt + 1,
+                total_attempts,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"Exhausted {total_attempts} HTTP attempts for {url}")
 
 
 def _get_redis_client():
@@ -756,10 +828,18 @@ def fetch_epss_batch(cve_ids: List[str], timeout: int = 15) -> Dict[str, Dict[st
 # ==============================================================================
 # 5. MITRE CWE REST API v1 Client (Dynamic Weakness Lookup — No Forced OWASP)
 # ==============================================================================
-def fetch_mitre_cwe_version(timeout: int = 12) -> Optional[Dict[str, Any]]:
+def fetch_mitre_cwe_version(
+    timeout: int = 12,
+    session: Optional[requests.Session] = None,
+) -> Optional[Dict[str, Any]]:
     """Queries official MITRE CWE REST API `/api/v1/cwe/version` for release info."""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    resp = requests.get(f"{MITRE_CWE_API_BASE_URL}/version", headers=headers, timeout=timeout)
+    resp = resilient_get(
+        f"{MITRE_CWE_API_BASE_URL}/version",
+        headers=headers,
+        timeout=timeout,
+        session=session,
+    )
     resp.raise_for_status()
     payload = resp.json()
     if not isinstance(payload, dict):
@@ -775,7 +855,11 @@ def fetch_mitre_cwe_version(timeout: int = 12) -> Optional[Dict[str, Any]]:
     }
 
 
-def fetch_mitre_cwe(cwe_id: str, timeout: int = 12) -> Optional[Dict[str, Any]]:
+def fetch_mitre_cwe(
+    cwe_id: str,
+    timeout: int = 12,
+    session: Optional[requests.Session] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Fetches official MITRE CWE weakness (or category) metadata including Status
     and MappingNotes.Usage from MITRE CWE REST API v1.
@@ -788,13 +872,19 @@ def fetch_mitre_cwe(cwe_id: str, timeout: int = 12) -> Optional[Dict[str, Any]]:
     fetched_at = _utc_now_iso()
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-    resp = requests.get(f"{MITRE_CWE_API_URL}/{cwe_num}", headers=headers, timeout=timeout)
+    resp = resilient_get(
+        f"{MITRE_CWE_API_URL}/{cwe_num}",
+        headers=headers,
+        timeout=timeout,
+        session=session,
+    )
     if resp.status_code == 404:
         # Check whether it is a MITRE CWE Category (e.g., CWE-16)
-        cat_resp = requests.get(
+        cat_resp = resilient_get(
             f"{MITRE_CWE_API_BASE_URL}/category/{cwe_num}",
             headers=headers,
             timeout=timeout,
+            session=session,
         )
         if cat_resp.status_code == 404:
             return None
