@@ -3200,6 +3200,8 @@ def get_enrichment_status(
     import core.cwe_owasp_kb as cwe_kb
     from core.threat_intel_client import get_nvd_api_key
 
+    cwe_kb.ensure_official_dataset_fresh()
+
     cwe_count = db.query(CWEDefinition).count()
     kev_active_count = db.query(CISAKEVEntry).filter(CISAKEVEntry.is_active.is_(True)).count()
     kev_withdrawn_count = db.query(CISAKEVEntry).filter(CISAKEVEntry.is_active.is_(False)).count()
@@ -3368,6 +3370,7 @@ def sync_first_epss_endpoint(
             "mode": "celery",
             "task_id": task.id,
             "triggered_by": current_user.username,
+            "message": "تمت جدولة التحديث الذري لقاعدة MITRE CWE / OWASP في الخلفية.",
         }
 
     from core.enrichment_service import sync_epss_for_catalog
@@ -3433,6 +3436,7 @@ def sync_cwe_owasp_endpoint(
             "mode": "celery",
             "task_id": task.id,
             "triggered_by": current_user.username,
+            "message": "تمت جدولة التحديث الذري لقاعدة MITRE CWE / OWASP في الخلفية.",
         }
 
     from core.enrichment_service import sync_official_cwe_owasp_dataset

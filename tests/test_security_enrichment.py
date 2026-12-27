@@ -2987,6 +2987,78 @@ class TestReferenceBasedSecurityEnrichment(unittest.TestCase):
         self.assertEqual(ser_kev["cisa_kev_due_date"], "2024-05-22")
         self.assertEqual(ser_kev["cisa_ransomware_use"], "Known")
 
+    def test_32_cwe_kb_ensure_official_dataset_fresh_reloads_on_disk_change(self):
+        from pathlib import Path
+        import core.cwe_owasp_kb as cwe_kb
+        from core.fs_utils import atomic_write_json
+
+        tmp_dir = tempfile.mkdtemp(prefix="yemenscan_cwe_fresh_")
+        orig_data_file = cwe_kb._DATA_FILE
+        orig_version = cwe_kb.CWE_CONTENT_VERSION
+        try:
+            tmp_json = Path(tmp_dir) / "mitre_cwe_owasp_official.json"
+            raw = json.loads(orig_data_file.read_text(encoding="utf-8"))
+            tmp_json.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            cwe_kb._DATA_FILE = tmp_json
+            cwe_kb.reload_official_dataset()
+            self.assertFalse(cwe_kb.ensure_official_dataset_fresh())
+
+            # Simulate atomic worker replacement with updated metadata version
+            updated = dict(raw)
+            updated_meta = dict(raw.get("metadata") or {})
+            updated_meta["cwe_content_version"] = "4.99-test"
+            updated["metadata"] = updated_meta
+            atomic_write_json(tmp_json, updated, indent=2, ensure_ascii=False)
+
+            self.assertTrue(cwe_kb.ensure_official_dataset_fresh())
+            self.assertEqual(cwe_kb.CWE_CONTENT_VERSION, "4.99-test")
+            self.assertFalse(cwe_kb.ensure_official_dataset_fresh())
+        finally:
+            cwe_kb._DATA_FILE = orig_data_file
+            cwe_kb.reload_official_dataset()
+            self.assertEqual(cwe_kb.CWE_CONTENT_VERSION, orig_version)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_33_sync_cwe_owasp_endpoint_async_mode_schedules_celery(self):
+        from types import SimpleNamespace
+
+        admin_u = User(
+            username="adm_cwe_async",
+            email="adm_cwe_async@yemscan.ye",
+            hashed_password=get_password_hash("AdminP@ss2026!"),
+            role=UserRole.admin.value,
+            is_active=True,
+        )
+        self.db.add(admin_u)
+        self.db.commit()
+        h_adm = self._session_headers(admin_u)
+        client = TestClient(app)
+
+        dummy_task = SimpleNamespace(id="task-cwe-async-123")
+        with patch("core.celery_app.is_celery_broker_reachable", return_value=True), \
+             patch("core.tasks.celery_sync_cwe_owasp.apply_async", return_value=dummy_task) as mock_apply:
+            res = client.post("/api/enrichment/sync-cwe-owasp?async_mode=true", headers=h_adm)
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["status"], "scheduled")
+            self.assertEqual(body["mode"], "celery")
+            self.assertEqual(body["task_id"], "task-cwe-async-123")
+            self.assertTrue(bool(body.get("message")))
+            mock_apply.assert_called_once_with(ignore_result=True)
+
+        # Fallback to synchronous execution when Celery broker is unreachable
+        sync_stub = {"status": "VERIFIED", "cwe_version": "4.21", "weaknesses_synced": 330}
+        with patch("core.celery_app.is_celery_broker_reachable", return_value=False), \
+             patch("core.enrichment_service.sync_official_cwe_owasp_dataset", return_value=sync_stub) as mock_sync:
+            res_fb = client.post("/api/enrichment/sync-cwe-owasp?async_mode=true", headers=h_adm)
+            self.assertEqual(res_fb.status_code, 200)
+            body_fb = res_fb.json()
+            self.assertEqual(body_fb["status"], "VERIFIED")
+            self.assertEqual(body_fb["mode"], "synchronous")
+            self.assertEqual(body_fb["weaknesses_synced"], 330)
+            mock_sync.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -699,20 +699,43 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
   const [enrichment, setEnrichment] = useState<EnrichmentStatusResponseDto | null>(null);
   const [loading, setLoading] = useState(false);
   const [activeAction, setActiveAction] = useState<'kev' | 'epss' | 'cwe_check' | 'cwe_sync' | null>(null);
-  const [actionResult, setActionResult] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [actionResult, setActionResult] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopPolling();
+    };
+  }, [stopPolling]);
 
   const loadStatus = async () => {
     setLoading(true);
     try {
       const data = await fetchEnrichmentStatus();
-      setEnrichment(data);
+      if (isMountedRef.current) {
+        setEnrichment(data);
+      }
     } catch (err) {
-      setActionResult({
-        kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to load enrichment status.',
-      });
+      if (isMountedRef.current) {
+        setActionResult({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Failed to load enrichment status.',
+        });
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -726,6 +749,71 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
     return null;
   }
 
+  const startCweSyncPolling = (
+    prevAttempt: string | null,
+    prevSuccess: string | null,
+    taskId?: string
+  ) => {
+    stopPolling();
+    setActionResult({
+      kind: 'info',
+      text: `MITRE CWE/OWASP atomic update scheduled in background${taskId ? ` (task ${taskId.slice(0, 8)})` : ''}. Polling status automatically every 3s...`,
+    });
+    let attempts = 0;
+    let inFlight = false;
+    pollTimerRef.current = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      attempts += 1;
+      void (async () => {
+        try {
+          const next = await fetchEnrichmentStatus();
+          if (!isMountedRef.current) {
+            stopPolling();
+            return;
+          }
+          setEnrichment(next);
+          const nextMitre = next.sources?.mitre_cwe;
+          const attemptChanged = Boolean(nextMitre?.last_attempt_at && nextMitre.last_attempt_at !== prevAttempt);
+          const successChanged = Boolean(nextMitre?.last_successful_sync && nextMitre.last_successful_sync !== prevSuccess);
+          if (attemptChanged || successChanged) {
+            stopPolling();
+            setActiveAction(null);
+            if (nextMitre?.last_error && !successChanged) {
+              setActionResult({
+                kind: 'error',
+                text: `MITRE CWE/OWASP background sync failed: ${nextMitre.last_error}`,
+              });
+            } else {
+              setActionResult({
+                kind: 'success',
+                text: `MITRE CWE/OWASP atomic sync completed: v${next.cwe_reference_version}, ${next.cwe_definitions_count} definitions verified.`,
+              });
+            }
+          } else if (attempts >= 60) {
+            stopPolling();
+            setActiveAction(null);
+            setActionResult({
+              kind: 'info',
+              text: 'MITRE CWE/OWASP background sync is still running in Celery. Click "Refresh Status" shortly to view the final result.',
+            });
+          }
+        } catch {
+          if (attempts >= 60 && isMountedRef.current) {
+            stopPolling();
+            setActiveAction(null);
+            setActionResult({
+              kind: 'info',
+              text: 'Stopped polling due to transient status check errors. Click "Refresh Status" shortly to view the final result.',
+            });
+          }
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, 3000);
+  };
+
   const runAction = async (
     key: 'kev' | 'epss' | 'cwe_check' | 'cwe_sync',
     label: string,
@@ -733,8 +821,20 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
   ) => {
     setActiveAction(key);
     setActionResult(null);
+    const prevAttempt = enrichment?.sources?.mitre_cwe?.last_attempt_at ?? null;
+    const prevSuccess = enrichment?.sources?.mitre_cwe?.last_successful_sync ?? null;
+    let handOffToPolling = false;
     try {
       const res = await fn();
+      if (key === 'cwe_sync' && (res.mode === 'celery' || res.status === 'scheduled')) {
+        handOffToPolling = true;
+        startCweSyncPolling(
+          prevAttempt,
+          prevSuccess,
+          typeof res.task_id === 'string' ? res.task_id : undefined
+        );
+        return;
+      }
       let detail = `${label} completed (${String(res.status || 'VERIFIED')}).`;
       if (key === 'kev' && typeof res.synced_entries === 'number') {
         detail = `CISA KEV synced: ${res.synced_entries} active entries (withdrawn: ${Number(res.withdrawn_entries ?? 0)}, version: ${String(res.catalog_version || 'N/A')}).`;
@@ -753,7 +853,9 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
         text: err instanceof Error ? err.message : `${label} failed.`,
       });
     } finally {
-      setActiveAction(null);
+      if (!handOffToPolling) {
+        setActiveAction(null);
+      }
     }
   };
 
@@ -803,11 +905,15 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
           className={`p-3 rounded-[6px] border flex items-center gap-2 ${
             actionResult.kind === 'success'
               ? 'bg-green-50 border-green-200 text-[#16A34A]'
+              : actionResult.kind === 'info'
+              ? 'bg-blue-50 border-blue-200 text-[#2563EB]'
               : 'bg-red-50 border-red-200 text-[#DC2626]'
           }`}
         >
           {actionResult.kind === 'success' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : actionResult.kind === 'info' ? (
+            <RefreshCw className={`w-4 h-4 shrink-0 ${activeAction === 'cwe_sync' ? 'animate-spin' : ''}`} />
           ) : (
             <ShieldAlert className="w-4 h-4 shrink-0" />
           )}
@@ -948,7 +1054,7 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
         <button
           type="button"
           disabled={activeAction !== null}
-          onClick={() => void runAction('cwe_sync', 'CWE/OWASP Atomic Update', () => syncCweOwaspDataset(false))}
+          onClick={() => void runAction('cwe_sync', 'CWE/OWASP Atomic Update', () => syncCweOwaspDataset(true))}
           className="px-3 py-1.5 font-semibold border border-[#2563EB] bg-blue-50 text-[#2563EB] rounded-[4px] hover:bg-blue-100 disabled:opacity-50 inline-flex items-center gap-1.5"
         >
           <Database className={`w-3.5 h-3.5 ${activeAction === 'cwe_sync' ? 'animate-spin' : ''}`} />

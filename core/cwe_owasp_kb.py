@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -56,15 +57,22 @@ OWASP_API_2023_CWE_MAP: Dict[str, List[str]] = {}
 # Official MITRE CWE definitions (NO default_cvss, NO default_vector)
 CWE_CATALOG: Dict[str, Dict[str, Any]] = {}
 
+_RELOAD_LOCK = threading.Lock()
+_LOADED_FILE_SIG: Optional[Tuple[int, int, int]] = None
 
-def reload_official_dataset() -> Dict[str, Any]:
-    """
-    Atomically reloads `core/data/mitre_cwe_owasp_official.json` into all module-level
-    dictionaries in place so existing imported references stay synchronized after an
-    official MITRE CWE / OWASP dataset update.
-    """
-    global CWE_CONTENT_VERSION, CWE_CONTENT_DATE
 
+def _file_signature(path: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _reload_official_dataset_unlocked() -> Dict[str, Any]:
+    global CWE_CONTENT_VERSION, CWE_CONTENT_DATE, _LOADED_FILE_SIG
+
+    sig = _file_signature(_DATA_FILE)
     raw = _load_official_dataset()
     _DATASET.clear()
     _DATASET.update(raw)
@@ -116,7 +124,35 @@ def reload_official_dataset() -> Dict[str, Any]:
             "owasp_api_2023": list(rec.get("owasp_api_2023") or []),
         }
 
+    _LOADED_FILE_SIG = sig
     return REFERENCE_METADATA
+
+
+def reload_official_dataset() -> Dict[str, Any]:
+    """
+    Atomically reloads `core/data/mitre_cwe_owasp_official.json` into all module-level
+    dictionaries in place so existing imported references stay synchronized after an
+    official MITRE CWE / OWASP dataset update.
+    """
+    with _RELOAD_LOCK:
+        return _reload_official_dataset_unlocked()
+
+
+def ensure_official_dataset_fresh() -> bool:
+    """
+    Checks whether `core/data/mitre_cwe_owasp_official.json` changed on disk (e.g.
+    replaced atomically by a background Celery worker) and reloads module-level caches
+    in place when needed. Returns True if a reload occurred.
+    """
+    sig = _file_signature(_DATA_FILE)
+    if sig is None or _LOADED_FILE_SIG == sig:
+        return False
+    with _RELOAD_LOCK:
+        sig = _file_signature(_DATA_FILE)
+        if sig is None or _LOADED_FILE_SIG == sig:
+            return False
+        _reload_official_dataset_unlocked()
+        return True
 
 
 # Initialize on module import

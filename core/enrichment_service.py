@@ -283,6 +283,7 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
 
 def check_mitre_cwe_release_version(db: Session) -> Dict[str, Any]:
     """Queries MITRE CWE REST API `/api/v1/cwe/version` to check upstream release status."""
+    cwe_kb.ensure_official_dataset_fresh()
     local_ver = cwe_kb.CWE_CONTENT_VERSION
     local_date = cwe_kb.CWE_CONTENT_DATE
     try:
