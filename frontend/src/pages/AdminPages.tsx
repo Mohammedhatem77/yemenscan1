@@ -1115,8 +1115,7 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
   };
 
   return (
-    <div className="space-y-4 max-w-5xl">
-    <form onSubmit={(e) => void handleSave(e)} className="space-y-4 max-w-3xl">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
@@ -1131,161 +1130,193 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
           type="button"
           disabled={loading}
           onClick={() => void loadSettings()}
-          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
         >
           <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
           <span>Reload</span>
         </button>
       </div>
 
-      {savedNotice && (
-        <div className="p-3 rounded-[6px] bg-green-50 border border-green-200 text-[#16A34A] text-xs flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>{savedNotice}</span>
-        </div>
-      )}
-      {errorMsg && (
-        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
-          <ShieldAlert className="w-4 h-4 shrink-0" />
-          <span>{errorMsg}</span>
-        </div>
-      )}
+      <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
+        {savedNotice && (
+          <div className="p-3 rounded-[6px] bg-green-50 border border-green-200 text-[#16A34A] text-xs flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{savedNotice}</span>
+          </div>
+        )}
+        {errorMsg && (
+          <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
-      <div className="enterprise-card p-4 space-y-3 text-xs">
-        <div className="font-bold text-sm text-[#0F1E36]">Identity &amp; Session Policy (Managed)</div>
-        <label className="flex items-center justify-between p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] cursor-pointer">
-          <div>
-            <div className="font-semibold text-[#0F1E36]">Allow Self-Registration (`POST /api/auth/register`)</div>
-            <div className="text-slate-500">New accounts are always assigned standard &apos;user&apos; role; disable to restrict onboarding.</div>
-          </div>
-          <input
-            type="checkbox"
-            checked={form.self_registration_enabled}
-            onChange={(e) => setForm((prev) => ({ ...prev, self_registration_enabled: e.target.checked }))}
-            className="w-4 h-4"
-          />
-        </label>
-        <div>
-          <label className="block font-semibold mb-1">
-            Session Idle Timeout in Minutes (min: 15, max: 480; absolute lifetime: 8 hours)
-          </label>
-          <input
-            type="number"
-            min={15}
-            max={480}
-            value={form.session_idle_ttl_minutes}
-            onChange={(e) =>
-              setForm((prev) => ({ ...prev, session_idle_ttl_minutes: Number(e.target.value) || 15 }))
-            }
-            className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-32"
-          />
-        </div>
-      </div>
-
-      <div className="enterprise-card p-4 space-y-3 text-xs">
-        <div className="font-bold text-sm text-[#0F1E36]">Execution Policy Bounds (Managed)</div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block font-semibold mb-1">Worker Concurrency (1–4)</label>
-            <input
-              type="number"
-              min={1}
-              max={4}
-              value={form.worker_queue_concurrency}
-              onChange={(e) =>
-                setForm((prev) => ({ ...prev, worker_queue_concurrency: Number(e.target.value) || 1 }))
-              }
-              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
-            />
-          </div>
-          <div>
-            <label className="block font-semibold mb-1">Nuclei Rate Limit req/s (1–50)</label>
-            <input
-              type="number"
-              min={1}
-              max={50}
-              value={form.nuclei_rate_limit}
-              onChange={(e) =>
-                setForm((prev) => ({ ...prev, nuclei_rate_limit: Number(e.target.value) || 1 }))
-              }
-              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
-            />
-          </div>
-          <div>
-            <label className="block font-semibold mb-1">Nuclei Concurrency (1–15)</label>
-            <input
-              type="number"
-              min={1}
-              max={15}
-              value={form.nuclei_concurrency}
-              onChange={(e) =>
-                setForm((prev) => ({ ...prev, nuclei_concurrency: Number(e.target.value) || 1 }))
-              }
-              className="tabular-tech px-3 py-1.5 border border-[#E2E8F0] rounded-[4px] w-full"
-            />
-          </div>
-        </div>
-      </div>
-
-      <div className="enterprise-card p-4 space-y-2 text-xs">
-        <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-1.5">
-          <ShieldCheck className="w-4 h-4 text-[#16A34A]" />
-          <span>Read-Only Security Invariants</span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-slate-600">
-          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-            <div className="text-slate-500">Scope &amp; SSRF Guard</div>
-            <div className="font-semibold text-[#16A34A]">
-              {serverData?.read_only_invariants.ssrf_scope_guard || 'Enforced (Read-Only)'}
-            </div>
-          </div>
-          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-            <div className="text-slate-500">AI Provider (Key Hidden)</div>
-            <div className="font-semibold text-[#0F1E36]">
-              {serverData?.read_only_invariants.ai_provider_configured
-                ? `Configured (${serverData.read_only_invariants.ai_provider_name})`
-                : 'Not Configured in Server Environment'}
-            </div>
-          </div>
-          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-            <div className="text-slate-500">Audit Log Protection</div>
-            <div className="font-semibold text-[#16A34A]">
-              {serverData?.read_only_invariants.audit_log_immutability || 'Enforced (PostgreSQL Append-Only Triggers)'}
-            </div>
-          </div>
-          <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-            <div className="text-slate-500">Artifact Encryption</div>
-            <div className="font-semibold tabular-tech text-[#0F1E36]">
-              {serverData?.read_only_invariants.artifact_encryption_status || 'Pending (ADR-007 Not Yet Active)'}
+        <div className="enterprise-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-[#0F1E36]">Identity &amp; Session Policy (Managed)</div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <label className="flex items-center justify-between p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] cursor-pointer">
+              <div>
+                <div className="font-semibold text-[#0F1E36]">
+                  Allow Self-Registration (
+                  <code className="tabular-tech text-[11px] px-1.5 py-0.5 bg-white border border-[#E2E8F0] rounded-[4px] text-slate-700">
+                    POST /api/auth/register
+                  </code>
+                  )
+                </div>
+                <div className="text-slate-500 mt-0.5">
+                  New accounts are always assigned standard &apos;user&apos; role; disable to restrict onboarding.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={form.self_registration_enabled}
+                onChange={(e) => setForm((prev) => ({ ...prev, self_registration_enabled: e.target.checked }))}
+                className="w-4 h-4 shrink-0 ml-3"
+              />
+            </label>
+            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] flex items-center justify-between gap-3">
+              <div>
+                <label htmlFor="session-idle-ttl-input" className="block font-semibold text-[#0F1E36]">
+                  Session Idle Timeout in Minutes
+                </label>
+                <div className="text-slate-500 mt-0.5">
+                  Min: 15, max: 480; absolute lifetime: 8 hours
+                </div>
+              </div>
+              <input
+                id="session-idle-ttl-input"
+                type="number"
+                min={15}
+                max={480}
+                lang="en"
+                dir="ltr"
+                value={form.session_idle_ttl_minutes}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, session_idle_ttl_minutes: Number(e.target.value) || 15 }))
+                }
+                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-24 text-center shrink-0"
+              />
             </div>
           </div>
         </div>
-      </div>
 
-      <div className="flex items-center gap-2 text-xs">
-        <button
-          type="submit"
-          disabled={saving || loading}
-          className="px-4 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
-        >
-          {saving ? 'Saving...' : 'Save Settings'}
-        </button>
-        <button
-          type="button"
-          disabled={saving || !serverData}
-          onClick={() => {
-            if (serverData) setForm(serverData.settings);
-            setSavedNotice(null);
-            setErrorMsg(null);
-          }}
-          className="px-4 py-2 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
-        >
-          Reset Unsaved Changes
-        </button>
-      </div>
-    </form>
+        <div className="enterprise-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-[#0F1E36]">Execution Policy Bounds (Managed)</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block font-semibold text-[#0F1E36] mb-1">Worker Concurrency (1–4)</label>
+              <input
+                type="number"
+                min={1}
+                max={4}
+                lang="en"
+                dir="ltr"
+                value={form.worker_queue_concurrency}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, worker_queue_concurrency: Number(e.target.value) || 1 }))
+                }
+                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#0F1E36] mb-1">Nuclei Rate Limit req/s (1–50)</label>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                lang="en"
+                dir="ltr"
+                value={form.nuclei_rate_limit}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, nuclei_rate_limit: Number(e.target.value) || 1 }))
+                }
+                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-[#0F1E36] mb-1">Nuclei Concurrency (1–15)</label>
+              <input
+                type="number"
+                min={1}
+                max={15}
+                lang="en"
+                dir="ltr"
+                value={form.nuclei_concurrency}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, nuclei_concurrency: Number(e.target.value) || 1 }))
+                }
+                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+              />
+            </div>
+          </div>
+        </div>
 
-    <AdminEnrichmentManagementSection userRole={userRole} />
+        <div className="enterprise-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-[#16A34A]" />
+            <span>Read-Only Security Invariants</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-slate-600">
+            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+              <div className="text-slate-500">Scope &amp; SSRF Guard</div>
+              <div className="font-semibold text-[#16A34A] mt-1">
+                {serverData?.read_only_invariants.ssrf_scope_guard || 'Enforced (Read-Only)'}
+              </div>
+            </div>
+            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+              <div className="text-slate-500">AI Provider (Key Hidden)</div>
+              <div className="font-semibold text-[#0F1E36] mt-1">
+                {serverData?.read_only_invariants.ai_provider_configured
+                  ? `Configured (${serverData.read_only_invariants.ai_provider_name})`
+                  : 'Not Configured in Server Environment'}
+              </div>
+            </div>
+            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+              <div className="text-slate-500">Audit Log Protection</div>
+              <div className="font-semibold text-[#16A34A] mt-1">
+                {serverData?.read_only_invariants.audit_log_immutability || 'Enforced (PostgreSQL Append-Only Triggers)'}
+              </div>
+            </div>
+            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+              <div className="text-slate-500">Artifact Encryption</div>
+              <div className="font-semibold text-amber-700 mt-1">
+                {serverData?.read_only_invariants.artifact_encryption_status || 'Pending (ADR-007 Not Yet Active)'}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              disabled={saving || loading}
+              className="px-4 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : 'Save Settings'}
+            </button>
+            <button
+              type="button"
+              disabled={saving || !serverData}
+              onClick={() => {
+                if (serverData) setForm(serverData.settings);
+                setSavedNotice(null);
+                setErrorMsg(null);
+              }}
+              className="px-4 py-2 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50"
+            >
+              Reset Unsaved Changes
+            </button>
+          </div>
+          {serverData?.updated_at && (
+            <div className="text-slate-500 tabular-tech">
+              Last updated: {serverData.updated_at.replace('T', ' ').slice(0, 19)} UTC
+            </div>
+          )}
+        </div>
+      </form>
+
+      <AdminEnrichmentManagementSection userRole={userRole} />
     </div>
   );
 };
