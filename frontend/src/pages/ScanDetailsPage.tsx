@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Download,
   Eye,
+  FileBarChart2,
   FileCode2,
   Lock,
   Play,
@@ -20,8 +23,10 @@ import {
   FindingItem,
   ReportItem,
   ScanJobItem,
+  ToolId,
 } from '../types/yemscan';
 import { ScanStatusBadge } from '../components/common/Badges';
+import { StandaloneToolResultsPanel } from '../components/standalone/StandaloneToolResultsPanel';
 import { AssetsPage } from './AssetsPage';
 import { FindingsPage } from './FindingsPage';
 
@@ -32,12 +37,14 @@ interface ScanDetailsPageProps {
   artifacts: ArtifactItem[];
   analyses: AiAnalysisItem[];
   reports: ReportItem[];
+  standaloneResults?: Record<string, unknown> | null;
+  onChainToTool?: (tool: ToolId, target: string) => void;
   onBackToScans: () => void;
   onRefresh: () => void;
   onCancelScan: (scanId: string) => Promise<void> | void;
   onResumeScan?: (scanId: string) => Promise<void> | void;
-  onNavigateToAi: () => void;
-  onNavigateToReports: () => void;
+  onNavigateToAi: (scanId?: string) => void;
+  onNavigateToReports: (scanId?: string) => void;
 }
 
 export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
@@ -47,6 +54,8 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   artifacts,
   analyses,
   reports,
+  standaloneResults,
+  onChainToTool,
   onBackToScans,
   onRefresh,
   onCancelScan,
@@ -65,6 +74,21 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   const scanArtifacts = artifacts.filter((a) => a.scanId === scan.scanId);
   const scanAnalyses = analyses.filter((a) => a.scanId === scan.scanId);
   const scanReports = reports.filter((r) => r.scanId === scan.scanId);
+
+  const isIndependent = scan.mode === 'independent';
+  const showFindingsTab =
+    !isIndependent ||
+    scan.tool === 'wapiti' ||
+    scan.tool === 'nuclei' ||
+    scanFindings.length > 0;
+
+  useEffect(() => {
+    if (tab === 'findings' && !showFindingsTab) {
+      setTab('overview');
+    } else if (isIndependent && (tab === 'ai' || tab === 'reports')) {
+      setTab('overview');
+    }
+  }, [tab, showFindingsTab, isIndependent, scan.scanId]);
 
   const canCancel = ['Created', 'Scheduled', 'Running'].includes(scan.status);
   const canResume =
@@ -158,28 +182,61 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
       </div>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2">
-        {(
-          [
-            { id: 'overview', label: 'Overview' },
-            { id: 'assets', label: `Assets (${scanAssets.length})` },
-            { id: 'findings', label: `Findings (${scanFindings.length})` },
-            { id: 'artifacts', label: `Artifacts (${scanArtifacts.length})` },
-            { id: 'ai', label: `AI Analysis (${scanAnalyses.length})` },
-            { id: 'reports', label: `Reports (${scanReports.length})` },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-              tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(isIndependent
+            ? ([
+                { id: 'overview', label: 'Overview' },
+                { id: 'assets', label: `Assets (${scanAssets.length})` },
+                ...(showFindingsTab ? [{ id: 'findings' as const, label: `Findings (${scanFindings.length})` }] : []),
+                { id: 'artifacts', label: `Artifacts (${scanArtifacts.length})` },
+              ] as const)
+            : ([
+                { id: 'overview', label: 'Overview' },
+                { id: 'assets', label: `Assets (${scanAssets.length})` },
+                { id: 'findings', label: `Findings (${scanFindings.length})` },
+                { id: 'artifacts', label: `Artifacts (${scanArtifacts.length})` },
+                { id: 'ai', label: `AI Analysis (${scanAnalyses.length})` },
+                { id: 'reports', label: `Reports (${scanReports.length})` },
+              ] as const)
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
+                tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {isIndependent && (scan.tool === 'nuclei' || scan.tool === 'wapiti') && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onNavigateToAi(scan.scanId)}
+              className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100 inline-flex items-center gap-1.5"
+              title="Open AI Analysis Center pre-selected to this scan"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>AI Analysis</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateToReports(scan.scanId)}
+              className="px-3 py-1.5 text-xs font-semibold rounded-[4px] border border-[#E2E8F0] bg-white text-[#0F1E36] hover:bg-slate-50 inline-flex items-center gap-1.5"
+              title="Open Reports Center pre-selected to this scan"
+            >
+              <FileBarChart2 className="w-3.5 h-3.5 text-[#2563EB]" />
+              <span>Reports</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* OVERVIEW TAB */}
@@ -234,6 +291,16 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             </div>
           </div>
 
+          {/* Rich Standalone Tool Diagnostics & Outputs (All 7 Independent Tools) */}
+          {scan.mode === 'independent' && scan.tool && (
+            <StandaloneToolResultsPanel
+              scan={scan}
+              rawResults={standaloneResults}
+              onChainToTool={onChainToTool}
+              onRefreshScan={onRefresh}
+            />
+          )}
+
           {/* Stage Timeline */}
           <div className="enterprise-card p-4 space-y-2.5">
             <h3 className="text-sm font-bold text-[#0F1E36]">Stage Timeline</h3>
@@ -271,7 +338,10 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                           Started: <span className="tabular-tech">{st.startedAt || '—'}</span> •
                           Finished: <span className="tabular-tech">{st.finishedAt || '—'}</span>
                         </div>
-                        <div>Safe Summary: {st.outputSummary}</div>
+                        <div className="flex flex-wrap items-baseline gap-1.5">
+                          <span>Safe Summary:</span>
+                          <span dir="auto">{st.outputSummary}</span>
+                        </div>
                         {st.reason && <div className="text-amber-700">Reason: {st.reason}</div>}
                       </div>
                     )}
@@ -285,12 +355,22 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
 
       {/* ASSETS TAB (Reused Component Scoped to Scan ID) */}
       {tab === 'assets' && (
-        <AssetsPage assets={scanAssets} fixedScanId={scan.scanId} onOpenScanDetails={() => {}} />
+        <AssetsPage
+          assets={scanAssets}
+          fixedScanId={scan.scanId}
+          standaloneTool={isIndependent ? scan.tool : undefined}
+          onOpenScanDetails={() => {}}
+        />
       )}
 
       {/* FINDINGS TAB (Reused Component Scoped to Scan ID) */}
       {tab === 'findings' && (
-        <FindingsPage findings={scanFindings} fixedScanId={scan.scanId} onOpenScanDetails={() => {}} />
+        <FindingsPage
+          findings={scanFindings}
+          fixedScanId={scan.scanId}
+          standaloneTool={isIndependent ? scan.tool : undefined}
+          onOpenScanDetails={() => {}}
+        />
       )}
 
       {/* ARTIFACTS TAB */}
@@ -390,7 +470,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <h3 className="text-sm font-bold text-[#0F1E36]">Scan AI Analysis</h3>
             <button
               type="button"
-              onClick={onNavigateToAi}
+              onClick={() => onNavigateToAi(scan.scanId)}
               className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px]"
             >
               Open AI Analysis Center
@@ -418,7 +498,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <h3 className="text-sm font-bold text-[#0F1E36]">Scan Reports</h3>
             <button
               type="button"
-              onClick={onNavigateToReports}
+              onClick={() => onNavigateToReports(scan.scanId)}
               className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px]"
             >
               Open Reports Center

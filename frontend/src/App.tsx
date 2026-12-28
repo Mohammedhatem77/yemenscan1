@@ -12,6 +12,7 @@ import {
   PageId,
   ReportItem,
   ScanJobItem,
+  ScanMode,
   ScanStageItem,
   ToolId,
 } from './types/yemscan';
@@ -19,10 +20,12 @@ import {
   BackendScanStatusData,
   clearAuthSession,
   deleteBackendScan,
+  extractStandaloneAssets,
+  extractStandaloneFindings,
   fetchAllBackendScans,
   fetchBackendAssets,
   fetchBackendFindings,
-  fetchBackendNucleiScanResults,
+  fetchBackendNucleiScanResultsFull,
   fetchBackendNucleiScanStatus,
   fetchBackendScanStatus,
   fetchCurrentUser,
@@ -143,6 +146,95 @@ const PAGE_TITLES: Record<PageId, { title: string; crumbs: string[] }> = {
   adminRepo: { title: 'Template Repository', crumbs: ['YemScan', 'Administration', 'Template Repository'] },
 };
 
+function computeStandaloneCounts(
+  tool: ToolId,
+  resData: Record<string, unknown>
+): { assetsCount: number; findingsCount: number } {
+  if (tool === 'subfinder') {
+    const cnt = Number(
+      resData.subdomains_count ??
+        (Array.isArray(resData.subdomain_details) ? resData.subdomain_details.length : 0) ??
+        (Array.isArray(resData.subdomains) ? resData.subdomains.length : 0)
+    );
+    return { assetsCount: cnt, findingsCount: 0 };
+  }
+  if (tool === 'naabu') {
+    const cnt = Number(
+      resData.open_ports_count ??
+        (Array.isArray(resData.port_details) ? resData.port_details.length : 0) ??
+        (Array.isArray(resData.open_ports) ? resData.open_ports.length : 0)
+    );
+    return { assetsCount: cnt, findingsCount: 0 };
+  }
+  if (tool === 'httpx') {
+    const cnt = Number(
+      resData.total_active_urls ??
+        (Array.isArray(resData.web_targets) ? resData.web_targets.length : 0) ??
+        (Array.isArray(resData.active_urls) ? resData.active_urls.length : 0)
+    );
+    return { assetsCount: cnt, findingsCount: 0 };
+  }
+  if (tool === 'kiterunner') {
+    const cnt = Number(
+      resData.total_api_endpoints ?? (Array.isArray(resData.api_endpoints) ? resData.api_endpoints.length : 0)
+    );
+    return { assetsCount: cnt, findingsCount: 0 };
+  }
+  if (tool === 'origin') {
+    const verified = Array.isArray(resData.verified_origins) ? resData.verified_origins.length : 0;
+    return {
+      assetsCount: verified || (Array.isArray(resData.current_ips) ? resData.current_ips.length : 0),
+      findingsCount: resData.waf_bypassed ? Math.max(1, verified) : 0,
+    };
+  }
+  const fCount = Array.isArray(resData.findings)
+    ? resData.findings.length
+    : Number(resData.total_findings ?? 0);
+  return { assetsCount: 1, findingsCount: fCount };
+}
+
+function mapJobStatusToStageStatus(jobStatus: ScanJobItem['status']): ScanStageItem['status'] {
+  if (jobStatus === 'Completed' || jobStatus === 'Partially Completed') return 'Completed';
+  if (jobStatus === 'Failed' || jobStatus === 'Scheduling Failed') return 'Failed';
+  if (jobStatus === 'Cancelled') return 'Cancelled';
+  if (jobStatus === 'Blocked — No Targets') return 'Blocked';
+  if (jobStatus === 'Running' || jobStatus === 'Cancellation Requested') return 'Running';
+  return 'Pending';
+}
+
+function buildStandaloneStages(
+  tool: ToolId,
+  jobStatus: ScanJobItem['status'],
+  outputCount: number,
+  startedAt?: string,
+  finishedAt?: string,
+  summaryOverride?: string
+): ScanStageItem[] {
+  const stageStatus = mapJobStatusToStageStatus(jobStatus);
+  const summary =
+    summaryOverride ||
+    (stageStatus === 'Completed'
+      ? `Independent ${tool} execution completed`
+      : stageStatus === 'Cancelled'
+      ? 'Cancelled by user'
+      : stageStatus === 'Failed'
+      ? `Independent ${tool} execution failed`
+      : 'Executing in background worker');
+  return [
+    {
+      id: 'st-indep-1',
+      name: `Independent ${tool} Execution`,
+      tool,
+      status: stageStatus,
+      startedAt,
+      finishedAt,
+      attemptCount: stageStatus === 'Pending' ? 0 : 1,
+      outputSummary: summary,
+      outputCount,
+    },
+  ];
+}
+
 export function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
     const token = getAuthToken();
@@ -157,11 +249,20 @@ export function App() {
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [findings, setFindings] = useState<FindingItem[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactItem[]>([]);
+  const [standaloneResultsByScanId, setStandaloneResultsByScanId] = useState<
+    Record<string, Record<string, unknown>>
+  >({});
+  const [chainedScanInit, setChainedScanInit] = useState<{
+    mode: ScanMode;
+    tool: ToolId;
+    target: string;
+  } | null>(null);
   // Legacy AI analysis/report stores were removed; ISAE (/api/v2/isae) is the sole system.
   // ScanDetailsPage (out of scope) still declares these props, so empty constants are passed.
   const analyses: AiAnalysisItem[] = [];
   const reports: ReportItem[] = [];
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [pendingAiScanId, setPendingAiScanId] = useState<string | null>(null);
   const [pendingReportScanId, setPendingReportScanId] = useState<string | null>(null);
 
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([
@@ -263,6 +364,8 @@ export function App() {
             const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
             const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
             const pct = Number(nData.progress_percentage ?? (nextStatus === 'Completed' ? 100 : rs.progressPercentage ?? 50));
+            const finishedAtVal = isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined;
+            const nFindingsCnt = Number(nData.total_findings ?? rs.findingsCount ?? 0);
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
@@ -270,18 +373,69 @@ export function App() {
                       ...item,
                       status: nextStatus,
                       progressPercentage: nextStatus === 'Completed' ? 100 : pct,
-                      findingsCount: Number(nData.total_findings ?? item.findingsCount),
-                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
+                      findingsCount: nFindingsCnt,
+                      finishedAt: finishedAtVal,
+                      stages: buildStandaloneStages(
+                        'nuclei',
+                        nextStatus,
+                        nFindingsCnt,
+                        item.startedAt,
+                        finishedAtVal
+                      ),
                     }
                   : item
               )
             );
-            if (isDoneOk || nextStatus === 'Cancelled') {
-              const realFindings = await fetchBackendNucleiScanResults(rs.scanId);
+            if (isDoneOk || nextStatus === 'Cancelled' || nextStatus === 'Failed') {
+              const full = await fetchBackendNucleiScanResultsFull(rs.scanId);
+              const realFindings = full.findings;
+              let extractedAssetsCount = rs.assetsCount;
+              if (full.raw && Object.keys(full.raw).length > 0) {
+                setStandaloneResultsByScanId((prev) => ({ ...prev, [rs.scanId]: full.raw }));
+                const extractedAssets = extractStandaloneAssets(rs.scanId, rs.target, 'nuclei', full.raw);
+                extractedAssetsCount = extractedAssets.length;
+                setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...extractedAssets]);
+                setArtifacts((prev) => [
+                  {
+                    id: `art-${rs.scanId}`,
+                    scanId: rs.scanId,
+                    artifactType: 'Raw Output',
+                    toolStage: 'nuclei',
+                    fileFormat: 'JSON',
+                    size: `${(JSON.stringify(full.raw).length / 1024).toFixed(1)} KB`,
+                    createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+                    attempt: 1,
+                    contentHash: 'sha256:verified',
+                    protectionStatus: 'Original Raw (AES-256-GCM)',
+                    previewText: JSON.stringify(full.raw, null, 2),
+                  },
+                  ...prev.filter((a) => a.scanId !== rs.scanId),
+                ]);
+              }
               setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
+              const nucSummary =
+                typeof full.raw.summary === 'string' && full.raw.summary ? full.raw.summary : undefined;
               setScans((prev) =>
                 prev.map((item) =>
-                  item.scanId === rs.scanId ? { ...item, findingsCount: realFindings.length } : item
+                  item.scanId === rs.scanId
+                    ? {
+                        ...item,
+                        assetsCount: extractedAssetsCount,
+                        findingsCount: realFindings.length,
+                        nucleiVersion:
+                          typeof full.raw.upstream_version === 'string' && full.raw.upstream_version
+                            ? full.raw.upstream_version
+                            : item.nucleiVersion,
+                        stages: buildStandaloneStages(
+                          'nuclei',
+                          nextStatus,
+                          realFindings.length,
+                          item.startedAt,
+                          item.finishedAt || finishedAtVal,
+                          nucSummary
+                        ),
+                      }
+                    : item
                 )
               );
               if (isDoneOk) {
@@ -296,6 +450,8 @@ export function App() {
             const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
             const isTerminal = !['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(nextStatus);
             const isDoneOk = nextStatus === 'Completed' || nextStatus === 'Partially Completed';
+            const finishedAtVal = isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined;
+            const toolId = rs.tool;
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
@@ -306,38 +462,73 @@ export function App() {
                         nextStatus === 'Completed'
                           ? 100
                           : Number(tData.progress_percentage ?? item.progressPercentage ?? 50),
-                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
+                      finishedAt: finishedAtVal,
+                      stages: buildStandaloneStages(
+                        toolId,
+                        nextStatus,
+                        item.assetsCount || item.findingsCount,
+                        item.startedAt,
+                        finishedAtVal
+                      ),
                     }
                   : item
               )
             );
-            if (isDoneOk) {
-              const resData = await fetchStandaloneToolResults(rs.scanId);
-              const fCount = Array.isArray(resData.findings)
-                ? resData.findings.length
-                : Number(resData.total_findings ?? 0);
-              setScans((prev) =>
-                prev.map((item) =>
-                  item.scanId === rs.scanId ? { ...item, findingsCount: fCount } : item
-                )
+            if (isDoneOk || nextStatus === 'Cancelled' || nextStatus === 'Failed') {
+              const resData: Record<string, unknown> = await fetchStandaloneToolResults(rs.scanId).catch(
+                () => ({} as Record<string, unknown>)
               );
-              setArtifacts((prev) => [
-                {
-                  id: `art-${rs.scanId}`,
-                  scanId: rs.scanId,
-                  artifactType: 'Raw Output',
-                  toolStage: rs.tool || 'tool',
-                  fileFormat: 'JSON',
-                  size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
-                  createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-                  attempt: 1,
-                  contentHash: 'sha256:verified',
-                  protectionStatus: 'Original Raw (AES-256-GCM)',
-                  previewText: JSON.stringify(resData, null, 2),
-                },
-                ...prev.filter((a) => a.scanId !== rs.scanId),
-              ]);
-              showToast(`Independent ${rs.tool} scan ${rs.scanId} completed.`);
+              if (resData && Object.keys(resData).length > 0) {
+                const counts = computeStandaloneCounts(toolId, resData);
+                setStandaloneResultsByScanId((prev) => ({ ...prev, [rs.scanId]: resData }));
+                const extractedAssets = extractStandaloneAssets(rs.scanId, rs.target, toolId, resData);
+                setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...extractedAssets]);
+                const extracted = extractStandaloneFindings(rs.scanId, toolId, resData);
+                if (extracted.length > 0) {
+                  setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...extracted]);
+                }
+                const toolSummary =
+                  typeof resData.summary === 'string' && resData.summary ? resData.summary : undefined;
+                const outCnt = toolId === 'wapiti' ? counts.findingsCount : counts.assetsCount || counts.findingsCount;
+                setScans((prev) =>
+                  prev.map((item) =>
+                    item.scanId === rs.scanId
+                      ? {
+                          ...item,
+                          assetsCount: counts.assetsCount,
+                          findingsCount: counts.findingsCount,
+                          stages: buildStandaloneStages(
+                            toolId,
+                            nextStatus,
+                            outCnt,
+                            item.startedAt,
+                            item.finishedAt || finishedAtVal,
+                            toolSummary
+                          ),
+                        }
+                      : item
+                  )
+                );
+                setArtifacts((prev) => [
+                  {
+                    id: `art-${rs.scanId}`,
+                    scanId: rs.scanId,
+                    artifactType: 'Raw Output',
+                    toolStage: rs.tool || 'tool',
+                    fileFormat: 'JSON',
+                    size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
+                    createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+                    attempt: 1,
+                    contentHash: 'sha256:verified',
+                    protectionStatus: 'Original Raw (AES-256-GCM)',
+                    previewText: JSON.stringify(resData, null, 2),
+                  },
+                  ...prev.filter((a) => a.scanId !== rs.scanId),
+                ]);
+              }
+              if (isDoneOk) {
+                showToast(`Independent ${rs.tool} scan ${rs.scanId} completed.`);
+              }
             }
             continue;
           }
@@ -389,8 +580,22 @@ export function App() {
   const loadWorkspaceData = async () => {
     const loadedScans = await fetchAllBackendScans();
     if (loadedScans.length > 0) {
-      setScans(loadedScans);
-      const completedSeq = loadedScans
+      const normalizedScans = loadedScans.map((s) =>
+        s.mode === 'independent' && s.tool && s.stages.length === 0
+          ? {
+              ...s,
+              stages: buildStandaloneStages(
+                s.tool,
+                s.status,
+                s.tool === 'nuclei' || s.tool === 'wapiti' ? s.findingsCount : s.assetsCount || s.findingsCount,
+                s.startedAt,
+                s.finishedAt
+              ),
+            }
+          : s
+      );
+      setScans(normalizedScans);
+      const completedSeq = normalizedScans
         .filter((s) => s.mode === 'sequential' && (s.status === 'Completed' || s.status === 'Partially Completed'))
         .slice(0, 5);
       if (completedSeq.length > 0) {
@@ -408,9 +613,37 @@ export function App() {
 
   const refreshScanDetails = async (targetScan: ScanJobItem) => {
     if (targetScan.mode === 'independent' && targetScan.tool === 'nuclei') {
-      const nData = await fetchBackendNucleiScanStatus(targetScan.scanId);
-      const realFindings = await fetchBackendNucleiScanResults(targetScan.scanId);
+      const [nData, full] = await Promise.all([
+        fetchBackendNucleiScanStatus(targetScan.scanId),
+        fetchBackendNucleiScanResultsFull(targetScan.scanId),
+      ]);
+      const realFindings = full.findings;
+      let extractedAssetsCount = targetScan.assetsCount;
+      if (full.raw && Object.keys(full.raw).length > 0) {
+        setStandaloneResultsByScanId((prev) => ({ ...prev, [targetScan.scanId]: full.raw }));
+        const extractedAssets = extractStandaloneAssets(targetScan.scanId, targetScan.target, 'nuclei', full.raw);
+        extractedAssetsCount = extractedAssets.length;
+        setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...extractedAssets]);
+        setArtifacts((prev) => [
+          {
+            id: `art-${targetScan.scanId}`,
+            scanId: targetScan.scanId,
+            artifactType: 'Raw Output',
+            toolStage: 'nuclei',
+            fileFormat: 'JSON',
+            size: `${(JSON.stringify(full.raw).length / 1024).toFixed(1)} KB`,
+            createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+            attempt: 1,
+            contentHash: 'sha256:verified',
+            protectionStatus: 'Original Raw (AES-256-GCM)',
+            previewText: JSON.stringify(full.raw, null, 2),
+          },
+          ...prev.filter((a) => a.scanId !== targetScan.scanId),
+        ]);
+      }
       const nextStatus = mapBackendScanStatus(nData.status, Boolean(nData.is_completed), Boolean(nData.has_error));
+      const finalFindings = realFindings.length || Number(nData.total_findings ?? targetScan.findingsCount);
+      const nucSummary = typeof full.raw.summary === 'string' && full.raw.summary ? full.raw.summary : undefined;
       setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
       setScans((prev) =>
         prev.map((s) =>
@@ -420,7 +653,13 @@ export function App() {
                 status: nextStatus,
                 progressPercentage:
                   nextStatus === 'Completed' ? 100 : Number(nData.progress_percentage ?? s.progressPercentage),
-                findingsCount: realFindings.length || Number(nData.total_findings ?? s.findingsCount),
+                assetsCount: extractedAssetsCount,
+                findingsCount: finalFindings,
+                nucleiVersion:
+                  typeof full.raw.upstream_version === 'string' && full.raw.upstream_version
+                    ? full.raw.upstream_version
+                    : s.nucleiVersion,
+                stages: buildStandaloneStages('nuclei', nextStatus, finalFindings, s.startedAt, s.finishedAt, nucSummary),
               }
             : s
         )
@@ -429,27 +668,64 @@ export function App() {
     }
 
     if (targetScan.mode === 'independent' && targetScan.tool) {
+      const toolId = targetScan.tool;
       const tData = await fetchStandaloneToolStatus(targetScan.scanId);
       const nextStatus = mapBackendScanStatus(tData.status, Boolean(tData.is_completed), Boolean(tData.has_error));
-      let fCount: number | undefined;
-      if (nextStatus === 'Completed' || nextStatus === 'Partially Completed') {
-        const resData = await fetchStandaloneToolResults(targetScan.scanId);
-        fCount = Array.isArray(resData.findings)
-          ? resData.findings.length
-          : Number(resData.total_findings ?? 0);
+      let nextAssets: number | undefined;
+      let nextFindings: number | undefined;
+      let toolSummary: string | undefined;
+      if (nextStatus === 'Completed' || nextStatus === 'Partially Completed' || nextStatus === 'Cancelled' || nextStatus === 'Failed') {
+        const resData: Record<string, unknown> = await fetchStandaloneToolResults(targetScan.scanId).catch(
+          () => ({} as Record<string, unknown>)
+        );
+        if (resData && Object.keys(resData).length > 0) {
+          setStandaloneResultsByScanId((prev) => ({ ...prev, [targetScan.scanId]: resData }));
+          const extractedAssets = extractStandaloneAssets(targetScan.scanId, targetScan.target, toolId, resData);
+          setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...extractedAssets]);
+          const counts = computeStandaloneCounts(toolId, resData);
+          nextAssets = counts.assetsCount;
+          nextFindings = counts.findingsCount;
+          if (typeof resData.summary === 'string' && resData.summary) {
+            toolSummary = resData.summary;
+          }
+          const extracted = extractStandaloneFindings(targetScan.scanId, toolId, resData);
+          if (extracted.length > 0) {
+            setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...extracted]);
+          }
+          setArtifacts((prev) => [
+            {
+              id: `art-${targetScan.scanId}`,
+              scanId: targetScan.scanId,
+              artifactType: 'Raw Output',
+              toolStage: toolId,
+              fileFormat: 'JSON',
+              size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
+              createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+              attempt: 1,
+              contentHash: 'sha256:verified',
+              protectionStatus: 'Original Raw (AES-256-GCM)',
+              previewText: JSON.stringify(resData, null, 2),
+            },
+            ...prev.filter((a) => a.scanId !== targetScan.scanId),
+          ]);
+        }
       }
       setScans((prev) =>
-        prev.map((s) =>
-          s.scanId === targetScan.scanId
-            ? {
-                ...s,
-                status: nextStatus,
-                progressPercentage:
-                  nextStatus === 'Completed' ? 100 : Number(tData.progress_percentage ?? s.progressPercentage),
-                findingsCount: fCount !== undefined ? fCount : s.findingsCount,
-              }
-            : s
-        )
+        prev.map((s) => {
+          if (s.scanId !== targetScan.scanId) return s;
+          const finalAssets = nextAssets !== undefined ? nextAssets : s.assetsCount;
+          const finalFindings = nextFindings !== undefined ? nextFindings : s.findingsCount;
+          const outCnt = toolId === 'wapiti' ? finalFindings : finalAssets || finalFindings;
+          return {
+            ...s,
+            status: nextStatus,
+            progressPercentage:
+              nextStatus === 'Completed' ? 100 : Number(tData.progress_percentage ?? s.progressPercentage),
+            assetsCount: finalAssets,
+            findingsCount: finalFindings,
+            stages: buildStandaloneStages(toolId, nextStatus, outCnt, s.startedAt, s.finishedAt, toolSummary),
+          };
+        })
       );
       return;
     }
@@ -495,7 +771,20 @@ export function App() {
       } else {
         await stopBackendScan(scanId);
       }
-      setScans((prev) => prev.map((s) => (s.scanId === scanId ? { ...s, status: 'Cancelled' } : s)));
+      setScans((prev) =>
+        prev.map((s) =>
+          s.scanId === scanId
+            ? {
+                ...s,
+                status: 'Cancelled',
+                stages:
+                  s.mode === 'independent' && s.tool
+                    ? buildStandaloneStages(s.tool, 'Cancelled', s.assetsCount || s.findingsCount, s.startedAt)
+                    : s.stages,
+              }
+            : s
+        )
+      );
       showToast(`Scan ${scanId} cancelled.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Cancel scan failed.');
@@ -556,7 +845,15 @@ export function App() {
     options: Record<string, string> = {}
   ) => {
     if (tool === 'nuclei') {
-      const resp = await startBackendNucleiScan(targetInput, selectedTemplateIds);
+      const resp = await startBackendNucleiScan(
+        targetInput,
+        selectedTemplateIds,
+        options.nucleiVersionId || undefined,
+        {
+          rateLimit: Number(options.nucleiRateLimit || 150),
+          concurrency: Number(options.nucleiConcurrency || 25),
+        }
+      );
       const scanId = resp.scan_id || `indep_nuclei_${Date.now()}`;
       const newScan: ScanJobItem = {
         scanId,
@@ -569,7 +866,7 @@ export function App() {
         startedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
         assetsCount: 0,
         findingsCount: 0,
-        nucleiVersion: 'v3.11.1',
+        nucleiVersion: options.nucleiUpstreamVersion || undefined,
         stages: [
           {
             id: 'st-indep-1',
@@ -592,9 +889,14 @@ export function App() {
     const resp = await runBackendIndependentTool(tool, targetInput, options);
     const scanId = typeof resp.scan_id === 'string' && resp.scan_id ? resp.scan_id : `indep_${tool}_${Date.now()}`;
     const isAsync = typeof resp.scan_id === 'string' && resp.scan_id.length > 0 && resp.is_completed !== true;
+    const syncCounts = isAsync ? { assetsCount: 0, findingsCount: 0 } : computeStandaloneCounts(tool, resp);
+    const displayTarget =
+      tool === 'httpx' && targetInput.includes('\n')
+        ? `${targetInput.split('\n')[0]} (+${targetInput.split('\n').filter(Boolean).length - 1} more)`
+        : targetInput;
     const newScan: ScanJobItem = {
       scanId,
-      target: targetInput,
+      target: displayTarget,
       mode: 'independent',
       tool,
       status: isAsync ? 'Running' : 'Completed',
@@ -602,8 +904,8 @@ export function App() {
       createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       startedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
       finishedAt: isAsync ? undefined : new Date().toISOString().slice(0, 16).replace('T', ' '),
-      assetsCount: 0,
-      findingsCount: Number(resp.total_findings || 0),
+      assetsCount: syncCounts.assetsCount,
+      findingsCount: syncCounts.findingsCount,
       stages: [
         {
           id: 'st-indep-1',
@@ -612,12 +914,19 @@ export function App() {
           status: isAsync ? 'Running' : 'Completed',
           attemptCount: 1,
           outputSummary: isAsync ? 'Executing in background worker' : 'Completed independent tool run',
-          outputCount: Number(resp.total_findings || 0),
+          outputCount: syncCounts.assetsCount || syncCounts.findingsCount,
         },
       ],
     };
     setScans((prev) => [newScan, ...prev]);
     if (!isAsync) {
+      setStandaloneResultsByScanId((prev) => ({ ...prev, [scanId]: resp }));
+      const extractedAssets = extractStandaloneAssets(scanId, displayTarget, tool, resp);
+      setAssets((prev) => [...prev.filter((a) => a.scanId !== scanId), ...extractedAssets]);
+      const extracted = extractStandaloneFindings(scanId, tool, resp);
+      if (extracted.length > 0) {
+        setFindings((prev) => [...prev.filter((f) => f.scanId !== scanId), ...extracted]);
+      }
       setArtifacts((prev) => [
         {
           id: `art-${Date.now()}`,
@@ -625,7 +934,7 @@ export function App() {
           artifactType: 'Raw Output',
           toolStage: tool,
           fileFormat: 'JSON',
-          size: '2.4 KB',
+          size: `${(JSON.stringify(resp).length / 1024).toFixed(1)} KB`,
           createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
           attempt: 1,
           contentHash: 'sha256:verified',
@@ -638,6 +947,12 @@ export function App() {
     setSelectedScanId(scanId);
     setActivePage('scanDetails');
     showToast(isAsync ? `Independent ${tool} scan ${scanId} started.` : `Independent ${tool} scan completed.`);
+  };
+
+  const handleChainToTool = (tool: ToolId, target: string) => {
+    setChainedScanInit({ mode: 'independent', tool, target });
+    setActivePage('newScan');
+    showToast(`Loaded target into ${tool} (Independent Scanning).`);
   };
 
   if (!authUser) {
@@ -718,9 +1033,15 @@ export function App() {
 
           {activePage === 'newScan' && (
             <NewScanPage
-              onBack={() => setActivePage('dashboard')}
+              onBack={() => {
+                setChainedScanInit(null);
+                setActivePage('dashboard');
+              }}
               onStartSequential={handleStartSequential}
               onStartIndependent={handleStartIndependent}
+              initialMode={chainedScanInit?.mode}
+              initialTool={chainedScanInit?.tool}
+              initialTarget={chainedScanInit?.target}
             />
           )}
 
@@ -756,6 +1077,8 @@ export function App() {
               artifacts={artifacts}
               analyses={analyses}
               reports={reports}
+              standaloneResults={standaloneResultsByScanId[activeScanDetail.scanId] || null}
+              onChainToTool={handleChainToTool}
               onBackToScans={() => setActivePage('myScans')}
               onRefresh={async () => {
                 try {
@@ -767,8 +1090,14 @@ export function App() {
               }}
               onCancelScan={handleCancelScanById}
               onResumeScan={handleResumeScanById}
-              onNavigateToAi={() => setActivePage('aiAnalysis')}
-              onNavigateToReports={() => setActivePage('reports')}
+              onNavigateToAi={(scanId) => {
+                setPendingAiScanId(scanId || activeScanDetail.scanId);
+                setActivePage('aiAnalysis');
+              }}
+              onNavigateToReports={(scanId) => {
+                setPendingReportScanId(scanId || activeScanDetail.scanId);
+                setActivePage('reports');
+              }}
             />
           )}
 
@@ -798,6 +1127,7 @@ export function App() {
               authUser={authUser}
               assets={assets}
               findings={findings}
+              initialScanId={pendingAiScanId || undefined}
               onNavigateToReports={(scanId) => {
                 setPendingReportScanId(scanId || null);
                 setActivePage('reports');

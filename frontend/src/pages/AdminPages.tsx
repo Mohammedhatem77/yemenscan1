@@ -652,7 +652,8 @@ export const AdminTemplateRepoPage: React.FC = () => {
     }
     if (qRes && qRes.items.length > 0) {
       setCatalogItems(qRes.items);
-      if (qRes.total_available > 0) setTotalIndexed(qRes.total_available);
+      const indexedTotal = qRes.total_available ?? qRes.total_matching;
+      if (indexedTotal > 0) setTotalIndexed(indexedTotal);
     }
   };
 

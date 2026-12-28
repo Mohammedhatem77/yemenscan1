@@ -207,24 +207,29 @@ class TestStandaloneNucleiExpanded(unittest.TestCase):
             shutil.rmtree(sdir, ignore_errors=True)
 
     def test_09_nuclei_ui_xss_and_dataset_onclick_guards(self):
-        html_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")
-        with open(html_path, "r", encoding="utf-8") as fh:
-            html = fh.read()
+        self.assertFalse(os.path.exists(os.path.join(_PROJECT_ROOT, "templates", "index.html")))
+        react_files = [
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "pages", "NewScanPage.tsx"),
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "pages", "ScanDetailsPage.tsx"),
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "pages", "MyScansPage.tsx"),
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "components", "modals", "NucleiTemplateSelection.tsx"),
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "components", "standalone", "StandaloneToolResultsPanel.tsx"),
+            os.path.join(_PROJECT_ROOT, "frontend", "src", "services", "yemscanApi.ts"),
+        ]
+        forbidden = ("dangerouslySetInnerHTML", ".innerHTML", "document.write", "eval(", "new Function(")
+        for path in react_files:
+            with open(path, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            for pat in forbidden:
+                with self.subTest(file=os.path.basename(path), pattern=pat):
+                    self.assertNotIn(pat, src)
 
-        # Verify inline onclick/onchange handlers use safe data-* attributes instead of JS string interpolation
-        self.assertIn("onclick=\"toggleNucleiFilterChip('severity', this.dataset.sev)\"", html)
-        self.assertIn("onclick=\"toggleNucleiFilterChip('protocol', this.dataset.proto)\"", html)
-        self.assertIn("onclick=\"toggleNucleiTag(this.dataset.tag, true)\"", html)
-        self.assertIn("onclick=\"toggleNucleiTag(this.dataset.tag, false)\"", html)
-        self.assertIn("onchange=\"toggleSingleTemplate(this.dataset.tid, this.checked)\"", html)
-        self.assertIn("onclick=\"openTemplateDetailModal(this.dataset.tid)\"", html)
-        self.assertIn("onclick=\"removeSelectedFromModal(this.dataset.tid)\"", html)
-
-        # Verify no unsafe inline template interpolation remains for these Nuclei handlers
-        self.assertNotIn("toggleSingleTemplate('${escapeHtml(", html)
-        self.assertNotIn("openTemplateDetailModal('${escapeHtml(", html)
-        self.assertNotIn("removeSelectedFromModal('${escapeHtml(", html)
-        self.assertNotIn("toggleNucleiTag('${escapeHtml(", html)
+        sec_path = os.path.join(_PROJECT_ROOT, "frontend", "src", "utils", "security.ts")
+        with open(sec_path, "r", encoding="utf-8") as fh:
+            sec_src = fh.read()
+        self.assertIn("validateMultiTargetInput", sec_src)
+        self.assertIn("authority.includes('@')", sec_src)
+        self.assertIn("SSRF_BLOCKED", sec_src)
 
     def test_10_ipv6_uppercase_scheme_and_no_bare_domain_http_triplication(self):
         from core.nuclei_shared import normalize_target_origin
@@ -432,32 +437,64 @@ class TestStandaloneNucleiExpanded(unittest.TestCase):
         self.assertEqual(parsed["errors"], 0)
 
     def test_15_nuclei_ui_toolbar_polling_guards_poc_chaining_and_ux_fixes(self):
-        html_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")
-        with open(html_path, "r", encoding="utf-8") as fh:
-            html = fh.read()
+        def _read_fe(*parts: str) -> str:
+            with open(os.path.join(_PROJECT_ROOT, "frontend", "src", *parts), "r", encoding="utf-8") as fh:
+                return fh.read()
 
+        types_src = _read_fe("types", "yemscan.ts")
+        api_src = _read_fe("services", "yemscanApi.ts")
+        new_scan_src = _read_fe("pages", "NewScanPage.tsx")
+        modal_src = _read_fe("components", "modals", "NucleiTemplateSelection.tsx")
+        panel_src = _read_fe("components", "standalone", "StandaloneToolResultsPanel.tsx")
+        my_scans_src = _read_fe("pages", "MyScansPage.tsx")
+
+        # All 7 standalone tools (including Origin Recon) wired in React UI
+        for tool in ("origin", "subfinder", "naabu", "httpx", "kiterunner", "wapiti", "nuclei"):
+            with self.subTest(tool=tool):
+                self.assertIn(f"'{tool}'", types_src)
+                self.assertIn(tool, api_src)
+                self.assertIn(tool, new_scan_src)
+                self.assertIn(tool, my_scans_src)
+
+        self.assertIn("/api/tools/origin-ip", api_src)
+        self.assertIn("/api/tools/save-to-db", api_src)
+        self.assertIn("/api/tools/nuclei/preview", api_src)
+        self.assertIn("/api/tools/nuclei/templates/matching-ids", api_src)
+
+        # Nuclei catalog Ready Now preset, real pagination, and backend preview trigger
         for marker in (
-            'id="nucleiToolbar"',
-            'id="nucPresetReadyBtn"',
-            "function applyNucleiReadyPreset(",
-            "function resetNucleiPartialConfirmation(",
-            "function getFilteredNucleiItems(",
-            "function updateNucleiFilter(",
-            "function loadMoreNucleiRows(",
-            "function copyNucleiCurl(",
-            "function copyNucleiPlainSummary(",
-            "function chainNucleiUrlToTool(",
-            "MAX_NUCLEI_POLL_MS",
-            "const previewOk = await runNucleiPreviewAndEvaluate(1);",
-            "if (!previewOk)",
-            "الأدوات السبع",
+            "Ready Now Only",
+            "exclude_requires_headless",
+            "exclude_requires_interactsh",
+            "previewNucleiSelection",
+            "Evaluate Selection & Target Readiness",
+            "fetchMatchingNucleiTemplateIds",
+            "totalPages",
         ):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, html)
+            with self.subTest(modal_marker=marker):
+                self.assertIn(marker, modal_src)
 
-        # Ensure triggerTemplateUpdate checks res.ok before alerting success
-        upd_idx = html.index("async function triggerTemplateUpdate()")
-        upd_block = html[upd_idx : upd_idx + 1200]
+        # Standalone results panel: curl PoC, plain text copy, save-to-db, chaining, Wapiti profiles/anomalies
+        for marker in (
+            "buildPlainTextExport",
+            "saveStandaloneResultsToDb",
+            "onChainToTool",
+            "curl_command",
+            "Wapiti Anomalies",
+            "Wapiti Additional Observations",
+            "Nuclei 7-State Template Lifecycle",
+        ):
+            with self.subTest(panel_marker=marker):
+                self.assertIn(marker, panel_src)
+
+        # Wapiti profiles and HTTPX multi-target support in NewScanPage
+        for marker in ("dast_light", "validateMultiTargetInput", "NAABU_PRESETS", "WAPITI_PROFILES"):
+            with self.subTest(new_scan_marker=marker):
+                self.assertIn(marker, new_scan_src)
+
+        # Ensure triggerBackendTemplatesUpdate checks res.ok before returning success
+        upd_idx = api_src.index("export async function triggerBackendTemplatesUpdate()")
+        upd_block = api_src[upd_idx : upd_idx + 600]
         self.assertIn("if (!res.ok)", upd_block)
 
     def test_16_runner_timeout_ignores_input_targets_file_no_false_success(self):
@@ -595,24 +632,32 @@ class TestStandaloneNucleiExpanded(unittest.TestCase):
         mock_complete.assert_called_once()
 
     def test_20_final_audit_service_and_ui_invariants(self):
-        html_path = os.path.join(_PROJECT_ROOT, "templates", "index.html")
+        panel_path = os.path.join(
+            _PROJECT_ROOT, "frontend", "src", "components", "standalone", "StandaloneToolResultsPanel.tsx"
+        )
+        modal_path = os.path.join(
+            _PROJECT_ROOT, "frontend", "src", "components", "modals", "NucleiTemplateSelection.tsx"
+        )
         svc_path = os.path.join(_PROJECT_ROOT, "core", "standalone_nuclei_service.py")
-        with open(html_path, "r", encoding="utf-8") as fh:
-            html = fh.read()
+        with open(panel_path, "r", encoding="utf-8") as fh:
+            panel_src = fh.read()
+        with open(modal_path, "r", encoding="utf-8") as fh:
+            modal_src = fh.read()
         with open(svc_path, "r", encoding="utf-8") as fh:
             svc_src = fh.read()
 
         # Plain-text copy includes matcher_name; live enrichment refresh button & handler exist
-        copy_idx = html.index("function copyNucleiPlainSummary(")
-        copy_block = html[copy_idx : copy_idx + 900]
+        copy_idx = panel_src.index("if (tool === 'nuclei')")
+        copy_block = panel_src[copy_idx : copy_idx + 700]
         self.assertIn("f.matcher_name", copy_block)
-        self.assertIn("async function refreshNucleiLiveEnrichment(", html)
-        self.assertIn("onclick=\"refreshNucleiLiveEnrichment(this)\"", html)
+        self.assertIn("handleRefreshEnrichment", panel_src)
+        self.assertIn("refreshSecurityEnrichment", panel_src)
+        self.assertIn("Refresh Enrichment", panel_src)
 
-        # Preview endpoint avoids redundant double evaluation from UI
-        prev_idx = html.index("async function runNucleiPreviewAndEvaluate(")
-        prev_block = html[prev_idx : prev_idx + 2500]
-        self.assertIn("target: null", prev_block)
+        # Preview triggers single authoritative backend /preview call on explicit user click
+        prev_idx = modal_src.index("const handleRunRealPreview = async () =>")
+        prev_block = modal_src[prev_idx : prev_idx + 900]
+        self.assertIn("previewNucleiSelection", prev_block)
 
         # Service passes page=p in paginated preview, does single evaluation on start, and normalizes trailing slashes
         self.assertIn("page=p,", svc_src)

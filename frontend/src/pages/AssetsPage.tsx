@@ -1,11 +1,29 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
-import { AssetItem, AssetType, ScopeStatus } from '../types/yemscan';
+import { AssetItem, AssetType, ScopeStatus, ToolId } from '../types/yemscan';
 import { ScopeBadge } from '../components/common/Badges';
+
+const STANDALONE_TOOL_ASSET_TYPES: Record<ToolId, AssetType[]> = {
+  subfinder: ['domain'],
+  naabu: ['host_port'],
+  httpx: ['web_service'],
+  kiterunner: ['api_endpoint'],
+  origin: ['web_service'],
+  wapiti: ['web_service'],
+  nuclei: ['web_service'],
+};
+
+const ASSET_TAB_META: ReadonlyArray<{ id: AssetType; label: string }> = [
+  { id: 'domain', label: 'Domains & Subdomains' },
+  { id: 'host_port', label: 'Hosts & Ports' },
+  { id: 'web_service', label: 'Web Services' },
+  { id: 'api_endpoint', label: 'API Endpoints' },
+];
 
 interface AssetsPageProps {
   assets: AssetItem[];
   fixedScanId?: string;
+  standaloneTool?: ToolId;
   onOpenScanDetails: (scanId: string) => void;
   onRefresh?: () => void;
 }
@@ -13,18 +31,43 @@ interface AssetsPageProps {
 export const AssetsPage: React.FC<AssetsPageProps> = ({
   assets,
   fixedScanId,
+  standaloneTool,
   onOpenScanDetails,
   onRefresh,
 }) => {
-  const [tab, setTab] = useState<'all' | AssetType>('all');
-  const [search, setSearch] = useState('');
-  const [scopeFilter, setScopeFilter] = useState<'all' | ScopeStatus>('all');
-  const [drawerAsset, setDrawerAsset] = useState<AssetItem | null>(null);
-
   const scopedAssets = useMemo(
     () => (fixedScanId ? assets.filter((a) => a.scanId === fixedScanId) : assets),
     [assets, fixedScanId]
   );
+
+  const visibleAssetTypes = useMemo<AssetType[]>(() => {
+    if (!standaloneTool) {
+      return ['domain', 'host_port', 'web_service', 'api_endpoint'];
+    }
+    const base = [...(STANDALONE_TOOL_ASSET_TYPES[standaloneTool] || ['web_service'])];
+    scopedAssets.forEach((a) => {
+      if (!base.includes(a.type)) base.push(a.type);
+    });
+    return base;
+  }, [standaloneTool, scopedAssets]);
+
+  const defaultTab: 'all' | AssetType =
+    standaloneTool && visibleAssetTypes.length === 1 ? visibleAssetTypes[0] : 'all';
+
+  const [tab, setTab] = useState<'all' | AssetType>(defaultTab);
+  const [search, setSearch] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<'all' | ScopeStatus>('all');
+  const [drawerAsset, setDrawerAsset] = useState<AssetItem | null>(null);
+
+  useEffect(() => {
+    if (standaloneTool) {
+      if (visibleAssetTypes.length === 1) {
+        setTab(visibleAssetTypes[0]);
+      } else if (tab !== 'all' && !visibleAssetTypes.includes(tab)) {
+        setTab('all');
+      }
+    }
+  }, [standaloneTool, fixedScanId, visibleAssetTypes, tab]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -38,51 +81,71 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     });
   }, [scopedAssets, tab, scopeFilter, search]);
 
+  const visibleTabs = useMemo(() => {
+    if (!standaloneTool) {
+      return [
+        { id: 'all' as const, label: 'All Assets' },
+        ...ASSET_TAB_META,
+      ];
+    }
+    const matching = ASSET_TAB_META.filter((t) => visibleAssetTypes.includes(t.id));
+    if (matching.length > 1) {
+      return [{ id: 'all' as const, label: 'All Assets' }, ...matching];
+    }
+    return matching;
+  }, [standaloneTool, visibleAssetTypes]);
+
+  const summaryGridClass = standaloneTool
+    ? visibleAssetTypes.length === 1
+      ? 'grid grid-cols-2 gap-3 text-xs'
+      : 'grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs'
+    : 'grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs';
+
   return (
     <div className="space-y-4">
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+      <div className={summaryGridClass}>
         <div className="enterprise-card p-3">
           <div className="text-slate-500">Total Asset Observations</div>
           <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{scopedAssets.length}</div>
         </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Subdomains</div>
-          <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'domain').length}
+        {visibleAssetTypes.includes('domain') && (
+          <div className="enterprise-card p-3">
+            <div className="text-slate-500">Subdomains</div>
+            <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">
+              {scopedAssets.filter((a) => a.type === 'domain').length}
+            </div>
           </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Open Ports</div>
-          <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'host_port').length}
+        )}
+        {visibleAssetTypes.includes('host_port') && (
+          <div className="enterprise-card p-3">
+            <div className="text-slate-500">Open Ports</div>
+            <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
+              {scopedAssets.filter((a) => a.type === 'host_port').length}
+            </div>
           </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">Web Services</div>
-          <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'web_service').length}
+        )}
+        {visibleAssetTypes.includes('web_service') && (
+          <div className="enterprise-card p-3">
+            <div className="text-slate-500">Web Services</div>
+            <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">
+              {scopedAssets.filter((a) => a.type === 'web_service').length}
+            </div>
           </div>
-        </div>
-        <div className="enterprise-card p-3">
-          <div className="text-slate-500">API Endpoints</div>
-          <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">
-            {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
+        )}
+        {visibleAssetTypes.includes('api_endpoint') && (
+          <div className="enterprise-card p-3">
+            <div className="text-slate-500">API Endpoints</div>
+            <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">
+              {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2">
-        {(
-          [
-            { id: 'all', label: 'All Assets' },
-            { id: 'domain', label: 'Domains & Subdomains' },
-            { id: 'host_port', label: 'Hosts & Ports' },
-            { id: 'web_service', label: 'Web Services' },
-            { id: 'api_endpoint', label: 'API Endpoints' },
-          ] as const
-        ).map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t.id}
             type="button"
@@ -175,7 +238,13 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 {tab === 'web_service' && (
                   <>
                     <th className="py-2.5 px-3">URL</th>
-                    <th className="py-2.5 px-3">Status Code</th>
+                    <th className="py-2.5 px-3">
+                      {standaloneTool === 'origin'
+                        ? 'Host IP'
+                        : standaloneTool === 'wapiti' || standaloneTool === 'nuclei'
+                        ? 'Scope Status'
+                        : 'Status Code'}
+                    </th>
                     <th className="py-2.5 px-3">Title</th>
                     <th className="py-2.5 px-3">Technologies</th>
                   </>
@@ -229,7 +298,15 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                     {tab === 'web_service' && (
                       <>
                         <td className="py-2.5 px-3 tabular-tech text-[#2563EB]">{a.value}</td>
-                        <td className="py-2.5 px-3 tabular-tech">{a.statusCode ?? 'N/A'}</td>
+                        <td className="py-2.5 px-3 tabular-tech">
+                          {standaloneTool === 'origin' ? (
+                            a.hostIp || '—'
+                          ) : standaloneTool === 'wapiti' || standaloneTool === 'nuclei' ? (
+                            <ScopeBadge scopeStatus={a.scopeStatus} />
+                          ) : (
+                            a.statusCode ?? 'N/A'
+                          )}
+                        </td>
                         <td className="py-2.5 px-3">{a.title || 'N/A'}</td>
                         <td className="py-2.5 px-3 tabular-tech text-[11px]">
                           {a.technologies && a.technologies.length > 0 ? a.technologies.join(', ') : 'N/A'}

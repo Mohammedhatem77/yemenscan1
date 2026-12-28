@@ -139,6 +139,7 @@ export const MyScansPage: React.FC<MyScansPageProps> = ({
             className="w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
           >
             <option value="all">Tool: All</option>
+            <option value="origin">Origin Recon</option>
             <option value="subfinder">Subfinder</option>
             <option value="naabu">Naabu</option>
             <option value="httpx">HTTPX</option>

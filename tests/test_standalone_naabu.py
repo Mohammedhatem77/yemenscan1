@@ -855,6 +855,95 @@ class TestStandaloneNaabu(unittest.TestCase):
             app.dependency_overrides.pop(get_current_user, None)
             app.dependency_overrides.pop(get_db, None)
 
+    def test_18_save_to_db_preserves_source_scan_id_and_is_idempotent(self):
+        """save-to-db must persist under original standalone scan_id, prevent duplicates on re-save, and block cross-owner hijack."""
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        from main import app
+        from core.dependencies import get_current_user
+        from database import get_db
+
+        fake_user = SimpleNamespace(id=77, username="naabu_owner", role="admin")
+        mock_db = MagicMock()
+        mock_db.query.return_value.filter.return_value.first.return_value = None
+
+        app.dependency_overrides[get_current_user] = lambda: fake_user
+        app.dependency_overrides[get_db] = lambda: mock_db
+
+        source_sid = "standalone_naabu_20261221_001151_12a259_alixye.com"
+        try:
+            client = TestClient(app)
+            with patch("routers.standalone.hub_router.create_target_and_session") as mock_create, \
+                 patch("routers.standalone.hub_router.save_discovered_assets") as mock_save, \
+                 patch("routers.standalone.hub_router.complete_scan_session") as mock_complete, \
+                 patch("routers.standalone.hub_router.get_status", return_value={"owner_id": 77}):
+                # 1. First save creates DB row with the EXACT original scan_id (not a new random duplicate)
+                r1 = client.post(
+                    "/api/tools/save-to-db",
+                    json={
+                        "tool": "naabu",
+                        "target": "alixye.com",
+                        "results": {
+                            "scan_id": source_sid,
+                            "ports_mode": "curated-34",
+                            "open_ports_count": 2,
+                            "open_ports": ["alixye.com:80", "alixye.com:443"],
+                        },
+                    },
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+                body1 = r1.json()
+                self.assertEqual(body1["scan_id"], source_sid)
+                self.assertFalse(body1["already_persisted"])
+                mock_create.assert_called_once()
+                self.assertEqual(mock_create.call_args.args[2], source_sid)
+                mock_save.assert_called_once()
+                mock_complete.assert_called_once()
+
+                # 2. Second save on the same scan_id reuses existing DB row without duplicating
+                mock_create.reset_mock()
+                mock_db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+                    scan_id=source_sid, owner_id=77, status="completed"
+                )
+                r2 = client.post(
+                    "/api/tools/save-to-db",
+                    json={
+                        "tool": "naabu",
+                        "target": "alixye.com",
+                        "results": {
+                            "scan_id": source_sid,
+                            "ports_mode": "curated-34",
+                            "open_ports_count": 2,
+                            "open_ports": ["alixye.com:80", "alixye.com:443"],
+                        },
+                    },
+                )
+                self.assertEqual(r2.status_code, 200, r2.text)
+                body2 = r2.json()
+                self.assertEqual(body2["scan_id"], source_sid)
+                self.assertTrue(body2["already_persisted"])
+                mock_create.assert_not_called()
+
+                # 3. Attempting to persist under another user's scan_id is strictly rejected (403)
+                mock_db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
+                    scan_id=source_sid, owner_id=999, status="completed"
+                )
+                r3 = client.post(
+                    "/api/tools/save-to-db",
+                    json={
+                        "tool": "naabu",
+                        "target": "alixye.com",
+                        "results": {
+                            "scan_id": source_sid,
+                            "open_ports": ["alixye.com:80"],
+                        },
+                    },
+                )
+                self.assertEqual(r3.status_code, 403, r3.text)
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+            app.dependency_overrides.pop(get_db, None)
+
 
 if __name__ == "__main__":
     unittest.main()

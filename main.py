@@ -882,11 +882,17 @@ def get_all_scans(
                 vc = vuln_counts.get(s.scan_id, {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "_total": 0})
                 ac = asset_counts.get(s.scan_id, {"live_urls_count": 0, "api_endpoints_count": 0})
                 base_stats = stats if isinstance(stats, dict) else {}
+                standalone_non_web_tool = is_standalone_scan and inferred_tool in ("subfinder", "naabu", "kiterunner")
                 stats = {
                     "subdomains_count": base_stats.get("subdomains_count", 0),
                     "open_ports_count": base_stats.get("open_ports_count", 0),
-                    "live_urls_count": base_stats.get("live_urls_count", ac["live_urls_count"]),
+                    "live_urls_count": (
+                        base_stats.get("live_urls_count", 0)
+                        if standalone_non_web_tool
+                        else base_stats.get("live_urls_count", ac["live_urls_count"])
+                    ),
                     "api_endpoints_count": base_stats.get("api_endpoints_count", ac["api_endpoints_count"]),
+                    "total_assets": base_stats.get("total_assets"),
                     "vulnerabilities_count": vc["_total"],
                     "vuln_by_severity": {
                         "critical": vc["critical"],
@@ -918,6 +924,11 @@ def get_all_scans(
     for ds in disk_scans:
         if ds["scan_id"] not in existing_ids:
             scans_list.append(ds)
+
+    scans_list.sort(
+        key=lambda item: str(item.get("created_at") or "").replace(" ", "T"),
+        reverse=True,
+    )
 
     return {
         "status": "success",

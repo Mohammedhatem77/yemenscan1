@@ -186,26 +186,46 @@ def save_standalone_to_db_endpoint(
             domain_part = "standalone-target"
 
         tool_lower = req.tool.lower().strip()
+        reused_existing_session = False
         reused_existing_nuclei = False
         reused_existing_status = "completed"
-        if tool_lower == "nuclei":
-            source_scan_id = str(req.results.get("scan_id") or "").strip()
-            if source_scan_id.startswith("standalone_nuclei_"):
-                from models.scan import ScanSessions
-                existing_sess = (
-                    db.query(ScanSessions)
-                    .filter(
-                        ScanSessions.scan_id == source_scan_id,
-                        ScanSessions.owner_id == current_user.id,
+        source_scan_id = str(req.results.get("scan_id") or "").strip()
+        valid_source_scan_id = (
+            bool(source_scan_id)
+            and source_scan_id.startswith(f"standalone_{tool_lower}_")
+            and bool(re.match(r"^standalone_[a-z0-9_-]{2,30}_[A-Za-z0-9._-]{4,140}$", source_scan_id))
+            and ".." not in source_scan_id
+        )
+        scan_id = ""
+        if valid_source_scan_id:
+            from models.scan import ScanSessions
+            existing_sess = (
+                db.query(ScanSessions)
+                .filter(ScanSessions.scan_id == source_scan_id)
+                .first()
+            )
+            if existing_sess is not None and getattr(existing_sess, "scan_id", None) == source_scan_id:
+                sess_owner_id = getattr(existing_sess, "owner_id", None)
+                if sess_owner_id is not None and int(sess_owner_id) != int(current_user.id):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="غير مصرح لك بالوصول إلى جلسة فحص لمستخدم آخر.",
                     )
-                    .first()
-                )
-                if existing_sess is not None and getattr(existing_sess, "scan_id", None) == source_scan_id:
-                    scan_id = source_scan_id
-                    reused_existing_nuclei = True
-                    reused_existing_status = str(getattr(existing_sess, "status", None) or "completed")
-
-        if not reused_existing_nuclei:
+                scan_id = source_scan_id
+                reused_existing_session = True
+                reused_existing_nuclei = tool_lower == "nuclei"
+                reused_existing_status = str(getattr(existing_sess, "status", None) or "completed")
+            else:
+                disk_st = get_status(source_scan_id)
+                if isinstance(disk_st, dict) and disk_st.get("owner_id") is not None:
+                    if int(disk_st["owner_id"]) != int(current_user.id):
+                        raise HTTPException(
+                            status_code=403,
+                            detail="غير مصرح لك بالوصول إلى جلسة فحص لمستخدم آخر.",
+                        )
+                scan_id = source_scan_id
+                create_target_and_session(db, domain_part, scan_id, owner_id=current_user.id)
+        else:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             rand_id = uuid.uuid4().hex[:6]
             scan_id = f"standalone_{req.tool}_{timestamp}_{rand_id}"
@@ -827,13 +847,22 @@ def save_standalone_to_db_endpoint(
 
             vuln_ingest_warning = None
             if valid_findings:
-                try:
-                    with db.begin_nested():
-                        ingest_vulnerabilities(db, scan_id, valid_findings)
-                    saved_vulns_count = len(valid_findings)
-                except Exception as ingest_err:
-                    vuln_ingest_warning = str(ingest_err)[:240]
-                    saved_vulns_count = 0
+                existing_vulns_cnt = 0
+                if reused_existing_session:
+                    from models.scan import VulnerabilityFindings
+                    existing_vulns_cnt = int(
+                        db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).count() or 0
+                    )
+                if existing_vulns_cnt > 0:
+                    saved_vulns_count = existing_vulns_cnt
+                else:
+                    try:
+                        with db.begin_nested():
+                            ingest_vulnerabilities(db, scan_id, valid_findings)
+                        saved_vulns_count = len(valid_findings)
+                    except Exception as ingest_err:
+                        vuln_ingest_warning = str(ingest_err)[:240]
+                        saved_vulns_count = 0
 
             extra_stats = {
                 "profile": prof_name,
@@ -932,12 +961,21 @@ def save_standalone_to_db_endpoint(
                         ),
                     })
                 if bypass_findings:
-                    try:
-                        with db.begin_nested():
-                            ingest_vulnerabilities(db, scan_id, bypass_findings)
-                        saved_vulns_count = len(bypass_findings)
-                    except Exception:
-                        pass
+                    existing_vulns_cnt = 0
+                    if reused_existing_session:
+                        from models.scan import VulnerabilityFindings
+                        existing_vulns_cnt = int(
+                            db.query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).count() or 0
+                        )
+                    if existing_vulns_cnt > 0:
+                        saved_vulns_count = existing_vulns_cnt
+                    else:
+                        try:
+                            with db.begin_nested():
+                                ingest_vulnerabilities(db, scan_id, bypass_findings)
+                            saved_vulns_count = len(bypass_findings)
+                        except Exception:
+                            pass
 
         standalone_stats = {
             "tool": tool_lower,
@@ -953,19 +991,21 @@ def save_standalone_to_db_endpoint(
         complete_scan_session(
             db,
             scan_id,
-            status=reused_existing_status if reused_existing_nuclei else "completed",
+            status=reused_existing_status if reused_existing_session else "completed",
             stats_summary=standalone_stats,
         )
         return {
             "status": "success",
             "scan_id": scan_id,
-            "already_persisted": reused_existing_nuclei,
+            "already_persisted": reused_existing_session,
             "message": (
                 f"تم تأكيد وتحديث حفظ جلسة فحص {req.tool} في قاعدة البيانات دون تكرار!"
-                if reused_existing_nuclei
+                if reused_existing_session
                 else f"تم حفظ نتائج أداة {req.tool} بنجاح في قاعدة البيانات!"
             ),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500,
