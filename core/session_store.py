@@ -51,6 +51,9 @@ SESSION_ABSOLUTE_TTL_SECONDS: int = max(
     SESSION_IDLE_TTL_SECONDS,
     int(os.getenv("SESSION_ABSOLUTE_TTL_SECONDS", "28800")),
 )
+SESSION_COOKIE_REFRESH_INTERVAL_SECONDS: int = max(
+    1, int(os.getenv("SESSION_COOKIE_REFRESH_INTERVAL_SECONDS", "60"))
+)
 
 _RAW_SAMESITE = (os.getenv("SESSION_COOKIE_SAMESITE") or "lax").strip().lower()
 SESSION_COOKIE_SAMESITE: str = _RAW_SAMESITE if _RAW_SAMESITE in ("lax", "strict", "none") else "lax"
@@ -168,12 +171,35 @@ def resolve_cookie_secure(request: Optional[Request] = None) -> bool:
     return True
 
 
+def _strip_cookie_headers(response: Response, cookie_names: Tuple[str, ...]) -> None:
+    """Removes any existing Set-Cookie headers for `cookie_names` to avoid duplicates."""
+    raw_headers = getattr(response, "raw_headers", None)
+    if not isinstance(raw_headers, list) or not raw_headers:
+        return
+    prefixes = tuple(f"{name}=".encode("latin-1") for name in cookie_names)
+    response.raw_headers = [
+        (k, v)
+        for k, v in raw_headers
+        if not (k.lower() == b"set-cookie" and v.startswith(prefixes))
+    ]
+
+
+def response_has_session_cookie_header(response: Response) -> bool:
+    """Returns True if `response` already emits a Set-Cookie header for the session cookie."""
+    prefix = f"{SESSION_COOKIE_NAME}=".encode("latin-1")
+    for k, v in getattr(response, "raw_headers", []) or []:
+        if k.lower() == b"set-cookie" and v.startswith(prefix):
+            return True
+    return False
+
+
 def set_session_cookies(
     response: Response,
     session_data: Dict[str, Any],
     request: Optional[Request] = None,
 ) -> None:
     """Attaches HttpOnly session cookie and companion CSRF cookie to `response`."""
+    _strip_cookie_headers(response, (SESSION_COOKIE_NAME, CSRF_COOKIE_NAME))
     secure_flag = resolve_cookie_secure(request)
     samesite = SESSION_COOKIE_SAMESITE
     if samesite == "none" and not secure_flag:
@@ -206,6 +232,7 @@ def clear_session_cookies(
     request: Optional[Request] = None,
 ) -> None:
     """Clears both session and CSRF cookies cleanly."""
+    _strip_cookie_headers(response, (SESSION_COOKIE_NAME, CSRF_COOKIE_NAME))
     secure_flag = resolve_cookie_secure(request)
     samesite = SESSION_COOKIE_SAMESITE
     if samesite == "none" and not secure_flag:
@@ -268,6 +295,8 @@ def create_session(
         "csrf_token": csrf_token,
         "created_at": now.isoformat(),
         "last_seen_at": now.isoformat(),
+        "cookie_refreshed_at": now.isoformat(),
+        "cookie_max_age_seconds": idle_ttl,
         "absolute_expires_at": abs_exp.isoformat(),
         "idle_ttl_seconds": idle_ttl,
         "ip_address": (ip_address or "")[:64] or None,
@@ -287,7 +316,7 @@ def create_session(
         logger.error("Failed to create Redis server-side session for user_id=%s.", user_id)
         raise SessionStoreUnavailableError("Failed to persist session in Redis.") from exc
 
-    return {**record, "ttl_seconds": idle_ttl}
+    return {**record, "ttl_seconds": idle_ttl, "cookie_needs_refresh": False}
 
 
 def get_session(
@@ -335,8 +364,33 @@ def get_session(
 
     idle_ttl = max(60, int(record.get("idle_ttl_seconds") or SESSION_IDLE_TTL_SECONDS))
     next_ttl = min(idle_ttl, remaining_abs)
+    cookie_needs_refresh = False
 
     if touch:
+        effective_interval = min(SESSION_COOKIE_REFRESH_INTERVAL_SECONDS, max(1, idle_ttl // 3))
+        raw_refreshed_at = record.get("cookie_refreshed_at")
+        if not raw_refreshed_at:
+            cookie_needs_refresh = True
+        else:
+            try:
+                refreshed_dt = datetime.fromisoformat(str(raw_refreshed_at))
+                if (now - refreshed_dt).total_seconds() >= effective_interval:
+                    cookie_needs_refresh = True
+            except Exception:
+                cookie_needs_refresh = True
+
+        prev_max_age = record.get("cookie_max_age_seconds")
+        if prev_max_age is not None:
+            try:
+                if next_ttl < int(prev_max_age) - effective_interval:
+                    cookie_needs_refresh = True
+            except (TypeError, ValueError):
+                cookie_needs_refresh = True
+
+        if cookie_needs_refresh:
+            record["cookie_refreshed_at"] = now.isoformat()
+            record["cookie_max_age_seconds"] = next_ttl
+
         record["last_seen_at"] = now.isoformat()
         try:
             client.set(_session_key(session_id), json.dumps(record), ex=next_ttl)
@@ -345,6 +399,7 @@ def get_session(
             raise SessionStoreUnavailableError("Session store refresh failed.") from exc
 
     record["ttl_seconds"] = next_ttl
+    record["cookie_needs_refresh"] = cookie_needs_refresh
     return record
 
 

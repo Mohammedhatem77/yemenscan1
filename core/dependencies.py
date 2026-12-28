@@ -28,6 +28,13 @@ from database import get_db
 from models.user import User, UserRole
 
 
+_SESSION_TERMINATION_PATHS = frozenset({
+    "/api/auth/logout",
+    "/api/auth/logout-all",
+    "/api/auth/change-password",
+})
+
+
 def get_current_user(
     request: Request,
     response: Response,
@@ -62,8 +69,9 @@ def get_current_user(
             detail="Missing authentication credentials",
         )
 
+    is_termination_path = request.url.path in _SESSION_TERMINATION_PATHS
     try:
-        session_data = get_session(session_id, touch=True)
+        session_data = get_session(session_id, touch=not is_termination_path)
     except SessionStoreUnavailableError:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -165,6 +173,8 @@ def get_current_user(
 
     request.state.session = session_data
     request.state.current_user = user
+    if not is_termination_path and session_data.get("cookie_needs_refresh"):
+        request.state.refresh_session_cookies = session_data
     return user
 
 
