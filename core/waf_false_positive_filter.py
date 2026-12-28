@@ -43,6 +43,7 @@ REAL_DB_ERROR_PATTERNS: List[str] = [
     r"ora-[0-9]{5}",
     r"pg_query\(\)",
     r"sqlite3\.operationalerror",
+    r"sqlite3\.programmingerror",
     r"syntax error in sql statement",
     r"microsoft ole db provider for sql server"
 ]

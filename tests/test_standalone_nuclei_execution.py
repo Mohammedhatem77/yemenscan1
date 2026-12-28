@@ -26,7 +26,13 @@ from core.nuclei_standalone import (
     run_catalog_nuclei_scan,
     verify_and_stage_template_bundle,
 )
-from core.security import create_access_token, get_password_hash
+from core.security import get_password_hash
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    create_session,
+)
 from core.session import get_session_dir, get_status
 from core.tasks import celery_run_standalone_tool
 from database import Base, SessionLocal, engine
@@ -43,8 +49,16 @@ def _sha256_bytes(content: str) -> str:
 
 
 def _headers_for(user: User) -> Dict[str, str]:
-    tok = create_access_token({"sub": user.username, "user_id": user.id, "role": user.role})
-    return {"Authorization": f"Bearer {tok}"}
+    rec = create_session(
+        user_id=int(user.id),
+        username=user.username,
+        role=user.role,
+        auth_version=int(getattr(user, "auth_version", 1) or 1),
+    )
+    return {
+        "Cookie": f"{SESSION_COOKIE_NAME}={rec['session_id']}; {CSRF_COOKIE_NAME}={rec['csrf_token']}",
+        CSRF_HEADER_NAME: rec["csrf_token"],
+    }
 
 
 @pytest.fixture(scope="module")
@@ -117,7 +131,7 @@ def exec_env(tmp_path_factory):
             username=f"nuc_exec_op_{run_tag}",
             email=f"nuc_exec_{run_tag}@example.test",
             hashed_password=get_password_hash("TestPass!2026"),
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         db.add(user_op)

@@ -213,7 +213,7 @@ class TestStandaloneNaabu(unittest.TestCase):
         from main import app
         from models.user import User as _User
 
-        owner = _User(id=987655, username="naabu_tester", role="analyst", is_active=True)
+        owner = _User(id=987655, username="naabu_tester", role="user", is_active=True)
         app.dependency_overrides[get_current_user] = lambda: owner
         try:
             client = TestClient(app)

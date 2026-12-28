@@ -73,7 +73,7 @@ from core.ai_analysis.privacy import (
 )
 from core.ai_analysis.prompts.registry import PromptRegistry
 from core.ai_analysis.providers.base import AIProviderInterface
-from core.ai_analysis.providers.config import ExecutionMode
+from core.ai_analysis.providers.config import DEFAULT_CANDIDATE_MODEL_ID, ExecutionMode
 from core.ai_analysis.repositories import AccessContext
 from core.ai_analysis.serialization import sha256_canonical
 from core.ai_analysis.validation import (
@@ -266,7 +266,7 @@ class IntegratedAnalysisService:
         self,
         *,
         access: AccessContext,
-        model_config: ModelConfig,
+        model_config: Optional[ModelConfig] = None,
         execution_environment: Optional[Literal["isolated_dev_test", "external_synthetic_test", "production"]] = None,
         data_origin: Optional[str] = None,
     ) -> AnalysisRequestReceipt:
@@ -277,9 +277,14 @@ class IntegratedAnalysisService:
         analysis_id = str(uuid.uuid4())
         versions = self._current_versions()
         provider_info = self._provider.get_provider_info()
+        resolved_model_config = (
+            model_config
+            if model_config is not None
+            else ModelConfig(model_id=DEFAULT_CANDIDATE_MODEL_ID)
+        )
         eff_cfg_hash = compute_effective_config_hash(
             versions=versions,
-            model_config=model_config,
+            model_config=resolved_model_config,
             validation_policy_version=VALIDATION_POLICY_VERSION,
             execution_environment=env,
         )
@@ -301,7 +306,7 @@ class IntegratedAnalysisService:
                     analysis_id=analysis_id,
                     scan_id=access.scan_id,
                     provider_name=provider_info.provider_id,
-                    model_name=model_config.model_id,
+                    model_name=resolved_model_config.model_id,
                     versions=versions,
                     input_fingerprint=inp.input_fingerprint,
                     content_hash=None,

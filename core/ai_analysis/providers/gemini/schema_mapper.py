@@ -159,7 +159,14 @@ class GeminiSchemaMapper:
         )
         if isinstance(claims_items, dict) and isinstance(claims_items.get("properties"), dict):
             req_set = set(claims_items.get("required") or [])
-            for key in ("evidence_refs", "enrichment_refs", "knowledge_refs", "limitations"):
+            for key in (
+                "evidence_refs",
+                "enrichment_refs",
+                "knowledge_refs",
+                "limitations",
+                "remediation_priority",
+                "priority_rationale",
+            ):
                 if key in claims_items["properties"]:
                     req_set.add(key)
             claims_items["required"] = sorted(req_set)
@@ -303,6 +310,11 @@ class GeminiSchemaMapper:
                     stats=stats,
                 )
                 if isinstance(inner, dict):
+                    if "enum" in inner:
+                        union_node: Dict[str, Any] = {"anyOf": [inner, {"type": "null"}]}
+                        if "description" in node:
+                            union_node["description"] = node["description"]
+                        return union_node
                     if "type" in inner and isinstance(inner["type"], str):
                         inner["type"] = [inner["type"], "null"]
                     else:

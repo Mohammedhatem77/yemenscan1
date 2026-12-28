@@ -1,0 +1,593 @@
+diff --git a/internal/scan/scan.go b/internal/scan/scan.go
+index 3014f4e..c5d60d1 100644
+--- a/internal/scan/scan.go
++++ b/internal/scan/scan.go
+@@ -21,8 +21,17 @@ func runWithProgress(ctx context.Context, pbEnabled bool, routes http.RouteMap,
+ 	default:
+ 	}
+ 
++	tmpCfg := kiterunner.NewDefaultConfig()
++	for _, o := range wcopts {
++		o(tmpCfg)
++	}
++	pfLen := int64(len(tmpCfg.PreflightCheckRoutes))
++	extraRoot := int64(1)
++	if _, hasEmpty := routes[""]; hasEmpty || len(routes) == 0 {
++		extraRoot = 0
++	}
+ 	var b *ProgressBar
+-	max := int64(len(routes.Flatten()))*int64(len(targets)) + int64(len(kiterunner.PreflightCheckRoutes))*int64(len(routes))*int64(len(targets))
++	max := int64(len(routes.Flatten()))*int64(len(targets)) + pfLen*(int64(len(routes))+extraRoot)*int64(len(targets))
+ 	if pbEnabled {
+ 		b = NewProgress(max)
+ 		wcopts = append(wcopts, []kiterunner.ConfigOption{
+@@ -174,6 +183,7 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 		}
+ 	}
+ 
++	quickResultsCount := 0
+ 	if len(s.prouteAPIs) != 0 && !s.KitebuilderFullScan {
+ 		// perform a quick scan with minimal routes (one per source)
+ 		log.Debug().
+@@ -185,12 +195,15 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 		if err != nil {
+ 			return err
+ 		}
++		quickResultsCount = len(res)
+ 
+ 		// common case, where the user exits the first scan
+ 		select {
+ 		case <-ctx.Done():
+ 			log.Info().
+-				Int("results", len(res)).
++				Int("phase1_results", quickResultsCount).
++				Int("phase2_results", 0).
++				Int("results", quickResultsCount).
+ 				Dur("duration", time.Since(start)).
+ 				Msg("scan complete")
+ 			return nil
+@@ -211,7 +224,18 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 			}
+ 
+ 			refinedRoutes := http.FilterSource(routeSlice, want)
+-			routes = http.GroupRouteDepth(refinedRoutes, s.PreflightDepth)
++			phase2Depth := s.PreflightDepth
++			if phase2Depth == 0 {
++				depth1Routes := http.GroupRouteDepth(refinedRoutes, 1)
++				if len(depth1Routes) > 0 && len(depth1Routes) <= 25 {
++					phase2Depth = 1
++					routes = depth1Routes
++				} else {
++					routes = http.GroupRouteDepth(refinedRoutes, phase2Depth)
++				}
++			} else {
++				routes = http.GroupRouteDepth(refinedRoutes, phase2Depth)
++			}
+ 
+ 			// restrict the targets to only those that responded
+ 			wantTargets := make(map[string]interface{})
+@@ -221,6 +245,9 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 					continue
+ 				}
+ 				wantTargets[string(v.Target.Bytes())] = struct{}{}
++				if !v.Target.Quarantined() {
++					v.Target.QuarantineReset()
++				}
+ 				newt = append(newt, v.Target)
+ 			}
+ 			targets = newt
+@@ -228,6 +255,8 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 			log.Info().
+ 				Int("routes", len(refinedRoutes)).
+ 				Int("targets", len(targets)).
++				Int64("phase2-scan-depth", phase2Depth).
++				Int("phase2-prefixes", len(routes)).
+ 				Msg("finished quick scan")
+ 		}
+ 	}
+@@ -243,7 +272,9 @@ func ScanDomainOrFile(ctx context.Context, domainOrFile string, opts ...ScanOpti
+ 	}
+ 
+ 	log.Info().
+-		Int("results", len(res)).
++		Int("phase1_results", quickResultsCount).
++		Int("phase2_results", len(res)).
++		Int("results", quickResultsCount+len(res)).
+ 		Dur("duration", time.Since(start)).
+ 		Msg("scan complete")
+ 
+diff --git a/pkg/http/client.go b/pkg/http/client.go
+index 7b0f345..2e02696 100644
+--- a/pkg/http/client.go
++++ b/pkg/http/client.go
+@@ -2,6 +2,7 @@ package http
+ 
+ import (
+ 	"bytes"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/assetnote/kiterunner/pkg/log"
+@@ -186,12 +187,23 @@ func doRequestFollowRedirects(c *HTTPClient, fastreq *fasthttp.Request, fastresp
+ 		if config.ReadBody {
+ 			resp.Body = append(resp.Body[:0], b...)
+ 		}
+-		// TODO: handle cookie updates here
+-		if config.ReadHeaders {
+-			fastresp.Header.VisitAll(func(k, v []byte) {
++		var hdrCT, hdrAllow, hdrAuth, hdrLoc string
++		fastresp.Header.VisitAll(func(k, v []byte) {
++			ks := string(k)
++			if strings.EqualFold(ks, "content-type") {
++				hdrCT = string(v)
++			} else if strings.EqualFold(ks, "allow") {
++				hdrAllow = string(v)
++			} else if strings.EqualFold(ks, "www-authenticate") {
++				hdrAuth = string(v)
++			} else if strings.EqualFold(ks, "location") {
++				hdrLoc = string(v)
++			}
++			if config.ReadHeaders {
+ 				resp.AddHeader(k, v)
+-			})
+-		}
++			}
++		})
++		resp.PopulateSafeMetadata(string(fastreq.URI().Path()), b, hdrCT, hdrAllow, hdrAuth, hdrLoc)
+ 
+ 		// log.Trace().Int("statuscode", statusCode).Msg("received status code")
+ 		// Handle redirects if we need to keep going
+diff --git a/pkg/http/response.go b/pkg/http/response.go
+index 6628815..edc1b8e 100644
+--- a/pkg/http/response.go
++++ b/pkg/http/response.go
+@@ -1,18 +1,31 @@
+ package http
+ 
+ import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
+ 	"fmt"
++	"net/url"
++	"strings"
+ 	"sync"
+ 
+ 	"github.com/rs/zerolog"
+ )
+ 
+ type Response struct {
+-	StatusCode  int
+-	Words       int
+-	Lines       int
+-	BodyLength  int
+-	HTTPVersion string
++	StatusCode   int
++	Words        int
++	Lines        int
++	BodyLength   int
++	HTTPVersion  string
++	ContentType  string
++	BodyHash     string
++	NormBodyHash string
++	StructKind   string
++	Allow        string
++	AuthScheme   string
++	RedirPath    string
+ 
+ 	// these headers should not be used elsewhere, they are released into the pool on object release into the pool
+ 	Headers []*Header
+@@ -48,7 +61,251 @@ func (r *Response) Flatten() (ret Responses) {
+ func (r Response) MarshalZerologObject(e *zerolog.Event) {
+ 	e.Bytes("uri", r.URI).
+ 		Int("sc", r.StatusCode).
+-		Int("len", r.BodyLength)
++		Int("len", r.BodyLength).
++		Int("words", r.Words).
++		Int("lines", r.Lines)
++	if r.ContentType != "" {
++		e.Str("ct", r.ContentType)
++	}
++	if r.BodyHash != "" {
++		e.Str("bh", r.BodyHash)
++	}
++	if r.NormBodyHash != "" {
++		e.Str("nbh", r.NormBodyHash)
++	}
++	if r.StructKind != "" {
++		e.Str("kind", r.StructKind)
++	}
++	if r.Allow != "" {
++		e.Str("allow", r.Allow)
++	}
++	if r.AuthScheme != "" {
++		e.Str("auth_scheme", r.AuthScheme)
++	}
++	if r.RedirPath != "" {
++		e.Str("loc", r.RedirPath)
++	}
++}
++
++var genericErrJSONKeys = map[string]struct{}{
++	"error": {}, "err": {}, "message": {}, "msg": {}, "detail": {}, "details": {},
++	"code": {}, "status": {}, "statuscode": {}, "path": {}, "timestamp": {}, "name": {}, "errors": {},
++}
++
++func sha256Short16(b []byte) string {
++	sum := sha256.Sum256(b)
++	return hex.EncodeToString(sum[:8])
++}
++
++func normalizePathForHash(sample []byte, reqPath string) []byte {
++	rp := strings.TrimSpace(reqPath)
++	if len(rp) <= 1 {
++		return sample
++	}
++	s := string(sample)
++	variants := []string{rp}
++	trimmed := strings.TrimRight(rp, "/")
++	if len(trimmed) > 1 && trimmed != rp {
++		variants = append(variants, trimmed)
++	}
++	noLead := strings.TrimLeft(trimmed, "/")
++	if len(noLead) > 1 && noLead != trimmed {
++		variants = append(variants, noLead)
++	}
++	lowS := strings.ToLower(s)
++	for _, v := range variants {
++		lv := strings.ToLower(v)
++		for {
++			idx := strings.Index(lowS, lv)
++			if idx < 0 {
++				break
++			}
++			s = s[:idx] + "/__YS_PATH__" + s[idx+len(v):]
++			lowS = strings.ToLower(s)
++		}
++	}
++	return []byte(s)
++}
++
++func sanitizeRedirectTarget(rawLoc string) string {
++	loc := strings.TrimSpace(rawLoc)
++	if loc == "" {
++		return ""
++	}
++	u, err := url.Parse(loc)
++	if err != nil {
++		if idx := strings.IndexAny(loc, "?#"); idx >= 0 {
++			loc = loc[:idx]
++		}
++		if len(loc) > 180 {
++			loc = loc[:180]
++		}
++		return loc
++	}
++	u.User = nil
++	u.RawQuery = ""
++	u.Fragment = ""
++	out := u.String()
++	if len(out) > 180 {
++		out = out[:180]
++	}
++	return out
++}
++
++func extractAuthSchemeOnly(rawAuth string) string {
++	s := strings.TrimSpace(rawAuth)
++	if s == "" {
++		return ""
++	}
++	for i, ch := range s {
++		if ch == ' ' || ch == '\t' || ch == '=' || ch == ',' {
++			s = s[:i]
++			break
++		}
++	}
++	if len(s) > 24 {
++		s = s[:24]
++	}
++	return s
++}
++
++func classifyStructKind(ct string, body []byte) string {
++	if len(body) == 0 {
++		return "empty"
++	}
++	sample := body
++	if len(sample) > 32768 {
++		sample = sample[:32768]
++	}
++	trim := strings.TrimSpace(string(sample))
++	if trim == "" {
++		return "empty"
++	}
++	low := strings.ToLower(trim)
++	prefix32 := low
++	if len(prefix32) > 32 {
++		prefix32 = prefix32[:32]
++	}
++	head200 := low
++	if len(head200) > 200 {
++		head200 = head200[:200]
++	}
++	head400 := low
++	if len(head400) > 400 {
++		head400 = head400[:400]
++	}
++
++	if strings.Contains(ct, "json") || strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[") {
++		var parsed interface{}
++		if json.Unmarshal(sample, &parsed) == nil {
++			if m, ok := parsed.(map[string]interface{}); ok && len(m) > 0 {
++				allGen := true
++				hasErrTok := false
++				for k, v := range m {
++					lk := strings.ToLower(strings.TrimSpace(k))
++					if _, okk := genericErrJSONKeys[lk]; !okk {
++						allGen = false
++						break
++					}
++					if lk == "error" || lk == "err" || lk == "detail" || lk == "message" {
++						hasErrTok = true
++					}
++					if vs, okv := v.(string); okv {
++						lvs := strings.ToLower(vs)
++						if strings.Contains(lvs, "not found") || strings.Contains(lvs, "no route") || strings.Contains(lvs, "cannot ") || strings.Contains(lvs, "error") {
++							hasErrTok = true
++						}
++					}
++				}
++				if allGen && hasErrTok {
++					return "json_err"
++				}
++			}
++			return "json"
++		}
++		if len(body) > 32768 && strings.Contains(ct, "json") && (strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[")) {
++			return "json"
++		}
++	}
++
++	isHTMLTagStart := strings.HasPrefix(prefix32, "<!doctype html") || strings.HasPrefix(prefix32, "<html")
++	if !strings.Contains(ct, "html") && (ct == "application/xml" || ct == "text/xml" || ct == "application/soap+xml" || (strings.HasPrefix(trim, "<") && !isHTMLTagStart)) {
++		if !strings.Contains(head200, "<html") && !strings.Contains(head400, "<body") {
++			if strings.Contains(low, "<error>") || strings.Contains(low, "<fault>") || strings.Contains(low, "not found") || strings.Contains(low, "404") {
++				return "xml_err"
++			}
++			return "xml"
++		}
++	}
++
++	if strings.Contains(ct, "yaml") || strings.HasPrefix(low, "openapi:") || strings.HasPrefix(low, "swagger:") {
++		return "yaml_openapi"
++	}
++
++	if strings.Contains(ct, "html") || isHTMLTagStart || strings.Contains(head400, "<html") || strings.Contains(head400, "<body") {
++		if strings.Contains(low, "cf-browser-verification") || strings.Contains(low, "checking your browser") ||
++			strings.Contains(low, "attention required! | cloudflare") || strings.Contains(low, "just a moment...") ||
++			strings.Contains(low, "__cf_chl_") || strings.Contains(low, "ddos-guard") ||
++			strings.Contains(low, "incapsula") || strings.Contains(low, "px-captcha") || strings.Contains(low, "g-recaptcha") {
++			return "challenge"
++		}
++		if strings.Contains(low, "swagger-ui") || strings.Contains(low, "swagger ui") ||
++			strings.Contains(low, "<title>swagger") || strings.Contains(low, "redoc") ||
++			strings.Contains(low, "graphiql") || strings.Contains(low, "rapidoc") || strings.Contains(low, "scalar-api-reference") {
++			return "doc_ui"
++		}
++		if strings.Contains(low, `<div id="root"`) || strings.Contains(low, `<div id='root'`) ||
++			strings.Contains(low, `<div id="app"`) || strings.Contains(low, `<div id='app'`) ||
++			strings.Contains(low, "<app-root") || strings.Contains(low, "__next_data__") ||
++			strings.Contains(low, "ng-version") || strings.Contains(low, "webpackjsonp") {
++			return "spa_shell"
++		}
++		if strings.Contains(low, "404 not found") || strings.Contains(low, "page not found") ||
++			strings.Contains(low, "cannot get /") || strings.Contains(low, "cannot post /") ||
++			strings.Contains(low, "no such route") || strings.Contains(low, "error 404") {
++			return "soft_404"
++		}
++		return "html"
++	}
++
++	if strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") || strings.Contains(ct, "text/css") {
++		return "asset"
++	}
++	return "text"
++}
++
++func (r *Response) PopulateSafeMetadata(reqPath string, body []byte, rawCT, rawAllow, rawAuth, rawLoc string) {
++	if rawCT != "" {
++		ct := strings.ToLower(strings.TrimSpace(strings.SplitN(rawCT, ";", 2)[0]))
++		if len(ct) > 64 {
++			ct = ct[:64]
++		}
++		r.ContentType = ct
++	}
++	if rawAllow != "" {
++		al := strings.TrimSpace(rawAllow)
++		if len(al) > 64 {
++			al = al[:64]
++		}
++		r.Allow = al
++	}
++	if rawAuth != "" {
++		r.AuthScheme = extractAuthSchemeOnly(rawAuth)
++	}
++	if r.StatusCode >= 300 && r.StatusCode < 400 && rawLoc != "" {
++		r.RedirPath = sanitizeRedirectTarget(rawLoc)
++	}
++	if len(body) > 0 {
++		sample := body
++		if len(sample) > 32768 {
++			sample = sample[:32768]
++		}
++		r.BodyHash = sha256Short16(sample)
++		normSample := normalizePathForHash(sample, reqPath)
++		r.NormBodyHash = sha256Short16(normSample)
++	}
++	r.StructKind = classifyStructKind(r.ContentType, body)
++	_ = bytes.TrimSpace
+ }
+ 
+ func (r *Response) AppendRedirectChain(b []byte) []byte {
+@@ -96,7 +353,17 @@ func (r *Response) AddHeader(k, v []byte) {
+ 
+ func (r *Response) Reset() {
+ 	r.StatusCode = 0
++	r.Words = 0
++	r.Lines = 0
++	r.BodyLength = 0
+ 	r.HTTPVersion = ""
++	r.ContentType = ""
++	r.BodyHash = ""
++	r.NormBodyHash = ""
++	r.StructKind = ""
++	r.Allow = ""
++	r.AuthScheme = ""
++	r.RedirPath = ""
+ 	for _, v := range r.Headers {
+ 		ReleaseHeader(v)
+ 	}
+diff --git a/pkg/kiterunner/kiterunner.go b/pkg/kiterunner/kiterunner.go
+index 79a820a..b2c82e6 100644
+--- a/pkg/kiterunner/kiterunner.go
++++ b/pkg/kiterunner/kiterunner.go
+@@ -64,8 +64,12 @@ func handleTarget(ctx context.Context, target *http.Target, reqChan chan *ReqMsg
+ 	c := target.HTTPClient(config.MaxConnPerHost, config.HTTP.Timeout)
+ 	preflightChecks := len(config.PreflightCheckRoutes)
+ 
+-	// we expect N routes for the number of requests + (M + 1) * baselines + 1 root request
+-	totalExpectedRequests := rm.FlattenCount() + (len(config.PreflightCheckRoutes) * (len(rm) + 1))
++	// we expect N routes for the number of requests + unique baseline preflights (skip duplicate "" when docroot already checked)
++	extraRoot := 1
++	if _, hasEmptyBase := rm[""]; hasEmptyBase || len(rm) == 0 {
++		extraRoot = 0
++	}
++	totalExpectedRequests := rm.FlattenCount() + (len(config.PreflightCheckRoutes) * (len(rm) + extraRoot))
+ 	requestsSent := 0
+ 	defer func() {
+ 		log.Debug().
+@@ -74,8 +78,10 @@ func handleTarget(ctx context.Context, target *http.Target, reqChan chan *ReqMsg
+ 			Int("diff", totalExpectedRequests-requestsSent).
+ 			Bytes("target", target.Bytes()).
+ 			Msg("requests count")
+-		// decrement the progress bar by the amount of requests we missed by
+-		config.ProgressBar.AddTotal(int64(requestsSent - totalExpectedRequests))
++		// decrement the progress bar by the amount of requests we missed by (preserve uncompleted total if quarantined)
++		if !target.Quarantined() {
++			config.ProgressBar.AddTotal(int64(requestsSent - totalExpectedRequests))
++		}
+ 	}()
+ 
+ 	// some random number for a buffer
+@@ -130,6 +136,16 @@ func handleTarget(ctx context.Context, target *http.Target, reqChan chan *ReqMsg
+ 		}
+ 
+ 		for base, routes := range rm {
++			if base == "" {
++				// Docroot "/" preflight was already scheduled above; avoid 11 duplicate requests on "/"
++				select {
++				case <-target.Context().Done():
++					close(subpathRouteChan)
++					return
++				case subpathRouteChan <- subpathRoutes{responses: nil, routes: routes}:
++				}
++				continue
++			}
+ 			subpathRespChan := acquireSubpathBaselineChan(preflightChecks)
+ 			for _, req := range config.PreflightCheckRoutes {
+ 				t := acquireReqMsg()
+@@ -175,19 +191,21 @@ func handleTarget(ctx context.Context, target *http.Target, reqChan chan *ReqMsg
+ 		// reset the baselines for a subpath
+ 		// baselines = baselines[:0]
+ 
+-		// we expect N responses for the number of preflight check routes
+-		for _ = range config.PreflightCheckRoutes {
+-			requestsSent++
+-			// ensure we drain all the responses, so don't do the context check here
+-			resp := <-spr.responses
+-			if resp.err != nil {
+-				log.Debug().Err(resp.err).Bytes("target", target.Bytes()).Msg("failed preflight check")
+-			} else {
+-				baselines, _ = baselines.UniqueAdd(resp.baseline)
++		if spr.responses != nil {
++			// we expect N responses for the number of preflight check routes
++			for _ = range config.PreflightCheckRoutes {
++				requestsSent++
++				// ensure we drain all the responses, so don't do the context check here
++				resp := <-spr.responses
++				if resp.err != nil {
++					log.Debug().Err(resp.err).Bytes("target", target.Bytes()).Msg("failed preflight check")
++				} else {
++					baselines, _ = baselines.UniqueAdd(resp.baseline)
++				}
++				releaseSubpathBaseline(resp)
+ 			}
+-			releaseSubpathBaseline(resp)
++			releaseSubpathBaselineChan(spr.responses)
+ 		}
+-		releaseSubpathBaselineChan(spr.responses)
+ 
+ 		if len(config.PreflightCheckRoutes) > 0 && len(baselines) == 0 {
+ 			// if none of our preflight requests suceeded, then we're in a situation where the host didnt respond
+@@ -290,10 +308,16 @@ routeloop:
+ 			// If the request fails, also consider it for quarantine. The host might be down or we're getting blocked
+ 			v := j.t.QuarantineIncr()
+ 			if v > config.QuarantineThreshold {
+-				// log.Trace().Bytes("target", j.t.Bytes()).Msg("quarantining host")
++				wasQ := j.t.Quarantined()
+ 				j.t.Quarantine()
++				if !wasQ {
++					log.Warn().Bytes("target", j.t.Bytes()).Str("reason", "request_failures").Msg("Target quarantined")
++				}
++				if config.QuarantineThreshold > 0 {
++					break routeloop
++				}
+ 			}
+-			break
++			continue routeloop
+ 		} else {
+ 			// we have to pass all validators before we can consider it a valid request
+ 			for _, v := range config.RequestValidators {
+@@ -320,8 +344,14 @@ routeloop:
+ 			// so we can just skip over it
+ 			v := j.t.QuarantineIncr()
+ 			if v > config.QuarantineThreshold {
+-				// log.Trace().Bytes("target", j.t.Bytes()).Msg("quarantining host")
++				wasQ := j.t.Quarantined()
+ 				j.t.Quarantine()
++				if !wasQ {
++					log.Warn().Bytes("target", j.t.Bytes()).Str("reason", "consecutive_hits").Msg("Target quarantined")
++				}
++				if config.QuarantineThreshold > 0 {
++					break routeloop
++				}
+ 			}
+ 
+ 			// We don't expect the result to be deallocated for us. We make a copy of the resp so we never accidentally
+diff --git a/pkg/kiterunner/validator.go b/pkg/kiterunner/validator.go
+index 8a4b5ea..d5f5d25 100644
+--- a/pkg/kiterunner/validator.go
++++ b/pkg/kiterunner/validator.go
+@@ -106,8 +106,7 @@ func (v *WildcardResponseValidator) Validate(r http.Response, wildcardResponses
+ 	for _, wr := range wildcardResponses {
+ 		// perform our wildcard detection check
+ 		if r.StatusCode == wr.DefaultStatusCode ||
+-			(r.StatusCode-wr.DefaultStatusCode < 50) { // handle an edge case where we get load balanced. and
+-			// the load balanced servers respond on different statuscodes but with the same body
++			(r.StatusCode/100 == wr.DefaultStatusCode/100 && r.StatusCode >= wr.DefaultStatusCode && r.StatusCode-wr.DefaultStatusCode < 50) { // same HTTP status class LB tolerance; prevents negative subtraction (e.g. 200-404 < 50)
+ 
+ 			expectedAdjustedLength := wr.AdjustedContentLength + (wr.AdjustmentScale * basePathLen)
+ 
+@@ -124,7 +123,9 @@ func (v *WildcardResponseValidator) Validate(r http.Response, wildcardResponses
+ 				return ErrScaledLengthMatch
+ 			}
+ 			// TODO: benchmark whether this is an effective mechanism
+-			if r.Words == wr.DefaultWordCount &&
++			// Guard compact single-line JSON/text baselines (<=3 words, <=1 line) against false collisions
++			if (wr.DefaultWordCount > 3 || wr.DefaultLineCount > 1) &&
++				r.Words == wr.DefaultWordCount &&
+ 				r.Lines == wr.DefaultLineCount {
+ 				log.Trace().
+ 					Int("words", r.Words).

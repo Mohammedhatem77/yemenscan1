@@ -293,7 +293,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
 
         families = {f["coverage_family"] for f in findings}
         expected_families = {
-            "web_headers", "csp_posture", "cookie_security",
+            "web_headers", "csp_posture", "cookie_secure",
             "stacktrace_disclosure", "runtime_information_disclosure",
             "https_redirection", "inconsistent_redirection",
             "cleartext_password_submission"
@@ -303,7 +303,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
         # Verify cleartext password submission finding attributes
         pwd_finding = [f for f in findings if f["coverage_family"] == "cleartext_password_submission"][0]
         self.assertEqual(pwd_finding["title"], "Cleartext Submission of Password")
-        self.assertEqual(pwd_finding["category"], "OWASP A02:2021-Cryptographic Failures")
+        self.assertEqual(pwd_finding["category"], "A04:2025-Cryptographic Failures")
         self.assertEqual(pwd_finding["source_severity"], "HIGH")
         self.assertIn("password", pwd_finding["source_evidence"]["parameter"])
 
@@ -393,16 +393,18 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
                     )
                 self.assertIn("Image ID mismatch", str(cm.exception))
 
-    # 27. max-scan-time documentation correctly states 120 seconds = 2 minutes
+    # 27. max-scan-time documentation matches active scan_capability_matrix.json (240 seconds)
     def test_27_max_scan_time_documentation(self):
         planner = SecurityScanPlanner()
         plan = planner.generate_joint_scan_plan(self.test_dir, origins=["https://api.example.com"])
         wapiti_plan_path = os.path.join(self.test_dir, "wapiti_scan_plan.json")
         with open(wapiti_plan_path, "r", encoding="utf-8") as f:
             wp = json.load(f)
-        self.assertEqual(wp["configuration"]["max_scan_time_seconds"], 120)
+        expected_max_time = planner.get_profile_config("safe")["wapiti_max_scan_time"]
+        self.assertEqual(expected_max_time, 240)
+        self.assertEqual(wp["configuration"]["max_scan_time_seconds"], expected_max_time)
 
-    # 28. Nuclei -> Wapiti sequential timing passes (nuclei_end_time <= wapiti_start_time)
+    # 28. Wapiti -> Nuclei sequential timing passes (wapiti_end_time <= nuclei_start_time)
     def test_28_nuclei_then_wapiti_sequential_timing(self):
         events = []
         def fake_run_nuclei(sdir, sid):
@@ -436,10 +438,10 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
             run_full_pipeline("example.com", self.scan_id)
 
             names = [e[0] for e in events]
-            self.assertEqual(names, ["nuclei_start", "nuclei_end", "wapiti_start", "wapiti_end"])
-            nuclei_end = [e[1] for e in events if e[0] == "nuclei_end"][0]
-            wapiti_start = [e[1] for e in events if e[0] == "wapiti_start"][0]
-            self.assertLessEqual(nuclei_end, wapiti_start)
+            self.assertEqual(names, ["wapiti_start", "wapiti_end", "nuclei_start", "nuclei_end"])
+            wapiti_end = [e[1] for e in events if e[0] == "wapiti_end"][0]
+            nuclei_start = [e[1] for e in events if e[0] == "nuclei_start"][0]
+            self.assertLessEqual(wapiti_end, nuclei_start)
 
     # 29. TLS verification default enabled (verify_ssl = 1)
     def test_29_tls_verification_default_enabled(self):
@@ -610,7 +612,7 @@ class TestNucleiWapitiIntegration(unittest.TestCase):
         f = findings[0]
         self.assertEqual(f["coverage_family"], "cleartext_password_submission")
         self.assertEqual(f["severity"], "HIGH")
-        self.assertEqual(f["category"], "OWASP A02:2021-Cryptographic Failures")
+        self.assertEqual(f["category"], "A04:2025-Cryptographic Failures")
         self.assertIn("password", f["description"])
 
         unified = unify_and_save_vulnerabilities(self.test_dir, self.scan_id, [], findings)

@@ -1,9 +1,10 @@
 /**
  * YemScan ISAE v2 API Client
- * Calls ONLY `/api/v2/isae/*` routes with `Authorization: Bearer <token>` headers.
+ * Calls ONLY `/api/v2/isae/*` routes authenticated via HttpOnly Redis session cookies
+ * (`credentials: 'include'`) and `X-CSRF-Token` headers (no JWT / Bearer tokens).
  */
 
-import { getAuthHeaders, refreshAuthToken } from './yemscanApi';
+import { getAuthHeaders } from './yemscanApi';
 import {
   CreateISAEReportPayload,
   ISAEAnalysisListResponse,
@@ -86,23 +87,16 @@ function parseErrorPayload(status: number, body: unknown): ISAEApiError {
 
 async function isaeFetch(
   path: string,
-  init: RequestInit = {},
-  allowRetry = true
+  init: RequestInit = {}
 ): Promise<Response> {
   const headers = getAuthHeaders(
     init.headers ? (init.headers as Record<string, string>) : {}
   );
   const res = await fetch(`${ISAE_BASE}${path}`, {
     ...init,
+    credentials: 'include',
     headers,
   });
-
-  if (res.status === 401 && allowRetry) {
-    const refreshed = await refreshAuthToken().catch(() => null);
-    if (refreshed) {
-      return isaeFetch(path, init, false);
-    }
-  }
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -179,6 +173,13 @@ export async function createIsaeReport(
   scanId: string,
   payload: CreateISAEReportPayload
 ): Promise<ISAEReportMetadata> {
+  if (payload.language === 'ar' && payload.report_format !== 'html') {
+    throw new ISAEApiError({
+      status: 422,
+      errorCode: 'LANGUAGE_FORMAT_UNSUPPORTED',
+      message: 'Arabic language is supported only for HTML reports.',
+    });
+  }
   const res = await isaeFetch(`/scans/${encodeURIComponent(scanId)}/reports`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

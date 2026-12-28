@@ -253,11 +253,48 @@ const IPV6_REGEX =
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+export interface LabTargetPolicyEntry {
+  id: string;
+  aliases: string[];
+  allowed_schemes: string[];
+  authorized_ports: number[];
+  display_target: string;
+}
+
+export interface TargetValidationPolicy {
+  localLabEnabled?: boolean;
+  registeredLabTargets?: LabTargetPolicyEntry[];
+}
+
 export interface TargetValidationResult {
   valid: boolean;
   errorCode?: 'EMPTY' | 'INVALID_FORMAT' | 'SSRF_BLOCKED' | 'INVALID_IP' | 'INVALID_EMAIL';
   normalizedHost?: string;
+  normalizedTarget?: string;
+  isLabTarget?: boolean;
+  matchedLabId?: string;
 }
+
+const PERMANENTLY_PROTECTED_INFRA_HOSTS = new Set<string>([
+  'db',
+  'postgres',
+  'postgresql',
+  'redis',
+  'celery',
+  'flower',
+  'web',
+  'worker',
+  'yemenscan',
+  'docker',
+  'docker.sock',
+  'host.docker.internal',
+  'gateway.docker.internal',
+  'vm.docker.internal',
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+]);
 
 function isBlockedIpv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
@@ -276,6 +313,26 @@ function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
+function isPermanentlyProtectedHost(host: string): boolean {
+  const lower = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!lower) return true;
+  if (
+    PERMANENTLY_PROTECTED_INFRA_HOSTS.has(lower) ||
+    lower.endsWith('.docker.internal') ||
+    lower.endsWith('.google.internal')
+  ) {
+    return true;
+  }
+  if (lower === '169.254.169.254' || lower === '100.100.100.200') {
+    return true;
+  }
+  if (IPV4_REGEX.test(lower)) {
+    const [a, b] = lower.split('.').map(Number);
+    if (a === 0 || (a === 169 && b === 254) || a >= 224) return true;
+  }
+  return false;
+}
+
 function isBlockedHostname(host: string): boolean {
   const lower = host.toLowerCase();
   if (
@@ -290,17 +347,121 @@ function isBlockedHostname(host: string): boolean {
   return false;
 }
 
+function parseLabAliasEntry(rawAlias: string): { host: string; port: number | null } {
+  const clean = (rawAlias || '').trim().toLowerCase();
+  if (!clean) return { host: '', port: null };
+  try {
+    const u = new URL(clean.includes('://') ? clean : `http://${clean}`);
+    const host = (u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const explicitPort = u.port ? Number(u.port) : null;
+    return { host, port: explicitPort && Number.isFinite(explicitPort) ? explicitPort : null };
+  } catch {
+    return { host: clean.replace(/^\[|\]$/g, '').replace(/\.$/, ''), port: null };
+  }
+}
+
+function matchRegisteredLabTarget(
+  rawInput: string,
+  targets: LabTargetPolicyEntry[]
+): TargetValidationResult | null {
+  const trimmed = sanitizeText(rawInput).trim();
+  if (!trimmed || !targets.length) return null;
+
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  let parsed: URL;
+  try {
+    parsed = new URL(hasExplicitScheme ? trimmed : `http://${trimmed}`);
+  } catch {
+    return null;
+  }
+
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') {
+    return null;
+  }
+
+  const host = (parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || isPermanentlyProtectedHost(host)) {
+    return null;
+  }
+
+  const explicitPort = parsed.port ? Number(parsed.port) : null;
+  if (explicitPort !== null && (!Number.isInteger(explicitPort) || explicitPort < 1 || explicitPort > 65535)) {
+    return null;
+  }
+
+  for (const entry of targets) {
+    const allowedSchemes = (entry.allowed_schemes || ['http']).map((s) => s.toLowerCase());
+    const allowedPorts = (entry.authorized_ports || []).map(Number).filter((p) => p >= 1 && p <= 65535);
+    if (hasExplicitScheme && !allowedSchemes.includes(scheme)) {
+      continue;
+    }
+
+    const displayParsed = parseLabAliasEntry(entry.display_target || '');
+    const hostAliases = (entry.aliases || []).map(parseLabAliasEntry);
+    const matchesHost =
+      (displayParsed.host && displayParsed.host === host) ||
+      hostAliases.some((a) => a.host && a.host === host && (a.port === null || explicitPort === null || a.port === explicitPort));
+
+    if (!matchesHost) continue;
+
+    const effectiveScheme = hasExplicitScheme ? scheme : allowedSchemes[0] || 'http';
+    const defaultPort = allowedPorts.length > 0 ? allowedPorts[0] : explicitPort;
+    const effectivePort = explicitPort !== null ? explicitPort : defaultPort;
+
+    if (allowedPorts.length > 0 && (effectivePort === null || !allowedPorts.includes(effectivePort))) {
+      continue;
+    }
+
+    const hostFmt = host.includes(':') ? `[${host}]` : host;
+    const isStandardPort =
+      (effectiveScheme === 'http' && effectivePort === 80) ||
+      (effectiveScheme === 'https' && effectivePort === 443);
+    const portSuffix = effectivePort !== null && !isStandardPort ? `:${effectivePort}` : '';
+    const pathPart = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    const queryPart = parsed.search || '';
+    const normalizedTarget = `${effectiveScheme}://${hostFmt}${portSuffix}${pathPart}${queryPart}`;
+
+    return {
+      valid: true,
+      normalizedHost: host,
+      normalizedTarget,
+      isLabTarget: true,
+      matchedLabId: entry.id,
+    };
+  }
+
+  return null;
+}
+
 /**
  * Validates target domain/IP input and blocks SSRF-risky loopback, link-local,
- * cloud metadata, and reserved ranges.
+ * cloud metadata, and reserved ranges. When `policy.localLabEnabled` is true,
+ * explicitly server-registered local lab targets (e.g. `http://juice-shop:3000`)
+ * are permitted while preserving permanent infrastructure & SSRF protections.
  */
 export function validateTargetInput(
   rawHost: string,
   rawIp?: string,
-  rawEmail?: string
+  rawEmail?: string,
+  policy?: TargetValidationPolicy
 ): TargetValidationResult {
-  const rawClean = sanitizeText(rawHost);
-  const authority = rawClean.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].split('#')[0].trim();
+  const sanitizedRaw = sanitizeText(rawHost).trim();
+  if (!sanitizedRaw) {
+    return { valid: false, errorCode: 'EMPTY' };
+  }
+
+  if (policy?.localLabEnabled && policy.registeredLabTargets && policy.registeredLabTargets.length > 0) {
+    const labMatch = matchRegisteredLabTarget(sanitizedRaw, policy.registeredLabTargets);
+    if (labMatch) {
+      if (rawEmail !== undefined && rawEmail.trim() && !EMAIL_REGEX.test(rawEmail.trim())) {
+        return { valid: false, errorCode: 'INVALID_EMAIL' };
+      }
+      return labMatch;
+    }
+  }
+
+  const authority = sanitizedRaw.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].split('#')[0].trim();
   if (authority.includes('@')) {
     const afterAt = authority.split('@').pop() || '';
     const afterHost = afterAt.replace(/^\[|\]$/g, '').split(':')[0].trim().toLowerCase();
@@ -361,7 +522,7 @@ export function validateTargetInput(
     }
   }
 
-  return { valid: true, normalizedHost: cleaned };
+  return { valid: true, normalizedHost: cleaned, normalizedTarget: cleaned, isLabTarget: false };
 }
 
 export interface MultiTargetValidationResult {

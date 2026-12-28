@@ -37,6 +37,9 @@ export const SeverityBadge: React.FC<{ severity: SeverityLevel }> = ({ severity 
 export const ScanStatusBadge: React.FC<{ status: ScanJobStatus | ScanStageStatus }> = ({ status }) => {
   const map: Record<string, { cls: string; icon: React.ReactNode }> = {
     Completed: { cls: 'bg-green-50 text-[#16A34A] border-green-200', icon: <CheckCircle2 className="w-3 h-3" /> },
+    Partial: { cls: 'bg-amber-50 text-amber-700 border-amber-200', icon: <AlertTriangle className="w-3 h-3" /> },
+    'Not Applicable': { cls: 'bg-slate-100 text-slate-500 border-slate-300', icon: <Info className="w-3 h-3" /> },
+    'Timed Out': { cls: 'bg-orange-50 text-orange-700 border-orange-200', icon: <Clock className="w-3 h-3" /> },
     'Partially Completed': { cls: 'bg-amber-50 text-amber-700 border-amber-200', icon: <AlertTriangle className="w-3 h-3" /> },
     Running: { cls: 'bg-blue-50 text-[#2563EB] border-blue-200', icon: <Loader2 className="w-3 h-3 animate-spin" /> },
     Created: { cls: 'bg-slate-100 text-slate-700 border-slate-300', icon: <Clock className="w-3 h-3" /> },

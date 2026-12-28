@@ -11,37 +11,41 @@ import uuid
 from typing import Callable, Tuple
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
 
 
 def get_test_postgres_url() -> str:
-    """Resolves a safe PostgreSQL connection URL pointing strictly to yemenscan_test_db."""
+    """Resolve a PostgreSQL URL restricted to the test database."""
     explicit = os.getenv("TEST_DATABASE_URL", "").strip()
-    if explicit:
-        url = explicit
-    else:
-        base = os.getenv(
-            "DATABASE_URL",
-            "postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@localhost:5432/yemenscan_db",
-        ).strip()
-        if base.lower().startswith("sqlite"):
-            raise RuntimeError(f"SQLite URLs are prohibited: {base!r}")
-        if "/" in base:
-            url = base.rsplit("/", 1)[0] + "/yemenscan_test_db"
-        else:
-            url = "postgresql+psycopg2://yemenscan_user:yemenscan_secure_password123@localhost:5432/yemenscan_test_db"
+    base = explicit or os.getenv("DATABASE_URL", "").strip()
 
-    if url.startswith("postgresql://"):
-        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    if not base:
+        raise RuntimeError("Test database configuration is required")
 
-    if "yemenscan_test_db" not in url:
+    try:
+        url = make_url(base)
+
+        if url.get_backend_name() != "postgresql":
+            raise ValueError("PostgreSQL required")
+
+        if not explicit:
+            url = url.set(database="yemenscan_test_db")
+
+        if url.database != "yemenscan_test_db":
+            raise ValueError("Non-test database prohibited")
+
+        if url.drivername == "postgresql":
+            url = url.set(drivername="postgresql+psycopg2")
+
+    except Exception:
         raise RuntimeError(
-            f"Safety abort: test database URL must target 'yemenscan_test_db', got {url!r}"
-        )
-    return url
+            "Invalid or unsafe test database configuration"
+        ) from None
+
+    return url.render_as_string(hide_password=False)
 
 
 def create_isolated_pg_engine(prefix: str = "test") -> Tuple[Engine, str, Callable[[], None]]:

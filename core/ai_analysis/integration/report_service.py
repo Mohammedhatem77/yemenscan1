@@ -114,6 +114,10 @@ class IntegratedReportService:
         """
         env = execution_environment or self._env
         origin = data_origin or self._data_origin
+        if language == "ar" and report_format != "html":
+            raise ContractViolationError(
+                f"LANGUAGE_FORMAT_UNSUPPORTED: Arabic ('ar') is supported only for 'html' reports (got {report_format!r})."
+            )
         self._assert_not_production_blocked(env, origin)
         self._trust_keys.apply_to_validation_runtime()
 
@@ -206,6 +210,10 @@ class IntegratedReportService:
         if explicit_non_ai_request is not True:
             raise ContractViolationError(
                 "EXPLICIT_NON_AI_REQUEST_REQUIRED: Deterministic report must be explicitly requested."
+            )
+        if language == "ar" and report_format != "html":
+            raise ContractViolationError(
+                f"LANGUAGE_FORMAT_UNSUPPORTED: Arabic ('ar') is supported only for 'html' reports (got {report_format!r})."
             )
         env = execution_environment or self._env
         origin = data_origin or self._data_origin

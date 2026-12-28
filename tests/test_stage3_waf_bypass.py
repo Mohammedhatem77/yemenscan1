@@ -117,29 +117,28 @@ class TestStage3WafBypass(unittest.TestCase):
 
         mock_docker.side_effect = side_effect
 
-        ok, findings = run_nuclei(self.temp_dir, "test_scan_id")
+        ok, findings = run_nuclei(self.temp_dir, "test_scan_id", use_comprehensive_planner=False)
         self.assertTrue(ok)
         self.assertEqual(len(findings), 1)
 
-        # Verify extra_hosts passed to docker
+        # Verify extra_hosts is NOT injected (direct unmodified routing)
         mock_docker.assert_called_once()
         extra_hosts_passed = mock_docker.call_args[1].get("extra_hosts")
-        self.assertIsNotNone(extra_hosts_passed)
-        self.assertEqual(extra_hosts_passed.get("vulterx.com"), "195.201.45.10")
-        self.assertEqual(extra_hosts_passed.get("www.vulterx.com"), "195.201.45.10")
+        self.assertIsNone(extra_hosts_passed)
 
-        # Verify findings are tagged
-        self.assertTrue(findings[0].get("waf_bypassed"))
-        self.assertEqual(findings[0].get("origin_ip"), "195.201.45.10")
-        self.assertTrue(findings[0].get("bypassed_origin"))
+        # Verify findings are not tagged with origin hijack flags
+        self.assertFalse(findings[0].get("waf_bypassed", False))
+        self.assertIsNone(findings[0].get("origin_ip"))
 
-        # Verify metadata
+        # Verify metadata carries honest passive WAF telemetry
         with open(os.path.join(self.temp_dir, "nuclei_metadata.json"), "r", encoding="utf-8") as mf:
             meta = json.load(mf)
-            self.assertTrue(meta.get("waf_bypassed"))
-            self.assertEqual(meta.get("origin_ip"), "195.201.45.10")
-            self.assertTrue(meta.get("resolved_to_origin"))
+            self.assertFalse(meta.get("waf_bypassed"))
+            self.assertIsNone(meta.get("origin_ip"))
+            self.assertFalse(meta.get("resolved_to_origin"))
             self.assertEqual(meta.get("waf_provider"), "Cloudflare")
+            self.assertTrue(meta.get("is_behind_waf"))
+            self.assertEqual(meta.get("waf_routing_policy"), "direct_unmodified")
 
     @patch("core.stage3_vulnerabilities.run_docker_tool")
     def test_run_wapiti_with_waf_bypass(self, mock_docker):
@@ -180,25 +179,25 @@ class TestStage3WafBypass(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(len(findings), 1)
 
-        # Verify extra_hosts passed to docker
+        # Verify extra_hosts is NOT injected (direct unmodified routing)
         mock_docker.assert_called_once()
         extra_hosts_passed = mock_docker.call_args[1].get("extra_hosts")
-        self.assertIsNotNone(extra_hosts_passed)
-        self.assertEqual(extra_hosts_passed.get("vulterx.com"), "195.201.45.10")
-        self.assertEqual(extra_hosts_passed.get("www.vulterx.com"), "195.201.45.10")
+        self.assertIsNone(extra_hosts_passed)
 
-        # Verify findings tagged
-        self.assertTrue(findings[0].get("waf_bypassed"))
-        self.assertEqual(findings[0].get("origin_ip"), "195.201.45.10")
-        self.assertTrue(findings[0].get("bypassed_origin"))
+        # Verify findings are not hijacked to origin
+        self.assertFalse(findings[0].get("waf_bypassed", False))
+        self.assertIsNone(findings[0].get("origin_ip"))
 
         # Verify metadata
         with open(os.path.join(self.temp_dir, "wapiti_metadata.json"), "r", encoding="utf-8") as mf:
             meta = json.load(mf)
-            self.assertTrue(meta.get("waf_bypassed"))
-            self.assertEqual(meta.get("origin_ip"), "195.201.45.10")
-            self.assertTrue(meta.get("resolved_to_origin"))
+            self.assertFalse(meta.get("waf_bypassed"))
+            self.assertIsNone(meta.get("origin_ip"))
+            self.assertFalse(meta.get("resolved_to_origin"))
             self.assertEqual(meta.get("waf_provider"), "Cloudflare")
+            self.assertTrue(meta.get("is_behind_waf"))
+            self.assertEqual(meta.get("waf_routing_policy"), "direct_unmodified")
+            self.assertIsInstance(meta.get("waf_circuit_breaker"), dict)
 
     @patch("core.stage3_vulnerabilities.run_docker_tool")
     def test_run_wapiti_without_waf_bypass(self, mock_docker):

@@ -279,6 +279,12 @@ class TestKiterunnerAntiBotAndRedirectFiltering(unittest.TestCase):
         ])
 
         with patch("core.stage2_web_probing.run_docker_tool", return_value=(True, kr_lines)), \
+             patch("core.stage2_web_probing._probe_endpoint_evidence", return_value={
+                 "probe_performed": True,
+                 "probe_status_code": 403,
+                 "probe_body_length": 4115,
+                 "is_challenge": True,
+             }), \
              patch("core.stage2_web_probing._check_origin_negative_canary_baseline", return_value={
                  "confirmed_spurious": True,
                  "is_challenge": True,

@@ -26,7 +26,7 @@ class TestStage4UiReporting(unittest.TestCase):
 
     OWNER_ID = 424242
 
-    def _as(self, user_id, role="analyst"):
+    def _as(self, user_id, role="user"):
         """Authenticate requests as an in-memory user (no weakening of ownership checks)."""
         u = User(id=user_id, username=f"u{user_id}", role=role, is_active=True)
         app.dependency_overrides[get_current_user] = lambda: u
@@ -135,7 +135,7 @@ class TestStage4UiReporting(unittest.TestCase):
             self.assertEqual(res.status_code, 401, suffix)
 
     def test_other_user_and_admin_are_denied_403(self):
-        for uid, role in ((999001, "analyst"), (999002, "admin")):
+        for uid, role in ((999001, "user"), (999002, "admin")):
             self._as(uid, role)
             for suffix in ("status", "vulnerabilities", "export/json"):
                 res = self.client.get(f"/api/scan/{self.test_scan_id}/{suffix}")
@@ -148,7 +148,7 @@ class TestStage4UiReporting(unittest.TestCase):
         st["owner_id"] = None
         with open(status_path, "w", encoding="utf-8") as fh:
             json.dump(st, fh)
-        for uid, role in ((self.OWNER_ID, "analyst"), (999003, "admin")):
+        for uid, role in ((self.OWNER_ID, "user"), (999003, "admin")):
             self._as(uid, role)
             res = self.client.get(f"/api/scan/{self.test_scan_id}/vulnerabilities")
             self.assertEqual(res.status_code, 403, role)

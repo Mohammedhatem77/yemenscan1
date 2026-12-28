@@ -27,7 +27,9 @@ from core.dependencies import verify_ownership
 from core.fs_utils import atomic_write_json
 from core.nuclei_repository_service import list_versions
 from core.runner import mark_scan_cancelled
-from core.session import SCANS_DIR, get_session_dir, get_status, list_all_scans, update_status
+from core.scan_access import resolve_owned_scan_session
+from core.session import SCANS_DIR, get_session_dir, get_status, update_status, validate_scan_id
+from core.log_sanitizer import install_operational_log_sanitizer
 from core.target_validator import TargetValidationError, validate_standalone_target
 from core.tasks import BrokerConnectionError, is_celery_broker_reachable
 from core.template_selection_service import (
@@ -56,6 +58,7 @@ from models.scan import ScanSessions
 from models.user import User, UserRole
 
 logger = logging.getLogger("yemenscan.standalone_nuclei_service")
+install_operational_log_sanitizer(logger)
 
 _SELECTIONS_DIR = os.path.join(SCANS_DIR, "_nuclei_selections")
 _SELECTION_LOCK = threading.Lock()
@@ -430,7 +433,10 @@ def get_owned_selection(
     if not rec:
         raise StandaloneNucleiApiError(404, f"جلسة الاختيار '{clean_sid}' غير موجودة أو انتهت صلاحيتها.")
 
-    verify_ownership(rec.get("owner_id"), current_user)
+    rec_owner = rec.get("owner_id")
+    if rec_owner is None or int(rec_owner) != int(current_user.id):
+        # IAM.4.8: Return 404 Not Found for private selection outside caller's ownership
+        raise StandaloneNucleiApiError(404, f"جلسة الاختيار '{clean_sid}' غير موجودة أو انتهت صلاحيتها.")
 
     if expected_version_id and rec.get("repository_version_id") != expected_version_id:
         raise StandaloneNucleiApiError(
@@ -768,24 +774,15 @@ def enqueue_independent_nuclei_task(
 ) -> str:
     """
     Isolated Celery enqueue hook for verified independent Nuclei scans.
-    Passes compact metadata only — authoritative frozen IDs stay in `nuclei_frozen_selection.json`
-    so Redis broker payloads never bloat with thousands of template IDs.
+    IAM.2.7: Passes ONLY `scan_id` via Celery broker arguments; target, version,
+    and frozen template manifest are loaded from PostgreSQL and server-side
+    session storage inside the worker.
     """
+    del clean_target, repository_version_id, frozen_template_ids, rate_limit, concurrency
     from core.tasks import celery_run_standalone_tool
 
     task = celery_run_standalone_tool.apply_async(
-        args=[
-            scan_id,
-            "nuclei",
-            clean_target,
-            {
-                "profile": "independent_catalog",
-                "repository_version_id": repository_version_id,
-                "ready_count": len(frozen_template_ids or []),
-                "rate_limit": int(rate_limit or 150),
-                "concurrency": int(concurrency or 25),
-            },
-        ],
+        args=[scan_id],
         task_id=f"standalone_{scan_id}",
     )
     return str(task.id)
@@ -882,12 +879,11 @@ def start_independent_nuclei_scan(
             "تعذر الاتصال بخادم الرسائل (Redis). لا يمكن جدولة الفحص المستقل حالياً.",
         )
 
-    # 6. Create isolated standalone scan session with frozen selection & owner_id
+    # 6. Create isolated standalone scan session with opaque scan_id, frozen selection & owner_id
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    rand_suffix = uuid.uuid4().hex[:6]
+    rand_suffix = uuid.uuid4().hex[:12]
     clean_dom = _extract_domain_for_db(clean_target)
-    safe_slug = re.sub(r"[^a-zA-Z0-9._-]", "_", clean_dom)[:30].strip("_.") or "target"
-    scan_id = f"standalone_nuclei_{timestamp}_{rand_suffix}_{safe_slug}"
+    scan_id = f"standalone_nuclei_{timestamp}_{rand_suffix}"
 
     session_dir = get_session_dir(scan_id)
     os.makedirs(session_dir, exist_ok=True)
@@ -926,11 +922,23 @@ def start_independent_nuclei_scan(
         for r in db_rows
     }
 
+    from core.nuclei_shared import BASE_DIR
     bundle_staged = False
-    if v_info.repository_path and os.path.isdir(v_info.repository_path):
+    repo_source_dir = ""
+    if v_info.repository_path:
+        cand_repo = (
+            v_info.repository_path
+            if os.path.isabs(v_info.repository_path)
+            else os.path.join(BASE_DIR, v_info.repository_path)
+        )
+        if os.path.isdir(cand_repo):
+            repo_source_dir = cand_repo
+        elif os.path.isdir(v_info.repository_path):
+            repo_source_dir = v_info.repository_path
+    if repo_source_dir:
         try:
             verify_and_stage_template_bundle(
-                v_info.repository_path,
+                repo_source_dir,
                 os.path.join(session_dir, "nuclei_bundle"),
                 template_hashes,
             )
@@ -942,6 +950,11 @@ def start_independent_nuclei_scan(
                 500,
                 f"فشل التحقق الفيزيائي من ملفات القوالب في لقطة المستودع: {bundle_err}",
             )
+
+    # IAM.5.5 / IAM.6.5: Enforce server-approved Nuclei execution ceilings (task queuing remains enabled;
+    # worker_queue_concurrency is atomically enforced by try_acquire_worker_execution_slot inside Celery worker).
+    from core.platform_settings import apply_nuclei_platform_ceilings
+    rate_limit, concurrency = apply_nuclei_platform_ceilings(rate_limit, concurrency, db=db)
 
     frozen_manifest = {
         "scan_id": scan_id,
@@ -1004,7 +1017,28 @@ def start_independent_nuclei_scan(
         suffix=".tmp",
     )
 
-    create_target_and_session(db, clean_dom, scan_id, owner_id=current_user.id)
+    create_target_and_session(
+        db,
+        clean_dom,
+        scan_id,
+        owner_id=current_user.id,
+        initial_status="queued",
+        current_stage="queued_nuclei",
+        stats_summary={
+            "selected_templates": len(val.eligible_ids),
+            "ready_templates": len(ready_ids),
+            "_exec_spec": {
+                "mode": "standalone",
+                "tool": "nuclei",
+                "target": clean_target,
+                "options": {
+                    "profile": "independent_catalog",
+                    "targets": list(ready_ids),
+                },
+                "repository_version_id": v_info.version_id,
+            },
+        },
+    )
 
     try:
         task_id = enqueue_independent_nuclei_task(
@@ -1047,20 +1081,24 @@ def _resolve_owned_nuclei_session(
     scan_id: str,
     current_user: User,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    """Resolves standalone Nuclei scan status & frozen metadata and verifies strict ownership."""
+    """
+    Resolves standalone Nuclei scan status & frozen metadata using PostgreSQL as the
+    sole official authority for existence and ownership (IAM.2.1 & IAM.2.5).
+    """
+    from fastapi import HTTPException
+
+    try:
+        db_sess = resolve_owned_scan_session(db, scan_id, current_user)
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            raise StandaloneNucleiApiError(400, str(exc.detail)) from exc
+        if exc.status_code == 404:
+            raise StandaloneNucleiApiError(404, f"جلسة فحص Nuclei المستقل '{scan_id}' غير موجودة.") from exc
+        raise
+
     status = get_status(scan_id)
-    db_sess = db.query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
-
-    if not status and not db_sess:
-        raise StandaloneNucleiApiError(404, f"جلسة فحص Nuclei المستقل '{scan_id}' غير موجودة.")
-
     if status and status.get("tool") not in (None, "nuclei"):
         raise StandaloneNucleiApiError(404, f"الجلسة '{scan_id}' لا تخص أداة Nuclei.")
-
-    owner_id: Optional[int] = db_sess.owner_id if db_sess else (status.get("owner_id") if status else None)
-    if owner_id is None and status:
-        owner_id = status.get("owner_id")
-    verify_ownership(owner_id, current_user)
 
     frozen_path = os.path.join(get_session_dir(scan_id), "nuclei_frozen_selection.json")
     frozen: Optional[Dict[str, Any]] = None
@@ -1074,12 +1112,12 @@ def _resolve_owned_nuclei_session(
     resolved_status = status or {
         "scan_id": scan_id,
         "tool": "nuclei",
-        "target": db_sess.target.domain_name if db_sess and db_sess.target else None,
-        "status": db_sess.status if db_sess else "unknown",
-        "current_stage": db_sess.current_stage if db_sess else "unknown",
-        "progress_percentage": db_sess.progress if db_sess else 0,
-        "is_completed": db_sess.status in ("completed", "failed", "stopped") if db_sess else False,
-        "has_error": db_sess.status == "failed" if db_sess else False,
+        "target": db_sess.target.domain_name if db_sess.target else None,
+        "status": db_sess.status,
+        "current_stage": db_sess.current_stage or db_sess.status,
+        "progress_percentage": db_sess.progress,
+        "is_completed": db_sess.status in ("completed", "failed", "stopped", "partial"),
+        "has_error": db_sess.status in ("failed", "partial"),
         "error_message": None,
         "logs": [],
     }
@@ -1087,15 +1125,18 @@ def _resolve_owned_nuclei_session(
 
 
 def list_user_nuclei_scans(db: Session, current_user: User) -> Dict[str, Any]:
-    """Lists standalone Nuclei scans owned by current_user only (strict isolation, admins included)."""
-    q = db.query(ScanSessions).filter(ScanSessions.scan_id.like("standalone_nuclei_%"))
-    q = q.filter(ScanSessions.owner_id == current_user.id)
+    """Lists standalone Nuclei scans owned by current_user strictly from PostgreSQL (IAM.2.1)."""
+    q = (
+        db.query(ScanSessions)
+        .filter(
+            ScanSessions.scan_id.like("standalone_nuclei_%"),
+            ScanSessions.owner_id == current_user.id,
+        )
+    )
     db_rows = q.order_by(ScanSessions.started_at.desc()).limit(100).all()
 
     items: List[Dict[str, Any]] = []
-    seen_ids: Set[str] = set()
     for row in db_rows:
-        seen_ids.add(row.scan_id)
         st = get_status(row.scan_id) or {}
         items.append({
             "scan_id": row.scan_id,
@@ -1105,29 +1146,9 @@ def list_user_nuclei_scans(db: Session, current_user: User) -> Dict[str, Any]:
             "repository_version_id": st.get("repository_version_id"),
             "template_lifecycle": st.get("template_lifecycle"),
             "created_at": st.get("created_at") or (row.started_at.isoformat() if row.started_at else None),
-            "is_completed": st.get("is_completed", row.status in ("completed", "failed", "stopped")),
+            "is_completed": st.get("is_completed", row.status in ("completed", "failed", "stopped", "partial")),
         })
 
-    # Include any disk sessions created for this user that might not have DB rows in isolated tests
-    for disk_item in list_all_scans():
-        sid = disk_item.get("scan_id", "")
-        if not sid.startswith("standalone_nuclei_") or sid in seen_ids:
-            continue
-        st = get_status(sid) or {}
-        if st.get("owner_id") is not None and st.get("owner_id") == current_user.id:
-            seen_ids.add(sid)
-            items.append({
-                "scan_id": sid,
-                "target": st.get("target") or disk_item.get("target_domain"),
-                "status": st.get("status") or disk_item.get("status"),
-                "progress_percentage": st.get("progress_percentage", disk_item.get("progress", 0)),
-                "repository_version_id": st.get("repository_version_id"),
-                "template_lifecycle": st.get("template_lifecycle"),
-                "created_at": st.get("created_at") or disk_item.get("created_at"),
-                "is_completed": st.get("is_completed", disk_item.get("is_completed", False)),
-            })
-
-    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return {"scans": items, "total": len(items)}
 
 

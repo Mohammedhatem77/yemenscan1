@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 from core.fs_utils import atomic_write_json
 from core.nuclei_shared import (
+    BASE_DIR,
     NUCLEI_DOCKER_IMAGE,
     NUCLEI_RUNTIME_TEMPLATES_DIR,
     NUCLEI_TEMPLATES_OFFICIAL_DIR,
@@ -38,7 +39,11 @@ from core.runner import ScanCancelledException, is_scan_cancelled, run_docker_to
 from core.session import get_session_dir, update_status
 
 
-_SAFE_PROTOCOL_SET = {"http", "dns", "ssl", "network", "tcp", "websocket", "whois", "headless"}
+# Nuclei v3 CLI `-pt` uses `tcp` rather than the catalog's canonical `network` label.
+_PROTOCOL_CLI_MAP: Dict[str, str] = {
+    "network": "tcp",
+}
+_SAFE_PROTOCOL_SET = {"http", "dns", "ssl", "tcp", "websocket", "whois", "headless"}
 _ALLOWED_LEGACY_SEVERITIES = frozenset({"info", "low", "medium", "high", "critical", "unknown", "all", "*"})
 _SAFE_LEGACY_CATEGORY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_LEGACY_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -322,22 +327,33 @@ def build_catalog_nuclei_args(
     concurrency: int = 25,
     interactsh_enabled: bool = False,
     ip_version: str = "4",
+    isolated_lab_network: bool = False,
+    egress_proxy_url: Optional[str] = None,
+    resolvers_path: Optional[str] = None,
 ) -> List[str]:
     """
     Constructs strict CLI arguments for catalog-selected Nuclei execution inside Docker.
     Notice: Does NOT filter out selected info/low templates or force -pt http only;
     executes the exact verified bundle using dynamic approved protocols.
+    Restricts local/private network access (`-lna`) by default for public targets,
+    omitting it ONLY when inside an externally verified isolated lab network (`isolated_lab_network=True`).
     """
     bounded_rl = max(1, min(300, int(rate_limit or 150)))
     bounded_c = max(1, min(50, int(concurrency or 25)))
     clean_iv = str(ip_version or "4").strip()
     if clean_iv not in ("4", "6", "4,6"):
         clean_iv = "4"
+    # IAM.5.5 / IAM.6.5: Enforce admin-managed platform Nuclei ceilings
+    try:
+        from core.platform_settings import apply_nuclei_platform_ceilings
+        bounded_rl, bounded_c = apply_nuclei_platform_ceilings(bounded_rl, bounded_c)
+    except Exception:
+        pass
 
     clean_protos = sorted({
-        str(p).strip().lower()
+        _PROTOCOL_CLI_MAP.get(str(p).strip().lower(), str(p).strip().lower())
         for p in (protocols or [])
-        if str(p).strip().lower() in _SAFE_PROTOCOL_SET
+        if _PROTOCOL_CLI_MAP.get(str(p).strip().lower(), str(p).strip().lower()) in _SAFE_PROTOCOL_SET
     })
 
     args: List[str] = [
@@ -349,21 +365,28 @@ def build_catalog_nuclei_args(
         "-sj",
         "-si", "1",
         "-dut",
-        "-lna",
+    ]
+    if not isolated_lab_network and not egress_proxy_url:
+        args.append("-lna")
+    args.extend([
         "-iv", clean_iv,
         "-rl", str(bounded_rl),
         "-c", str(bounded_c),
         "-bs", str(bounded_c),
-        "-timeout", "6",
+        "-timeout", "10" if isolated_lab_network else "6",
         "-retries", "1",
         "-duc",
         "-nc",
         "-silent",
-    ]
+    ])
     if clean_protos:
         args.extend(["-pt", ",".join(clean_protos)])
     if not interactsh_enabled:
         args.append("-ni")
+    if egress_proxy_url:
+        args.extend(["-p", str(egress_proxy_url), "-pi"])
+    if resolvers_path:
+        args.extend(["-r", str(resolvers_path)])
 
     return args
 
@@ -755,7 +778,7 @@ def run_catalog_nuclei_scan(
     - Tracks all 7 template lifecycle states accurately without false-success claims.
     """
     from core.standalone_nuclei_service import resolve_server_environment_capabilities
-    from core.target_validator import TargetValidationError, validate_standalone_target
+    from core.target_validator import TargetValidationError, evaluate_target_policy, validate_standalone_target
     from core.template_selection_service import ScanMode, TemplateSelectionService
     from database import SessionLocal
     from models.template_catalog import NucleiTemplate
@@ -862,11 +885,84 @@ def run_catalog_nuclei_scan(
         # 1. Re-validate target safety in worker (defense-in-depth)
         try:
             clean_target = validate_standalone_target("nuclei", raw_target)
+            pol_decision = evaluate_target_policy(raw_target, check_dns=False, verify_lab_network=True)
         except TargetValidationError as ve:
             return _fail_result(f"فشل التحقق الأمني للهدف: {ve}", len(frozen_ready_ids))
 
         if is_scan_cancelled(scan_id):
             return _stopped_result(clean_target)
+
+        is_lab_mode = pol_decision.authorization.authorization_mode == "local_lab"
+        lab_egress_network: Optional[str] = None
+        ext_egress_handle = None
+        ext_egress_result = None
+        if is_lab_mode:
+            from core.nuclei_execution_engine import EgressControllerSpec, EgressIsolationVerifier
+            lab_egress_net = (os.getenv("YEMENSCAN_LAB_EGRESS_NETWORK") or "").strip()
+            ctrl_id = (os.getenv("YEMENSCAN_EGRESS_CONTROLLER_ID") or "").strip()
+            ctrl_ep = (os.getenv("YEMENSCAN_EGRESS_CONTROL_ENDPOINT") or "").strip()
+            if not (lab_egress_net and ctrl_id and ctrl_ep):
+                return _fail_result(
+                    "فشل العزل الشبكي للمختبر: لم يتم تكوين وحدة التحكم بالخروج الشبكي المعزولة (YEMENSCAN_LAB_EGRESS_NETWORK).",
+                    len(frozen_ready_ids),
+                )
+            eg_spec = EgressControllerSpec(
+                network_name=lab_egress_net,
+                proxy_endpoint=ctrl_ep,
+                enforced_protocols=("http", "dns", "javascript", "ssl", "network", "headless"),
+                controller_id=ctrl_id,
+            )
+            eg_res = EgressIsolationVerifier().verify_posture(
+                scan_job_id=scan_id,
+                all_loopback_contract=False,
+                allow_loopback_for_tests=False,
+                require_egress_isolation=True,
+                isolated_egress_network=lab_egress_net,
+                egress_controller=eg_spec,
+                contract_protocols=["http"],
+                authorized_scopes=pol_decision.authorization.authorized_scopes,
+                is_real_docker_backend=True,
+            )
+            if not eg_res.verified:
+                return _fail_result(
+                    f"فشل التحقق الحي من العزل الشبكي للمختبر ({eg_res.reason}).",
+                    len(frozen_ready_ids),
+                )
+            lab_egress_network = eg_res.network_mode
+        elif run_docker_tool_fn is None:
+            from core.external_egress_controller import (
+                start_external_egress_controller,
+                stop_external_egress_controller,
+            )
+            from core.nuclei_execution_engine import EgressIsolationVerifier
+            try:
+                ext_egress_handle = start_external_egress_controller(
+                    scan_id,
+                    pol_decision.authorization.authorized_scopes,
+                )
+                ext_egress_result = EgressIsolationVerifier().verify_posture(
+                    scan_job_id=scan_id,
+                    all_loopback_contract=False,
+                    allow_loopback_for_tests=False,
+                    require_egress_isolation=True,
+                    isolated_egress_network=ext_egress_handle.spec.network_name,
+                    egress_controller=ext_egress_handle.spec,
+                    contract_protocols=["http"],
+                    authorized_scopes=pol_decision.authorization.authorized_scopes,
+                    is_real_docker_backend=True,
+                )
+                if not ext_egress_result.verified:
+                    stop_external_egress_controller(ext_egress_handle)
+                    return _fail_result(
+                        f"فشل التحقق الحي من العزل الشبكي الخارجي ({ext_egress_result.reason}).",
+                        len(frozen_ready_ids),
+                    )
+            except Exception as eg_exc:
+                stop_external_egress_controller(ext_egress_handle)
+                return _fail_result(
+                    f"فشل تشغيل وحدة التحكم بالخروج الشبكي الخارجي ({eg_exc}).",
+                    len(frozen_ready_ids),
+                )
 
         # 2. Re-validate repository version state (never execute staging)
         svc = TemplateSelectionService(session=db)
@@ -932,9 +1028,20 @@ def run_catalog_nuclei_scan(
 
         # Resolve physical template source (repository_path or session_dir/nuclei_bundle)
         staged_session_bundle = os.path.join(session_dir, "nuclei_bundle")
+        resolved_repo_path = ""
+        if v_info.repository_path:
+            cand_repo = (
+                v_info.repository_path
+                if os.path.isabs(v_info.repository_path)
+                else os.path.join(BASE_DIR, v_info.repository_path)
+            )
+            if os.path.isdir(cand_repo):
+                resolved_repo_path = cand_repo
+            elif os.path.isdir(v_info.repository_path):
+                resolved_repo_path = v_info.repository_path
         source_dir = (
-            v_info.repository_path
-            if v_info.repository_path and os.path.isdir(v_info.repository_path)
+            resolved_repo_path
+            if resolved_repo_path
             else (staged_session_bundle if os.path.isdir(staged_session_bundle) else "")
         )
         if not source_dir:
@@ -968,6 +1075,18 @@ def run_catalog_nuclei_scan(
                     tf.write(f"{tgt}\n")
 
             ip_ver = "6" if _is_ipv6_target(clean_target) else "4"
+            egress_proxy_url = None
+            resolvers_container_path = None
+            if ext_egress_result is not None and ext_egress_result.verified:
+                if proto_set & {"network", "ssl", "javascript", "websocket", "whois"}:
+                    egress_proxy_url = ext_egress_result.socks5_proxy_endpoint or ext_egress_result.http_proxy_endpoint
+                else:
+                    egress_proxy_url = ext_egress_result.http_proxy_endpoint or ext_egress_result.socks5_proxy_endpoint
+                if "dns" in proto_set and ext_egress_result.dns_resolver_endpoint:
+                    res_local = os.path.join(temp_dir, "resolvers.txt")
+                    with open(res_local, "w", encoding="utf-8", newline="\n") as rf:
+                        rf.write(f"{ext_egress_result.dns_resolver_endpoint}\n")
+                    resolvers_container_path = "/data/resolvers.txt"
             args = build_catalog_nuclei_args(
                 targets_path="/data/nuclei_targets.txt",
                 bundle_dir="/data/nuclei_bundle",
@@ -977,6 +1096,9 @@ def run_catalog_nuclei_scan(
                 concurrency=concurrency,
                 interactsh_enabled=caps.interactsh_available,
                 ip_version=ip_ver,
+                isolated_lab_network=bool(is_lab_mode and lab_egress_network),
+                egress_proxy_url=egress_proxy_url,
+                resolvers_path=resolvers_container_path,
             )
 
             lifecycle["dispatched"] = len(verified_ids)
@@ -990,15 +1112,23 @@ def run_catalog_nuclei_scan(
             success = False
             proc_output = ""
             try:
-                success, proc_output = runner_fn(
-                    image=NUCLEI_DOCKER_IMAGE,
-                    args=args,
-                    volume_dir=temp_dir,
-                    timeout=600,
-                    scan_id=scan_id,
-                    retries=0,
-                    combine_stderr_on_success=True,
-                )
+                run_kwargs: Dict[str, Any] = {
+                    "image": NUCLEI_DOCKER_IMAGE,
+                    "args": args,
+                    "volume_dir": temp_dir,
+                    "timeout": 600,
+                    "scan_id": scan_id,
+                }
+                if is_lab_mode and lab_egress_network:
+                    run_kwargs["network_mode"] = lab_egress_network
+                elif ext_egress_result is not None and ext_egress_result.verified:
+                    run_kwargs["network_mode"] = ext_egress_result.network_mode
+                if run_docker_tool_fn is None:
+                    run_kwargs["enforce_timeout"] = True
+                    run_kwargs["total_budget_seconds"] = 600.0
+                    run_kwargs["retries"] = 0
+                    run_kwargs["combine_stderr_on_success"] = True
+                success, proc_output = runner_fn(**run_kwargs)
             except ScanCancelledException as ce:
                 cancelled = True
                 proc_output = str(ce)
@@ -1009,16 +1139,36 @@ def run_catalog_nuclei_scan(
             if os.path.isfile(raw_exec_file):
                 shutil.copy2(raw_exec_file, persisted_raw_file)
 
+            raw_target_file = persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file
+            raw_map = _read_raw_jsonl_records(raw_target_file)
+
+            # For network/tcp/ssl templates, Nuclei may match non-80/443 ports on the exact target host
+            # (e.g. target:21, target:22). Allow those exact-host origins without weakening host provenance.
+            if proto_set & {"network", "tcp", "ssl"}:
+                target_host = (
+                    (urlparse(clean_target).hostname or "").lower().rstrip(".")
+                    if "://" in clean_target
+                    else clean_target.split("/")[0].split(":")[0].strip().lower().rstrip(".")
+                )
+                if target_host:
+                    for raw_rec in raw_map.values():
+                        rec_type = str(raw_rec.get("type") or "").strip().lower()
+                        if rec_type not in ("tcp", "network", "ssl"):
+                            continue
+                        rec_mat = str(raw_rec.get("matched-at") or raw_rec.get("matched_at") or raw_rec.get("host") or "").strip()
+                        rec_origin = normalize_target_origin(rec_mat)
+                        if rec_origin:
+                            rec_host = (urlparse(rec_origin).hostname or "").lower().rstrip(".")
+                            if rec_host == target_host:
+                                valid_origins.add(rec_origin)
+
             parsed_findings, raw_counts = parse_nuclei_json_output(
-                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file,
+                raw_target_file,
                 valid_target_origins=valid_origins,
             )
             parsed_findings, scheme_dups = _deduplicate_bare_domain_scheme_findings(parsed_findings, clean_target)
             if scheme_dups > 0:
                 raw_counts["scheme_duplicate_count"] = scheme_dups
-            raw_map = _read_raw_jsonl_records(
-                persisted_raw_file if os.path.isfile(persisted_raw_file) else raw_exec_file
-            )
             enriched_findings = _enrich_catalog_findings(
                 findings=parsed_findings,
                 raw_map=raw_map,
@@ -1096,9 +1246,14 @@ def run_catalog_nuclei_scan(
                     }
                 return _fail_result(proc_output or "فشل حاوية محرك Nuclei أثناء التنفيذ.", dispatched_cnt)
 
-            # Container succeeded (exit 0): verify stats never report 0 loaded templates
+            # Container succeeded (exit 0): verify stats never report 0 loaded templates or absent execution evidence
             if stats["templates"] is not None and stats["templates"] == 0 and dispatched_cnt > 0:
                 return _fail_result("محرك Nuclei لم يحمّل أو ينفّذ أي قالب فعلياً من الحزمة المرسلة.", dispatched_cnt)
+            if stats["templates"] is None and with_findings_cnt == 0 and dispatched_cnt > 0:
+                return _fail_result(
+                    "لم يُصدر محرك Nuclei إحصاءات تنفيذ أو نتائج تُثبت تشغيل القوالب المرسلة.",
+                    dispatched_cnt,
+                )
 
             stat_errors = stats["errors"] or 0
             executed_cnt = stats["templates"] if stats["templates"] is not None else max(0, dispatched_cnt - stat_errors)
@@ -1172,6 +1327,9 @@ def run_catalog_nuclei_scan(
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
     finally:
+        if ext_egress_handle is not None:
+            from core.external_egress_controller import stop_external_egress_controller
+            stop_external_egress_controller(ext_egress_handle)
         if owns_db:
             db.close()
 
@@ -1190,8 +1348,14 @@ def build_standalone_nuclei_args(
     concurrency: int = 25,
     additional_tags: Optional[List[str]] = None,
     ip_version: str = "4",
+    isolated_lab_network: bool = False,
+    egress_proxy_url: Optional[str] = None,
 ) -> List[str]:
-    """Constructs the CLI argument vector for standalone Nuclei Docker execution."""
+    """
+    Constructs the CLI argument vector for standalone Nuclei Docker container execution.
+    Restricts local network access (`-lna`) by default, omitting it ONLY when inside
+    an externally verified isolated Docker laboratory network (`isolated_lab_network=True`).
+    """
     clean_sev, _, clean_tags = sanitize_legacy_nuclei_options(severity=severity, tags=tags)
     effective_severity = clean_sev or "medium,high,critical"
     bounded_rl = max(1, min(300, int(rate_limit or 150)))
@@ -1210,7 +1374,10 @@ def build_standalone_nuclei_args(
         "-etags", "dos,fuzz,bruteforce,intrusive,local",
         "-dut",
         "-ni",
-        "-lna",
+    ]
+    if not isolated_lab_network and not egress_proxy_url:
+        args.append("-lna")
+    args.extend([
         "-iv", clean_iv,
         "-irr",
         "-rl", str(bounded_rl),
@@ -1221,7 +1388,7 @@ def build_standalone_nuclei_args(
         "-duc",
         "-nc",
         "-silent"
-    ]
+    ])
 
     # Deduplicate tags cleanly across additional_tags and tags (prevents `-tags cve,cve`)
     merged_tags: List[str] = []
@@ -1252,10 +1419,26 @@ def run_standalone_nuclei(
     concurrency: int = 25,
     run_docker_tool_fn: Optional[Any] = None,
     scan_id: Optional[str] = None,
+    network_mode: Optional[str] = None,
+    execution_status_out: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Legacy targeted Nuclei scan hardened with SSRF, CLI allowlists, cancellation, and error signaling."""
+    """
+    Legacy targeted Nuclei scan kept for backward-compatible endpoint callers.
+    Hardened with SSRF/IPv6/CLI allowlists, cancellation, error signaling, and
+    fail-closed Docker network isolation for registered lab targets.
+    """
+    from core.target_validator import (
+        TargetErrorCode,
+        TargetValidationError,
+        parse_and_normalize_target,
+    )
     if not target_url or not str(target_url).strip():
-        return []
+        raise TargetValidationError(
+            "الهدف المطلوب لأداة Nuclei فارغ أو غير صالح.",
+            status_code=400,
+            code=TargetErrorCode.INVALID_TARGET_FORMAT,
+            stage="parsing",
+        )
 
     from core.target_validator import validate_standalone_target
 
@@ -1274,6 +1457,18 @@ def run_standalone_nuclei(
     )
 
     runner_fn = run_docker_tool_fn or run_docker_tool
+    parsed_t = parse_and_normalize_target(clean_target)
+
+    if parsed_t.target_kind == "ipv6":
+        # Legacy Nuclei container runs strictly with `-iv 4` (IPv4-only): explicitly surface unsupported IPv6.
+        raise TargetValidationError(
+            f"أداة Nuclei مقيدة حالياً بعناوين IPv4/النطاقات (-iv 4) ولا تدعم أهداف IPv6 ({parsed_t.normalized_host}).",
+            status_code=400,
+            code=TargetErrorCode.TOOL_TARGET_TYPE_UNSUPPORTED,
+            stage="tool_adaptation",
+            target_kind="ipv6",
+        )
+
     targets, valid_origins = _build_nuclei_target_inputs(clean_target, protocols=["http"])
     if not targets:
         return []
@@ -1321,31 +1516,43 @@ def run_standalone_nuclei(
             concurrency=concurrency,
             additional_tags=additional_tags,
             ip_version=ip_ver,
+            isolated_lab_network=bool(network_mode),
         )
 
         if eff_scan_id and is_scan_cancelled(eff_scan_id):
             raise ScanCancelledException(f"Scan {eff_scan_id} was cancelled by user.")
 
-        success, proc_output = runner_fn(
-            image=NUCLEI_DOCKER_IMAGE,
-            args=args,
-            volume_dir=temp_dir,
-            timeout=300,
-            extra_volumes=extra_vols,
-            scan_id=eff_scan_id,
-            retries=0,
-        )
+        docker_kwargs: Dict[str, Any] = {
+            "image": NUCLEI_DOCKER_IMAGE,
+            "args": args,
+            "volume_dir": temp_dir,
+            "timeout": 300,
+            "extra_volumes": extra_vols,
+        }
+        if eff_scan_id is not None:
+            docker_kwargs["scan_id"] = eff_scan_id
+        if network_mode is not None:
+            docker_kwargs["network_mode"] = network_mode
+        if run_docker_tool_fn is None:
+            docker_kwargs["retries"] = 0
+
+        success, proc_output = runner_fn(**docker_kwargs)
         if eff_scan_id and is_scan_cancelled(eff_scan_id):
             raise ScanCancelledException(f"Scan {eff_scan_id} was cancelled by user.")
         if not success:
+            err_detail = str(proc_output or "").strip() or "فشل تشغيل حاوية محرك Nuclei."
+            if execution_status_out is not None:
+                execution_status_out["status"] = "failed"
+                execution_status_out["error"] = err_detail
             if raise_on_error:
-                raise StandaloneNucleiExecutionError(
-                    (proc_output or "").strip() or "فشل تشغيل حاوية محرك Nuclei."
-                )
+                raise StandaloneNucleiExecutionError(err_detail)
             return []
         raw_file = os.path.join(temp_dir, "nuclei_raw.jsonl")
         findings, _ = parse_nuclei_json_output(raw_file, valid_target_origins=valid_origins)
         findings, _ = _deduplicate_bare_domain_scheme_findings(findings, clean_target)
+        if execution_status_out is not None:
+            execution_status_out["status"] = "success"
+            execution_status_out["findings_count"] = len(findings)
         return findings
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

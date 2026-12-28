@@ -31,14 +31,18 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import yaml
@@ -67,19 +71,38 @@ from core.dast_readiness import (
     DastTemplateRequirements,
     _record_matches_template_part,
     evaluate_dast_template_inputs,
+    record_matches_dast_key_value_filters,
 )
-from core.fs_utils import atomic_write_bytes
+from core.fs_utils import atomic_write_bytes, atomic_write_json
 from core.headless_readiness import HeadlessReadinessService
-from core.nuclei_repository_service import get_version, verify_snapshot_integrity
+from core.nuclei_repository_service import (
+    _SNAPSHOT_CACHE_MTIME_SAFETY_NS,
+    get_verified_snapshot_stat_map,
+    get_version,
+    scan_snapshot_live_stat_map,
+    verify_snapshot_integrity,
+)
 from core.nuclei_shared import (
     BASE_DIR,
+    NUCLEI_CACHE_DIR,
     NUCLEI_DOCKER_IMAGE,
     NUCLEI_ENGINE_DIGEST,
     NUCLEI_ENGINE_VERSION,
     normalize_matched_url,
     normalize_target_origin,
 )
-from core.target_validator import is_safe_host_or_ip
+from core.runner import (
+    check_active_lifecycle,
+    report_lifecycle_progress,
+)
+from core.target_validator import (
+    TargetValidationError,
+    extract_normalized_host,
+    is_host_authorized_for_session_assets,
+    is_safe_host_or_ip,
+    normalize_host_port_value as _shared_normalize_host_port_value,
+    parse_and_normalize_target,
+)
 from core.template_engine_validator import VALIDATION_STATUS_VALIDATED
 from core.template_selection_service import (
     EnvironmentCapabilities,
@@ -95,7 +118,326 @@ from models.template_catalog import NucleiTemplate
 logger = logging.getLogger("yemenscan.sequential_execution_planner")
 
 EXECUTION_MANIFEST_FILENAME = "nuclei_execution_manifest.json"
+PLANNING_METRICS_FILENAME = "nuclei_planning_metrics.json"
 MANIFEST_SCHEMA_VERSION = "1.0.0"
+
+_PROTO_CACHE_SCHEMA_VERSION = "1.0"
+_PROTO_CACHE_MTIME_SAFETY_NS = 2_000_000_000
+_PROTO_READINESS_CACHE_DIR = os.path.join(NUCLEI_CACHE_DIR, "readiness")
+_GLOBAL_PROTO_CACHE_LOCK = threading.Lock()
+_GLOBAL_PROTO_CACHE: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+
+class _PlanningMetrics:
+    """
+    Low-overhead, failure-isolated planning timer.
+    `phases_ms` are sequential top-level intervals (non-overlapping);
+    `template_evaluation_nested_ms` are sub-intervals of `template_evaluation_ms`
+    and must never be added to top-level phases. Contains aggregate counts only
+    (no targets, template paths, headers, or secrets).
+    A failed (exception-raising or NaN) clock read at either end of an interval
+    invalidates that measurement entirely: the interval is skipped rather than
+    recorded with a bogus or negative duration.
+    """
+
+    def __init__(self, clock: Optional[Callable[[], float]] = None) -> None:
+        self._clock = clock or time.perf_counter
+        self._t0: Optional[float] = None
+        self._pipeline_t0: Optional[float] = None
+        self.phases_ms: Dict[str, float] = {}
+        self.nested_ms: Dict[str, float] = {}
+        self.counters: Dict[str, int] = {}
+        try:
+            self._t0 = self._valid_reading(self._clock())
+        except Exception:
+            self._t0 = None
+
+    def now(self) -> float:
+        """
+        Current clock reading in seconds, or NaN when the clock is unreadable.
+        A NaN reading marks the measurement invalid so no duration is ever
+        computed from a failed start or end read.
+        """
+        try:
+            return float(self._clock())
+        except Exception:
+            return float("nan")
+
+    @staticmethod
+    def _valid_reading(value: Any) -> Optional[float]:
+        try:
+            reading = float(value)
+        except Exception:
+            return None
+        if not math.isfinite(reading):
+            return None
+        return reading
+
+    def add_phase(self, name: str, started_at: float) -> None:
+        start = self._valid_reading(started_at)
+        if start is None:
+            return
+        end = self._valid_reading(self.now())
+        if end is None:
+            return
+        try:
+            delta_ms = max(0.0, (end - start) * 1000.0)
+            self.phases_ms[name] = round(self.phases_ms.get(name, 0.0) + delta_ms, 3)
+        except Exception:
+            pass
+
+    def add_nested(self, name: str, started_at: float) -> None:
+        start = self._valid_reading(started_at)
+        if start is None:
+            return
+        end = self._valid_reading(self.now())
+        if end is None:
+            return
+        try:
+            delta_ms = max(0.0, (end - start) * 1000.0)
+            self.nested_ms[name] = round(self.nested_ms.get(name, 0.0) + delta_ms, 3)
+        except Exception:
+            pass
+
+    def set_counter(self, name: str, value: Any) -> None:
+        try:
+            self.counters[name] = max(0, int(value or 0))
+        except Exception:
+            pass
+
+    def merge_phases(self, phases: Optional[Dict[str, Any]]) -> None:
+        if not isinstance(phases, dict):
+            return
+        for name, value in phases.items():
+            reading = self._valid_reading(value)
+            if reading is None:
+                continue
+            try:
+                delta_ms = max(0.0, float(reading))
+                key = str(name)
+                self.phases_ms[key] = round(self.phases_ms.get(key, 0.0) + delta_ms, 3)
+            except Exception:
+                continue
+
+    def to_dict(
+        self,
+        status: str = "completed",
+        error_type: Optional[str] = None,
+        attempt_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        planning_total_ms = 0.0
+        total_ms = 0.0
+        measured = False
+        try:
+            end = self._valid_reading(self.now())
+            measured = self._t0 is not None and end is not None
+            if measured:
+                planning_total_ms = round(max(0.0, (end - self._t0) * 1000.0), 3)
+            if measured and self._pipeline_t0 is not None:
+                total_ms = round(max(0.0, (end - self._pipeline_t0) * 1000.0), 3)
+            else:
+                total_ms = planning_total_ms
+        except Exception:
+            measured = False
+        measured_stages_ms = round(sum(self.phases_ms.values()), 3)
+        total_ms_source = "measured" if measured else "estimated"
+        if not measured:
+            total_ms = measured_stages_ms
+        stages_excess_ms = round(max(0.0, measured_stages_ms - total_ms), 3)
+        if stages_excess_ms > 0.0:
+            logger.debug(
+                "Planning timing inconsistency: measured_stages_total_ms=%.3f exceeds total_ms=%.3f by %.3f",
+                measured_stages_ms,
+                total_ms,
+                stages_excess_ms,
+            )
+        return {
+            "schema_version": "1.0",
+            "clock": "perf_counter",
+            "status": status,
+            "error_type": error_type,
+            "attempt_id": attempt_id,
+            "total_ms": total_ms,
+            "total_ms_source": total_ms_source,
+            "planning_total_ms": planning_total_ms,
+            "measured_stages_total_ms": measured_stages_ms,
+            "timing_diagnostics": {
+                "stages_exceed_total": stages_excess_ms > 0.0,
+                "stages_excess_ms": stages_excess_ms,
+            },
+            "phases_ms": dict(self.phases_ms),
+            "template_evaluation_nested_ms": dict(self.nested_ms),
+            "counters": dict(self.counters),
+        }
+
+
+def _resolve_metrics_attempt_id(session_dir: str, attempt_id: Optional[str] = None) -> Optional[str]:
+    raw = attempt_id
+    if not raw:
+        try:
+            from core.runner import get_active_execution_context
+            ctx = get_active_execution_context() or {}
+            raw = ctx.get("attempt_id")
+        except Exception:
+            raw = None
+    if not raw and session_dir:
+        try:
+            from core.scan_lifecycle import ExecutionManifestStore
+            raw = ExecutionManifestStore.load(session_dir).get("active_attempt_id")
+        except Exception:
+            raw = None
+    if not raw:
+        return None
+    try:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw))[:80]
+        return safe or None
+    except Exception:
+        return None
+
+
+def _write_planning_metrics_sidecar(
+    session_dir: str,
+    metrics_payload: Optional[Dict[str, Any]],
+    attempt_id: Optional[str] = None,
+) -> None:
+    """Best-effort diagnostic sidecar write; never alters planning/execution outcomes."""
+    if not metrics_payload or not session_dir:
+        return
+    try:
+        if not os.path.isdir(session_dir):
+            return
+        aid = _resolve_metrics_attempt_id(session_dir, attempt_id or metrics_payload.get("attempt_id"))
+        payload = {k: v for k, v in metrics_payload.items() if k != "attempts"}
+        prior_attempts: Dict[str, Any] = {}
+        sidecar_path = os.path.join(session_dir, PLANNING_METRICS_FILENAME)
+        if os.path.isfile(sidecar_path):
+            try:
+                with open(sidecar_path, "r", encoding="utf-8") as fh:
+                    existing = json.load(fh)
+                if isinstance(existing, dict):
+                    if isinstance(existing.get("attempts"), dict):
+                        prior_attempts = {
+                            str(k): v for k, v in existing["attempts"].items() if isinstance(v, dict)
+                        }
+                    elif any(
+                        k in existing
+                        for k in ("total_ms", "planning_total_ms", "phases_ms", "template_evaluation_nested_ms", "counters")
+                    ):
+                        legacy_entry = {k: v for k, v in existing.items() if k != "attempts"}
+                        legacy_key = "__legacy__"
+                        prior_attempts[legacy_key] = legacy_entry
+            except Exception:
+                prior_attempts = {}
+
+        if not aid:
+            sidecar_data = dict(payload)
+            if prior_attempts:
+                sidecar_data["attempts"] = prior_attempts
+            atomic_write_json(sidecar_path, sidecar_data, ensure_ascii=False)
+            return
+
+        payload["attempt_id"] = aid
+        prior_attempts[aid] = payload
+        atomic_write_json(
+            os.path.join(session_dir, planning_attempt_metrics_filename(aid)),
+            payload,
+            ensure_ascii=False,
+        )
+        atomic_write_json(
+            sidecar_path,
+            {**payload, "attempts": prior_attempts},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        logger.debug("Could not persist planning metrics sidecar: %s", type(exc).__name__)
+
+
+def planning_attempt_metrics_filename(attempt_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(attempt_id))[:80]
+    return f"nuclei_planning_metrics_{safe}.json"
+
+
+def record_pipeline_stage_metrics(
+    session_dir: str,
+    metrics_payload: Optional[Dict[str, Any]],
+    additional_phases_ms: Optional[Dict[str, Any]] = None,
+    status: Optional[str] = None,
+    error_type: Optional[str] = None,
+    attempt_id: Optional[str] = None,
+    pipeline_started_at: Optional[float] = None,
+    clock: Optional[Callable[[], float]] = None,
+) -> None:
+    """Merges post-plan / result-processing phases into an attempt's metrics sidecar."""
+    if not isinstance(metrics_payload, dict) or not session_dir:
+        return
+    try:
+        updated = {k: v for k, v in metrics_payload.items() if k != "attempts"}
+        prior_phases = dict(updated.get("phases_ms") or {})
+        prior_stages_ms = round(
+            sum(v for v in prior_phases.values() if isinstance(v, (int, float)) and math.isfinite(v)),
+            3,
+        )
+        phases = dict(prior_phases)
+        if isinstance(additional_phases_ms, dict):
+            for name, value in additional_phases_ms.items():
+                reading = _PlanningMetrics._valid_reading(value)
+                if reading is None:
+                    continue
+                phases[str(name)] = round(max(0.0, reading), 3)
+        updated["phases_ms"] = phases
+        measured_stages_ms = round(
+            sum(v for v in phases.values() if isinstance(v, (int, float)) and math.isfinite(v)),
+            3,
+        )
+        if _PlanningMetrics._valid_reading(updated.get("planning_total_ms")) is None:
+            planning_total = _PlanningMetrics._valid_reading(updated.get("total_ms"))
+            updated["planning_total_ms"] = planning_total if planning_total is not None else 0.0
+        start = _PlanningMetrics._valid_reading(pipeline_started_at)
+        end: Optional[float] = None
+        try:
+            end = _PlanningMetrics._valid_reading((clock or time.perf_counter)())
+        except Exception:
+            end = None
+        if start is not None and end is not None:
+            total_ms = round(max(0.0, (end - start) * 1000.0), 3)
+            total_ms_source = "measured"
+        else:
+            prior_total = _PlanningMetrics._valid_reading(updated.get("total_ms"))
+            estimated_base = max(prior_total or 0.0, prior_stages_ms)
+            total_ms = round(estimated_base + max(0.0, measured_stages_ms - prior_stages_ms), 3)
+            total_ms_source = "estimated"
+        stages_excess_ms = round(max(0.0, measured_stages_ms - total_ms), 3)
+        if stages_excess_ms > 0.0:
+            logger.debug(
+                "Pipeline timing inconsistency: measured_stages_total_ms=%.3f exceeds total_ms=%.3f by %.3f",
+                measured_stages_ms,
+                total_ms,
+                stages_excess_ms,
+            )
+        updated["total_ms"] = total_ms
+        updated["total_ms_source"] = total_ms_source
+        updated["measured_stages_total_ms"] = measured_stages_ms
+        updated["timing_diagnostics"] = {
+            "stages_exceed_total": stages_excess_ms > 0.0,
+            "stages_excess_ms": stages_excess_ms,
+        }
+        if status is not None:
+            updated["status"] = str(status)
+        if error_type is not None:
+            updated["error_type"] = str(error_type)
+        if isinstance(updated.get("counters"), dict):
+            try:
+                updated["counters"] = {
+                    k: max(0, int(v)) for k, v in updated["counters"].items()
+                }
+            except Exception:
+                pass
+        updated["attempt_id"] = _resolve_metrics_attempt_id(session_dir, attempt_id or updated.get("attempt_id"))
+        metrics_payload.clear()
+        metrics_payload.update(updated)
+        _write_planning_metrics_sidecar(session_dir, updated, attempt_id=updated["attempt_id"])
+    except Exception as exc:
+        logger.debug("Could not update pipeline stage metrics: %s", type(exc).__name__)
 
 # Well-known TLS service ports used only for Naabu-confirmed TLS port candidacy
 _TLS_SERVICE_PORTS: frozenset[int] = frozenset({443, 465, 636, 853, 989, 990, 992, 993, 994, 995, 5061, 8443})
@@ -247,7 +589,8 @@ def _detect_and_redact_sensitive_url(raw_url: str) -> Tuple[str, bool, List[str]
     try:
         sp = urlsplit(raw_url)
     except Exception:
-        return raw_url, False, []
+        # No part of a malformed URL is safe to display verbatim.
+        return "[REDACTED_INVALID_URL]", True, ["invalid_url_redacted"]
 
     markers: List[str] = []
     redacted_netloc = sp.netloc
@@ -347,23 +690,20 @@ def _restrict_manifest_file_permissions(file_path: str) -> None:
 
 
 def _normalize_host_port_value(raw_val: str) -> Optional[Tuple[str, int, str]]:
-    """Parse `host:port` preserving non-standard ports; returns `(host, port, 'host:port')`."""
+    """Parse `host:port` or `[ipv6]:port` preserving non-standard ports via central parser."""
     s = (raw_val or "").strip()
     if not s or "://" in s or "/" in s:
         return None
-    if ":" not in s:
-        return None
-    host_part, port_part = s.rsplit(":", 1)
-    host = host_part.strip().lower().rstrip(".")
-    if not host:
+    canon = _shared_normalize_host_port_value(s, allow_scheme_default_port=False)
+    if not canon:
         return None
     try:
-        port = int(port_part.strip())
-    except ValueError:
+        parsed = parse_and_normalize_target(s)
+    except TargetValidationError:
         return None
-    if not (1 <= port <= 65535):
+    if parsed.explicit_port is None:
         return None
-    return host, port, f"{host}:{port}"
+    return parsed.normalized_host, parsed.explicit_port, canon
 
 
 def _derive_default_scopes(target: str) -> List[str]:
@@ -432,6 +772,8 @@ class SequentialAssetInventory:
     observed_technologies: List[str] = field(default_factory=list)  # Informational telemetry ONLY (never narrows templates)
     dast_context: Optional[DastInputContext] = None
     tool_sources_present: Dict[str, bool] = field(default_factory=dict)
+    deduplicated_mirror_origins: List[Dict[str, Any]] = field(default_factory=list)
+    is_local_lab: bool = False
 
     @property
     def has_any_in_scope_assets(self) -> bool:
@@ -460,6 +802,7 @@ class SequentialAssetInventory:
                 "excluded_out_of_scope": len(self.excluded_out_of_scope_assets),
                 "sensitive_inputs_unready": len(self.sensitive_inputs_unready),
                 "sensitive_protected_refs": len(self.sensitive_dast_refs),
+                "deduplicated_mirror_origins": len(self.deduplicated_mirror_origins),
             },
             "domains": list(self.domain_targets),
             "web_origins": list(self.web_origins),
@@ -476,6 +819,7 @@ class SequentialAssetInventory:
                 {_detect_and_redact_sensitive_url(r.url)[0] for r in self.dast_context.records}
             ) if self.dast_context else [],
             "dast_input_summary": self.dast_context.to_summary_dict() if self.dast_context else None,
+            "deduplicated_mirror_origins": list(self.deduplicated_mirror_origins),
             "tool_sources_present": dict(self.tool_sources_present),
         }
 
@@ -483,8 +827,9 @@ class SequentialAssetInventory:
 class SequentialAssetCollector:
     """
     Collects, normalizes, and scope-validates discovered assets from Stage 1
-    (Subfinder + Naabu) and Stage 2 (HTTPX + Kiterunner) session files without
-    modifying tool behavior or fabricating missing services/parameters.
+    (Subfinder + Naabu), Stage 2 (HTTPX + Kiterunner), and Stage 3 Wapiti
+    (`wapiti_discovered_inputs.json`) session files without modifying tool
+    behavior or fabricating missing services/parameters.
     """
 
     @staticmethod
@@ -492,18 +837,22 @@ class SequentialAssetCollector:
         host: str,
         authorized_scopes: Sequence[str],
         allow_loopback_for_tests: bool = False,
+        *,
+        target_domain: str = "",
+        session_dir: Optional[str] = None,
+        exec_ctx: Optional[Dict[str, Any]] = None,
+        verify_lab_network: bool = True,
     ) -> Tuple[bool, Optional[str]]:
-        clean = (host or "").strip().lower().rstrip(".")
-        if not clean:
-            return False, "empty_host"
-        if authorized_scopes and not _host_matches_scope(clean, authorized_scopes):
-            return False, f"outside_authorized_scope:{clean}"
-        is_loopback = clean in ("127.0.0.1", "localhost", "::1")
-        if not (allow_loopback_for_tests and is_loopback):
-            safe, ssrf_msg = is_safe_host_or_ip(clean)
-            if not safe:
-                return False, f"unsafe_or_internal_host:{ssrf_msg or clean}"
-        return True, None
+        return is_host_authorized_for_session_assets(
+            host,
+            target_domain=target_domain,
+            authorized_scopes=authorized_scopes,
+            session_dir=session_dir,
+            exec_ctx=exec_ctx,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            verify_lab_network=verify_lab_network,
+            ssrf_check_fn=is_safe_host_or_ip,
+        )
 
     @staticmethod
     def _sanitize_dast_context(
@@ -519,6 +868,7 @@ class SequentialAssetCollector:
         `protected_input_store` or blocking them into `sensitive_unready`.
         """
         clean_records: List[DastInputRecord] = []
+        clean_observed_sources: Dict[int, Set[str]] = {}
         seen_unready: Set[Tuple[str, str]] = {
             (str(u.get("method") or ""), str(u.get("display_url") or ""))
             for u in sensitive_unready
@@ -526,8 +876,11 @@ class SequentialAssetCollector:
         }
         for rec in raw_dast_ctx.records:
             red_summary, is_sens, markers = _detect_and_redact_dast_record(rec)
+            obs_sources = raw_dast_ctx.record_observed_sources.get(id(rec))
             if not is_sens:
                 clean_records.append(rec)
+                if obs_sources:
+                    clean_observed_sources[id(rec)] = set(obs_sources)
                 continue
 
             disp_u = str(red_summary["display_url"])
@@ -578,15 +931,21 @@ class SequentialAssetCollector:
                 source=rec.source,
                 in_scope=rec.in_scope,
                 scope_reason=rec.scope_reason,
+                origin=rec.origin,
+                classification=rec.classification,
+                confidence=rec.confidence,
             )
             san_ikey = _dast_input_identity_key(sanitized_rec)
             sensitive_dast_refs[san_ikey] = (ref_id, raw_ikey)
             if sensitive_record_refs is not None:
                 sensitive_record_refs[id(sanitized_rec)] = (ref_id, raw_ikey)
             clean_records.append(sanitized_rec)
+            if obs_sources:
+                clean_observed_sources[id(sanitized_rec)] = set(obs_sources)
 
         return DastInputContext(
             records=clean_records,
+            record_observed_sources=clean_observed_sources,
             rejected_out_of_scope=[
                 {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
                 for item in raw_dast_ctx.rejected_out_of_scope
@@ -594,6 +953,10 @@ class SequentialAssetCollector:
             rejected_invalid=[
                 {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
                 for item in raw_dast_ctx.rejected_invalid
+            ],
+            rejected_mutating_methods=[
+                {**item, "url": _detect_and_redact_sensitive_url(str(item.get("url") or ""))[0]}
+                for item in raw_dast_ctx.rejected_mutating_methods
             ],
             input_source_mode=raw_dast_ctx.input_source_mode,
         )
@@ -606,25 +969,64 @@ class SequentialAssetCollector:
         authorized_scopes: Optional[Sequence[str]] = None,
         allow_loopback_for_tests: bool = False,
         protected_input_store: Optional[EphemeralProtectedInputStore] = None,
+        verify_lab_network: bool = True,
     ) -> SequentialAssetInventory:
         if not session_dir or not os.path.isdir(session_dir):
             raise SequentialPlanningError(f"Scan session directory does not exist: {session_dir!r}")
 
+        from core.session import get_session_execution_context
+        session_exec_ctx: Optional[Dict[str, Any]]
+        try:
+            session_exec_ctx = get_session_execution_context(session_dir)
+        except TargetValidationError as exc:
+            session_exec_ctx = {
+                "authorization_mode": "local_lab",
+                "network_mode": "",
+                "_ctx_error": exc.code,
+            }
+
         resolved_target = (target or "").strip()
-        if not resolved_target:
-            status_file = os.path.join(session_dir, "status.json")
-            if os.path.isfile(status_file):
-                try:
-                    with open(status_file, "r", encoding="utf-8", errors="replace") as sf:
-                        resolved_target = str(json.load(sf).get("target_domain") or "").strip()
-                except Exception as exc:
-                    logger.warning("Unable to read status.json in %s: %s", session_dir, exc)
+        parsed_target_kind = ""
+        status_file = os.path.join(session_dir, "status.json")
+        if os.path.isfile(status_file):
+            try:
+                with open(status_file, "r", encoding="utf-8", errors="replace") as sf:
+                    st_obj = json.load(sf)
+                    ts_parsed = (st_obj.get("target_spec") or {}).get("parsed") or {}
+                    parsed_target_kind = str(ts_parsed.get("target_kind") or "").strip().lower()
+                    if not resolved_target:
+                        resolved_target = str(
+                            st_obj.get("target_domain")
+                            or ((session_exec_ctx or {}).get("effective_host") or "")
+                        ).strip()
+            except Exception as exc:
+                logger.warning("Unable to read status.json in %s: %s", session_dir, exc)
+
+        is_local_lab = (
+            str((session_exec_ctx or {}).get("authorization_mode") or "").strip().lower() == "local_lab"
+        )
+        if not parsed_target_kind and resolved_target:
+            try:
+                from core.target_validator import parse_and_normalize_target
+                parsed_target_kind = str(parse_and_normalize_target(resolved_target).target_kind or "").strip().lower()
+            except Exception:
+                parsed_target_kind = ""
+
+        def _is_dns_applicable_host(candidate_host: str) -> bool:
+            ch = (candidate_host or "").strip().lower().rstrip(".")
+            if not ch or _is_ip_literal(ch):
+                return False
+            if is_local_lab or parsed_target_kind in ("lab_host", "localhost", "ipv4", "ipv6"):
+                return False
+            if "." not in ch:
+                return False
+            return True
 
         scopes: List[str] = [str(s).strip() for s in (authorized_scopes or []) if str(s).strip()]
         if not scopes and resolved_target:
             scopes = _derive_default_scopes(resolved_target)
 
-        target_host = _extract_host(resolved_target)
+        target_host = _extract_host(resolved_target) or str((session_exec_ctx or {}).get("effective_host") or "").strip()
         if not resolved_target and scopes:
             resolved_target = scopes[0].lstrip("*.")
             target_host = _extract_host(resolved_target)
@@ -662,10 +1064,18 @@ class SequentialAssetCollector:
         observed_tech: Set[str] = set()
 
         def _add_domain(candidate: str, source: str) -> None:
-            dom = (candidate or "").strip().lower().rstrip(".")
-            if not dom or _is_ip_literal(dom):
+            dom = extract_normalized_host(candidate or "")
+            if not _is_dns_applicable_host(dom):
                 return
-            ok_h, err_h = cls._is_host_authorized(dom, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                dom,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "domain", "value": dom, "source": source, "reason": err_h})
                 return
@@ -675,7 +1085,8 @@ class SequentialAssetCollector:
                 assets.append(DiscoveredAsset(asset_type="domain", value=dom, host=dom, source=source))
 
         def _add_tls_endpoint(host: str, port: int, source: str) -> None:
-            ep = f"{host}:{port}"
+            fmt_h = f"[{host}]" if ":" in host else host
+            ep = f"{fmt_h}:{port}"
             if ep not in tls_ep_seen:
                 tls_ep_seen.add(ep)
                 tls_ep_list.append(ep)
@@ -705,7 +1116,15 @@ class SequentialAssetCollector:
             scheme = (p_orig.scheme or "http").lower()
             port = p_orig.port or (443 if scheme == "https" else 80)
 
-            ok_h, err_h = cls._is_host_authorized(host, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                host,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             disp_raw, raw_sens, raw_markers = _detect_and_redact_sensitive_url(raw_url)
             if not ok_h:
                 excluded.append({"asset_type": "web_url", "value": disp_raw, "source": source, "reason": err_h})
@@ -722,7 +1141,7 @@ class SequentialAssetCollector:
                 web_ports_by_host.setdefault(host, set()).add(port)
                 if scheme == "https":
                     https_origins_list.append(origin)
-                if not _is_ip_literal(host):
+                if _is_dns_applicable_host(host):
                     domain_web_origins_list.append(origin)
                 assets.append(
                     DiscoveredAsset(
@@ -805,7 +1224,15 @@ class SequentialAssetCollector:
             if not parsed_hp:
                 return
             h, pt, canon = parsed_hp
-            ok_h, err_h = cls._is_host_authorized(h, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                h,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "network_endpoint", "value": canon, "source": "naabu", "reason": err_h})
                 return
@@ -845,6 +1272,7 @@ class SequentialAssetCollector:
         active_json = os.path.join(session_dir, "active_urls.json")
         active_txt = os.path.join(session_dir, "active_urls.txt")
         has_httpx = os.path.isfile(active_json) or os.path.isfile(active_txt)
+        httpx_raw_records: List[Dict[str, Any]] = []
         if os.path.isfile(active_json):
             with open(active_json, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
@@ -870,6 +1298,7 @@ class SequentialAssetCollector:
                             "reason": f"excluded_by_stage2_scope_tag:{scope_tag}",
                         })
                         continue
+                    httpx_raw_records.append(rec)
                     for t_item in (rec.get("tech") or rec.get("technologies") or []):
                         if t_item:
                             observed_tech.add(str(t_item).strip())
@@ -891,12 +1320,41 @@ class SequentialAssetCollector:
                     if u:
                         _add_web_origin_and_url(u, source="httpx")
 
+        # 3b. Explicit live seed URLs preserved from validated user target (`seed_urls.json`)
+        seed_json = os.path.join(session_dir, "seed_urls.json")
+        if os.path.isfile(seed_json):
+            try:
+                with open(seed_json, "r", encoding="utf-8", errors="replace") as fh:
+                    seed_data = json.load(fh)
+                if isinstance(seed_data, dict):
+                    seed_entries = seed_data.get("seed_urls") or []
+                elif isinstance(seed_data, list):
+                    seed_entries = seed_data
+                else:
+                    seed_entries = []
+                for su in seed_entries:
+                    su_s = str(su or "").strip()
+                    if su_s:
+                        _add_web_origin_and_url(su_s, source="seed_url")
+            except Exception as exc:
+                logger.warning("Failed parsing seed_urls.json in %s: %s", session_dir, exc)
+
         # 4. Kiterunner (`api_endpoints.json` or fallback `api_endpoints.txt`)
         api_json = os.path.join(session_dir, "api_endpoints.json")
         api_txt = os.path.join(session_dir, "api_endpoints.txt")
         has_kiterunner = os.path.isfile(api_json) or os.path.isfile(api_txt)
 
-        def _ingest_api_record(raw_url: str, method: str = "GET", status_code: Optional[int] = None) -> None:
+        def _ingest_api_record(
+            raw_url: str,
+            method: str = "GET",
+            status_code: Optional[int] = None,
+            origin: Optional[str] = None,
+            classification: Optional[str] = None,
+            confidence: Optional[str] = None,
+            classification_reason: Optional[str] = None,
+            content_type: Optional[str] = None,
+            discovery_source: Optional[str] = None,
+        ) -> None:
             url_s = (raw_url or "").strip()
             if not url_s:
                 return
@@ -904,7 +1362,15 @@ class SequentialAssetCollector:
             p = urlsplit(norm_full)
             host = (p.hostname or "").lower().rstrip(".")
             disp_raw, _, _ = _detect_and_redact_sensitive_url(url_s)
-            ok_h, err_h = cls._is_host_authorized(host, scopes, allow_loopback_for_tests)
+            ok_h, err_h = cls._is_host_authorized(
+                host,
+                scopes,
+                allow_loopback_for_tests,
+                target_domain=target_host,
+                session_dir=session_dir,
+                exec_ctx=session_exec_ctx,
+                verify_lab_network=verify_lab_network,
+            )
             if not ok_h:
                 excluded.append({"asset_type": "api_endpoint", "value": disp_raw, "source": "kiterunner", "reason": err_h})
                 return
@@ -912,18 +1378,28 @@ class SequentialAssetCollector:
             _add_web_origin_and_url(norm_full, source="kiterunner", method=m_clean, extra_meta={"status_code": status_code})
             disp_norm, _, _ = _detect_and_redact_sensitive_url(norm_full)
             disp_p = urlsplit(disp_norm)
+            eff_origin = str(origin or "").strip() or normalize_target_origin(norm_full)
             api_key = (m_clean, disp_norm)
             if api_key not in api_ep_seen:
                 api_ep_seen.add(api_key)
-                api_ep_list.append({
+                rec_dict: Dict[str, Any] = {
                     "url": disp_norm,
-                    "origin": normalize_target_origin(norm_full),
+                    "origin": eff_origin,
                     "method": m_clean,
                     "path": disp_p.path or "/",
                     "query": disp_p.query or "",
                     "status_code": status_code,
-                    "source": "kiterunner",
-                })
+                    "source": discovery_source or "kiterunner",
+                }
+                if classification is not None:
+                    rec_dict["classification"] = classification
+                if confidence is not None:
+                    rec_dict["confidence"] = confidence
+                if classification_reason is not None:
+                    rec_dict["classification_reason"] = classification_reason
+                if content_type is not None:
+                    rec_dict["content_type"] = content_type
+                api_ep_list.append(rec_dict)
 
         if os.path.isfile(api_json):
             try:
@@ -932,10 +1408,19 @@ class SequentialAssetCollector:
                 if isinstance(data, list):
                     for ep in data:
                         if isinstance(ep, dict) and ep.get("url"):
+                            ep_cls = ep.get("classification")
+                            if str(ep_cls or "").strip() == "Rejected":
+                                continue
                             _ingest_api_record(
                                 str(ep["url"]),
                                 method=str(ep.get("method") or "GET"),
                                 status_code=ep.get("status_code"),
+                                origin=ep.get("origin"),
+                                classification=ep_cls,
+                                confidence=ep.get("confidence"),
+                                classification_reason=ep.get("classification_reason"),
+                                content_type=ep.get("content_type"),
+                                discovery_source=ep.get("discovery_source") or ep.get("source"),
                             )
             except Exception as exc:
                 logger.warning("Failed parsing api_endpoints.json in %s: %s", session_dir, exc)
@@ -960,6 +1445,8 @@ class SequentialAssetCollector:
             session_dir=session_dir,
             authorized_scopes=scopes,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            target_domain=target_host,
+            verify_lab_network=verify_lab_network,
         )
         dast_ctx = cls._sanitize_dast_context(
             raw_dast_ctx=raw_dast_ctx,
@@ -967,6 +1454,28 @@ class SequentialAssetCollector:
             sensitive_unready=sensitive_unready,
             sensitive_dast_refs=sensitive_dast_refs,
             sensitive_record_refs=sensitive_record_refs,
+        )
+
+        # Task 3.2: Conservative Mirror-Origin Unification (never merges by guessing; preserves all TLS & network endpoints)
+        dedup_mirror_records: List[Dict[str, Any]] = []
+        if len(web_origins_list) > 1 and httpx_raw_records:
+            try:
+                from core.security_scan_planner import deduplicate_mirror_origins
+                mirror_res = deduplicate_mirror_origins(web_origins_list, httpx_raw_records)
+                dedup_mirror_records = list(mirror_res.get("deduplicated_mirror_origins") or [])
+                mirror_drop_set = set((mirror_res.get("mirror_to_canonical") or {}).keys())
+                if mirror_drop_set:
+                    web_origins_list = [o for o in web_origins_list if o not in mirror_drop_set]
+                    https_origins_list = [o for o in https_origins_list if o not in mirror_drop_set]
+                    domain_web_origins_list = [o for o in domain_web_origins_list if o not in mirror_drop_set]
+            except Exception as mirror_err:
+                logger.warning("Conservative mirror-origin unification skipped in %s: %s", session_dir, mirror_err)
+
+        has_wapiti = os.path.isfile(os.path.join(session_dir, "wapiti_discovered_inputs.json"))
+        openapi_dir = os.path.join(session_dir, "discovered_openapi_specs")
+        has_openapi_spec = (
+            os.path.isdir(openapi_dir)
+            and any(fn.startswith("wapiti_swagger_") and fn.endswith(".json") for fn in os.listdir(openapi_dir))
         )
 
         return SequentialAssetInventory(
@@ -992,12 +1501,18 @@ class SequentialAssetCollector:
             sensitive_record_refs=sensitive_record_refs,
             observed_technologies=sorted(observed_tech),
             dast_context=dast_ctx,
+            # File-presence flags (an empty output file still counts as present);
+            # accepted deduplicated contributions are reported in dast_context.to_summary_dict().
             tool_sources_present={
                 "subfinder": has_subfinder,
                 "naabu": has_naabu,
                 "httpx": has_httpx,
                 "kiterunner": has_kiterunner,
+                "wapiti": has_wapiti,
+                "openapi_spec": has_openapi_spec,
             },
+            deduplicated_mirror_origins=dedup_mirror_records,
+            is_local_lab=is_local_lab,
         )
 
 
@@ -1184,6 +1699,8 @@ class SequentialExecutionPlan:
     execution_permitted: bool
     staging_blocked: bool
     staging_block_reason: Optional[str] = None
+    # Diagnostic timings/counters only — intentionally excluded from `_payload_for_hash()`.
+    planning_metrics: Optional[Dict[str, Any]] = None
     manifest_schema_version: str = MANIFEST_SCHEMA_VERSION
     scan_mode: str = ScanMode.SEQUENTIAL.value
     selection_strategy: str = "comprehensive_eligibility_based"
@@ -1354,6 +1871,49 @@ class SequentialExecutionPlanner:
         self._dast_service = dast_readiness_service
         self._auth_vars_service = auth_vars_readiness_service
         self._proto_compat_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._proto_disk_dirty_keys: Set[str] = set()
+
+    @staticmethod
+    def _load_proto_shared_bucket(snap_dir: str) -> Tuple[str, Dict[str, Dict[str, Any]]]:
+        snap_key = hashlib.sha256(os.path.realpath(snap_dir).encode("utf-8")).hexdigest()[:24]
+        with _GLOBAL_PROTO_CACHE_LOCK:
+            existing = _GLOBAL_PROTO_CACHE.get(snap_key)
+            if existing is not None:
+                return snap_key, existing
+            cache_file = os.path.join(_PROTO_READINESS_CACHE_DIR, f"proto_compat_{snap_key}.json")
+            bucket: Dict[str, Dict[str, Any]] = {}
+            if os.path.isfile(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("schema_version") == _PROTO_CACHE_SCHEMA_VERSION
+                        and isinstance(loaded.get("entries"), dict)
+                    ):
+                        bucket = loaded["entries"]
+                except Exception:
+                    bucket = {}
+            _GLOBAL_PROTO_CACHE[snap_key] = bucket
+            return snap_key, bucket
+
+    def _flush_proto_disk_cache(self) -> None:
+        if not self._proto_disk_dirty_keys:
+            return
+        try:
+            os.makedirs(_PROTO_READINESS_CACHE_DIR, exist_ok=True)
+            for snap_key in list(self._proto_disk_dirty_keys):
+                with _GLOBAL_PROTO_CACHE_LOCK:
+                    bucket_copy = dict(_GLOBAL_PROTO_CACHE.get(snap_key) or {})
+                cache_file = os.path.join(_PROTO_READINESS_CACHE_DIR, f"proto_compat_{snap_key}.json")
+                atomic_write_json(
+                    cache_file,
+                    {"schema_version": _PROTO_CACHE_SCHEMA_VERSION, "entries": bucket_copy},
+                    ensure_ascii=False,
+                )
+                self._proto_disk_dirty_keys.discard(snap_key)
+        except Exception as exc:
+            logger.debug("Could not persist protocol compat cache: %s", type(exc).__name__)
 
     def _get_session(self) -> Tuple[Session, bool]:
         if self._ext_db is not None:
@@ -1389,7 +1949,8 @@ class SequentialExecutionPlanner:
                 continue
             if dast_req.accepted_methods and rec.method not in dast_req.accepted_methods:
                 continue
-            if dast_req.checks_non_empty_query and not rec.has_query_params:
+            headless_only_dast = bool(dast_req.requires_headless and dast_req.is_dast and "http" not in {str(p).lower() for p in (dast_req.protocols or [])})
+            if (dast_req.checks_non_empty_query or headless_only_dast) and not rec.has_query_params:
                 continue
             if not any(_record_matches_template_part(rec, part) for part in dast_req.required_fuzz_parts):
                 continue
@@ -1398,6 +1959,8 @@ class SequentialExecutionPlanner:
             else:
                 ikey = _dast_input_identity_key(rec)
             if ikey not in seen_keys:
+                if dast_req.all_fuzz_blocks_key_or_value_filtered and not record_matches_dast_key_value_filters(rec, dast_req):
+                    continue
                 seen_keys.add(ikey)
                 matched.append(rec)
         return matched
@@ -1406,6 +1969,7 @@ class SequentialExecutionPlanner:
         self,
         snap_dir: str,
         t: TemplateRecord,
+        precomputed_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Dict[str, Any]:
         """
         Inspect template YAML for exact protocol/port/network-socket compatibility
@@ -1426,6 +1990,38 @@ class SequentialExecutionPlanner:
         if cached is not None:
             return cached
 
+        snap_key, shared_proto_bucket = self._load_proto_shared_bucket(snap_dir)
+        st_size: Optional[int] = None
+        st_mtime_ns: Optional[int] = None
+        is_mtime_safe = False
+        proto_sig = ",".join(sorted(protos))
+        if (
+            precomputed_stat_map is not None
+            and rel_norm
+            and not os.path.isabs(rel_norm)
+            and ".." not in rel_norm.split("/")
+            and rel_norm in precomputed_stat_map
+        ):
+            st_size, st_mtime_ns = precomputed_stat_map[rel_norm]
+            is_mtime_safe = (time.time_ns() - st_mtime_ns) > _PROTO_CACHE_MTIME_SAFETY_NS
+            if is_mtime_safe:
+                ent = shared_proto_bucket.get(rel_norm)
+                if (
+                    isinstance(ent, dict)
+                    and ent.get("size") == st_size
+                    and ent.get("mtime_ns") == st_mtime_ns
+                    and ent.get("sig") == proto_sig
+                    and isinstance(ent.get("data"), dict)
+                ):
+                    d_cached = ent["data"]
+                    res_cached = {
+                        "js_requires_network": bool(d_cached.get("js_requires_network", False)),
+                        "port_mode": str(d_cached.get("port_mode") or "unresolved_port_or_service"),
+                        "required_ports": {int(p) for p in (d_cached.get("required_ports") or [])},
+                    }
+                    self._proto_compat_cache[cache_key] = res_cached
+                    return res_cached
+
         full_path = os.path.realpath(os.path.join(snap_dir, t.relative_path))
         snap_real = os.path.realpath(snap_dir)
         if not full_path.startswith(snap_real + os.sep) or not os.path.isfile(full_path):
@@ -1436,6 +2032,32 @@ class SequentialExecutionPlanner:
             }
             self._proto_compat_cache[cache_key] = res_missing
             return res_missing
+
+        try:
+            if st_size is None or st_mtime_ns is None:
+                st = os.stat(full_path)
+                st_size = int(st.st_size)
+                st_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                is_mtime_safe = (time.time_ns() - st_mtime_ns) > _PROTO_CACHE_MTIME_SAFETY_NS
+            if is_mtime_safe:
+                ent = shared_proto_bucket.get(rel_norm)
+                if (
+                    isinstance(ent, dict)
+                    and ent.get("size") == st_size
+                    and ent.get("mtime_ns") == st_mtime_ns
+                    and ent.get("sig") == proto_sig
+                    and isinstance(ent.get("data"), dict)
+                ):
+                    d_cached = ent["data"]
+                    res_cached = {
+                        "js_requires_network": bool(d_cached.get("js_requires_network", False)),
+                        "port_mode": str(d_cached.get("port_mode") or "unresolved_port_or_service"),
+                        "required_ports": {int(p) for p in (d_cached.get("required_ports") or [])},
+                    }
+                    self._proto_compat_cache[cache_key] = res_cached
+                    return res_cached
+        except OSError:
+            pass
 
         try:
             with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -1530,6 +2152,10 @@ class SequentialExecutionPlanner:
                     pv = int(m_js_p.group(1))
                     if 1 <= pv <= 65535:
                         explicit_ports.add(pv)
+                for m_js_tern in re.finditer(r"""\bport\b\s*=\s*[^;\n?]*\?[^;\n:]*:\s*["']?(\d{1,5})["']?""", code_str):
+                    pv = int(m_js_tern.group(1))
+                    if 1 <= pv <= 65535:
+                        explicit_ports.add(pv)
                 for m_js_addr in re.finditer(r"""\+\s*["']:(\d{1,5})["']""", code_str):
                     pv = int(m_js_addr.group(1))
                     if 1 <= pv <= 65535:
@@ -1553,6 +2179,19 @@ class SequentialExecutionPlanner:
             "required_ports": explicit_ports,
         }
         self._proto_compat_cache[cache_key] = result
+        if is_mtime_safe and st_size is not None and st_mtime_ns is not None:
+            with _GLOBAL_PROTO_CACHE_LOCK:
+                shared_proto_bucket[rel_norm] = {
+                    "size": st_size,
+                    "mtime_ns": st_mtime_ns,
+                    "sig": proto_sig,
+                    "data": {
+                        "js_requires_network": bool(js_requires_net),
+                        "port_mode": port_mode,
+                        "required_ports": sorted(explicit_ports),
+                    },
+                }
+            self._proto_disk_dirty_keys.add(snap_key)
         return result
 
     @staticmethod
@@ -1560,6 +2199,8 @@ class SequentialExecutionPlanner:
         protos: Set[str],
         inventory: SequentialAssetInventory,
         proto_compat: Optional[Dict[str, Any]] = None,
+        http_explicit_only_ports: Sequence[int] = (),
+        external_egress_isolation_active: bool = False,
     ) -> Tuple[Optional[str], List[Dict[str, Any]], Optional[str]]:
         """
         Map a template's exact protocol set + YAML port/socket compatibility (ISS-05)
@@ -1575,6 +2216,28 @@ class SequentialExecutionPlanner:
         if protos == {"http"}:
             if not inventory.web_origins:
                 return None, [], "incompatible_protocol_no_matching_assets:http"
+            if http_explicit_only_ports:
+                open_ports: Set[int] = set()
+                for ep in (inventory.network_endpoints or []):
+                    parsed_ep = _normalize_host_port_value(ep)
+                    if parsed_ep and parsed_ep[1] > 0:
+                        open_ports.add(int(parsed_ep[1]))
+                for orig in (inventory.web_origins or []):
+                    sp = urlsplit(str(orig))
+                    if sp.port:
+                        open_ports.add(int(sp.port))
+                    elif sp.scheme == "https":
+                        open_ports.add(443)
+                    elif sp.scheme == "http":
+                        open_ports.add(80)
+                for ep in (inventory.tls_endpoints or []):
+                    parsed_ep = _normalize_host_port_value(ep)
+                    if parsed_ep and parsed_ep[1] > 0:
+                        open_ports.add(int(parsed_ep[1]))
+                req_http_ports = {int(p) for p in http_explicit_only_ports if int(p) > 0}
+                if open_ports and req_http_ports and not (req_http_ports & open_ports):
+                    ports_str = ",".join(str(p) for p in sorted(req_http_ports))
+                    return None, [], f"incompatible_protocol_port_mismatch:http:required_ports={ports_str}"
             return "web_origin_list", [
                 {"input": o, "input_key": f"origin|{o}", "url": o}
                 for o in inventory.web_origins
@@ -1590,6 +2253,8 @@ class SequentialExecutionPlanner:
 
         if protos == {"dns"}:
             if not inventory.domain_targets:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_dns_not_applicable"
                 return None, [], "incompatible_protocol_no_matching_assets:dns"
             return "domain_list", [
                 {"input": d, "input_key": f"domain|{d}", "domain": d}
@@ -1598,6 +2263,8 @@ class SequentialExecutionPlanner:
 
         if protos == {"dns", "http"}:
             if not inventory.domain_web_origins:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_dns_http_not_applicable"
                 return None, [], "incompatible_protocol_no_matching_assets:dns_http"
             return "domain_web_origin_list", [
                 {
@@ -1633,21 +2300,89 @@ class SequentialExecutionPlanner:
                 })
             return "https_origin_list", items, None
 
+        if protos in ({"websocket"}, {"http", "websocket"}):
+            proto_slug = "_".join(sorted(protos))
+            if not inventory.web_origins:
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
+            return "web_origin_list", [
+                {"input": o, "input_key": f"ws|{proto_slug}|{o}", "url": o}
+                for o in inventory.web_origins
+            ], None
+
+        if protos == {"whois"}:
+            if not inventory.domain_targets:
+                if inventory.is_local_lab:
+                    return None, [], "incompatible_protocol_local_lab_whois_not_applicable"
+                return None, [], "incompatible_protocol_no_matching_assets:whois"
+            return "domain_list", [
+                {"input": d, "input_key": f"domain|whois|{d}", "domain": d}
+                for d in inventory.domain_targets
+            ], None
+
+        if protos == {"workflow"}:
+            return None, [], "incompatible_protocol_workflow_requires_workflow_runner"
+
+        if protos in ({"dns", "ssl"}, {"dns", "http", "ssl"}):
+            proto_slug = "_".join(sorted(protos))
+            https_domain_origins = [
+                o for o in inventory.domain_web_origins
+                if str(o).lower().startswith("https://")
+            ]
+            if not https_domain_origins:
+                if inventory.is_local_lab:
+                    return None, [], f"incompatible_protocol_local_lab_{proto_slug}_not_applicable"
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
+            return "domain_web_origin_list", [
+                {
+                    "input": o,
+                    "input_key": f"domain_ssl|{proto_slug}|{o}",
+                    "url": o,
+                    "domain": _extract_host(o),
+                }
+                for o in https_domain_origins
+            ], None
+
         compat = proto_compat or {}
         js_needs_net = bool(compat.get("js_requires_network", "network" in protos or protos == {"javascript"}))
         port_mode = str(compat.get("port_mode") or "unresolved_port_or_service")
         req_ports: Set[int] = set(compat.get("required_ports") or set())
 
-        if protos == {"http", "javascript"} and not js_needs_net:
+        if protos == {"network", "ssl"}:
+            if external_egress_isolation_active and not inventory.is_local_lab:
+                return None, [], "incompatible_protocol_external_egress_unsupported:network_ssl"
+            if port_mode == "unresolved_port_or_service":
+                return None, [], "unresolved_protocol_compatibility:network_ssl_unresolved_port_or_service"
+            if not inventory.tls_endpoints:
+                return None, [], "incompatible_protocol_no_matching_assets:network_ssl"
+            if port_mode == "explicit_ports":
+                matched_tls = [
+                    ep for ep in inventory.tls_endpoints
+                    if (_normalize_host_port_value(ep) or ("", -1, ""))[1] in req_ports
+                ]
+                if not matched_tls:
+                    ports_str = ",".join(str(p) for p in sorted(req_ports))
+                    return None, [], f"incompatible_protocol_port_mismatch:network_ssl:required_ports={ports_str}"
+            else:
+                matched_tls = list(inventory.tls_endpoints)
+            return "tls_endpoint_list", [
+                {"input": ep, "input_key": f"tls|net_ssl|{ep}", "address": ep}
+                for ep in matched_tls
+            ], None
+
+        if protos in ({"http", "javascript"}, {"headless", "javascript"}, {"headless", "http", "javascript"}) and not js_needs_net:
+            proto_slug = "_".join(sorted(protos))
             if not inventory.web_origins:
-                return None, [], "incompatible_protocol_no_matching_assets:http_javascript"
+                return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
             return "web_origin_list", [
-                {"input": o, "input_key": f"origin_js|{o}", "url": o}
+                {"input": o, "input_key": f"origin_js|{proto_slug}|{o}", "url": o}
                 for o in inventory.web_origins
             ], None
 
         if protos in ({"network"}, {"javascript"}):
             proto_tag = ",".join(sorted(protos))
+            proto_slug = "_".join(sorted(protos))
+            if external_egress_isolation_active and not inventory.is_local_lab:
+                return None, [], f"incompatible_protocol_external_egress_unsupported:{proto_slug}"
             if port_mode == "unresolved_port_or_service":
                 return None, [], f"unresolved_protocol_compatibility:{proto_tag}_unresolved_port_or_service"
             if not inventory.network_endpoints:
@@ -1667,14 +2402,26 @@ class SequentialExecutionPlanner:
                 for ep in matched_eps
             ], None
 
-        if protos in ({"http", "network"}, {"http", "javascript"}):
+        if protos in (
+            {"http", "network"},
+            {"http", "javascript"},
+            {"http", "network", "ssl"},
+            {"http", "javascript", "ssl"},
+            {"headless", "javascript"},
+            {"headless", "http", "javascript"},
+        ):
             proto_slug = "_".join(sorted(protos))
+            if external_egress_isolation_active and not inventory.is_local_lab and (
+                "network" in protos or ("javascript" in protos and js_needs_net)
+            ):
+                return None, [], f"incompatible_protocol_external_egress_unsupported:{proto_slug}"
             if port_mode == "unresolved_port_or_service":
                 return None, [], f"unresolved_protocol_compatibility:{proto_slug}_unresolved_port_or_service"
-            if not inventory.web_origins or not inventory.network_endpoints:
+            origins_pool = inventory.https_origins if "ssl" in protos else inventory.web_origins
+            if not origins_pool or not inventory.network_endpoints:
                 return None, [], f"incompatible_protocol_no_matching_assets:{proto_slug}"
             paired_items: List[Dict[str, Any]] = []
-            for o in inventory.web_origins:
+            for o in origins_pool:
                 host = _extract_host(o)
                 host_eps = inventory.endpoints_by_host.get(host, [])
                 if not host_eps:
@@ -1795,6 +2542,12 @@ class SequentialExecutionPlanner:
         allow_loopback_for_tests: bool = False,
         asset_inventory: Optional[SequentialAssetInventory] = None,
         protected_input_store: Optional[EphemeralProtectedInputStore] = None,
+        owner_id: Optional[str] = None,
+        metrics_clock: Optional[Callable[[], float]] = None,
+        attempt_id: Optional[str] = None,
+        pre_plan_phases_ms: Optional[Dict[str, Any]] = None,
+        pipeline_started_at: Optional[float] = None,
+        external_egress_isolation_active: bool = False,
     ) -> SequentialExecutionPlan:
         """
         Build a complete, non-executing `SequentialExecutionPlan` using comprehensive
@@ -1804,7 +2557,25 @@ class SequentialExecutionPlanner:
         `StagingExecutionBlockedError` / `PlanIntegrityError` cleanly (never falls
         back silently to legacy selection).
         """
-        db, owns = self._get_session()
+        metrics = _PlanningMetrics(metrics_clock)
+        attempt_id = _resolve_metrics_attempt_id(session_dir, attempt_id)
+        metrics._pipeline_t0 = _PlanningMetrics._valid_reading(pipeline_started_at)
+        if pre_plan_phases_ms:
+            metrics.merge_phases(pre_plan_phases_ms)
+        _pt = metrics.now()
+        try:
+            db, owns = self._get_session()
+        except Exception as exc:
+            # Session open failed before any DB handle exists: record the failure
+            # status (exception class name only — never message contents) and
+            # re-raise unchanged. No session was created, so none is closed.
+            _write_planning_metrics_sidecar(
+                session_dir,
+                metrics.to_dict(status="failed", error_type=type(exc).__name__, attempt_id=attempt_id),
+                attempt_id=attempt_id,
+            )
+            raise
+        metrics.add_phase("db_session_open_ms", _pt)
         try:
             selection_svc = TemplateSelectionService(
                 session=db,
@@ -1813,6 +2584,7 @@ class SequentialExecutionPlanner:
             )
 
             # 1. Resolve repository version dynamically (never hardcode catalog numbers)
+            _pt = metrics.now()
             target_version_id = repository_version_id
             if not target_version_id:
                 active_rec = db.execute(
@@ -1851,8 +2623,10 @@ class SequentialExecutionPlanner:
                 )
                 if require_active_version:
                     raise StagingExecutionBlockedError(staging_reason)
+            metrics.add_phase("version_resolve_ms", _pt)
 
             # 2. Verify snapshot directory & cryptographic integrity
+            _pt = metrics.now()
             repo_rel = version_info.repository_path
             snap_dir = os.path.join(BASE_DIR, repo_rel) if not os.path.isabs(repo_rel) else repo_rel
             if not os.path.isdir(snap_dir):
@@ -1860,27 +2634,43 @@ class SequentialExecutionPlanner:
                     f"Immutable template snapshot directory missing on disk: {snap_dir}"
                 )
 
+            check_active_lifecycle(scan_job_id)
             snapshot_verified = False
             if verify_snapshot:
                 ok_snap, snap_details = verify_snapshot_integrity(version_info.version_id, db=db)
+                metrics.set_counter("snapshot_files_verified", (snap_details or {}).get("file_count"))
                 if not ok_snap:
                     raise PlanIntegrityError(
                         f"Snapshot cryptographic verification failed: {snap_details}"
                     )
                 snapshot_verified = True
+            metrics.add_phase("snapshot_verify_ms", _pt)
+            check_active_lifecycle(scan_job_id)
+            report_lifecycle_progress(
+                scan_job_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei_planning",
+                work_done=0,
+                work_total=1,
+            )
 
             # 3. Query catalog stats & ALL sequential-eligible templates (no tech/severity/budget narrowing!)
+            _pt = metrics.now()
             catalog_stats = self._query_catalog_version_stats(db, version_info.version_id)
             eligible_templates: List[TemplateRecord] = selection_svc.get_sequential_set(
                 repository_version_id=version_info.version_id,
                 filters=TemplateFilter(),
             )
+            metrics.set_counter("catalog_indexed_total", catalog_stats.get("total_catalog_indexed_count"))
+            metrics.set_counter("eligible_loaded_count", len(eligible_templates))
+            metrics.add_phase("catalog_query_ms", _pt)
             if not eligible_templates and catalog_stats["total_sequential_eligible_count"] > 0:
                 raise SequentialPlanningError(
                     "Inconsistent state: sequential_eligible count > 0 but query returned 0 rows."
                 )
 
             # 4. Collect & normalize Stage 1 & Stage 2 assets cleanly
+            _pt = metrics.now()
             if asset_inventory is not None:
                 inventory = asset_inventory
                 if inventory.dast_context is not None:
@@ -1899,23 +2689,61 @@ class SequentialExecutionPlanner:
                     allow_loopback_for_tests=allow_loopback_for_tests,
                     protected_input_store=protected_input_store,
                 )
+            metrics.add_phase("asset_inventory_ms", _pt)
 
             # 5. Query server-verified Headless readiness & initialize shared readiness analyzers
-            headless_report = self._headless_service.check_readiness(force_refresh=verify_server_headless)
+            _pt = metrics.now()
+            check_active_lifecycle(scan_job_id)
+            headless_report = self._headless_service.check_readiness(force_refresh=False)
+            check_active_lifecycle(scan_job_id)
+            report_lifecycle_progress(
+                scan_job_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei_planning",
+                work_done=0,
+                work_total=len(eligible_templates),
+            )
             headless_available = bool(getattr(headless_report, "ready", False))
             headless_block_reasons = list(getattr(headless_report, "blocking_reasons", []) or [])
 
-            dast_svc = self._dast_service or DastReadinessService(snapshot_dir=snap_dir)
-            auth_svc = self._auth_vars_service or AuthVarsReadinessService(snapshot_dir=snap_dir)
+            verified_stat_map = (
+                get_verified_snapshot_stat_map(version_info.version_id, version_info.snapshot_hash, snap_dir)
+                if snapshot_verified
+                else None
+            )
+            dast_svc = self._dast_service or DastReadinessService(
+                snapshot_dir=snap_dir,
+                precomputed_stat_map=verified_stat_map,
+            )
+            auth_svc = self._auth_vars_service or AuthVarsReadinessService(
+                snapshot_dir=snap_dir,
+                precomputed_stat_map=verified_stat_map,
+            )
+            if self._dast_service is not None and verified_stat_map is not None:
+                try:
+                    self._dast_service._precomputed_stat_map = verified_stat_map
+                except Exception:
+                    pass
+            if self._auth_vars_service is not None and verified_stat_map is not None:
+                try:
+                    self._auth_vars_service._precomputed_stat_map = verified_stat_map
+                except Exception:
+                    pass
             interactsh_available = False  # Strictly deferred in Phase 7.3.1
 
             seq_auth_ctx = AuthVarsContext.for_sequential_scan(
                 target=inventory.primary_target or "",
                 authorized_scopes=inventory.authorized_scopes,
+                owner_id=owner_id,
                 allow_loopback_for_tests=allow_loopback_for_tests,
+                session_dir=session_dir,
             )
+            metrics.add_phase("headless_readiness_ms", _pt)
 
             # 6. Evaluate each eligible template independently without dropping multi-protocol/DAST needs
+            _pt_eval = metrics.now()
+            _auth_cache_size_before = len(getattr(auth_svc, "_cache", {}) or {})
+            _proto_cache_size_before = len(self._proto_compat_cache)
             planned_templates: List[TemplateExecutionEntry] = []
             blocked_templates: List[BlockedTemplateEntry] = []
             blocking_cat_counts: Dict[str, int] = {}
@@ -1926,7 +2754,17 @@ class SequentialExecutionPlanner:
             GroupKey = Tuple[Tuple[str, ...], str, str, bool, bool, Tuple[str, ...]]
             grouped_buckets: Dict[GroupKey, Dict[str, Any]] = {}
 
-            for t in eligible_templates:
+            total_eligible_n = len(eligible_templates)
+            for t_idx, t in enumerate(eligible_templates):
+                if t_idx % 200 == 0:
+                    check_active_lifecycle(scan_job_id)
+                    report_lifecycle_progress(
+                        scan_job_id,
+                        stage="phase3_vulnerabilities",
+                        tool="nuclei_planning",
+                        work_done=t_idx + 1,
+                        work_total=total_eligible_n,
+                    )
                 tags_low = [str(tg).lower() for tg in (t.tags or [])]
                 protos_norm = sorted({str(p).lower() for p in (t.protocols or []) if str(p).strip()})
                 protos_set = set(protos_norm)
@@ -1951,6 +2789,7 @@ class SequentialExecutionPlanner:
 
                 # Condition D: Auth / Variables / Operational safety policy / Hardcoded host scope
                 syn_pd = self._build_synthetic_policy_details(t)
+                _pt = metrics.now()
                 auth_req = auth_svc.inspect_template(
                     template_id=t.template_id,
                     relative_path=t.relative_path,
@@ -1958,6 +2797,9 @@ class SequentialExecutionPlanner:
                     tags=t.tags,
                     policy_details=syn_pd,
                 )
+                metrics.add_nested("auth_vars_inspect_ms", _pt)
+                metrics.set_counter("auth_inspect_calls", int(metrics.counters.get("auth_inspect_calls", 0)) + 1)
+                _pt = metrics.now()
                 ok_av, av_reasons, _ = evaluate_template_auth_and_vars(
                     req=auth_req,
                     auth_vars_context=seq_auth_ctx,
@@ -1965,6 +2807,7 @@ class SequentialExecutionPlanner:
                     authorized_scopes=inventory.authorized_scopes,
                     allow_intrusive=False,
                 )
+                metrics.add_nested("auth_vars_evaluate_ms", _pt)
                 if not ok_av:
                     reasons.extend(av_reasons)
 
@@ -1980,6 +2823,7 @@ class SequentialExecutionPlanner:
                         else:
                             reasons.append("dast_no_in_scope_inputs")
                     else:
+                        _pt = metrics.now()
                         dast_req = dast_svc.inspect_template(
                             template_id=t.template_id,
                             relative_path=t.relative_path,
@@ -1987,17 +2831,28 @@ class SequentialExecutionPlanner:
                             tags=t.tags,
                             policy_details=syn_pd,
                         )
-                        ok_dast, dast_reasons = evaluate_dast_template_inputs(dast_req, inventory.dast_context)
-                        if not ok_dast:
-                            if inventory.sensitive_inputs_unready and any(r.startswith("dast_") for r in dast_reasons):
-                                reasons.append("dast_sensitive_input_unready_no_secure_storage")
-                            reasons.extend(dast_reasons)
-                        else:
+                        metrics.add_nested("dast_inspect_ms", _pt)
+                        metrics.set_counter("dast_inspect_calls", int(metrics.counters.get("dast_inspect_calls", 0)) + 1)
+                        _pt = metrics.now()
+                        ok_dast, dast_reasons = evaluate_dast_template_inputs(
+                            dast_req,
+                            inventory.dast_context,
+                            enforce_key_value_filters=True,
+                        )
+                        if ok_dast:
                             d_recs = self._matching_dast_records(
                                 dast_req,
                                 inventory.dast_context,
                                 sensitive_record_refs=inventory.sensitive_record_refs,
                             )
+                        else:
+                            d_recs = None
+                        metrics.add_nested("dast_match_ms", _pt)
+                        if not ok_dast:
+                            if inventory.sensitive_inputs_unready and any(r.startswith("dast_") for r in dast_reasons):
+                                reasons.append("dast_sensitive_input_unready_no_secure_storage")
+                            reasons.extend(dast_reasons)
+                        else:
                             if not d_recs:
                                 if inventory.sensitive_inputs_unready:
                                     reasons.append("dast_sensitive_input_unready_no_secure_storage")
@@ -2028,17 +2883,27 @@ class SequentialExecutionPlanner:
                                         entry_obj["jsonl_record"] = r.to_nuclei_jsonl_obj()
                                     matched_targets.append(entry_obj)
                 else:
-                    proto_compat = self._inspect_protocol_compatibility(snap_dir, t)
+                    _pt = metrics.now()
+                    proto_compat = self._inspect_protocol_compatibility(
+                        snap_dir,
+                        t,
+                        precomputed_stat_map=verified_stat_map,
+                    )
                     matched_input_type, matched_targets, proto_err = self._resolve_non_dast_targets(
                         protos=protos_set,
                         inventory=inventory,
                         proto_compat=proto_compat,
+                        http_explicit_only_ports=auth_req.http_explicit_only_ports,
+                        external_egress_isolation_active=external_egress_isolation_active,
                     )
+                    metrics.add_nested("protocol_compat_resolve_ms", _pt)
                     if proto_err:
                         reasons.append(proto_err)
                     matched_input_mode = "list"
 
                 # Deduplicate blocking reasons cleanly
+                _pt = metrics.now()
+                _redact_timing_recorded = False
                 unique_reasons: List[str] = []
                 for r in reasons:
                     clean_r = seq_auth_ctx.redact_text(r)
@@ -2048,6 +2913,9 @@ class SequentialExecutionPlanner:
                 if unique_reasons or not matched_targets or not matched_input_type:
                     if not unique_reasons:
                         unique_reasons.append("no_compatible_in_scope_targets")
+                    # Early-exit path: record the redact interval exactly once.
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
+                    _redact_timing_recorded = True
                     cat = self._categorize_blocking_reason(unique_reasons)
                     blocking_cat_counts[cat] = blocking_cat_counts.get(cat, 0) + 1
                     for ur in unique_reasons:
@@ -2075,6 +2943,8 @@ class SequentialExecutionPlanner:
                         deduped_targets.append(mt)
 
                 if not deduped_targets:
+                    # Early-exit path: record the redact interval exactly once.
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
                     continue
 
                 planned_templates.append(
@@ -2123,10 +2993,114 @@ class SequentialExecutionPlanner:
                 bucket["template_ids"].append(t.template_id)
                 bucket["template_hashes"][t.template_id] = t.content_hash
                 bucket["template_paths"][t.template_id] = t.relative_path
+                if not _redact_timing_recorded:
+                    metrics.add_nested("reason_redact_and_bucket_ms", _pt)
 
-            # 7. Assemble deterministic PlannedExecutionGroup objects
+            metrics.add_phase("template_evaluation_ms", _pt_eval)
+            # Persist newly parsed readiness caches once per planning pass (outside snapshot dir)
+            if hasattr(auth_svc, "flush_disk_cache"):
+                auth_svc.flush_disk_cache()
+            if hasattr(dast_svc, "flush_disk_cache"):
+                dast_svc.flush_disk_cache()
+            self._flush_proto_disk_cache()
+            metrics.set_counter("planned_templates_count", len(planned_templates))
+            metrics.set_counter("blocked_templates_count", len(blocked_templates))
+            metrics.set_counter("planned_pairs_count", len(seen_global_pairs))
+            # Cache-growth counters: these measure the NET GROWTH of in-memory cache
+            # entry counts during template evaluation (entries added, not hits), NOT
+            # the number of YAML file-read operations, which is not directly observed.
+            metrics.set_counter(
+                "auth_yaml_cache_entries_added",
+                len(getattr(auth_svc, "_cache", {}) or {}) - _auth_cache_size_before,
+            )
+            metrics.set_counter(
+                "protocol_yaml_cache_entries_added",
+                len(self._proto_compat_cache) - _proto_cache_size_before,
+            )
+
+            # 7. Assemble deterministic PlannedExecutionGroup objects (Task 3.4 priority ordering; 0 templates dropped)
+            _pt = metrics.now()
+            _SEVERITY_PRIORITY: Dict[str, int] = {
+                "critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "unknown": 5,
+            }
+            _GENERIC_PRIORITY_TAGS: frozenset[str] = frozenset({
+                "http", "https", "cve", "vuln", "vulnerability", "exposure", "panel", "tech",
+                "misc", "misconfig", "misconfiguration", "detect", "discovery", "unauth",
+                "kev", "vkev", "edb", "packetstorm", "seclists", "huntr", "hackerone",
+                "fuzz", "dast", "headless", "ssl", "tls", "dns", "network", "javascript",
+                "authenticated", "default-login", "login", "auth-bypass", "passive",
+                "cve2017", "cve2018", "cve2019", "cve2020", "cve2021", "cve2022",
+                "cve2023", "cve2024", "cve2025", "cve2026",
+            })
+            _TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+                "express": ("express", "node", "nodejs"),
+                "node.js": ("node", "nodejs", "express"),
+                "nodejs": ("node", "nodejs", "express"),
+                "wordpress": ("wordpress", "wp", "wp-plugin", "wp-theme"),
+                "microsoft iis": ("iis", "asp", "aspx", "aspnet"),
+                "apache http server": ("apache", "httpd"),
+                "apache tomcat": ("tomcat", "apache"),
+                "google angular": ("angular", "angularjs"),
+            }
+            tech_tokens: Set[str] = set()
+            for raw_t in (inventory.observed_technologies or []):
+                rt_low = str(raw_t or "").strip().lower()
+                if not rt_low:
+                    continue
+                base_t = rt_low.split(":", 1)[0].split("/", 1)[0].strip()
+                for cand_t in (base_t, base_t.split(" ", 1)[0].strip()):
+                    if cand_t and len(cand_t) >= 2 and cand_t not in _GENERIC_PRIORITY_TAGS:
+                        tech_tokens.add(cand_t)
+                for syn_k, syn_vals in _TECH_SYNONYMS.items():
+                    if syn_k in rt_low:
+                        tech_tokens.update(syn_vals)
+
+            planned_by_id: Dict[str, TemplateExecutionEntry] = {pt.template_id: pt for pt in planned_templates}
+
+            def _is_tech_matched(tid: str) -> bool:
+                if not tech_tokens:
+                    return False
+                pt_obj = planned_by_id.get(tid)
+                if pt_obj is None:
+                    return False
+                return any(
+                    str(tg).strip().lower() in tech_tokens
+                    and str(tg).strip().lower() not in _GENERIC_PRIORITY_TAGS
+                    for tg in (pt_obj.tags or [])
+                )
+
+            def _template_priority_key(tid: str) -> Tuple[int, int, str]:
+                pt_obj = planned_by_id.get(tid)
+                sev_rank = _SEVERITY_PRIORITY.get(str(pt_obj.severity if pt_obj else "unknown").lower(), 5)
+                return (0 if _is_tech_matched(tid) else 1, sev_rank, tid)
+
+            def _group_priority_key(kv: Tuple[GroupKey, Dict[str, Any]]) -> Tuple[Any, ...]:
+                gk, bkt = kv
+                if bkt["is_dast"] and not bkt["requires_headless"]:
+                    tier = 0
+                elif bkt["is_dast"]:
+                    tier = 1
+                elif bkt["protocols"] == ["http"] and not bkt["requires_headless"]:
+                    tier = 2
+                elif "http" in bkt["protocols"] and not bkt["requires_headless"]:
+                    tier = 3
+                elif bkt["protocols"] == ["ssl"]:
+                    tier = 4
+                elif bkt["requires_headless"]:
+                    tier = 5
+                else:
+                    tier = 6
+                has_tech_match = 0 if any(_is_tech_matched(tid) for tid in bkt["template_ids"]) else 1
+                best_sev = min(
+                    (_SEVERITY_PRIORITY.get(str(planned_by_id[tid].severity or "unknown").lower(), 5)
+                     for tid in bkt["template_ids"] if tid in planned_by_id),
+                    default=5,
+                )
+                return (tier, has_tech_match, best_sev, gk[0], gk[2], gk[5])
+
             execution_groups: List[PlannedExecutionGroup] = []
-            for idx, (gkey, b) in enumerate(sorted(grouped_buckets.items(), key=lambda kv: (kv[0][0], kv[0][2], kv[0][5])), start=1):
+            for idx, (gkey, b) in enumerate(sorted(grouped_buckets.items(), key=_group_priority_key), start=1):
+                b["template_ids"] = sorted(b["template_ids"], key=_template_priority_key)
                 proto_slug = "_".join(b["protocols"]) or "unknown"
                 dast_tag = "dast_" if b["is_dast"] else ""
                 gid = f"grp-{idx:03d}-{dast_tag}{proto_slug}-{b['input_mode']}"
@@ -2158,8 +3132,11 @@ class SequentialExecutionPlanner:
                         revalidation_required=True,
                     )
                 )
+            metrics.add_phase("group_assembly_ms", _pt)
+            metrics.set_counter("execution_groups_count", len(execution_groups))
 
             # 8. Coverage Statistics (strictly separates unique templates vs pairs)
+            _pt = metrics.now()
             by_protocol: Dict[str, int] = {}
             by_severity: Dict[str, int] = {}
             multi_proto_planned = 0
@@ -2199,19 +3176,23 @@ class SequentialExecutionPlanner:
                 "unresolved_compatibility_cases_count": blocking_cat_counts.get("unresolved_compatibility", 0),
                 "sensitive_inputs_unready_count": len(inventory.sensitive_inputs_unready),
                 "protected_sensitive_inputs_count": len(inventory.sensitive_dast_refs),
+                "deduplicated_mirror_origins_count": len(inventory.deduplicated_mirror_origins),
+                "batch_priority_order": "dast_first_then_tech_matched_then_severity",
                 "httpx_tech_narrowing_applied": False,
                 "severity_exclusion_applied": False,
                 "legacy_budget_cap_applied": False,
                 "wapiti_used_as_nuclei_substitute": False,
             }
 
+            oast_blocked_cnt = int(blocking_reason_counts.get("interactsh_oast_unavailable", 0) or 0)
             exec_reqs = {
                 "headless_available": headless_available,
                 "headless_blocking_reasons": headless_block_reasons,
                 "headless_needed_by_plan": headless_planned > 0,
                 "dast_needed_by_plan": dast_planned > 0,
                 "oast_available": False,
-                "oast_status": "deferred",
+                "oast_status": "unavailable_no_self_hosted_server",
+                "oast_blocked_templates_count": oast_blocked_cnt,
                 "operational_excluded_tags": sorted(OPERATIONAL_RESTRICTED_TAGS),
                 "allow_intrusive": False,
                 "user_input_required_in_sequential": "target_only",
@@ -2252,7 +3233,18 @@ class SequentialExecutionPlanner:
                 staging_blocked=is_staging,
                 staging_block_reason=staging_reason,
             )
-            return plan.finalize()
+            check_active_lifecycle(scan_job_id)
+            plan = plan.finalize()
+            metrics.add_phase("stats_finalize_ms", _pt)
+            plan.planning_metrics = metrics.to_dict(status="completed", attempt_id=attempt_id)
+            return plan
+        except Exception as exc:
+            _write_planning_metrics_sidecar(
+                session_dir,
+                metrics.to_dict(status="failed", error_type=type(exc).__name__, attempt_id=attempt_id),
+                attempt_id=attempt_id,
+            )
+            raise
         finally:
             if owns:
                 db.close()
@@ -2278,6 +3270,7 @@ def validate_plan_for_execution(
     db: Optional[Session] = None,
     verify_live_headless: bool = False,
     headless_service: Optional[HeadlessReadinessService] = None,
+    session_dir: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
     Mandatory pre-execution re-verification gate required before Phase 7.3.2's shared
@@ -2293,6 +3286,8 @@ def validate_plan_for_execution(
          compatible authorized inventory, no duplicate `(template_id, input_key)` pairs, live scope & SSRF,
          and optional live Headless readiness verification when required.
     """
+    check_active_lifecycle(plan.scan_job_id)
+
     if plan.manifest_hash != plan.compute_manifest_hash():
         raise PlanIntegrityError("Plan manifest_hash failed canonical integrity verification.")
 
@@ -2405,6 +3400,7 @@ def validate_plan_for_execution(
                 f"Execution plan integrity error: blocked templates present in planned_templates: {sorted(overlap_blocked)[:5]}"
             )
 
+        check_active_lifecycle(plan.scan_job_id)
         try:
             db_tpl_rows = active_db.execute(
                 select(NucleiTemplate).where(
@@ -2417,8 +3413,30 @@ def validate_plan_for_execution(
                 f"Failed querying trusted NucleiTemplate records: {exc}"
             ) from exc
 
+        verified_stat_map = get_verified_snapshot_stat_map(
+            plan.repository_version_id,
+            plan.repository_snapshot_hash,
+            trusted_snap,
+        )
+        live_stat_map: Optional[Dict[str, Tuple[int, int]]] = None
+        if verify_template_hashes and verified_stat_map is not None:
+            if verify_full_snapshot_tree:
+                live_stat_map = verified_stat_map
+            elif len(planned_map) > 64:
+                live_stat_map = scan_snapshot_live_stat_map(trusted_snap)
+        hash_check_candidates: List[Tuple[str, str, str]] = []
         db_tpl_map: Dict[str, NucleiTemplate] = {str(r.template_id): r for r in db_tpl_rows}
-        for tid, entry in planned_map.items():
+        total_planned_n = len(planned_map)
+        for p_idx, (tid, entry) in enumerate(planned_map.items()):
+            if p_idx % 200 == 0:
+                check_active_lifecycle(plan.scan_job_id)
+                report_lifecycle_progress(
+                    plan.scan_job_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei_validation",
+                    work_done=p_idx + 1,
+                    work_total=total_planned_n,
+                )
             db_row = db_tpl_map.get(tid)
             if db_row is None:
                 raise PlanIntegrityError(
@@ -2449,19 +3467,76 @@ def validate_plan_for_execution(
                     f"Planned template {tid!r} carries restricted operational tags in trusted catalog."
                 )
 
-            # Safe YAML path check (always enforced) + optional on-disk SHA-256 verification
+            # Safe YAML path check (always enforced) + stat-verified / parallel SHA-256 verification
             rel_norm = (entry.relative_path or "").replace("\\", "/")
-            if not rel_norm or os.path.isabs(rel_norm) or ".." in rel_norm.split("/"):
+            if (
+                not rel_norm
+                or any(ch in rel_norm for ch in ("\x00", "\r", "\n"))
+                or os.path.isabs(rel_norm)
+                or ".." in rel_norm.split("/")
+            ):
                 raise PlanIntegrityError(f"Unsafe template relative_path: {entry.relative_path!r}")
-            full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
-            if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
-                raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
-            if verify_template_hashes:
-                actual_h = _compute_sha256_file(full_t)
-                if actual_h != entry.content_hash:
-                    raise PlanIntegrityError(
-                        f"Template content hash mismatch for {tid}: expected={entry.content_hash}, actual={actual_h}"
-                    )
+            if not verify_template_hashes:
+                if verified_stat_map is not None and rel_norm in verified_stat_map:
+                    continue
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                continue
+
+            if live_stat_map is not None and verified_stat_map is not None:
+                cur_stat = live_stat_map.get(rel_norm)
+                if cur_stat is None:
+                    full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                    if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                        raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                    hash_check_candidates.append((tid, full_t, entry.content_hash))
+                    continue
+                expected_stat = verified_stat_map.get(rel_norm)
+                is_aged = (time.time_ns() - cur_stat[1]) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                if expected_stat is not None and cur_stat == expected_stat and is_aged:
+                    continue
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                hash_check_candidates.append((tid, full_t, entry.content_hash))
+            else:
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                matched_verified_stat = False
+                if verified_stat_map is not None:
+                    expected_stat = verified_stat_map.get(rel_norm)
+                    if expected_stat is not None:
+                        try:
+                            st = os.stat(full_t)
+                            cur_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                            cur_stat = (int(st.st_size), cur_mtime_ns)
+                            is_aged = (time.time_ns() - cur_mtime_ns) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                            if cur_stat == expected_stat and is_aged:
+                                matched_verified_stat = True
+                        except OSError:
+                            matched_verified_stat = False
+                if not matched_verified_stat:
+                    hash_check_candidates.append((tid, full_t, entry.content_hash))
+
+        if verify_template_hashes and hash_check_candidates:
+            max_workers = min(8, os.cpu_count() or 4)
+            if len(hash_check_candidates) <= 32 or max_workers <= 1:
+                for tid, full_t, exp_h in hash_check_candidates:
+                    actual_h = _compute_sha256_file(full_t)
+                    if actual_h != exp_h:
+                        raise PlanIntegrityError(
+                            f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                        )
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    paths_to_hash = [fp for _, fp, _ in hash_check_candidates]
+                    for (tid, _, exp_h), actual_h in zip(hash_check_candidates, pool.map(_compute_sha256_file, paths_to_hash)):
+                        if actual_h != exp_h:
+                            raise PlanIntegrityError(
+                                f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                            )
 
         # ISS-02: Execution group consistency, flags, target membership, and live SSRF recheck
         comp = plan.compatible_targets_and_inputs or {}
@@ -2487,6 +3562,7 @@ def validate_plan_for_execution(
         oast_avail = bool(plan.execution_requirements.get("oast_available", False))
 
         for grp in plan.planned_execution_groups:
+            check_active_lifecycle(plan.scan_job_id)
             if not grp.template_ids or len(grp.template_ids) != len(set(grp.template_ids)):
                 raise PlanIntegrityError(f"Group {grp.group_id} has empty or duplicate template_ids.")
 
@@ -2620,18 +3696,27 @@ def validate_plan_for_execution(
                 for nep in (ti.get("network_endpoints") or []):
                     candidates.append(str(nep))
 
+                plan_session_dir = session_dir or getattr(plan, "session_dir", None)
+                plan_target = str(
+                    (plan.authorized_target_scope or {}).get("primary_target")
+                    or getattr(plan, "target", "")
+                    or ""
+                ).strip()
                 for raw_c in candidates:
                     host = _extract_host(raw_c)
                     if not host:
                         continue
-                    if scopes and not _host_matches_scope(host, scopes):
-                        raise PlanIntegrityError(f"Execution recheck blocked out-of-scope host: {host!r}")
                     if host not in checked_hosts:
-                        is_loop = host in ("127.0.0.1", "localhost", "::1")
-                        if not (allow_loopback_for_tests and is_loop):
-                            safe, ssrf_msg = is_safe_host_or_ip(host)
-                            if not safe:
-                                raise PlanIntegrityError(f"Execution live SSRF recheck blocked '{host}': {ssrf_msg}")
+                        ok_auth, auth_err = is_host_authorized_for_session_assets(
+                            host,
+                            target_domain=plan_target,
+                            authorized_scopes=scopes,
+                            session_dir=plan_session_dir if (plan_session_dir and os.path.isdir(plan_session_dir)) else None,
+                            allow_loopback_for_tests=allow_loopback_for_tests,
+                            ssrf_check_fn=is_safe_host_or_ip,
+                        )
+                        if not ok_auth:
+                            raise PlanIntegrityError(f"Execution live SSRF/scope recheck blocked '{host}': {auth_err}")
                         checked_hosts.add(host)
 
         if grouped_template_ids_all != set(planned_map.keys()):
@@ -2649,8 +3734,13 @@ def validate_plan_for_execution(
             if not bool(plan.execution_requirements.get("headless_available", False)):
                 raise PlanIntegrityError("Plan includes headless execution group while headless_available=False.")
             if verify_live_headless or headless_service is not None:
+                check_active_lifecycle(plan.scan_job_id)
                 hl_svc = headless_service or HeadlessReadinessService()
-                hl_rep = hl_svc.check_readiness(force_refresh=True)
+                has_fresh_hl = bool(
+                    hasattr(hl_svc, "has_fresh_ready_report") and hl_svc.has_fresh_ready_report()
+                )
+                hl_rep = hl_svc.check_readiness(force_refresh=not has_fresh_hl)
+                check_active_lifecycle(plan.scan_job_id)
                 if not bool(getattr(hl_rep, "ready", False)):
                     raise PlanIntegrityError(
                         f"Headless runtime readiness failed at execution time: {getattr(hl_rep, 'blocking_reasons', [])}"
@@ -2708,6 +3798,13 @@ def persist_execution_manifest(
         "templates_executed_count": 0,
         "created_at": plan.created_at,
     }
+    if plan.planning_metrics:
+        summary_record["planning_metrics"] = plan.planning_metrics
+    _write_planning_metrics_sidecar(
+        session_dir,
+        plan.planning_metrics,
+        attempt_id=(plan.planning_metrics or {}).get("attempt_id"),
+    )
 
     db_recorded = False
     if scan_id:

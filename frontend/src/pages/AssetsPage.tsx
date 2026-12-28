@@ -24,6 +24,7 @@ interface AssetsPageProps {
   assets: AssetItem[];
   fixedScanId?: string;
   standaloneTool?: ToolId;
+  initialTab?: 'all' | AssetType;
   onOpenScanDetails: (scanId: string) => void;
   onRefresh?: () => void;
 }
@@ -32,6 +33,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   assets,
   fixedScanId,
   standaloneTool,
+  initialTab,
   onOpenScanDetails,
   onRefresh,
 }) => {
@@ -54,10 +56,16 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const defaultTab: 'all' | AssetType =
     standaloneTool && visibleAssetTypes.length === 1 ? visibleAssetTypes[0] : 'all';
 
-  const [tab, setTab] = useState<'all' | AssetType>(defaultTab);
+  const [tab, setTab] = useState<'all' | AssetType>(initialTab || defaultTab);
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | ScopeStatus>('all');
   const [drawerAsset, setDrawerAsset] = useState<AssetItem | null>(null);
+
+  useEffect(() => {
+    if (initialTab && (!standaloneTool || initialTab === 'all' || visibleAssetTypes.includes(initialTab))) {
+      setTab(initialTab);
+    }
+  }, [initialTab, standaloneTool, visibleAssetTypes]);
 
   useEffect(() => {
     if (standaloneTool) {
@@ -105,41 +113,71 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     <div className="space-y-4">
       {/* Summary Cards */}
       <div className={summaryGridClass}>
-        <div className="enterprise-card p-3">
+        <button
+          type="button"
+          onClick={() => setTab(standaloneTool && visibleAssetTypes.length === 1 ? visibleAssetTypes[0] : 'all')}
+          className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+            tab === 'all' ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+          }`}
+        >
           <div className="text-slate-500">Total Asset Observations</div>
           <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{scopedAssets.length}</div>
-        </div>
+        </button>
         {visibleAssetTypes.includes('domain') && (
-          <div className="enterprise-card p-3">
+          <button
+            type="button"
+            onClick={() => setTab('domain')}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              tab === 'domain' ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="text-slate-500">Subdomains</div>
             <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">
               {scopedAssets.filter((a) => a.type === 'domain').length}
             </div>
-          </div>
+          </button>
         )}
         {visibleAssetTypes.includes('host_port') && (
-          <div className="enterprise-card p-3">
+          <button
+            type="button"
+            onClick={() => setTab('host_port')}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              tab === 'host_port' ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="text-slate-500">Open Ports</div>
             <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
               {scopedAssets.filter((a) => a.type === 'host_port').length}
             </div>
-          </div>
+          </button>
         )}
         {visibleAssetTypes.includes('web_service') && (
-          <div className="enterprise-card p-3">
+          <button
+            type="button"
+            onClick={() => setTab('web_service')}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              tab === 'web_service' ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="text-slate-500">Web Services</div>
             <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">
               {scopedAssets.filter((a) => a.type === 'web_service').length}
             </div>
-          </div>
+          </button>
         )}
         {visibleAssetTypes.includes('api_endpoint') && (
-          <div className="enterprise-card p-3">
+          <button
+            type="button"
+            onClick={() => setTab('api_endpoint')}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              tab === 'api_endpoint' ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="text-slate-500">API Endpoints</div>
             <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">
               {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
             </div>
-          </div>
+          </button>
         )}
       </div>
 

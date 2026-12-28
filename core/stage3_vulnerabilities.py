@@ -11,10 +11,23 @@ from urllib.parse import urlparse, urljoin, urlunparse
 import requests
 import urllib3
 import yaml
-from typing import List, Dict, Any, Tuple, Optional, Set
+from typing import List, Dict, Any, Tuple, Optional, Set, Sequence
+from celery.exceptions import SoftTimeLimitExceeded
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-from core.runner import run_docker_tool, run_local_tool, is_docker_available, is_scan_cancelled, ScanCancelledException
+from core.runner import (
+    run_docker_tool,
+    run_local_tool,
+    is_docker_available,
+    is_scan_cancelled,
+    ScanCancelledException,
+    check_active_lifecycle,
+    is_lifecycle_abort_exception,
+    report_lifecycle_progress,
+    submit_with_execution_context,
+    get_active_lease_manager,
+)
+from core.scan_lifecycle import ScanStalledError
 from core.session import update_status
 from core.cvss_validator import normalize_wapiti_level, normalize_nuclei_severity
 from core.target_prioritizer import prioritize_urls, prioritize_hosts, prioritize_dict_records
@@ -54,8 +67,8 @@ from core.nuclei_standalone import (
 WAPITI_DOCKER_IMAGE = "yemscan/wapiti:3.3.2"
 WAPITI_ENGINE_VERSION = "3.3.2"
 WAPITI_BUILD_VARIANT = "yemscan-safe1"
-WAPITI_PATCHES = ["no-form-submission-safe-profile"]
-WAPITI_EXPECTED_IMAGE_ID = "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1"
+WAPITI_PATCHES = ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl", "spa-headless-crawl-fix"]
+WAPITI_EXPECTED_IMAGE_ID = "sha256:c36c0b4cd13ca062d0a6b86c143c8878868169f3dfd73b81fccf70bb509acca6"
 WAPITI_REPO_DIGEST = None
 
 class WapitiImageIdentityError(RuntimeError):
@@ -87,6 +100,10 @@ def verify_wapiti_image_identity(
             return True
         known_valid_ids = {
             expected_image_id,
+            "sha256:c36c0b4cd13ca062d0a6b86c143c8878868169f3dfd73b81fccf70bb509acca6",
+            "sha256:85494a69364943aa2627f07e75e389a4b434eec85b54e8207397de4f2b889a7c",
+            "sha256:189ef1d2055baf7d9d587d9a9b4699947a6fc24daceb4558f917b987aa22c0fb",
+            "sha256:724b6edce7b3391d55d98b0a321d4fc0e5c0460ba84ba8dd73d2b5c0241e6973",
             "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1",
             "sha256:47b67f24f34eed3f93fffea8d6ae56f3fec5b2d4044451bc2e1e910694097d84"
         }
@@ -101,6 +118,72 @@ def verify_wapiti_image_identity(
         if isinstance(ex, WapitiImageIdentityError):
             raise
         return True
+
+
+_WAPITI_HEADLESS_PROBE_CACHE: Dict[str, Dict[str, Any]] = {}
+_WAPITI_HEADLESS_PROBE_SCRIPT = (
+    "import asyncio\n"
+    "from playwright.async_api import async_playwright\n"
+    "async def _probe():\n"
+    "    async with async_playwright() as pw:\n"
+    "        browser = await pw.firefox.launch(headless=True)\n"
+    "        page = await browser.new_page()\n"
+    "        await page.goto('about:blank')\n"
+    "        await browser.close()\n"
+    "asyncio.run(_probe())\n"
+    "print('WAPITI_HEADLESS_READY')\n"
+)
+
+
+def verify_wapiti_headless_readiness(image: str = WAPITI_DOCKER_IMAGE) -> Dict[str, Any]:
+    """
+    Verifies Playwright Firefox can actually launch inside an ephemeral, network-isolated,
+    resource-bounded container before enabling `--headless hidden`. Cached per immutable image ID.
+    """
+    if not is_docker_available():
+        return {"ready": False, "reason": "docker_unavailable"}
+    try:
+        verify_wapiti_image_identity(image)
+    except Exception as exc:
+        return {"ready": False, "reason": f"image_identity_unverified:{type(exc).__name__}"}
+
+    import subprocess
+    try:
+        inspect_res = subprocess.run(
+            ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        image_id = inspect_res.stdout.strip() or image
+    except Exception:
+        image_id = image
+
+    if image_id in _WAPITI_HEADLESS_PROBE_CACHE:
+        return dict(_WAPITI_HEADLESS_PROBE_CACHE[image_id])
+
+    probe_name = f"ys_wapiti_hl_probe_{os.getpid()}"
+    cmd = [
+        "docker", "run", "--rm", "--name", probe_name,
+        "--network", "none",
+        "--memory", "768m", "--cpus", "1.0", "--pids-limit", "256",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--entrypoint", "python3", image, "-c", _WAPITI_HEADLESS_PROBE_SCRIPT,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode == 0 and "WAPITI_HEADLESS_READY" in (proc.stdout or ""):
+            report = {"ready": True, "browser": "firefox", "network_isolated_probe": True}
+        else:
+            from core.runtime_diagnostics import redact_diagnostic_text
+            detail = redact_diagnostic_text(((proc.stderr or "") + "\n" + (proc.stdout or "")).strip(), max_chars=200)
+            report = {"ready": False, "reason": f"firefox_launch_failed_rc_{proc.returncode}", "detail": detail}
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", probe_name], capture_output=True, timeout=15)
+        report = {"ready": False, "reason": "firefox_probe_timeout"}
+    except Exception as exc:
+        report = {"ready": False, "reason": f"firefox_probe_error:{type(exc).__name__}"}
+
+    _WAPITI_HEADLESS_PROBE_CACHE[image_id] = dict(report)
+    return report
 
 
 def write_nuclei_template_manifest(session_dir: str) -> Dict[str, Any]:
@@ -136,7 +219,7 @@ def write_nuclei_template_manifest(session_dir: str) -> Dict[str, Any]:
         manifest["total_templates_evaluated"] = stats.get("total_categorized", 0)
         manifest["invariant_holds"] = stats.get("invariant_holds", True)
     except Exception as e:
-        print(f"[-] ملاحظة: تعذر استخراج manifest الآمن: {e}", flush=True)
+        print(f"[-] Note: could not extract safe manifest: {e}", flush=True)
 
     manifest_path = os.path.join(session_dir, "nuclei_template_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -188,7 +271,7 @@ def plan_sequential_nuclei_execution(
         )
     return plan
 
-def clean_nuclei_session_artifacts(session_dir: str) -> None:
+def clean_nuclei_session_artifacts(session_dir: str, preserve_batch_checkpoints: bool = False) -> None:
     """Removes any stale artifacts from prior Nuclei runs in the session directory."""
     artifacts = [
         "nuclei_targets.txt",
@@ -200,6 +283,8 @@ def clean_nuclei_session_artifacts(session_dir: str) -> None:
         "nuclei_safe_manifest.json",
         "nuclei_safe_manifest.txt",
         "nuclei_scan_plan.json",
+        "nuclei_execution_manifest.json",
+        "nuclei_execution_result.json",
     ]
     for filename in artifacts:
         fp = os.path.join(session_dir, filename)
@@ -208,6 +293,11 @@ def clean_nuclei_session_artifacts(session_dir: str) -> None:
                 os.remove(fp)
             except Exception:
                 pass
+
+    if not preserve_batch_checkpoints:
+        cp_dir = os.path.join(session_dir, "nuclei_batch_checkpoints")
+        if os.path.isdir(cp_dir):
+            shutil.rmtree(cp_dir, ignore_errors=True)
 
     # Also clean profile-specific files
     if os.path.exists(session_dir):
@@ -220,6 +310,144 @@ def clean_nuclei_session_artifacts(session_dir: str) -> None:
                         pass
         except Exception:
             pass
+
+
+def _preserve_prior_partial_nuclei_findings(session_dir: str) -> None:
+    """Archives verified partial Nuclei findings from an interrupted slice before cleaning artifacts."""
+    meta_path = os.path.join(session_dir, "nuclei_metadata.json")
+    find_path = os.path.join(session_dir, "nuclei_findings.json")
+    if not (os.path.isfile(meta_path) and os.path.isfile(find_path)):
+        return
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = json.load(mf) or {}
+        if str(meta.get("status") or "").strip().lower() not in ("timed_out", "cancelled", "partial_success", "partial"):
+            return
+        if meta.get("execution_evidence_complete") is True:
+            return
+        with open(find_path, "r", encoding="utf-8") as ff:
+            items = json.load(ff)
+        if not isinstance(items, list) or not items:
+            return
+        valid = [it for it in items if _has_valid_nuclei_evidence(it)]
+        if valid:
+            from core.fs_utils import atomic_write_json
+            atomic_write_json(
+                os.path.join(session_dir, "nuclei_prior_partial_findings.json"),
+                {"attempt_id": meta.get("attempt_id"), "findings": valid},
+                ensure_ascii=False,
+            )
+    except Exception:
+        pass
+
+
+def load_verified_nuclei_batch_checkpoint_findings(
+    session_dir: str,
+    active_db: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Loads strictly verified findings from completed per-batch checkpoints in
+    `nuclei_batch_checkpoints/batch_*.json` (Fail-Closed per file).
+
+    A checkpoint file is accepted ONLY if:
+      - it is valid JSON dict with `schema_version == "1.0"`,
+      - `batch_fingerprint` is non-empty and matches filename `batch_<fp[:24]>.json`,
+      - `evidence.status == "completed"` and `evidence.evidence_complete is True`,
+      - `findings` is a list of valid findings with Nuclei evidence.
+    """
+    if not session_dir:
+        return []
+    cp_dir = os.path.join(session_dir, "nuclei_batch_checkpoints")
+    if not os.path.isdir(cp_dir):
+        return []
+    collected: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    needs_norm = False
+    try:
+        entries = sorted(os.listdir(cp_dir))
+    except Exception:
+        return []
+    for fname in entries:
+        if not (fname.startswith("batch_") and fname.endswith(".json")):
+            continue
+        fpath = os.path.join(cp_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8") as cf:
+                cp = json.load(cf)
+            if not isinstance(cp, dict):
+                continue
+            if str(cp.get("schema_version") or "") != "1.0":
+                continue
+            fp = str(cp.get("batch_fingerprint") or "").strip()
+            if not fp or fname != f"batch_{fp[:24]}.json":
+                continue
+            ev = cp.get("evidence")
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("status") or "").strip().lower() != "completed":
+                continue
+            if ev.get("evidence_complete") is not True:
+                continue
+            items = cp.get("findings")
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if not isinstance(it, dict) or not _has_valid_nuclei_evidence(it):
+                    continue
+                tid = str(it.get("template_id") or it.get("id") or "")
+                url = str(it.get("matched_at") or it.get("url") or "")
+                mn = str(it.get("matcher_name") or "")
+                key = (tid, url, mn)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not (it.get("id") and it.get("url") and it.get("tool")):
+                    needs_norm = True
+                collected.append(dict(it))
+        except Exception:
+            continue
+    if collected and needs_norm:
+        try:
+            return _normalize_nuclei_findings_bounded(collected, active_db=active_db, max_seconds=8.0)
+        except Exception:
+            pass
+    return collected
+
+
+def _merge_prior_partial_nuclei_findings(session_dir: str, findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merges verified partial findings preserved from earlier interrupted slices and completed batch checkpoints without duplicates."""
+    prior: List[Dict[str, Any]] = []
+    prior_path = os.path.join(session_dir, "nuclei_prior_partial_findings.json")
+    if os.path.isfile(prior_path):
+        try:
+            with open(prior_path, "r", encoding="utf-8") as pf:
+                loaded = (json.load(pf) or {}).get("findings") or []
+            if isinstance(loaded, list):
+                prior.extend(loaded)
+        except Exception:
+            pass
+    cp_findings = load_verified_nuclei_batch_checkpoint_findings(session_dir)
+    if cp_findings:
+        prior.extend(cp_findings)
+    if not prior:
+        return findings
+    merged: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for item in prior + list(findings or []):
+        if not isinstance(item, dict) or not _has_valid_nuclei_evidence(item):
+            continue
+        key = (
+            str(item.get("template_id") or item.get("id") or ""),
+            str(item.get("matched_at") or item.get("url") or ""),
+            str(item.get("matcher_name") or ""),
+        )
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
 
 def get_nuclei_templates_info() -> List[Dict[str, Any]]:
     """Returns metadata for all available Nuclei templates in the library."""
@@ -450,7 +678,7 @@ def extract_technologies_from_httpx(session_dir: str) -> Dict[str, Any]:
                         if "nginx" in prod:
                             nginx_detected = True
         except Exception as e:
-            print(f"[-] خطأ أثناء استخراج التقنيات من HTTPX: {e}", flush=True)
+            print(f"[-] Error extracting technologies from HTTPX: {e}", flush=True)
 
     # Base universal categories applicable to all black-box targets:
     selected_categories = ["cves", "vulnerabilities", "exposures"]
@@ -500,14 +728,14 @@ def extract_technologies_list(session_dir: str) -> List[str]:
     profile = extract_technologies_from_httpx(session_dir)
     return profile.get("all_tech", []) or profile.get("detected_tech", [])
 
-def prepare_nuclei_targets(session_dir: str) -> List[str]:
+def prepare_nuclei_targets(session_dir: str, preserve_batch_checkpoints: bool = False) -> List[str]:
     """
     Extracts and normalizes unique Root Origins (scheme://hostname[:port])
     sourced strictly from active_urls.txt (or active_urls.json) to feed into Nuclei.
     Ensures clean slate before generating targets and enforces invariant zero handling.
     """
-    print("[*] جاري استخراج وتجهيز النطاقات الأساسية لتوجيه محرك Nuclei...", flush=True)
-    clean_nuclei_session_artifacts(session_dir)
+    print("[*] Extracting and preparing base target origins for Nuclei...", flush=True)
+    clean_nuclei_session_artifacts(session_dir, preserve_batch_checkpoints=bool(preserve_batch_checkpoints))
 
     raw_urls: List[str] = []
     active_urls_file = os.path.join(session_dir, "active_urls.txt")
@@ -553,7 +781,8 @@ def prepare_nuclei_targets(session_dir: str) -> List[str]:
                 target_domain = json.load(sf).get("target_domain", "")
         except Exception:
             pass
-    clean_dom = target_domain.split(":")[0].strip().lower() if target_domain else ""
+    from core.target_validator import extract_normalized_host
+    clean_dom = extract_normalized_host(target_domain)
     if clean_dom and final_targets:
         final_targets = prioritize_urls(final_targets, clean_dom)
 
@@ -603,10 +832,10 @@ def prepare_nuclei_targets(session_dir: str) -> List[str]:
             json.dump(metadata, mf, ensure_ascii=False, indent=2)
         with open(os.path.join(session_dir, "nuclei_findings.json"), "w", encoding="utf-8") as ff:
             json.dump([], ff, ensure_ascii=False, indent=2)
-        print("[!] لم يتم العثور على أهداف ويب نشطة لتشغيل Nuclei.", flush=True)
+        print("[!] No live web targets found for Nuclei.", flush=True)
         return []
 
-    print(f"[+] تم استخراج وتجهيز {len(final_targets)} أهداف جذرية نظيفة لـ Nuclei: {', '.join(final_targets[:5])}", flush=True)
+    print(f"[+] Prepared {len(final_targets)} clean root target(s) for Nuclei: {', '.join(final_targets[:5])}", flush=True)
     return final_targets
 
 def _normalize_template_tags(tpl: Dict[str, Any]) -> Set[str]:
@@ -639,7 +868,7 @@ def run_native_nuclei_fallback(
     Focuses intelligently on detected technologies and strictly on CRITICAL, HIGH, and MEDIUM severities.
     Uses ThreadPoolExecutor to run template checks concurrently across targets in 1-3 seconds.
     """
-    print("[*] تشغيل المحرك المباشر الذكي فائق السرعة لفحص قوالب Nuclei (تركيز على الخطورة الحرجة والعالية والمتوسطة)...", flush=True)
+    print("[*] Starting fast direct Nuclei template runner (focusing on critical, high, and medium severity)...", flush=True)
     findings = []
     findings_lock = threading.Lock()
     all_tpls = get_nuclei_templates_info()
@@ -839,15 +1068,18 @@ def run_native_nuclei_fallback(
         tasks = []
         with ThreadPoolExecutor(max_workers=12) as executor:
             for target in sample_targets:
+                check_active_lifecycle(scan_id)
                 for tpl, tpl_tags in filtered_tpls:
                     if scan_id and is_scan_cancelled(scan_id):
                         break
-                    tasks.append(executor.submit(check_target_with_template, target, tpl, tpl_tags))
+                    tasks.append(submit_with_execution_context(executor, check_target_with_template, target, tpl, tpl_tags))
 
             for future in as_completed(tasks):
                 try:
                     future.result()
-                except Exception:
+                except Exception as _f_exc:
+                    if is_lifecycle_abort_exception(_f_exc):
+                        raise
                     pass
     finally:
         http_session.close()
@@ -987,8 +1219,8 @@ def _legacy_parse_nuclei_json_output(
                 "matcher_name": record.get("matcher-name") or record.get("matcher_name"),
                 "extracted_results": record.get("extracted-results") or record.get("extracted_results"),
                 "curl_command": record.get("curl-command") or record.get("curl_command"),
-                "request": record.get("request"),
-                "response": record.get("response"),
+                "request": record.get("request").replace("\x00", "") if isinstance(record.get("request"), str) else record.get("request"),
+                "response": record.get("response").replace("\x00", "") if isinstance(record.get("response"), str) else record.get("response"),
                 "description": description or f"تم اكتشاف مطابقة للقالب {template_id} على الهدف.",
                 "remediation": remediation or "مراجعة إعدادات الأمان وتطبيق التحديثات الموصى بها.",
                 "tags": tags_list,
@@ -1011,23 +1243,1039 @@ def _legacy_parse_nuclei_json_output(
 
     return findings, counts
 
+def _write_comprehensive_nuclei_outputs(
+    session_dir: str,
+    findings: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+    execution_result_summary: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Persist normalized Nuclei findings, metadata, and execution accounting safely."""
+    from core.fs_utils import atomic_write_json
+    atomic_write_json(os.path.join(session_dir, "nuclei_findings.json"), findings, ensure_ascii=False)
+    atomic_write_json(os.path.join(session_dir, "nuclei_metadata.json"), metadata, ensure_ascii=False)
+    if execution_result_summary is not None:
+        atomic_write_json(os.path.join(session_dir, "nuclei_execution_result.json"), execution_result_summary, ensure_ascii=False)
+
+
+DEFAULT_COMPREHENSIVE_HTTP_BATCH_SIZE = 450
+MIN_COMPREHENSIVE_HTTP_BATCH_SIZE = 50
+
+
+def _resolve_comprehensive_http_batch_size(max_cap: int) -> int:
+    """Resolve safe Nuclei HTTP batch size from optional env override clamped to [50, max_cap]."""
+    raw = (os.getenv("YEMENSCAN_NUCLEI_HTTP_BATCH_SIZE") or "").strip()
+    if not raw:
+        return min(DEFAULT_COMPREHENSIVE_HTTP_BATCH_SIZE, max_cap)
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return min(DEFAULT_COMPREHENSIVE_HTTP_BATCH_SIZE, max_cap)
+    return max(MIN_COMPREHENSIVE_HTTP_BATCH_SIZE, min(max_cap, parsed))
+
+
+def _build_comprehensive_batch_policy(
+    profile_cfg: Dict[str, Any],
+    session_dir: str,
+    is_lab: bool,
+    eff_network_mode: Optional[str],
+    batch_policy: Optional[Any] = None,
+    external_egress_ctrl: Optional[Any] = None,
+    planned_pairs_hint: int = 0,
+):
+    """Build bounded `ExecutionBatchPolicy` for sequential Nuclei execution."""
+    if batch_policy is not None:
+        return batch_policy
+
+    from core.nuclei_execution_engine import (
+        EgressControllerSpec,
+        ExecutionBatchPolicy,
+        MAX_SAFE_BATCH_TIMEOUT_SECONDS,
+        MAX_SAFE_BULK_SIZE,
+        MAX_SAFE_CONCURRENCY,
+        MAX_SAFE_RATE_LIMIT,
+        MAX_SAFE_REQUEST_TIMEOUT_SECONDS,
+        MAX_SAFE_TEMPLATES_PER_BATCH,
+        MAX_SAFE_TOTAL_TIMEOUT_SECONDS,
+    )
+
+    rl = max(1, min(MAX_SAFE_RATE_LIMIT, int(profile_cfg.get("nuclei_rate_limit", 35))))
+    conc = max(1, min(MAX_SAFE_CONCURRENCY, int(profile_cfg.get("nuclei_concurrency", 10))))
+    bulk = max(1, min(MAX_SAFE_BULK_SIZE, int(profile_cfg.get("nuclei_bulk_size", conc))))
+    req_to = max(1, min(MAX_SAFE_REQUEST_TIMEOUT_SECONDS, int(profile_cfg.get("nuclei_timeout", 15))))
+    retries = max(0, min(3, int(profile_cfg.get("nuclei_retries", 2))))
+    batch_to = max(
+        int(profile_cfg.get("container_timeout_nuclei_min", 600)),
+        min(
+            MAX_SAFE_BATCH_TIMEOUT_SECONDS,
+            int(profile_cfg.get("container_timeout_nuclei_max", 1800)),
+        ),
+    )
+    batch_to = max(60, min(MAX_SAFE_BATCH_TIMEOUT_SECONDS, batch_to))
+    base_total_to = int(profile_cfg.get("nuclei_total_timeout", 21600))
+    if bool(profile_cfg.get("uncapped_templates", False)) and planned_pairs_hint > 0:
+        adaptive_total_to = max(base_total_to, 3600 + int(planned_pairs_hint) // 2)
+    else:
+        adaptive_total_to = base_total_to
+    total_to = max(
+        batch_to,
+        min(MAX_SAFE_TOTAL_TIMEOUT_SECONDS, adaptive_total_to),
+    )
+
+    egress_ctrl = None
+    iso_net = eff_network_mode if (is_lab and eff_network_mode) else None
+    if is_lab:
+        egress_net = (os.getenv("YEMENSCAN_LAB_EGRESS_NETWORK") or "").strip()
+        ctrl_id = (os.getenv("YEMENSCAN_EGRESS_CONTROLLER_ID") or "").strip()
+        ctrl_ep = (os.getenv("YEMENSCAN_EGRESS_CONTROL_ENDPOINT") or "").strip()
+        if egress_net and ctrl_id and ctrl_ep:
+            egress_ctrl = EgressControllerSpec(
+                network_name=egress_net,
+                proxy_endpoint=ctrl_ep,
+                enforced_protocols=("http", "dns", "javascript", "ssl", "network", "headless"),
+                controller_id=ctrl_id,
+            )
+            iso_net = egress_net
+    elif external_egress_ctrl is not None:
+        egress_ctrl = external_egress_ctrl
+        iso_net = external_egress_ctrl.network_name
+
+    return ExecutionBatchPolicy(
+        max_templates_per_batch=_resolve_comprehensive_http_batch_size(MAX_SAFE_TEMPLATES_PER_BATCH),
+        rate_limit=rl,
+        concurrency=conc,
+        bulk_size=bulk,
+        request_timeout_seconds=req_to,
+        retries_per_request=retries,
+        batch_timeout_seconds=batch_to,
+        total_execution_timeout_seconds=total_to,
+        require_egress_isolation=True,
+        isolated_egress_network=iso_net,
+        egress_controller=egress_ctrl,
+        retain_unredacted_raw=False,
+        preserve_redacted_artifacts_dir=os.path.join(session_dir, "nuclei_redacted_artifacts"),
+    )
+
+
+def _has_valid_nuclei_evidence(item: Any) -> bool:
+    """Validates that a raw or normalized Nuclei finding has core identifying evidence."""
+    if not isinstance(item, dict):
+        return False
+    ident = str(item.get("template_id") or item.get("template-id") or item.get("id") or "").strip()
+    loc = str(item.get("matched_at") or item.get("matched-at") or item.get("url") or item.get("host") or "").strip()
+    return bool(ident and loc)
+
+
+def _normalize_nuclei_findings_bounded(
+    raw_findings: Sequence[Dict[str, Any]],
+    active_db: Optional[Any] = None,
+    max_seconds: float = 8.0,
+) -> List[Dict[str, Any]]:
+    """
+    Normalizes validated Nuclei findings within a bounded time budget (no network requests).
+    Rejects malformed items lacking core template/target evidence and deduplicates safely.
+    """
+    if not raw_findings:
+        return []
+    from core.vuln_normalizer import normalize_vulnerability
+    from sqlalchemy import inspect as sa_inspect
+
+    enrich_db = None
+    try:
+        if active_db is not None and sa_inspect(active_db.get_bind()).has_table("vulnerability_catalog") is True:
+            enrich_db = active_db
+    except Exception:
+        enrich_db = None
+
+    deadline = time.monotonic() + max(0.5, float(max_seconds or 8.0))
+    norm_keys = (
+        "scanner_severity", "cvss_severity", "effective_severity", "severity_source",
+        "is_api_context", "cve_id", "cve_ids", "cve_status", "finding_category",
+        "cwe_id", "cwe_ids", "scanner_cwe_ids", "cwe_status", "cwe_mapping_source",
+        "cwe_mapping_method", "cwe_mapping_usage", "cwe_review_notes",
+        "cwe_assessments", "csp_violation_types", "nvd_cwe_placeholders",
+        "cvss_score", "cvss_vector", "cvss_version", "cvss_source",
+        "cvss_source_type", "cvss_status", "cvss_assessments",
+        "scanner_cvss_score", "scanner_cvss_vector", "scanner_cvss_version",
+        "scanner_cvss_source", "scanner_cvss_reference_url",
+        "scanner_cvss_trusted", "scanner_cvss_display_eligible",
+        "scanner_cvss_validation_status", "scanner_epss_score",
+        "scanner_epss_percentile", "owasp_category", "owasp_2025_categories",
+        "owasp_2021_categories", "owasp_api_category", "owasp_api_2023_categories",
+        "owasp_mappings_detail", "owasp_mapping_version", "owasp_mapping_source",
+        "owasp_mapping_method", "owasp_status", "is_cisa_kev", "kev_status",
+        "cisa_kev_date_added", "cisa_kev_due_date", "cisa_ransomware_use",
+        "epss_score", "epss_percentile", "epss_date", "epss_status",
+        "enrichment_status", "enrichment_source", "fingerprint",
+    )
+    findings: List[Dict[str, Any]] = []
+    seen: set = set()
+    for f_item in raw_findings:
+        if time.monotonic() >= deadline:
+            break
+        if not _has_valid_nuclei_evidence(f_item):
+            continue
+        ident = str(f_item.get("template_id") or f_item.get("template-id") or f_item.get("id") or "").strip().lower()
+        loc = str(f_item.get("matched_at") or f_item.get("matched-at") or f_item.get("url") or f_item.get("host") or "").strip().lower()
+        matcher = str(f_item.get("matcher_name") or f_item.get("matcher-name") or "").strip().lower()
+        dedupe_key = (ident, loc, matcher)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        enriched_f = dict(f_item)
+        if not enriched_f.get("id") and ident:
+            enriched_f["id"] = str(f_item.get("template_id") or f_item.get("template-id") or "").strip()
+        if not enriched_f.get("url") and loc:
+            enriched_f["url"] = str(f_item.get("matched_at") or f_item.get("matched-at") or f_item.get("host") or "").strip()
+        if not enriched_f.get("source"):
+            enriched_f["source"] = "nuclei"
+        try:
+            norm_f = normalize_vulnerability(enriched_f, db=enrich_db)
+            for k in norm_keys:
+                if k in norm_f:
+                    enriched_f[k] = norm_f[k]
+            enriched_f["severity"] = norm_f.get("effective_severity") or enriched_f.get("severity") or "UNKNOWN"
+            if norm_f.get("standard_remediation"):
+                enriched_f["standard_remediation"] = norm_f["standard_remediation"]
+            enriched_f["enrichment_snapshot_type"] = "initial_local_normalization"
+        except Exception:
+            pass
+        findings.append(enriched_f)
+    return findings
+
+
+def _build_comprehensive_nuclei_metadata(
+    *,
+    scan_profile: str,
+    auth_mode: str,
+    owner_str: str,
+    run_res: Any,
+    plan: Any,
+    targets: Sequence[str],
+    findings: Sequence[Dict[str, Any]],
+    exec_reqs: Dict[str, Any],
+    cov: Dict[str, Any],
+    start_ts: Optional[float],
+    attempt_id: Optional[str] = None,
+    fencing_token: Optional[int] = None,
+    extra: Optional[Dict[str, Any]] = None,
+    waf_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Builds consistent Nuclei execution metadata for completed, partial, and cancelled runs."""
+    acct = run_res.template_accounting
+    pcounts = dict(run_res.finding_parser_counts or {})
+    meta = {
+        "tool": "nuclei",
+        "scan_profile": scan_profile,
+        "sequential_policy": scan_profile,
+        "selection_strategy": "comprehensive_sequential",
+        "authorization_mode": auth_mode,
+        "owner_id": owner_str,
+        "repository_version_id": run_res.repository_version_id,
+        "engine_version": run_res.nuclei_engine_version,
+        "engine_digest": run_res.nuclei_image_digest,
+        "templates_version": run_res.upstream_templates_version,
+        "templates_commit": plan.upstream_templates_commit,
+        "classification_policy_version": plan.classification_policy_version,
+        "input_count": len(targets),
+        "profile_count": len(plan.planned_execution_groups),
+        "waf_bypassed": False,
+        "origin_ip": None,
+        "resolved_to_origin": False,
+        "waf_provider": (waf_info or {}).get("waf_provider", "None detected"),
+        "is_behind_waf": bool((waf_info or {}).get("is_behind_waf", False)),
+        "cdn_detected": bool((waf_info or {}).get("cdn_detected", False)),
+        "waf_routing_policy": "direct_unmodified",
+        "eligible_templates_count": acct.eligible_templates_count,
+        "selected_template_count": acct.planned_templates_count,
+        "planned_templates_count": acct.planned_templates_count,
+        "blocked_templates_count": acct.blocked_templates_count,
+        "planned_pairs_count": run_res.planned_pairs_count,
+        "submitted_pairs_count": run_res.submitted_pairs_count,
+        "submitted_templates_count": acct.submitted_templates_count,
+        "verified_executed_templates_count": acct.verified_executed_templates_count,
+        "verified_errored_templates_count": acct.verified_errored_templates_count,
+        "unverified_execution_templates_count": acct.unverified_execution_templates_count,
+        "matched_templates_count": acct.matched_templates_count,
+        "detected_findings_count": acct.detected_findings_count,
+        "execution_evidence_complete": acct.execution_evidence_complete,
+        "loaded_by_engine_aggregate": acct.loaded_by_engine_aggregate,
+        "runtime_blocked_templates_count": acct.runtime_blocked_templates_count,
+        "unprocessed_batches_count": acct.unprocessed_batches_count,
+        "total_errors_count": getattr(run_res, "total_errors_count", None),
+        "evidence_notes": list(acct.evidence_notes or []),
+        "raw_count": pcounts.get("raw_count", 0),
+        "valid_count": pcounts.get("valid_count", 0),
+        "invalid_count": pcounts.get("invalid_count", 0),
+        "duplicate_count": pcounts.get("duplicate_count", 0),
+        "out_of_scope_count": pcounts.get("out_of_scope_count", 0),
+        "finding_count": len(findings),
+        "egress_isolation_mode": run_res.egress_isolation_mode,
+        "egress_isolation_enforced": run_res.egress_isolation_enforced,
+        "egress_verification_detail": run_res.egress_verification_detail,
+        "oast_status": exec_reqs.get("oast_status", "unavailable_no_self_hosted_server"),
+        "oast_blocked_templates_count": int(exec_reqs.get("oast_blocked_templates_count", 0) or 0),
+        "artifact_classification": run_res.artifact_classification,
+        "unencrypted_raw_retention_supported": run_res.unencrypted_raw_retention_supported,
+        "redacted_artifacts_dir": run_res.redacted_artifacts_dir,
+        "cleanup_completed": run_res.cleanup_completed,
+        "execution_requirements": exec_reqs,
+        "coverage_statistics": cov,
+        "deduplicated_mirror_origins": list((getattr(plan, "compatible_targets_and_inputs", None) or {}).get("deduplicated_mirror_origins") or []),
+        "safety_policy_summary": {
+            "authorization_mode": auth_mode,
+            "policy_scope": "local_lab_isolated" if auth_mode == "local_lab" else "public_non_destructive",
+            "time_delay_max_safe_seconds": 10.0,
+            "safety_restricted_count": int(((cov.get("blocking_by_category") or {}).get("safety_policy_restricted")) or 0),
+            "blocking_by_reason": dict(cov.get("blocking_by_reason") or {}),
+        },
+        "errors": list(run_res.errors or []),
+        "error": "; ".join(run_res.errors[:3]) if run_res.errors else None,
+        "status": run_res.status.value,
+        "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+    }
+    if attempt_id:
+        meta["attempt_id"] = attempt_id
+    if fencing_token is not None:
+        meta["fencing_token"] = int(fencing_token)
+    if isinstance(extra, dict):
+        meta.update(extra)
+    return meta
+
+
+def _safe_perf_counter() -> Optional[float]:
+    try:
+        value = float(time.perf_counter())
+        return value if value == value and abs(value) != float("inf") else None
+    except Exception:
+        return None
+
+
+def _safe_monotonic() -> Optional[float]:
+    try:
+        value = float(time.monotonic())
+        return value if value == value and abs(value) != float("inf") else None
+    except Exception:
+        return None
+
+
+def _elapsed_ms_since(start: Optional[float]) -> Optional[float]:
+    end = _safe_perf_counter()
+    if start is None or end is None:
+        return None
+    try:
+        return round(max(0.0, (end - start) * 1000.0), 3)
+    except Exception:
+        return None
+
+
+def _elapsed_seconds_since(start: Optional[float]) -> float:
+    end = _safe_monotonic()
+    if start is None or end is None:
+        return 0.0
+    try:
+        return round(max(0.0, end - start), 2)
+    except Exception:
+        return 0.0
+
+
+def _record_phase_ms(phases: Dict[str, float], name: str, start: Optional[float]) -> None:
+    elapsed = _elapsed_ms_since(start)
+    if elapsed is not None:
+        phases[name] = elapsed
+
+
+def run_comprehensive_sequential_nuclei(
+    session_dir: str,
+    scan_id: Optional[str] = None,
+    scan_profile: str = "comprehensive",
+    *,
+    db: Optional[Any] = None,
+    execution_engine: Optional[Any] = None,
+    batch_policy: Optional[Any] = None,
+    repository_version_id: Optional[str] = None,
+    allow_loopback_for_tests: bool = False,
+    verify_server_headless: bool = True,
+    resume: bool = False,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """
+    Phase 7.3.3 Sequential Integration entrypoint:
+      - Plans comprehensively via Phase 7.3.1 `SequentialExecutionPlanner`
+        against the active PostgreSQL template catalog (no tech/severity narrowing,
+        no silent legacy fallback, no WAF bypass).
+      - Executes batches cleanly via Phase 7.3.2 `NucleiExecutionEngine` preserving
+        Fail-Closed ownership, active catalog, scope/SSRF, egress isolation, and
+        output protection invariants.
+      - Never reports planned templates as executed without `-tlog`/finding proof,
+        and never reports blocked/partial/failed states as clean completion.
+    """
+    from core.auth_vars_readiness import AuthVarsContext
+    from core.db_service import resolve_execution_owner_id
+    from core.nuclei_execution_engine import (
+        ExecutionAuthorizationError,
+        ExecutionConfigurationError,
+        ExecutionContext,
+        ExecutionRunStatus,
+        ExecutionSecurityError,
+        NucleiExecutionContract,
+        NucleiExecutionEngine,
+    )
+    from core.security_scan_planner import SecurityScanPlanner, normalize_sequential_scan_policy
+    from core.sequential_execution_planner import (
+        EphemeralProtectedInputStore,
+        PlanIntegrityError,
+        RepositoryUnavailableError,
+        SequentialExecutionPlanner,
+        SequentialPlanningError,
+        StagingExecutionBlockedError,
+        persist_execution_manifest,
+        record_pipeline_stage_metrics,
+    )
+    from core.session import get_session_execution_context
+    from core.template_selection_service import ScanMode
+    from database import SessionLocal
+    from models.scan import ScanSessions
+
+    start_ts = _safe_monotonic()
+    _pipeline_t0 = _safe_perf_counter()
+    _pre_plan_phases: Dict[str, float] = {}
+    _post_plan_phases: Dict[str, float] = {}
+    _pipeline_metrics: Optional[Dict[str, Any]] = None
+    _pipeline_attempt_id: Optional[str] = None
+    if scan_id and is_scan_cancelled(scan_id):
+        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+    scan_profile = normalize_sequential_scan_policy(scan_profile)
+    profile_cfg = SecurityScanPlanner().get_profile_config(scan_profile)
+    effective_scan_id = scan_id or os.path.basename(os.path.abspath(session_dir))
+    try:
+        from core.runner import get_active_execution_context
+        _pipeline_attempt_id = (get_active_execution_context() or {}).get("attempt_id")
+    except Exception:
+        _pipeline_attempt_id = None
+    if not _pipeline_attempt_id:
+        _pipeline_attempt_id = getattr(
+            getattr(getattr(get_active_lease_manager(effective_scan_id), "lease", None), "identity", None),
+            "attempt_id",
+            None,
+        )
+
+    def _flush_pipeline_metrics(status: str, error_type: Optional[str] = None) -> None:
+        try:
+            if _pipeline_metrics is None:
+                return
+            record_pipeline_stage_metrics(
+                session_dir=session_dir,
+                metrics_payload=_pipeline_metrics,
+                additional_phases_ms=_post_plan_phases,
+                status=status,
+                error_type=error_type,
+                attempt_id=_pipeline_attempt_id,
+                pipeline_started_at=_pipeline_t0,
+            )
+        except Exception:
+            pass
+
+    print(
+        f"[4/4] Planning and executing comprehensive sequential Nuclei scan (Phase 7.3.3 Comprehensive Planner) [{scan_profile.upper()}]...",
+        flush=True,
+    )
+
+    try:
+        session_exec_ctx = get_session_execution_context(session_dir)
+    except Exception as exc:
+        err_msg = f"Failed to verify session execution context: {exc}"
+        _write_comprehensive_nuclei_outputs(
+            session_dir,
+            [],
+            {
+                "tool": "nuclei",
+                "selection_strategy": "comprehensive_sequential",
+                "status": "blocked_pre_execution",
+                "error": err_msg,
+                "execution_evidence_complete": False,
+                "verified_executed_templates_count": 0,
+                "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+            },
+        )
+        if scan_id:
+            update_status(scan_id, stage="phase3_vulnerabilities", tool="nuclei", progress=69, log_message=err_msg)
+        return False, []
+
+    _record_phase_ms(_pre_plan_phases, "session_context_ms", _pipeline_t0)
+    _pt = _safe_perf_counter()
+    auth_mode = str(session_exec_ctx.get("authorization_mode") or "public").strip().lower()
+    is_lab = auth_mode == "local_lab"
+    eff_network_mode = session_exec_ctx.get("network_mode")
+
+    nuclei_targets_file = os.path.join(session_dir, "nuclei_targets.txt")
+    targets: List[str] = []
+    if os.path.exists(nuclei_targets_file):
+        with open(nuclei_targets_file, "r", encoding="utf-8") as tf:
+            targets = [line.strip() for line in tf if line.strip()]
+    if not targets:
+        targets = prepare_nuclei_targets(session_dir, preserve_batch_checkpoints=bool(resume))
+
+    _preserve_prior_partial_nuclei_findings(session_dir)
+    clean_nuclei_session_artifacts(session_dir, preserve_batch_checkpoints=bool(resume))
+    with open(nuclei_targets_file, "w", encoding="utf-8") as tf:
+        for t in targets:
+            tf.write(f"{t}\n")
+
+    _record_phase_ms(_pre_plan_phases, "target_prepare_and_cleanup_ms", _pt)
+    _pt = _safe_perf_counter()
+    active_db = db
+    owns_db = False
+    if active_db is None:
+        active_db = SessionLocal()
+        owns_db = True
+
+    protected_store = EphemeralProtectedInputStore()
+    try:
+        session_row = active_db.query(ScanSessions).filter(ScanSessions.scan_id == effective_scan_id).first()
+        db_session_exists = session_row is not None
+        resolved_owner = resolve_execution_owner_id(
+            active_db,
+            scan_id=effective_scan_id,
+            authorization_mode=auth_mode,
+            bind_session_if_unset=True,
+        )
+        if resolved_owner is None:
+            err_msg = (
+                "Authorization failed: trusted non-empty owner_id is required "
+                "(development owner context unavailable in production or unconfigured)."
+            )
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                [],
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "status": "blocked_pre_execution",
+                    "error": err_msg,
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=69,
+                    log_message=f"تم حظر تنفيذ Nuclei لغياب owner_id موثوق: {err_msg}",
+                )
+            return False, []
+
+        owner_str = str(resolved_owner)
+        target_hint = str(session_exec_ctx.get("effective_host") or "").strip() or None
+        if not target_hint and session_row is not None and getattr(session_row, "target", None) is not None:
+            target_hint = str(getattr(session_row.target, "domain_name", None) or "").strip() or None
+
+        _record_phase_ms(_pre_plan_phases, "db_owner_resolve_ms", _pt)
+        if scan_id:
+            update_status(
+                scan_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei",
+                progress=63,
+                tool_status={"nuclei": "running"},
+                log_message="جاري التحقق من مستودع القوالب وتخطيط فحص Nuclei الشامل...",
+            )
+        shared_hl_svc = None
+        try:
+            if execution_engine is not None:
+                hl_svc = getattr(execution_engine, "_hl_svc", None)
+            else:
+                from core.headless_readiness import HeadlessReadinessService
+                shared_hl_svc = HeadlessReadinessService()
+                hl_svc = shared_hl_svc
+            planner = SequentialExecutionPlanner(db=active_db, headless_readiness_service=hl_svc)
+            will_use_external_egress = (
+                not is_lab
+                and batch_policy is None
+                and not allow_loopback_for_tests
+                and execution_engine is None
+            )
+            _plan_kwargs: Dict[str, Any] = {
+                "session_dir": session_dir,
+                "repository_version_id": repository_version_id,
+                "scan_job_id": effective_scan_id,
+                "target": target_hint,
+                "require_active_version": True,
+                "verify_snapshot": True,
+                "verify_server_headless": verify_server_headless,
+                "allow_loopback_for_tests": allow_loopback_for_tests,
+                "protected_input_store": protected_store,
+                "owner_id": owner_str,
+                "attempt_id": _pipeline_attempt_id,
+                "pre_plan_phases_ms": _pre_plan_phases,
+                "pipeline_started_at": _pipeline_t0,
+            }
+            try:
+                import inspect as _plan_inspect
+                _bp_params = _plan_inspect.signature(planner.build_execution_plan).parameters
+                if "external_egress_isolation_active" in _bp_params or any(
+                    p.kind == p.VAR_KEYWORD for p in _bp_params.values()
+                ):
+                    _plan_kwargs["external_egress_isolation_active"] = will_use_external_egress
+            except Exception:
+                pass
+            plan = planner.build_execution_plan(**_plan_kwargs)
+            _pt_post = _safe_perf_counter()
+            persist_execution_manifest(plan=plan, session_dir=session_dir, scan_id=effective_scan_id)
+            _record_phase_ms(_post_plan_phases, "manifest_persist_ms", _pt_post)
+            _pipeline_metrics = getattr(plan, "planning_metrics", None)
+        except (
+            SequentialPlanningError,
+            RepositoryUnavailableError,
+            StagingExecutionBlockedError,
+            PlanIntegrityError,
+            ExecutionAuthorizationError,
+            ExecutionConfigurationError,
+            ExecutionSecurityError,
+        ) as p_exc:
+            status_str = (
+                "blocked_pre_execution"
+                if isinstance(p_exc, (StagingExecutionBlockedError, PlanIntegrityError, ExecutionSecurityError))
+                else "failed"
+            )
+            err_msg = str(p_exc)
+            _preserved_p = _merge_prior_partial_nuclei_findings(session_dir, [])
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                _preserved_p,
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "status": status_str,
+                    "error": err_msg,
+                    "finding_count": len(_preserved_p),
+                    "partial_findings_preserved": len(_preserved_p),
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=69,
+                    log_message=f"تعذر إتمام التخطيط الشامل لـ Nuclei ({status_str}): {err_msg[:180]}",
+                )
+            return False, []
+        except Exception as p_exc:
+            if is_lifecycle_abort_exception(p_exc):
+                raise
+            err_msg = f"Unexpected planning error: {p_exc}"
+            _preserved_p = _merge_prior_partial_nuclei_findings(session_dir, [])
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                _preserved_p,
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "status": "failed",
+                    "error": err_msg,
+                    "finding_count": len(_preserved_p),
+                    "partial_findings_preserved": len(_preserved_p),
+                    "execution_evidence_complete": False,
+                    "verified_executed_templates_count": 0,
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                },
+            )
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=69,
+                    log_message=f"فشل تخطيط Nuclei الشامل: {err_msg[:180]}",
+                )
+            return False, []
+
+        cov = dict(plan.coverage_statistics or {})
+        exec_reqs = dict(plan.execution_requirements or {})
+        primary_target = str((plan.authorized_target_scope or {}).get("primary_target") or target_hint or "").strip()
+        auth_scopes = list((plan.authorized_target_scope or {}).get("authorized_scopes") or [])
+
+        if scan_id:
+            update_status(
+                scan_id,
+                stage="phase3_vulnerabilities",
+                tool="nuclei",
+                progress=67,
+                log_message=(
+                    f"اكتمل التخطيط الشامل لـ Nuclei: مؤهلة={cov.get('total_sequential_eligible_count', 0)}، "
+                    f"مخطط للتنفيذ={len(plan.planned_templates)} قالبًا عبر {len(plan.planned_execution_groups)} مجموعات، "
+                    f"محجوب تخطيطيًا={len(plan.blocked_templates)}."
+                ),
+            )
+
+        if not plan.execution_permitted or not plan.planned_templates or not plan.planned_execution_groups:
+            reason = plan.staging_block_reason or "No executable template groups passed planning gates."
+            status_val = "blocked_pre_execution" if plan.staging_blocked else "blocked_no_eligible_templates"
+            _preserved_p = _merge_prior_partial_nuclei_findings(session_dir, [])
+            _write_comprehensive_nuclei_outputs(
+                session_dir,
+                _preserved_p,
+                {
+                    "tool": "nuclei",
+                    "selection_strategy": "comprehensive_sequential",
+                    "authorization_mode": auth_mode,
+                    "owner_id": owner_str,
+                    "repository_version_id": plan.repository_version_id,
+                    "templates_version": plan.upstream_templates_version,
+                    "classification_policy_version": plan.classification_policy_version,
+                    "engine_version": NUCLEI_ENGINE_VERSION,
+                    "engine_digest": NUCLEI_ENGINE_DIGEST,
+                    "eligible_templates_count": cov.get("total_sequential_eligible_count", 0),
+                    "planned_templates_count": len(plan.planned_templates),
+                    "blocked_templates_count": len(plan.blocked_templates),
+                    "planned_pairs_count": cov.get("planned_template_target_pairs_count", 0),
+                    "submitted_templates_count": 0,
+                    "verified_executed_templates_count": 0,
+                    "verified_errored_templates_count": 0,
+                    "unverified_execution_templates_count": 0,
+                    "matched_templates_count": 0,
+                    "detected_findings_count": 0,
+                    "finding_count": len(_preserved_p),
+                    "partial_findings_preserved": len(_preserved_p),
+                    "execution_evidence_complete": False,
+                    "coverage_statistics": cov,
+                    "execution_requirements": exec_reqs,
+                    "status": status_val,
+                    "error": reason,
+                    "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                },
+            )
+            _flush_pipeline_metrics(status_val)
+            return False, []
+
+        _pt_setup = _safe_perf_counter()
+        seq_auth_ctx = AuthVarsContext.for_sequential_scan(
+            target=primary_target,
+            authorized_scopes=auth_scopes,
+            owner_id=owner_str,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            session_dir=session_dir,
+        )
+        exec_ctx = ExecutionContext(
+            scan_job_id=plan.scan_job_id,
+            scan_mode=ScanMode.SEQUENTIAL.value,
+            owner_id=owner_str,
+            primary_target=primary_target,
+            authorized_scopes=auth_scopes,
+            repository_version_id=plan.repository_version_id,
+            session_dir=session_dir,
+            auth_vars_context=seq_auth_ctx,
+            protected_input_store=protected_store,
+            allow_loopback_for_tests=allow_loopback_for_tests,
+            require_db_scan_session=db_session_exists,
+            authorization_mode=auth_mode,
+        )
+        contract = NucleiExecutionContract.from_sequential_plan(plan, exec_ctx)
+        ext_egress_handle = None
+        ext_egress_spec = None
+        try:
+            if not is_lab and batch_policy is None and not allow_loopback_for_tests and execution_engine is None:
+                from core.external_egress_controller import (
+                    start_external_egress_controller,
+                    stop_external_egress_controller,
+                )
+                try:
+                    ext_egress_handle = start_external_egress_controller(plan.scan_job_id, auth_scopes)
+                    ext_egress_spec = ext_egress_handle.spec
+                except Exception as eg_exc:
+                    if is_lifecycle_abort_exception(eg_exc):
+                        raise
+                    err_msg = f"external_egress_controller_startup_failed:{eg_exc}"
+                    _preserved_p = _merge_prior_partial_nuclei_findings(session_dir, [])
+                    _write_comprehensive_nuclei_outputs(
+                        session_dir,
+                        _preserved_p,
+                        {
+                            "tool": "nuclei",
+                            "selection_strategy": "comprehensive_sequential",
+                            "authorization_mode": auth_mode,
+                            "owner_id": owner_str,
+                            "repository_version_id": plan.repository_version_id,
+                            "status": "blocked_pre_execution",
+                            "error": err_msg,
+                            "finding_count": len(_preserved_p),
+                            "partial_findings_preserved": len(_preserved_p),
+                            "egress_isolation_mode": "external_egress_controller_unavailable",
+                            "egress_isolation_enforced": False,
+                            "execution_evidence_complete": False,
+                            "verified_executed_templates_count": 0,
+                            "coverage_statistics": cov,
+                            "execution_requirements": exec_reqs,
+                            "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                        },
+                    )
+                    if scan_id:
+                        update_status(scan_id, progress=69, log_message=f"تعذر تشغيل وحدة التحكم بالخروج الشبكي الخارجي: {str(eg_exc)[:160]}")
+                    _record_phase_ms(_post_plan_phases, "execution_setup_ms", _pt_setup)
+                    _flush_pipeline_metrics("blocked_pre_execution", type(eg_exc).__name__)
+                    return False, []
+
+            eff_policy = _build_comprehensive_batch_policy(
+                profile_cfg=profile_cfg,
+                session_dir=session_dir,
+                is_lab=is_lab,
+                eff_network_mode=eff_network_mode,
+                batch_policy=batch_policy,
+                external_egress_ctrl=ext_egress_spec,
+                planned_pairs_hint=int(cov.get("planned_template_target_pairs_count") or 0),
+            )
+            _record_phase_ms(_post_plan_phases, "execution_setup_ms", _pt_setup)
+            if scan_id:
+                update_status(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="nuclei",
+                    progress=69,
+                    log_message="جاري التحقق من بيئة العزل الشبكي وسلامة القوالب قبل بدء الدفعات...",
+                )
+            if owns_db and active_db is not None:
+                try:
+                    active_db.close()
+                except Exception:
+                    pass
+                active_db = SessionLocal()
+            engine = execution_engine or NucleiExecutionEngine(headless_service=shared_hl_svc)
+            _pt_exec = _safe_perf_counter()
+            try:
+                try:
+                    _exec_kw: Dict[str, Any] = {
+                        "policy": eff_policy,
+                        "db": active_db,
+                        "verify_template_hashes": True,
+                        "verify_live_headless": bool(exec_reqs.get("headless_needed_by_plan", False)),
+                    }
+                    try:
+                        import inspect as _eng_inspect
+                        _ep = _eng_inspect.signature(engine.execute).parameters
+                        if "resume_checkpoints" in _ep or any(p.kind == p.VAR_KEYWORD for p in _ep.values()):
+                            _exec_kw["resume_checkpoints"] = bool(resume)
+                    except Exception:
+                        pass
+                    run_res = engine.execute(contract, **_exec_kw)
+                finally:
+                    _record_phase_ms(_post_plan_phases, "nuclei_execution_ms", _pt_exec)
+            except Exception as stall_exc:
+                from core.runner import is_soft_time_limit_exception
+                if not (isinstance(stall_exc, ScanStalledError) or is_soft_time_limit_exception(stall_exc)):
+                    if isinstance(stall_exc, ScanCancelledException):
+                        _flush_pipeline_metrics("cancelled", type(stall_exc).__name__)
+                    elif is_lifecycle_abort_exception(stall_exc):
+                        _flush_pipeline_metrics("aborted", type(stall_exc).__name__)
+                    else:
+                        _flush_pipeline_metrics("failed", type(stall_exc).__name__)
+                    raise
+                _pt_res = _safe_perf_counter()
+                _lm_stall = get_active_lease_manager(effective_scan_id)
+                _raw_partial = list(getattr(stall_exc, "partial_findings", None) or [])
+                _norm_partial = _normalize_nuclei_findings_bounded(_raw_partial, active_db=active_db, max_seconds=8.0)
+                _norm_partial = _merge_prior_partial_nuclei_findings(session_dir, _norm_partial)
+                setattr(stall_exc, "partial_findings", _norm_partial)
+                if _lm_stall is None or _lm_stall.has_ownership():
+                    _stall_lease_id = getattr(getattr(_lm_stall, "lease", None), "identity", None)
+                    _stall_meta = {
+                        "tool": "nuclei",
+                        "selection_strategy": "comprehensive_sequential",
+                        "authorization_mode": auth_mode,
+                        "owner_id": owner_str,
+                        "repository_version_id": plan.repository_version_id,
+                        "status": "timed_out",
+                        "error": str(stall_exc) or "soft_time_limit_exceeded",
+                        "execution_evidence_complete": False,
+                        "verified_executed_templates_count": int(getattr(stall_exc, "verified_executed_count", 0) or 0),
+                        "finding_count": len(_norm_partial),
+                        "partial_findings_preserved": len(_norm_partial),
+                        "coverage_statistics": cov,
+                        "execution_requirements": exec_reqs,
+                        "execution_duration_seconds": _elapsed_seconds_since(start_ts),
+                    }
+                    if _stall_lease_id is not None:
+                        _stall_meta["attempt_id"] = getattr(_stall_lease_id, "attempt_id", None)
+                        _stall_meta["fencing_token"] = getattr(_stall_lease_id, "fencing_token", None)
+                    _write_comprehensive_nuclei_outputs(session_dir, _norm_partial, _stall_meta)
+                _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+                _flush_pipeline_metrics("timed_out", type(stall_exc).__name__)
+                raise
+        finally:
+            if ext_egress_handle is not None:
+                from core.external_egress_controller import stop_external_egress_controller
+                stop_external_egress_controller(ext_egress_handle)
+
+        _lm_now = get_active_lease_manager(effective_scan_id)
+        _lease_id_now = getattr(getattr(_lm_now, "lease", None), "identity", None)
+        _cur_att_id = getattr(_lease_id_now, "attempt_id", None)
+        _cur_f_tok = getattr(_lease_id_now, "fencing_token", None)
+
+        waf_info_passive: Dict[str, Any] = {}
+        if not is_lab:
+            try:
+                from core.origin_recon import load_waf_bypass_info
+                waf_info_passive = load_waf_bypass_info(session_dir)
+            except Exception:
+                waf_info_passive = {}
+
+        if run_res.status == ExecutionRunStatus.CANCELLED:
+            _pt_res = _safe_perf_counter()
+            _cancel_reason = run_res.cancellation_reason or "user_requested"
+            _partial_findings = _normalize_nuclei_findings_bounded(
+                list(run_res.findings or []),
+                active_db=active_db,
+                max_seconds=8.0,
+            )
+            _partial_findings = _merge_prior_partial_nuclei_findings(session_dir, _partial_findings)
+            if _lm_now is None or _lm_now.has_ownership():
+                _cancel_meta = _build_comprehensive_nuclei_metadata(
+                    scan_profile=scan_profile,
+                    auth_mode=auth_mode,
+                    owner_str=owner_str,
+                    run_res=run_res,
+                    plan=plan,
+                    targets=targets,
+                    findings=_partial_findings,
+                    exec_reqs=exec_reqs,
+                    cov=cov,
+                    start_ts=start_ts,
+                    attempt_id=_cur_att_id,
+                    fencing_token=_cur_f_tok,
+                    extra={
+                        "status": "cancelled",
+                        "cancelled": True,
+                        "cancellation_reason": _cancel_reason,
+                        "execution_evidence_complete": False,
+                        "partial_findings_preserved": len(_partial_findings),
+                    },
+                    waf_info=waf_info_passive,
+                )
+                _write_comprehensive_nuclei_outputs(
+                    session_dir=session_dir,
+                    findings=_partial_findings,
+                    metadata=_cancel_meta,
+                    execution_result_summary=run_res.to_summary_dict(),
+                )
+            _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+            _flush_pipeline_metrics("cancelled", "ScanCancelledException")
+            cancel_exc = ScanCancelledException(_cancel_reason or f"Scan {effective_scan_id} cancelled.")
+            setattr(cancel_exc, "partial_findings", _partial_findings)
+            setattr(cancel_exc, "cancellation_reason", _cancel_reason)
+            raise cancel_exc
+
+        _pt_res = _safe_perf_counter()
+        acct = run_res.template_accounting
+        raw_phase733_findings = list(run_res.findings or [])
+        findings = _normalize_nuclei_findings_bounded(raw_phase733_findings, active_db=active_db, max_seconds=30.0)
+        ok_nuc = (
+            run_res.status == ExecutionRunStatus.COMPLETED
+            and bool(acct.execution_evidence_complete)
+            and int(acct.verified_executed_templates_count or 0) > 0
+        )
+
+        metadata = _build_comprehensive_nuclei_metadata(
+            scan_profile=scan_profile,
+            auth_mode=auth_mode,
+            owner_str=owner_str,
+            run_res=run_res,
+            plan=plan,
+            targets=targets,
+            findings=findings,
+            exec_reqs=exec_reqs,
+            cov=cov,
+            start_ts=start_ts,
+            attempt_id=_cur_att_id,
+            fencing_token=_cur_f_tok,
+            waf_info=waf_info_passive,
+        )
+        if ok_nuc:
+            try:
+                _prior_p = os.path.join(session_dir, "nuclei_prior_partial_findings.json")
+                if os.path.isfile(_prior_p):
+                    os.remove(_prior_p)
+                _cp_dir_done = os.path.join(session_dir, "nuclei_batch_checkpoints")
+                if os.path.isdir(_cp_dir_done):
+                    shutil.rmtree(_cp_dir_done, ignore_errors=True)
+            except Exception:
+                pass
+        else:
+            findings = _merge_prior_partial_nuclei_findings(session_dir, findings)
+            metadata["finding_count"] = len(findings)
+        _write_comprehensive_nuclei_outputs(
+            session_dir=session_dir,
+            findings=findings,
+            metadata=metadata,
+            execution_result_summary=run_res.to_summary_dict(),
+        )
+
+        if scan_id:
+            if ok_nuc:
+                log_msg = (
+                    f"اكتمل تنفيذ Nuclei الشامل: تم التحقق من تنفيذ {acct.verified_executed_templates_count}/"
+                    f"{acct.planned_templates_count} قالبًا (أدلة -tlog مكتملة)، ورصد {len(findings)} نتيجة."
+                )
+            else:
+                err_hint = (metadata["error"] or run_res.egress_verification_detail or run_res.status.value)[:180]
+                log_msg = (
+                    f"لم يكتمل تنفيذ Nuclei الشامل (status={run_res.status.value}, "
+                    f"executed={acct.verified_executed_templates_count}/{acct.planned_templates_count}): {err_hint}"
+                )
+            update_status(scan_id, progress=94, log_message=log_msg)
+
+        _record_phase_ms(_post_plan_phases, "result_processing_ms", _pt_res)
+        _flush_pipeline_metrics(
+            run_res.status.value,
+            None if ok_nuc else f"ExecutionStatus_{getattr(run_res.status, 'name', 'INCOMPLETE')}",
+        )
+        return ok_nuc, findings
+    finally:
+        protected_store.clear()
+        if owns_db and active_db is not None:
+            active_db.close()
+
+
 def run_nuclei(
     session_dir: str,
     scan_id: Optional[str] = None,
     severity: Optional[str] = None,
-    scan_profile: str = "safe"
+    scan_profile: str = "comprehensive",
+    use_comprehensive_planner: Optional[bool] = None,
+    resume: bool = False,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Standard production entrypoint for Nuclei in YemenScan pipeline.
-    Runs the official pinned Nuclei container with safe default flags, signed templates,
-    and adaptive 3-layer template selection. Strictly NO native fallback.
-
-    Args:
-        scan_profile: One of 'safe', 'dast_light', 'deep'. Controls rate-limits,
-                      concurrency, timeouts and retry counts read from scan_capability_matrix.json.
+    When `use_comprehensive_planner` (or `YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER=true`)
+    is active, delegates strictly to Phase 7.3.1/7.3.2 `run_comprehensive_sequential_nuclei`
+    without falling back silently to legacy adaptive tags.
     """
+    use_comp = (
+        bool(use_comprehensive_planner)
+        if use_comprehensive_planner is not None
+        else os.getenv("YEMENSCAN_USE_COMPREHENSIVE_NUCLEI_PLANNER", "false").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    if use_comp:
+        return run_comprehensive_sequential_nuclei(
+            session_dir=session_dir,
+            scan_id=scan_id,
+            scan_profile=scan_profile,
+            resume=resume,
+        )
+
     import time
-    print(f"[4/4] جاري تشغيل فحص الثغرات الرسمي الآمن التكيفي (ProjectDiscovery Nuclei Adaptive) [{scan_profile.upper()}]...", flush=True)
+    print(f"[4/4] Running adaptive ProjectDiscovery Nuclei scan [{scan_profile.upper()}]...", flush=True)
 
     if scan_id and is_scan_cancelled(scan_id):
         raise ScanCancelledException(f"Scan {scan_id} cancelled.")
@@ -1046,14 +2294,14 @@ def run_nuclei(
             targets = [line.strip() for line in tf if line.strip()]
 
     if not targets:
-        targets = prepare_nuclei_targets(session_dir)
+        targets = prepare_nuclei_targets(session_dir, preserve_batch_checkpoints=bool(resume))
 
     if not targets:
-        print("[!] لم يتم العثور على أهداف حية لتشغيل Nuclei.", flush=True)
+        print("[!] No live targets found for Nuclei.", flush=True)
         return True, []
 
     # Clean previous run execution artifacts (keep targets)
-    clean_nuclei_session_artifacts(session_dir)
+    clean_nuclei_session_artifacts(session_dir, preserve_batch_checkpoints=bool(resume))
     # Rewrite targets file after cleaning
     with open(os.path.join(session_dir, "nuclei_targets.txt"), "w", encoding="utf-8") as tf:
         for t in targets:
@@ -1064,7 +2312,7 @@ def run_nuclei(
     target_templates_dir = NUCLEI_RUNTIME_TEMPLATES_DIR if os.path.exists(NUCLEI_RUNTIME_TEMPLATES_DIR) else NUCLEI_TEMPLATES_OFFICIAL_DIR
     if not os.path.exists(target_templates_dir):
         err_msg = f"Nuclei templates directory not found at: {target_templates_dir}"
-        print(f"[-] خطأ: {err_msg}", flush=True)
+        print(f"[-] Error: {err_msg}", flush=True)
         with open(os.path.join(session_dir, "nuclei_stderr.log"), "w", encoding="utf-8") as ef:
             ef.write(err_msg + "\n")
         with open(os.path.join(session_dir, "nuclei_findings.json"), "w", encoding="utf-8") as ff:
@@ -1102,7 +2350,7 @@ def run_nuclei(
     profiles = scan_plan.get("profiles", [])
 
     if not profiles or scan_plan["summary"]["selected_template_count"] == 0:
-        print("[!] لم يتم اختيار أي قوالب مطابقة للأهداف الحالية.", flush=True)
+        print("[!] No matching templates selected for current targets.", flush=True)
         with open(os.path.join(session_dir, "nuclei_findings.json"), "w", encoding="utf-8") as ff:
             json.dump([], ff, ensure_ascii=False, indent=2)
         metadata = {
@@ -1141,7 +2389,7 @@ def run_nuclei(
             scan_id,
             stage="phase3_vulnerabilities",
             tool="nuclei",
-            progress=75,
+            progress=70,
             log_message=f"تشغيل فحص Nuclei التكيفي الآمن ضد {len(targets)} أهداف عبر {len(profiles)} مجموعات فحص..."
         )
 
@@ -1150,31 +2398,26 @@ def run_nuclei(
     with open(combined_raw_path, "w", encoding="utf-8") as crf:
         pass  # initialize empty file
 
-    # Check for confirmed Origin IP & WAF Bypass
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
+    # Check execution context (isolated local_lab vs public) and WAF Bypass
+    from core.session import get_session_execution_context
+    exec_ctx = get_session_execution_context(session_dir)
+    is_lab = exec_ctx.get("authorization_mode") == "local_lab"
+    eff_network_mode = exec_ctx.get("network_mode")
+
     origin_extra_hosts: Optional[Dict[str, str]] = None
-    waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
-    origin_ip = None
-    if waf_bypassed:
-        candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
-        from core.target_validator import is_safe_ip_address
-        if candidate_orig and is_safe_ip_address(candidate_orig):
-            origin_ip = candidate_orig
-            root_dom = waf_info.get("domain") or ""
-            if root_dom and origin_ip:
-                origin_extra_hosts = {
-                    root_dom: origin_ip,
-                    f"www.{root_dom}": origin_ip
-                }
-                print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Nuclei: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}) عبر حاوية الفحص.", flush=True)
+    waf_info: Dict[str, Any] = {}
+    waf_bypassed: bool = False
+    origin_ip: Optional[str] = None
+    if not is_lab:
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
 
     # WAF Evasion Engine (Active when WAF is present without verified origin, or in deep profile)
     from core.waf_evasion import WAFEvasionEngine
     evasion_cfg = WAFEvasionEngine.resolve_evasion_config(session_dir, scan_profile=scan_profile)
     nuclei_evasion_args = WAFEvasionEngine.build_nuclei_args(evasion_cfg)
     if evasion_cfg.evasion_active:
-        print(f"[*] [WAF Evasion] تفعيل محرك التهرب من جدار الحماية في Nuclei ({len(evasion_cfg.spoofed_headers)} ترويسات موثوقة + تمويه المتصفح).", flush=True)
+        print(f"[*] [WAF Evasion] Enabled WAF evasion headers in Nuclei ({len(evasion_cfg.spoofed_headers)} trusted headers + browser profile).", flush=True)
 
     all_stderr = []
     start_time = time.time()
@@ -1210,7 +2453,7 @@ def run_nuclei(
             if not os.path.exists(local_tpl_file):
                 tid = st.get("template_id") or st.get("id") or "unknown"
                 err_msg = f"Runtime template missing: {tid} at {local_tpl_file}"
-                print(f"[-] خطأ تكوين فحص Nuclei: {err_msg}", flush=True)
+                print(f"[-] Nuclei scan configuration error: {err_msg}", flush=True)
                 metadata = {
                     "tool": "nuclei",
                     "status": "configuration_error",
@@ -1259,9 +2502,16 @@ def run_nuclei(
         raw_filename = f"nuclei_raw_{profile_id}.jsonl"
         effective_severity = (severity or os.getenv("NUCLEI_SEVERITY", "info,low,medium,high,critical")).strip()
 
-        # Profile-driven Nuclei parameters (from scan_capability_matrix.json)
-        _nuclei_rate_limit   = str(profile_cfg.get("nuclei_rate_limit", 10))
-        _nuclei_concurrency  = str(profile_cfg.get("nuclei_concurrency", 5))
+        # Profile-driven Nuclei parameters capped by admin-managed platform settings (IAM.5.5 / IAM.6.5)
+        _raw_rl = int(profile_cfg.get("nuclei_rate_limit", 10))
+        _raw_c = int(profile_cfg.get("nuclei_concurrency", 5))
+        try:
+            from core.platform_settings import apply_nuclei_platform_ceilings
+            _eff_rl, _eff_c = apply_nuclei_platform_ceilings(_raw_rl, _raw_c)
+        except Exception:
+            _eff_rl, _eff_c = _raw_rl, _raw_c
+        _nuclei_rate_limit   = str(_eff_rl)
+        _nuclei_concurrency  = str(_eff_c)
         _nuclei_timeout      = str(profile_cfg.get("nuclei_timeout", 5))
         _nuclei_retries      = str(profile_cfg.get("nuclei_retries", 0))
         _nuclei_exclude_tags = ",".join(
@@ -1278,7 +2528,10 @@ def run_nuclei(
             "-etags", _nuclei_exclude_tags,
             "-dut",
             "-ni",
-            "-lna",
+        ]
+        if not eff_network_mode:
+            args.append("-lna")
+        args.extend([
             "-iv", "4",
             "-irr",
             "-rl", _nuclei_rate_limit,
@@ -1289,7 +2542,7 @@ def run_nuclei(
             "-duc",
             "-nc",
             "-silent"
-        ]
+        ])
         if nuclei_evasion_args:
             args.extend(nuclei_evasion_args)
 
@@ -1302,17 +2555,21 @@ def run_nuclei(
             )
         )
 
-        print(f"[*] تشغيل مجموعة الفحص {p_idx}/{len(profiles)} ({len(selected_templates)} قوالب مختارة ضد {len(profile_targets)} أهداف)...", flush=True)
+        print(f"[*] Running scan group {p_idx}/{len(profiles)} ({len(selected_templates)} selected templates against {len(profile_targets)} target(s))...", flush=True)
 
-        success, output = run_docker_tool(
-            image=NUCLEI_DOCKER_IMAGE,
-            args=args,
-            volume_dir=session_dir,
-            timeout=p_timeout,
-            extra_volumes=extra_vols,
-            scan_id=scan_id,
-            extra_hosts=origin_extra_hosts
-        )
+        nuc_docker_kwargs: Dict[str, Any] = {
+            "image": NUCLEI_DOCKER_IMAGE,
+            "args": args,
+            "volume_dir": session_dir,
+            "timeout": p_timeout,
+            "extra_volumes": extra_vols,
+            "scan_id": scan_id,
+            "extra_hosts": origin_extra_hosts,
+        }
+        if eff_network_mode is not None:
+            nuc_docker_kwargs["network_mode"] = eff_network_mode
+
+        success, output = run_docker_tool(**nuc_docker_kwargs)
 
         executed_any_profile = True
         if success:
@@ -1322,7 +2579,7 @@ def run_nuclei(
             all_stderr.append(f"--- Profile {profile_id} ---\n{output}\n")
 
         if not success:
-            print(f"[-] خطأ أثناء تشغيل مجموعة الفحص {profile_id}: {output}", flush=True)
+            print(f"[-] Error running scan group {profile_id}: {output}", flush=True)
 
         # Append raw output lines to combined raw file
         profile_raw_path = os.path.join(session_dir, raw_filename)
@@ -1386,7 +2643,7 @@ def run_nuclei(
         if scan_id:
             update_status(
                 scan_id,
-                progress=85,
+                progress=94,
                 log_message=f"فشل تشغيل فحص Nuclei: {err_msg[:100]}"
             )
         return False, []
@@ -1418,10 +2675,13 @@ def run_nuclei(
         "templates_checksum": NUCLEI_TEMPLATES_CHECKSUM,
         "input_count": len(targets),
         "profile_count": len(profiles),
-        "waf_bypassed": waf_bypassed,
-        "origin_ip": origin_ip,
-        "resolved_to_origin": bool(origin_extra_hosts),
+        "waf_bypassed": False,
+        "origin_ip": None,
+        "resolved_to_origin": False,
         "waf_provider": waf_info.get("waf_provider", "None detected"),
+        "is_behind_waf": bool(waf_info.get("is_behind_waf", False)),
+        "cdn_detected": bool(waf_info.get("cdn_detected", False)),
+        "waf_routing_policy": "direct_unmodified",
         "baseline_template_count": summary.get("baseline_template_count", 0),
         "technology_template_count": summary.get("technology_template_count", 0),
         "discovery_template_count": summary.get("discovery_template_count", 0),
@@ -1452,7 +2712,7 @@ def run_nuclei(
     if scan_id:
         update_status(
             scan_id,
-            progress=85,
+            progress=94,
             log_message=f"اكتمل فحص Nuclei التكيفي الآمن: تم فحص {summary.get('selected_template_count', 0)} قوالب بنجاح، ورصد {len(parsed_findings)} ملاحظة وثغرة أمنية."
         )
 
@@ -1776,6 +3036,38 @@ def merge_wapiti_raw_outputs(
     return combined_raw
 
 
+_WAPITI_SECRET_HEADER_RE = re.compile(
+    r"(?im)^(\s*(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key)\s*:\s*)([^\r\n]+)"
+)
+_WAPITI_SECRET_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|session|auth|csrf|jwt)=([^&\s'\"]+)"
+)
+_WAPITI_CURL_SECRET_HEADER_RE = re.compile(
+    r"(?i)(-H\s+['\"]\s*(?:cookie|authorization|x-api-key)\s*:\s*)([^'\"]+)(['\"])"
+)
+
+
+def _redact_wapiti_evidence_secrets(text: str) -> str:
+    """Redacts session cookies, auth headers, and sensitive key=value tokens from Wapiti request evidence."""
+    if not text:
+        return text
+    out = _WAPITI_SECRET_HEADER_RE.sub(lambda m: m.group(1) + "***REDACTED***", str(text))
+    out = _WAPITI_CURL_SECRET_HEADER_RE.sub(lambda m: m.group(1) + "***REDACTED***" + m.group(3), out)
+    out = _WAPITI_SECRET_KV_RE.sub(lambda m: m.group(1) + "=***REDACTED***", out)
+    return out
+
+
+def _redact_wapiti_headers_map(hdrs: Dict[str, str]) -> Dict[str, str]:
+    redacted: Dict[str, str] = {}
+    for hk, hv in (hdrs or {}).items():
+        if str(hk).lower() in ("set-cookie", "cookie", "authorization", "proxy-authorization"):
+            parts = [p.split("=", 1)[0] + "=***REDACTED***" if "=" in p else "***REDACTED***" for p in str(hv or "").splitlines()]
+            redacted[hk] = "\n".join(parts)
+        else:
+            redacted[hk] = hv
+    return redacted
+
+
 def parse_wapiti_json_output(
     raw_path: str,
     target_origin: str
@@ -1809,8 +3101,8 @@ def parse_wapiti_json_output(
             param = occ.get("parameter") or ""
             method = occ.get("method") or "GET"
             info = occ.get("info") or ""
-            http_req = occ.get("http_request") or ""
-            curl_cmd = occ.get("curl_command") or ""
+            http_req = _redact_wapiti_evidence_secrets(occ.get("http_request") or "")
+            curl_cmd = _redact_wapiti_evidence_secrets(occ.get("curl_command") or "")
             raw_level = occ.get("level")
             wapiti_level, severity = normalize_wapiti_level(raw_level)
             wapiti_module = str(occ.get("module") or "").strip() or None
@@ -1847,9 +3139,30 @@ def parse_wapiti_json_output(
                         else:
                             resp_headers_map[k_low] = val_str
 
+            resp_headers_map = _redact_wapiti_headers_map(resp_headers_map)
             resp_location = resp_headers_map.get("location", "")
             resp_content_type = resp_headers_map.get("content-type", "")
-            resp_body_excerpt = str(resp_obj.get("body") or "")[:1500]
+            raw_resp_body = str(resp_obj.get("body") or "")
+            ct_low = (resp_content_type or "").lower()
+            _binary_ct_prefixes = (
+                "font/",
+                "image/",
+                "audio/",
+                "video/",
+                "application/octet-stream",
+                "application/font-",
+                "application/woff",
+                "application/pdf",
+                "application/zip",
+            )
+            if ct_low.startswith(_binary_ct_prefixes) or "\x00" in raw_resp_body[:512]:
+                resp_body_excerpt = (
+                    f"[binary response body omitted: {resp_content_type or 'binary'} "
+                    f"({len(raw_resp_body)} bytes)]"
+                )
+            else:
+                resp_body_excerpt = raw_resp_body[:1500].replace("\x00", "")
+            resp_body_excerpt = resp_body_excerpt.replace("\x00", "")
 
             # Map category to coverage family
             cat_low = vuln_category.lower()
@@ -1858,7 +3171,7 @@ def parse_wapiti_json_output(
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "SQL Injection Vulnerability"
                 remediation = "Use parameterized queries or prepared statements; avoid direct string concatenation in database queries."
-            elif "xss" in cat_low or "cross site scripting" in cat_low:
+            elif "xss" in cat_low or "cross site scripting" in cat_low or "stored html" in cat_low:
                 cov_family = "cross_site_scripting"
                 owasp_cat = "OWASP A03:2021-Injection"
                 title = "Cross-Site Scripting (XSS)"
@@ -2037,6 +3350,7 @@ def parse_wapiti_json_output(
                 "api_heuristic_hint_only": api_ctx_info["heuristic_hint_only"],
                 "cwe_id": wap_cwe_id,
                 "cwe_ids": wap_cwe_ids,
+                "cwe_mapping_source": wapiti_cwe_match.get("mapping_source") if wapiti_cwe_match else None,
                 "cwe_review_notes": wap_cwe_review_notes,
                 "wapiti_module": wapiti_module,
                 "wapiti_wstg": wapiti_wstg,
@@ -2097,8 +3411,84 @@ def parse_wapiti_json_output(
                 "tags": ["wapiti", cov_family, "dast"]
             })
 
+    anomalies_dict = data.get("anomalies", {}) if isinstance(data.get("anomalies"), dict) else {}
+    anomalies_parsed = 0
+    for anom_category, occurrences in anomalies_dict.items():
+        if not isinstance(occurrences, list):
+            continue
+        for occ in occurrences:
+            if not isinstance(occ, dict):
+                continue
+            anomalies_parsed += 1
+            path = str(occ.get("path") or "")
+            param = str(occ.get("parameter") or "")
+            method = str(occ.get("method") or "GET").strip().upper()
+            info = str(occ.get("info") or "")
+            http_req = _redact_wapiti_evidence_secrets(occ.get("http_request") or "")
+            curl_cmd = _redact_wapiti_evidence_secrets(occ.get("curl_command") or "")
+            cat_low = str(anom_category or "").strip().lower()
+            is_500 = "500" in cat_low or "internal server error" in cat_low
+            anomaly_kind = "http500_error" if is_500 else "resource_consumption"
+            finding_seed = f"anomaly:{target_origin}:{anomaly_kind}:{method}:{path}:{param}:{anom_category}"
+            finding_id = hashlib.sha256(finding_seed.encode("utf-8")).hexdigest()[:16]
+            target_url = f"{target_origin.rstrip('/')}/{path.lstrip('/')}" if path else target_origin
+            verification_status = "unverified_http500_anomaly" if is_500 else "unverified_resource_consumption_anomaly"
+            findings.append({
+                "finding_id": finding_id,
+                "id": f"WAP-ANOMALY-{finding_id[:4].upper()}",
+                "title": f"Wapiti Anomaly: {anom_category}",
+                "severity": "INFORMATIONAL",
+                "scanner_severity": "INFORMATIONAL",
+                "source_severity": "INFORMATIONAL",
+                "wapiti_level": None,
+                "wapiti_anomaly_level": occ.get("level"),
+                "wapiti_category": anom_category,
+                "wapiti_module": str(occ.get("module") or "").strip() or None,
+                "is_wapiti_anomaly": True,
+                "finding_category": "informational",
+                "verification_status": verification_status,
+                "is_verified_vulnerability": False,
+                "coverage_family": "runtime_information_disclosure" if is_500 else "resource_consumption",
+                "target": target_origin,
+                "url": target_url,
+                "source": "Wapiti DAST",
+                "sources": ["wapiti"],
+                "source_rule": anom_category,
+                "cwe_id": None,
+                "cwe_ids": [],
+                "cve_id": None,
+                "cve_ids": [],
+                "description": info or f"Wapiti observed anomaly '{anom_category}' during crawling/attack probing.",
+                "remediation": "Review server-side exception handling and input validation for the affected endpoint.",
+                "source_evidence": {
+                    "method": method,
+                    "path": path,
+                    "parameter": param,
+                    "http_request": http_req,
+                    "curl_command": curl_cmd,
+                    "info": info,
+                },
+                "evidence": [{
+                    "method": method,
+                    "path": path,
+                    "parameter": param,
+                    "module": occ.get("module"),
+                    "subkey": f"anomaly|{method}|{anomaly_kind}",
+                    "wapiti_level": None,
+                    "severity": "INFORMATIONAL",
+                    "http_request": http_req,
+                    "curl_command": curl_cmd,
+                    "info": info,
+                }],
+                "tags": ["wapiti", "anomaly", "unverified"],
+            })
+
     deduped_findings = deduplicate_wapiti_findings(findings)
-    return deduped_findings, {"raw_count": raw_items_count, "finding_count": len(deduped_findings)}
+    return deduped_findings, {
+        "raw_count": raw_items_count,
+        "anomalies_parsed": anomalies_parsed,
+        "finding_count": len(deduped_findings),
+    }
 
 def run_wapiti_dast(
     session_dir: str,
@@ -2106,7 +3496,8 @@ def run_wapiti_dast(
     primary_urls: List[str],
     profile: str = "safe",
     verify_ssl: bool = True,
-    modules: Optional[str] = None
+    modules: Optional[str] = None,
+    resume: bool = False,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Executes Dynamic Application Security Testing (DAST) using official Wapiti container
@@ -2116,12 +3507,13 @@ def run_wapiti_dast(
       - deep:       Full non-destructive injection suite (SQLi, XSS, LFI, SSRF, CRLF, LDAP).
                     Extended timeouts, slow rate. For authorised benchmark targets only.
     """
-    print("[*] جاري الفحص الديناميكي لتطبيقات الويب DAST (Wapiti)...", flush=True)
+    print("[*] Running dynamic web application security scan DAST (Wapiti)...", flush=True)
     update_status(
         scan_id,
         stage="phase3_vulnerabilities",
         tool="wapiti",
-        progress=88,
+        progress=49,
+        tool_status={"wapiti": "running"},
         log_message="تشغيل الفحص الديناميكي السلوكي لتطبيقات الويب DAST (Wapiti Engine)..."
     )
 
@@ -2131,18 +3523,36 @@ def run_wapiti_dast(
     # Verify local image identity before execution (fail closed)
     verify_wapiti_image_identity()
 
-    # Normalize and validate profile
-    from core.security_scan_planner import SecurityScanPlanner, is_same_origin, VALID_SCAN_PROFILES
-    if profile not in VALID_SCAN_PROFILES:
+    # Normalize and validate profile (supporting unified sequential 'comprehensive' + independent profiles)
+    from core.security_scan_planner import SecurityScanPlanner, is_same_origin, ALL_SCAN_PROFILES
+    if profile not in ALL_SCAN_PROFILES:
         profile = "safe"
+    is_read_only_wapiti = profile == "safe"
+    # Unified sequential 'comprehensive' policy restores the original Deep Wapiti baseline
+    is_deep_like_wapiti = profile in ("deep", "comprehensive")
     planner = SecurityScanPlanner()
     # Load profile config from matrix for timeout/parameter values
     profile_cfg = planner.get_profile_config(profile)
+    # Headless clicks page buttons in Wapiti's InterceptingExplorer and does not honor
+    # --no-form-submission, so keep it disabled in the read-only Safe profile. In comprehensive
+    # scans it runs across all authorized scopes with live Firefox readiness verification.
+    from core.session import get_session_execution_context
+    wap_exec_ctx = get_session_execution_context(session_dir)
+    wap_is_lab = wap_exec_ctx.get("authorization_mode") == "local_lab"
+    if is_read_only_wapiti:
+        wapiti_headless_probe: Dict[str, Any] = {"ready": False, "reason": "disabled_in_safe_read_only_profile"}
+    else:
+        wapiti_headless_probe = verify_wapiti_headless_readiness(WAPITI_DOCKER_IMAGE)
+    wapiti_headless_enabled = bool(wapiti_headless_probe.get("ready"))
+    wapiti_headless_mode = "no"
+    if wapiti_headless_enabled:
+        req_hl_mode = (os.getenv("WAPITI_HEADLESS_MODE") or "both").strip().lower()
+        wapiti_headless_mode = req_hl_mode if req_hl_mode in ("both", "hidden") else "both"
 
-    _default_origins = 25 if profile == "deep" else (15 if profile == "dast_light" else 10)
-    _default_params  = 120 if profile == "deep" else (50 if profile == "dast_light" else 30)
-    _default_links   = 150 if profile == "deep" else (80 if profile == "dast_light" else 50)
-    _default_files   = 120 if profile == "deep" else (60 if profile == "dast_light" else 30)
+    _default_origins = 25 if is_deep_like_wapiti else (15 if profile == "dast_light" else 10)
+    _default_params  = 120 if is_deep_like_wapiti else (50 if profile == "dast_light" else 30)
+    _default_links   = 150 if is_deep_like_wapiti else (80 if profile == "dast_light" else 50)
+    _default_files   = 120 if is_deep_like_wapiti else (60 if profile == "dast_light" else 30)
 
     _wapiti_max_scan_time    = profile_cfg.get("wapiti_max_scan_time", 240)
     _wapiti_max_attack_time  = profile_cfg.get("wapiti_max_attack_time", 60)
@@ -2155,10 +3565,10 @@ def run_wapiti_dast(
     _container_timeout       = profile_cfg.get("container_timeout_wapiti", 360)
     _max_origins             = profile_cfg.get("wapiti_max_origins", _default_origins)
 
-    if profile == "deep":
+    if is_deep_like_wapiti:
         print(
-            f"[*] بروفايل الفحص العميق (deep) مفعّل — الحد الأقصى للأصول: {_max_origins}، "
-            f"التوازي المبدئي: {_wapiti_tasks}، مهلة الأصل: {_wapiti_max_scan_time}s، عمق الزحف: {_wapiti_depth}",
+            f"[*] Deep/comprehensive profile ({profile}) active - max origins: {_max_origins}, "
+            f"initial concurrency: {_wapiti_tasks}, origin timeout: {_wapiti_max_scan_time}s, crawl depth: {_wapiti_depth}",
             flush=True
         )
 
@@ -2170,6 +3580,27 @@ def run_wapiti_dast(
     except Exception:
         pass
 
+    openapi_specs_dir = os.path.join(session_dir, "discovered_openapi_specs")
+    if not resume and os.path.isdir(openapi_specs_dir):
+        shutil.rmtree(openapi_specs_dir, ignore_errors=True)
+    os.makedirs(openapi_specs_dir, exist_ok=True)
+
+    from core.fs_utils import atomic_write_json
+    origins_dir = os.path.join(session_dir, "wapiti_origins")
+    if not resume and os.path.isdir(origins_dir):
+        shutil.rmtree(origins_dir, ignore_errors=True)
+    os.makedirs(origins_dir, exist_ok=True)
+    for stale_sess in os.listdir(session_dir):
+        if stale_sess.startswith(".wapiti_sess_") and not resume:
+            sp = os.path.join(session_dir, stale_sess)
+            if os.path.isdir(sp):
+                shutil.rmtree(sp, ignore_errors=True)
+            elif os.path.isfile(sp):
+                try:
+                    os.remove(sp)
+                except Exception:
+                    pass
+
     wapiti_findings: List[Dict[str, Any]] = []
     unique_urls = [u.strip() for u in primary_urls if u and u.strip()]
 
@@ -2180,7 +3611,7 @@ def run_wapiti_dast(
             target_origins.append(orig)
 
     if not target_origins:
-        print("[*] لا توجد أهداف نشطة لتشغيل Wapiti DAST. تم التخطي.", flush=True)
+        print("[*] No active targets found for Wapiti DAST. Skipping.", flush=True)
         with open(os.path.join(session_dir, "wapiti_findings.json"), "w", encoding="utf-8") as wf:
             json.dump([], wf, ensure_ascii=False, indent=2)
         with open(os.path.join(session_dir, "wapiti_metadata.json"), "w", encoding="utf-8") as mf:
@@ -2198,13 +3629,16 @@ def run_wapiti_dast(
                     "python_dependencies_locked": True
                 },
                 "profile": profile,
-                "crawl_policy": "read_only" if profile == "safe" else "standard",
-                "allowed_http_methods": ["GET", "HEAD"] if profile == "safe" else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                "crawl_policy": "read_only" if is_read_only_wapiti else "standard",
+                "allowed_http_methods": ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                 "form_submission_enabled": profile_cfg.get("wapiti_form_submission", False),
                 "blocked_crawler_request_count": 0,
                 "blocked_method_counts": {},
                 "modules_executed": [],
                 "verify_ssl": 1 if verify_ssl else 0,
+                "headless_crawl_enabled": wapiti_headless_enabled,
+                "headless_crawl_mode": wapiti_headless_mode,
+                "headless_crawl_readiness": wapiti_headless_probe,
                 "status": "completed",
                 "raw_count": 0,
                 "finding_count": 0,
@@ -2216,7 +3650,8 @@ def run_wapiti_dast(
         session_dir,
         origins=target_origins,
         wapiti_profile=profile,
-        verify_ssl=verify_ssl
+        verify_ssl=verify_ssl,
+        skip_legacy_nuclei_plan=(profile == "comprehensive"),
     )
     wapiti_plan = joint_plan.get("wapiti_plan") or {}
     custom_modules_requested = bool(modules and isinstance(modules, str) and modules.strip())
@@ -2239,19 +3674,33 @@ def run_wapiti_dast(
     redundant_redirects = target_cls.get("redundant_redirect_origins") or []
     cluster_pruned = target_cls.get("cluster_pruned_origins") or []
     unfollowed_redirects = set(target_cls.get("unfollowed_redirect_origins") or [])
+    dedup_mirror_origins = list(target_cls.get("deduplicated_mirror_origins") or [])
+    http_transport_check_origins = list(target_cls.get("http_redirect_transport_check_origins") or [])
 
+    if dedup_mirror_origins:
+        print(
+            f"[*] [Mirror Unification] Unified {len(dedup_mirror_origins)} identical mirror/redirect origin(s) verified by HTTPX "
+            f"(keeping https_redirect transport checks).",
+            flush=True
+        )
     if redundant_redirects:
         print(
-            f"[*] [Layer 1 Pre-Scan] استبعاد {len(redundant_redirects)} بوابة إعادة توجيه مكررة من Wapiti لصالح الوجهات القانونية الحية.",
+            f"[*] [Layer 1 Pre-Scan] Excluded {len(redundant_redirects)} duplicate redirect gateway(s) from Wapiti in favor of canonical live origins.",
             flush=True
         )
     if cluster_pruned:
         print(
-            f"[*] [Cluster Dedup] تجميع {len(cluster_pruned)} نطاقات متطابقة هيكلياً لتوفير ميزانية الفحص للأصول الفريدة.",
+            f"[*] [Cluster Dedup] Pruned {len(cluster_pruned)} structurally identical origin(s) to preserve budget for unique origins.",
             flush=True
         )
 
-    targets_to_audit = (preferred_targets or target_origins)[:_max_origins]
+    targets_to_audit = list((preferred_targets or target_origins)[:_max_origins])
+    transport_only_origins: Set[str] = set()
+    if "https_redirect" in enabled_modules and not custom_modules_requested:
+        for h_orig in http_transport_check_origins:
+            if h_orig and h_orig not in targets_to_audit:
+                targets_to_audit.append(h_orig)
+                transport_only_origins.add(h_orig)
     combined_raw: Dict[str, Any] = {
         "vulnerabilities": {},
         "anomalies": {},
@@ -2263,32 +3712,67 @@ def run_wapiti_dast(
     total_raw_count = 0
     executed_any = False
     any_success = False
+    targets_executed_count = 0
+    targets_succeeded_count = 0
+    targets_failed_count = 0
+    failed_targets: List[Dict[str, Any]] = []
+    swagger_specs_used: List[Dict[str, Any]] = []
+    openapi_fetch_diagnostics: List[Dict[str, Any]] = []
+    discovered_wapiti_inputs: List[Dict[str, Any]] = []
+    seen_extracted_keys: Set[Tuple[str, str, str]] = set()
+    agg_extract_stats: Dict[str, Any] = {
+        "db_files_inspected": 0,
+        "total_paths_in_db": 0,
+        "evil_attack_paths_excluded": 0,
+        "original_requests_extracted": 0,
+        "unique_urls_count": 0,
+        "parameterized_requests_count": 0,
+        "forms_discovered_count": 0,
+        "body_requests_count": 0,
+        "api_json_requests_count": 0,
+        "methods_breakdown": {},
+        "param_types_breakdown": {},
+        "duplicate_records_skipped": 0,
+        "incomplete_records_skipped": 0,
+        "out_of_scope_skipped": 0,
+        "sensitive_values_redacted": 0,
+    }
 
-    # Check for confirmed Origin IP & WAF Bypass
-    from core.origin_recon import load_waf_bypass_info
-    waf_info = load_waf_bypass_info(session_dir)
+    wap_target_domain = ""
+    status_json_path = os.path.join(session_dir, "status.json")
+    if os.path.isfile(status_json_path):
+        try:
+            with open(status_json_path, "r", encoding="utf-8", errors="replace") as sf:
+                wap_target_domain = str((json.load(sf) or {}).get("target_domain") or "").strip()
+        except Exception:
+            wap_target_domain = ""
+
+    from core.wapiti_session_extractor import (
+        build_synthetic_openapi_spec,
+        discover_in_scope_openapi_spec_for_origin,
+        discover_spa_inputs_from_js_bundles,
+        extract_original_wapiti_inputs,
+    )
+    from urllib.parse import urlsplit as _wap_urlsplit
+
+    # Passive WAF/CDN telemetry (direct unmodified routing; no --add-host override)
+    wap_is_lab = wap_exec_ctx.get("authorization_mode") == "local_lab"
+    wap_network_mode = wap_exec_ctx.get("network_mode")
+
     origin_extra_hosts: Optional[Dict[str, str]] = None
-    waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
+    waf_info: Dict[str, Any] = {}
+    waf_bypassed = False
     origin_ip = None
-    if waf_bypassed:
-        candidate_orig = waf_info["verified_origins"][0].get("origin_ip")
-        from core.target_validator import is_safe_ip_address
-        if candidate_orig and is_safe_ip_address(candidate_orig):
-            origin_ip = candidate_orig
-            root_dom = waf_info.get("domain") or ""
-            if root_dom and origin_ip:
-                origin_extra_hosts = {
-                    root_dom: origin_ip,
-                    f"www.{root_dom}": origin_ip
-                }
-                print(f"[*] تفعيل تجاوز WAF التلقائي في فحص Wapiti DAST: توجيه {root_dom} مباشرة إلى الأصل ({origin_ip}).", flush=True)
+    if not wap_is_lab:
+        from core.origin_recon import load_waf_bypass_info
+        waf_info = load_waf_bypass_info(session_dir)
 
     # WAF Evasion Engine (Active when WAF is present without verified origin, or in deep profile)
     from core.waf_evasion import WAFEvasionEngine
     evasion_cfg = WAFEvasionEngine.resolve_evasion_config(session_dir, scan_profile=profile)
     wapiti_evasion_args = WAFEvasionEngine.build_wapiti_args(evasion_cfg)
     if evasion_cfg.evasion_active:
-        print(f"[*] [WAF Evasion] تفعيل محرك التهرب من جدار الحماية في Wapiti ({len(evasion_cfg.spoofed_headers)} ترويسات موثوقة + تمويه المتصفح).", flush=True)
+        print(f"[*] [WAF Evasion] Enabled WAF evasion headers in Wapiti ({len(evasion_cfg.spoofed_headers)} trusted headers + browser profile).", flush=True)
         if evasion_cfg.wapiti_tasks:
             _wapiti_tasks = evasion_cfg.wapiti_tasks
 
@@ -2299,111 +3783,69 @@ def run_wapiti_dast(
     adaptive_throttled = False
     findings_file = os.path.join(session_dir, "wapiti_findings.json")
 
-    for idx, target_orig in enumerate(targets_to_audit, start=1):
-        if is_scan_cancelled(scan_id):
-            raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+    completed_origins_count = 0
+    resumed_origins_count = 0
+    origin_checkpoints: List[Dict[str, Any]] = []
+    interrupted_at_origin: Optional[str] = None
+    headless_guard_totals: Dict[str, Any] = {
+        "blocked_out_of_scope_requests": 0,
+        "blocked_disallowed_method_requests": 0,
+        "runtime_degraded_origins": [],
+    }
+    spa_discovered_inputs: List[Dict[str, Any]] = []
+    spa_discovery_stats: List[Dict[str, Any]] = []
+    seen_spa_keys: Set[Tuple[str, str, str]] = set()
+    kr_api_endpoints_cache: List[Dict[str, Any]] = []
+    _kr_json_path = os.path.join(session_dir, "api_endpoints.json")
+    if os.path.isfile(_kr_json_path):
+        try:
+            with open(_kr_json_path, "r", encoding="utf-8", errors="replace") as _krf:
+                _kr_raw = json.load(_krf)
+            if isinstance(_kr_raw, list):
+                kr_api_endpoints_cache = [x for x in _kr_raw if isinstance(x, dict)]
+        except Exception:
+            kr_api_endpoints_cache = []
 
-        # Layer 4: Context-Aware Attack Scope — pure redirect gateways never receive blind active injection
-        is_redirect_only = target_orig in unfollowed_redirects
-        target_modules = list(enabled_modules)
-        if is_redirect_only and not custom_modules_requested:
-            passive_mods = [m for m in enabled_modules if m in WAPITI_VERIFIED_PASSIVE_MODULES]
-            if passive_mods:
-                target_modules = passive_mods
-                print(
-                    f"[*] [Layer 4 Context Scope] الهدف {target_orig} بوابة إعادة توجيه بحتة؛ "
-                    f"تقييد الفحص إلى الوحدات السلبية للترويسات والنقل الآمن دون حقن أعمى.",
-                    flush=True,
-                )
+    def _origin_bundle_path(origin: str) -> str:
+        return os.path.join(origins_dir, f"origin_{hashlib.sha256(origin.encode('utf-8')).hexdigest()[:12]}.json")
 
-        print(f"[*] Wapiti DAST [{profile.upper()}]: فحص الهدف {idx}/{len(targets_to_audit)}: {target_orig} (التوازي: {_wapiti_tasks})...", flush=True)
+    def _origin_fingerprint(origin: str, mods: Sequence[str], seeds: Sequence[str]) -> str:
+        payload = {
+            "origin": origin,
+            "profile": profile,
+            "modules": sorted(mods),
+            "seeds": sorted(seeds),
+            "depth": _wapiti_depth,
+            "max_scan_time": _wapiti_max_scan_time,
+            "max_attack_time": _wapiti_max_attack_time,
+            "form_submission": bool(profile_cfg.get("wapiti_form_submission", False)),
+            "headless": wapiti_headless_enabled,
+            "headless_mode": wapiti_headless_mode,
+            "verify_ssl": bool(verify_ssl),
+            "waf_evasion": bool(wapiti_evasion_args),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
-        raw_filename = f"wapiti_raw_{idx}.json"
-        raw_output_path = os.path.join(session_dir, raw_filename)
-        sess_sub_dir = os.path.join(session_dir, f".wapiti_sess_{idx}")
+    def _fold_origin_inputs(items: Sequence[Dict[str, Any]], ostats: Dict[str, Any]) -> None:
+        for sk_k in (
+            "db_files_inspected", "total_paths_in_db", "evil_attack_paths_excluded",
+            "duplicate_records_skipped", "incomplete_records_skipped",
+            "out_of_scope_skipped", "sensitive_values_redacted", "static_assets_skipped",
+        ):
+            agg_extract_stats[sk_k] = agg_extract_stats.get(sk_k, 0) + int((ostats or {}).get(sk_k, 0) or 0)
+        for bk_name in ("methods_breakdown", "param_types_breakdown"):
+            for mk, mv in ((ostats or {}).get(bk_name) or {}).items():
+                agg_extract_stats[bk_name][mk] = agg_extract_stats[bk_name].get(mk, 0) + int(mv or 0)
+        for item in items or []:
+            ek = (str(item.get("method") or "GET").upper(), str(item.get("url") or ""), str(item.get("body") or ""))
+            if ek in seen_extracted_keys:
+                agg_extract_stats["duplicate_records_skipped"] += 1
+                continue
+            seen_extracted_keys.add(ek)
+            discovered_wapiti_inputs.append(item)
 
-        args = [
-            "-u", target_orig,
-            "--scope", "domain",
-            "-m", ",".join(target_modules),
-            "-S", "normal",
-            "--tasks", str(_wapiti_tasks),
-            "-d", str(_wapiti_depth),
-            "--max-scan-time", str(_wapiti_max_scan_time),
-            "--max-attack-time", str(_wapiti_max_attack_time),
-            "--max-parameters", str(_wapiti_max_params),
-            "--max-links-per-page", str(_wapiti_max_links),
-            "--max-files-per-dir", str(_wapiti_max_files),
-            "--store-session", f"/data/.wapiti_sess_{idx}",
-            "--flush-session",
-            "-f", "json",
-            "-o", f"/data/{raw_filename}",
-            "--no-bugreport",
-            "-t", str(_wapiti_timeout)
-        ]
-
-        if is_redirect_only:
-            args.extend(["-l", "1", "-dr", "1", "--no-form-submission"])
-        elif profile == "deep":
-            args.extend(["-l", "2", "-dr", "2"])
-        else:
-            args.extend(["-l", "1", "-dr", "1"])
-
-        if profile == "safe" and not is_redirect_only:
-            args.append("--no-form-submission")
-
-        if verify_ssl:
-            args.extend(["--verify-ssl", "1"])
-        else:
-            args.extend(["--verify-ssl", "0"])
-
-        if wapiti_evasion_args:
-            args.extend(wapiti_evasion_args)
-
-        seeds = []
-        for t_spec in wapiti_plan.get("targets", []):
-            if t_spec.get("origin") == target_orig:
-                seeds = [s for s in t_spec.get("seed_urls", []) if is_same_origin(s, target_orig)]
-                break
-        max_seeds = 15 if profile == "deep" else 8
-        for s in seeds[:max_seeds]:
-            args.extend(["-s", s])
-
-        success, output = run_docker_tool(
-            image=WAPITI_DOCKER_IMAGE,
-            args=args,
-            volume_dir=session_dir,
-            timeout=_container_timeout,
-            scan_id=scan_id,
-            extra_hosts=origin_extra_hosts
-        )
-
-        # Clean up ephemeral Wapiti SQLite session folder after each origin
-        if os.path.exists(sess_sub_dir):
-            try:
-                import shutil
-                shutil.rmtree(sess_sub_dir, ignore_errors=True)
-            except Exception:
-                pass
-
-        executed_any = True
-        if success:
-            any_success = True
-
-        # Parse output from raw file if generated
-        target_findings = []
-        if os.path.exists(raw_output_path):
-            target_findings, counts = parse_wapiti_json_output(raw_output_path, target_orig)
-            total_raw_count += counts.get("raw_count", 0)
-
-            try:
-                with open(raw_output_path, "r", encoding="utf-8", errors="replace") as rf:
-                    rdata = json.load(rf)
-                merge_wapiti_raw_outputs(combined_raw, rdata, origin=target_orig)
-            except Exception:
-                pass
-
-        for f in target_findings:
+    def _fold_origin_findings(target_findings: Sequence[Dict[str, Any]]) -> None:
+        for f in target_findings or []:
             if waf_bypassed:
                 f["waf_bypassed"] = True
                 f["origin_ip"] = origin_ip
@@ -2414,42 +3856,663 @@ def run_wapiti_dast(
             )
             if existing_idx is None:
                 wapiti_findings.append(f)
-                print(f"[{f['severity']}] {f['title']} -> {f['url']}", flush=True)
             else:
                 wapiti_findings[existing_idx] = _merge_wapiti_finding_pair(wapiti_findings[existing_idx], f)
 
-        # Runtime Circuit Breaker: detect 429 / 503 / rate-limit spikes and step down tasks safely
-        out_low = (output or "").lower()
-        rate_signals = len(re.findall(r"\b(429|too many requests|503|error 1015|connection reset)\b", out_low))
-        if rate_signals >= 3 or "rate limit" in out_low:
-            for _ in range(max(1, rate_signals)):
-                rate_breaker.record_waf_block(provider="HTTP RateLimit/WAF", reason="runtime_429_or_503")
-            if rate_breaker.is_tripped and _wapiti_tasks > 1:
-                _wapiti_tasks = 1
-                _wapiti_timeout = max(int(_wapiti_timeout), 20)
-                adaptive_throttled = True
+    def _persist_progress(progress_status: str) -> None:
+        nonlocal total_raw_count
+        agg_extract_stats["original_requests_extracted"] = len(discovered_wapiti_inputs)
+        agg_extract_stats["unique_urls_count"] = len({it.get("url") for it in discovered_wapiti_inputs if it.get("url")})
+        agg_extract_stats["parameterized_requests_count"] = sum(
+            1 for it in discovered_wapiti_inputs
+            if it.get("has_query_params") or it.get("has_body") or it.get("param_names")
+        )
+        agg_extract_stats["forms_discovered_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_form"))
+        agg_extract_stats["body_requests_count"] = sum(1 for it in discovered_wapiti_inputs if it.get("has_body"))
+        agg_extract_stats["api_json_requests_count"] = sum(
+            1 for it in discovered_wapiti_inputs
+            if "json" in str(it.get("enctype") or "").lower() or str(it.get("body") or "").strip().startswith(("{", "["))
+        )
+        atomic_write_json(
+            os.path.join(session_dir, "wapiti_discovered_inputs.json"),
+            {
+                "schema_version": "1.2",
+                "source": "wapiti_session_original_only",
+                "stats": agg_extract_stats,
+                "openapi_specs": swagger_specs_used,
+                "inputs": discovered_wapiti_inputs,
+            },
+            ensure_ascii=False,
+        )
+        if spa_discovered_inputs or spa_discovery_stats:
+            atomic_write_json(
+                os.path.join(session_dir, "spa_discovered_inputs.json"),
+                {
+                    "schema_version": "1.0",
+                    "source": "spa_js_analyzer",
+                    "stats": spa_discovery_stats,
+                    "inputs": spa_discovered_inputs,
+                },
+                ensure_ascii=False,
+            )
+        atomic_write_json(findings_file, wapiti_findings, ensure_ascii=False)
+        if completed_origins_count > 0:
+            atomic_write_json(os.path.join(session_dir, "wapiti_raw.json"), combined_raw, ensure_ascii=False)
+
+        disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
+        review_modules = list(wapiti_plan.get("excluded_review_modules") or [])
+        crawl_policy = "read_only" if is_read_only_wapiti else "standard"
+        allowed_methods = ["GET", "HEAD"] if is_read_only_wapiti else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
+        blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})
+        anomalies_count = sum(len(v) for v in (combined_raw.get("anomalies") or {}).values() if isinstance(v, list))
+        additionals_count = sum(len(v) for v in (combined_raw.get("additionals") or {}).values() if isinstance(v, list))
+
+        if progress_status in ("running", "partial", "timed_out", "cancelled"):
+            honest_status = "partial" if completed_origins_count > 0 else progress_status
+        elif targets_executed_count == 0 or targets_failed_count == 0:
+            honest_status = "completed"
+        elif targets_succeeded_count > 0:
+            honest_status = "partial"
+        else:
+            honest_status = "failed"
+
+        metadata = {
+            "engine": "wapiti",
+            "tool": "wapiti",
+            "version": WAPITI_ENGINE_VERSION,
+            "build_variant": WAPITI_BUILD_VARIANT,
+            "patches": WAPITI_PATCHES,
+            "docker_image": WAPITI_DOCKER_IMAGE,
+            "image_id": WAPITI_EXPECTED_IMAGE_ID,
+            "repository_digest": WAPITI_REPO_DIGEST,
+            "build_reproducibility": {
+                "base_image_pinned": True,
+                "python_dependencies_locked": True,
+            },
+            "profile": profile,
+            "crawl_policy": crawl_policy,
+            "allowed_http_methods": allowed_methods,
+            "form_submission_enabled": bool(profile_cfg.get("wapiti_form_submission", False)),
+            "blocked_crawler_request_count": blocked_count,
+            "blocked_method_counts": blocked_methods,
+            "modules_requested": list(enabled_modules),
+            "modules_executed": enabled_modules,
+            "modules_disabled_redundant": disabled_modules,
+            "modules_excluded_review": review_modules,
+            "verify_ssl": 1 if verify_ssl else 0,
+            "targets_scanned": targets_to_audit,
+            "targets_executed_count": targets_executed_count,
+            "targets_succeeded_count": targets_succeeded_count,
+            "targets_failed_count": targets_failed_count,
+            "completed_origins_count": completed_origins_count,
+            "resumed_origins_count": resumed_origins_count,
+            "origin_checkpoints": list(origin_checkpoints),
+            "interrupted_at_origin": interrupted_at_origin,
+            "failed_targets": failed_targets,
+            "max_origins_cap": _max_origins,
+            "cluster_pruned_origins": cluster_pruned,
+            "deduplicated_mirror_origins": dedup_mirror_origins,
+            "http_redirect_transport_check_origins": http_transport_check_origins,
+            "adaptive_throttled": adaptive_throttled,
+            "final_wapiti_tasks": _wapiti_tasks,
+            "waf_bypassed": False,
+            "origin_ip": None,
+            "resolved_to_origin": False,
+            "waf_provider": waf_info.get("waf_provider", "None detected"),
+            "is_behind_waf": bool(waf_info.get("is_behind_waf", False)),
+            "cdn_detected": bool(waf_info.get("cdn_detected", False)),
+            "waf_routing_policy": "direct_unmodified",
+            "waf_circuit_breaker": rate_breaker.get_status(),
+            "max_active_security_scanners_per_origin": 1,
+            "sequential_execution": True,
+            "swagger_specs_used": swagger_specs_used,
+            "openapi_fetch_diagnostics": openapi_fetch_diagnostics,
+            "session_extraction_stats": agg_extract_stats,
+            "ssrf_oob_limitation": "wapiti_ssrf_requires_self_hosted_oob_endpoint_unavailable_in_default_isolated_mode",
+            "headless_crawl_enabled": wapiti_headless_enabled,
+            "headless_crawl_mode": wapiti_headless_mode,
+            "headless_crawl_readiness": wapiti_headless_probe,
+            "headless_safety_guard": headless_guard_totals,
+            "headless_safety_note": (
+                "out_of_scope_requests_and_redirects_blocked_at_mitm_proxy; "
+                "in_scope_form_submission_allowed_per_active_profile_policy; "
+                "headless_disabled_in_safe_read_only_profile"
+            ),
+            "status": honest_status,
+            "raw_count": total_raw_count,
+            "finding_count": len(wapiti_findings),
+            "anomalies_count": anomalies_count,
+            "additionals_count": additionals_count,
+            "execution_duration_seconds": round(time.time() - start_time, 2),
+            "attempt_id": getattr(getattr(get_active_lease_manager(scan_id), "lease", None), "identity", None).attempt_id
+            if getattr(getattr(get_active_lease_manager(scan_id), "lease", None), "identity", None) is not None else None,
+        }
+        atomic_write_json(os.path.join(session_dir, "wapiti_metadata.json"), metadata, ensure_ascii=False)
+
+    try:
+        for idx, target_orig in enumerate(targets_to_audit, start=1):
+            check_active_lifecycle(scan_id)
+            if is_scan_cancelled(scan_id):
+                raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+
+            # Layer 4: Context-Aware Attack Scope — pure redirect gateways never receive blind active injection
+            is_transport_only = target_orig in transport_only_origins
+            is_redirect_only = is_transport_only or (target_orig in unfollowed_redirects)
+            target_modules = list(enabled_modules)
+            if is_transport_only:
+                target_modules = ["https_redirect"]
                 print(
-                    f"[!] [Adaptive Circuit Breaker] رُصدت استجابات حد الطلبات (429/503) على {target_orig}؛ "
-                    f"تخفيض التوازي تلقائياً إلى task=1 وتمديد المهلة إلى {_wapiti_timeout}s لحماية الـ IP.",
+                    f"[*] [Transport Check] Target {target_orig} is a deterministic HTTPS redirect; "
+                    f"running fast transport check (https_redirect) only without full crawl.",
                     flush=True,
                 )
+            elif is_redirect_only and not custom_modules_requested:
+                passive_mods = [m for m in enabled_modules if m in WAPITI_VERIFIED_PASSIVE_MODULES]
+                if passive_mods:
+                    target_modules = passive_mods
+                    print(
+                        f"[*] [Layer 4 Context Scope] Target {target_orig} is a pure redirect gateway; "
+                        f"restricting scan to passive header and transport modules.",
+                        flush=True,
+                    )
 
-        # Per-Origin Incremental Save: persist accumulated findings after every target completes
-        try:
-            with open(findings_file, "w", encoding="utf-8") as ff:
-                json.dump(wapiti_findings, ff, ensure_ascii=False, indent=2)
-            prog = min(94, 88 + int((idx / max(1, len(targets_to_audit))) * 6))
-            update_status(
-                scan_id,
-                progress=prog,
-                log_message=f"اكتمل فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig} ({len(wapiti_findings)} نتيجة تراكمية).",
-            )
-        except Exception:
-            pass
+            seeds = []
+            for t_spec in wapiti_plan.get("targets", []):
+                if t_spec.get("origin") == target_orig:
+                    seeds = [s for s in t_spec.get("seed_urls", []) if is_same_origin(s, target_orig)]
+                    break
+            seed_urls_file = os.path.join(session_dir, "seed_urls.json")
+            if os.path.exists(seed_urls_file):
+                try:
+                    with open(seed_urls_file, "r", encoding="utf-8") as suf:
+                        preserved_seeds = (json.load(suf) or {}).get("seed_urls", [])
+                    for ps in preserved_seeds:
+                        if isinstance(ps, str) and is_same_origin(ps, target_orig) and ps not in seeds:
+                            seeds.insert(0, ps)
+                except Exception:
+                    pass
+            max_seeds = 30 if is_deep_like_wapiti else 8
+            seeds = seeds[:max_seeds]
+            cfg_fp = _origin_fingerprint(target_orig, target_modules, seeds)
+            bundle_path = _origin_bundle_path(target_orig)
 
-    combined_raw_path = os.path.join(session_dir, "wapiti_raw.json")
-    with open(combined_raw_path, "w", encoding="utf-8") as cf:
-        json.dump(combined_raw, cf, ensure_ascii=False, indent=2)
+            if resume and os.path.isfile(bundle_path):
+                try:
+                    with open(bundle_path, "r", encoding="utf-8") as bf:
+                        saved = json.load(bf) or {}
+                    if saved.get("status") == "completed" and saved.get("config_fingerprint") == cfg_fp:
+                        _fold_origin_inputs(saved.get("extracted_inputs") or [], saved.get("origin_stats") or {})
+                        _fold_origin_findings(saved.get("findings") or [])
+                        if isinstance(saved.get("raw_output"), dict):
+                            merge_wapiti_raw_outputs(combined_raw, saved["raw_output"], origin=target_orig)
+                        if saved.get("swagger_info"):
+                            si = saved["swagger_info"]
+                            swagger_specs_used.append({
+                                "origin": target_orig,
+                                "source_url": si.get("source_url"),
+                                "openapi_version": si.get("openapi_version"),
+                                "paths_count": si.get("paths_count", 0),
+                                "operations_count": si.get("operations_count", 0),
+                            })
+                        if saved.get("openapi_diag"):
+                            openapi_fetch_diagnostics.append(saved["openapi_diag"])
+                        adaptive_throttled = adaptive_throttled or bool(saved.get("adaptive_throttled"))
+                        _wapiti_tasks = int(saved.get("final_wapiti_tasks") or _wapiti_tasks)
+                        total_raw_count += int(saved.get("raw_count") or 0)
+                        completed_origins_count += 1
+                        resumed_origins_count += 1
+                        targets_executed_count += 1
+                        targets_succeeded_count += 1
+                        origin_checkpoints.append({
+                            "origin": target_orig,
+                            "status": "completed",
+                            "config_fingerprint": cfg_fp,
+                            "resumed": True,
+                            "bundle": os.path.basename(bundle_path),
+                        })
+                        report_lifecycle_progress(
+                            scan_id, stage="phase3_vulnerabilities", tool="wapiti",
+                            work_done=targets_executed_count, work_total=len(targets_to_audit),
+                        )
+                        print(f"[+] [Resume] Restored completed Wapiti results for origin {idx}/{len(targets_to_audit)}: {target_orig}.", flush=True)
+                        _persist_progress("running")
+                        continue
+                except Exception as restore_exc:
+                    if is_lifecycle_abort_exception(restore_exc):
+                        raise
+                    print(f"[!] [Resume] Could not restore Wapiti checkpoint for {target_orig}; re-scanning ({restore_exc}).", flush=True)
+
+            interrupted_at_origin = target_orig
+            print(f"[*] Wapiti DAST [{profile.upper()}]: scanning target {idx}/{len(targets_to_audit)}: {target_orig} (tasks={_wapiti_tasks})...", flush=True)
+
+            raw_filename = f"wapiti_raw_{idx}.json"
+            raw_output_path = os.path.join(session_dir, raw_filename)
+            sess_sub_dir = os.path.join(session_dir, f".wapiti_sess_{idx}")
+            sess_meta_path = sess_sub_dir + ".meta.json"
+
+            resume_native_session = False
+            if resume and os.path.isdir(sess_sub_dir) and os.path.isfile(sess_meta_path):
+                try:
+                    with open(sess_meta_path, "r", encoding="utf-8") as smf:
+                        smeta = json.load(smf) or {}
+                    resume_native_session = (
+                        smeta.get("origin") == target_orig and smeta.get("config_fingerprint") == cfg_fp
+                    )
+                except Exception:
+                    resume_native_session = False
+
+            args = [
+                "-u", target_orig,
+                "--scope", "subdomain",
+                "-m", ",".join(target_modules),
+                "-S", "normal",
+                "--tasks", str(_wapiti_tasks),
+                "-d", str(_wapiti_depth),
+                "--max-scan-time", str(_wapiti_max_scan_time),
+                "--max-attack-time", str(_wapiti_max_attack_time),
+                "--max-parameters", str(_wapiti_max_params),
+                "--max-links-per-page", str(_wapiti_max_links),
+                "--max-files-per-dir", str(_wapiti_max_files),
+                "--store-session", f"/data/.wapiti_sess_{idx}",
+                "--resume-crawl" if resume_native_session else "--flush-session",
+                "-f", "json",
+                "-o", f"/data/{raw_filename}",
+                "--no-bugreport",
+                "-t", str(_wapiti_timeout),
+            ]
+            if resume_native_session:
+                print(f"[*] [Resume] Resuming native Wapiti session (--resume-crawl) for origin: {target_orig}", flush=True)
+            else:
+                atomic_write_json(sess_meta_path, {"origin": target_orig, "config_fingerprint": cfg_fp})
+
+            if wapiti_headless_enabled:
+                args.extend(["--headless", wapiti_headless_mode])
+
+            if is_redirect_only:
+                args.extend(["-l", "1", "-dr", "1", "--no-form-submission"])
+            elif is_deep_like_wapiti:
+                args.extend(["-l", "2", "-dr", "2"])
+            else:
+                args.extend(["-l", "1", "-dr", "1"])
+
+            if is_read_only_wapiti and not is_redirect_only:
+                args.append("--no-form-submission")
+
+            if verify_ssl:
+                args.extend(["--verify-ssl", "1"])
+            else:
+                args.extend(["--verify-ssl", "0"])
+
+            if wapiti_evasion_args:
+                args.extend(wapiti_evasion_args)
+
+            scopes_for_origin = [s for s in (wap_target_domain, _wap_urlsplit(target_orig).hostname or "") if s]
+            origin_spa_inputs: List[Dict[str, Any]] = []
+            origin_spa_routes: List[str] = []
+            if (not is_redirect_only) and (not is_read_only_wapiti):
+                try:
+                    origin_spa_inputs, origin_spa_routes, spa_st = discover_spa_inputs_from_js_bundles(
+                        origin=target_orig,
+                        authorized_scopes=scopes_for_origin,
+                        target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                        session_dir=session_dir,
+                        exec_ctx=wap_exec_ctx,
+                        verify_ssl=verify_ssl,
+                        timeout=min(float(_wapiti_timeout or 8), 8.0),
+                        scan_id=scan_id,
+                        allow_mutating_methods=False,
+                    )
+                    if isinstance(spa_st, dict):
+                        spa_discovery_stats.append(spa_st)
+                    if origin_spa_inputs:
+                        for _si in origin_spa_inputs:
+                            _sk = (
+                                str(_si.get("method") or "GET").upper(),
+                                str(_si.get("url") or ""),
+                                str(_si.get("body") or ""),
+                            )
+                            if _sk not in seen_spa_keys:
+                                seen_spa_keys.add(_sk)
+                                spa_discovered_inputs.append(_si)
+                        _fold_origin_inputs(origin_spa_inputs, {})
+                        for _si in origin_spa_inputs:
+                            if (
+                                str(_si.get("method") or "GET").upper() == "GET"
+                                and _si.get("has_query_params")
+                                and len(seeds) < max_seeds
+                            ):
+                                _su = str(_si.get("url") or "").strip()
+                                if _su and is_same_origin(_su, target_orig) and _su not in seeds:
+                                    seeds.append(_su)
+                    if wapiti_headless_enabled and origin_spa_routes:
+                        for _rt in origin_spa_routes[:8]:
+                            if len(seeds) >= max_seeds:
+                                break
+                            _hash_url = f"{target_orig.rstrip('/')}/#/{_rt.lstrip('/#')}"
+                            if _hash_url not in seeds:
+                                seeds.append(_hash_url)
+                    if origin_spa_inputs or origin_spa_routes:
+                        print(
+                            f"[+] [SPA JS Analyzer] {target_orig}: extracted {len(origin_spa_inputs)} endpoint(s) "
+                            f"and {len(origin_spa_routes)} client route(s) from JS bundle(s).",
+                            flush=True,
+                        )
+                except Exception as _spa_exc:
+                    if is_lifecycle_abort_exception(_spa_exc):
+                        raise
+                    print(f"[-] Note: SPA JS bundle analysis failed for {target_orig}: {_spa_exc}", flush=True)
+
+            for s in seeds:
+                args.extend(["-s", s])
+
+            swagger_spec_file = os.path.join(session_dir, f"wapiti_swagger_{idx}.json")
+            swagger_info: Optional[Dict[str, Any]] = None
+            swagger_diag: Dict[str, Any] = {}
+            if (not is_redirect_only) and (not is_read_only_wapiti):
+                origin_candidate_urls = list(seeds) + [u for u in unique_urls if is_same_origin(u, target_orig)]
+                try:
+                    import inspect as _wap_inspect
+                    _disc_params = _wap_inspect.signature(discover_in_scope_openapi_spec_for_origin).parameters
+                    _disc_kwargs: Dict[str, Any] = {
+                        "origin": target_orig,
+                        "candidate_urls": origin_candidate_urls,
+                        "output_path": swagger_spec_file,
+                        "authorized_scopes": scopes_for_origin,
+                        "target_domain": wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                        "session_dir": session_dir,
+                        "exec_ctx": wap_exec_ctx,
+                        "verify_ssl": verify_ssl,
+                        "timeout": min(float(_wapiti_timeout or 8), 8.0),
+                    }
+                    if "scan_id" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                        _disc_kwargs["scan_id"] = scan_id
+                    if "diagnostics_out" in _disc_params or any(p.kind == p.VAR_KEYWORD for p in _disc_params.values()):
+                        _disc_kwargs["diagnostics_out"] = swagger_diag
+                    swagger_info = discover_in_scope_openapi_spec_for_origin(**_disc_kwargs)
+                except Exception as _disc_exc:
+                    if is_lifecycle_abort_exception(_disc_exc):
+                        raise
+                    swagger_info = None
+                    if not swagger_diag:
+                        from core.runtime_diagnostics import redact_diagnostic_text
+                        swagger_diag = {
+                            "origin": target_orig,
+                            "outcome": "helper_exception",
+                            "error_reasons": [redact_diagnostic_text(str(_disc_exc), max_chars=200)],
+                        }
+                if swagger_diag:
+                    openapi_fetch_diagnostics.append(swagger_diag)
+
+                # Merge real OpenAPI spec (if any) + Kiterunner POST/confirmed routes + SPA JS inputs
+                # into a single same-origin OpenAPI 3.0.0 spec so Wapiti preserves HTTP methods and JSON bodies.
+                origin_kr_eps = [
+                    ep for ep in kr_api_endpoints_cache
+                    if is_same_origin(str(ep.get("url") or ""), target_orig)
+                ]
+                has_method_or_param_inputs = bool(
+                    origin_spa_inputs
+                    or any(
+                        str(ep.get("method") or "GET").upper() == "POST"
+                        or "?" in str(ep.get("url") or "")
+                        or str(ep.get("classification") or "").strip().lower() == "confirmed"
+                        for ep in origin_kr_eps
+                    )
+                )
+                if has_method_or_param_inputs:
+                    base_doc: Optional[Dict[str, Any]] = None
+                    if swagger_info and os.path.isfile(swagger_spec_file):
+                        try:
+                            with open(swagger_spec_file, "r", encoding="utf-8", errors="replace") as _bsf:
+                                _loaded_base = json.load(_bsf)
+                            if isinstance(_loaded_base, dict):
+                                base_doc = _loaded_base
+                        except Exception:
+                            base_doc = None
+                    merged_doc = build_synthetic_openapi_spec(
+                        origin=target_orig,
+                        base_openapi_doc=base_doc,
+                        kiterunner_endpoints=origin_kr_eps,
+                        spa_js_inputs=origin_spa_inputs,
+                        allow_mutating_methods=False,
+                    )
+                    if isinstance(merged_doc, dict) and isinstance(merged_doc.get("paths"), dict) and merged_doc["paths"]:
+                        try:
+                            atomic_write_json(swagger_spec_file, merged_doc, ensure_ascii=False)
+                            _ops_total = sum(
+                                sum(1 for mk in (pv or {}).keys() if str(mk).lower() in ("get", "post", "put", "patch", "delete"))
+                                for pv in merged_doc["paths"].values()
+                                if isinstance(pv, dict)
+                            )
+                            _src_url = (
+                                f"{swagger_info.get('source_url')}+synthetic_merged"
+                                if swagger_info and swagger_info.get("source_url")
+                                else f"{target_orig}#synthetic_kiterunner_spa"
+                            )
+                            swagger_info = {
+                                "source_url": _src_url,
+                                "openapi_version": str(merged_doc.get("openapi") or merged_doc.get("swagger") or "3.0.0"),
+                                "paths_count": len(merged_doc["paths"]),
+                                "operations_count": _ops_total,
+                                "swagger_paths": sorted(merged_doc["paths"].keys()),
+                            }
+                            print(
+                                f"[+] [OpenAPI Merge] {target_orig}: prepared {len(merged_doc['paths'])} path(s) "
+                                f"and {_ops_total} operation(s) for Wapiti --swagger.",
+                                flush=True,
+                            )
+                        except Exception as _mg_exc:
+                            print(f"[-] Note: could not persist merged synthetic OpenAPI spec: {_mg_exc}", flush=True)
+
+                if swagger_info and os.path.isfile(swagger_spec_file):
+                    args.extend(["--swagger", f"/data/wapiti_swagger_{idx}.json"])
+                    persisted_spec_rel = os.path.join("discovered_openapi_specs", f"wapiti_swagger_{idx}.json").replace("\\", "/")
+                    persisted_spec_abs = os.path.join(openapi_specs_dir, f"wapiti_swagger_{idx}.json")
+                    try:
+                        os.makedirs(openapi_specs_dir, exist_ok=True)
+                        shutil.copy2(swagger_spec_file, persisted_spec_abs)
+                    except Exception as _cp_err:
+                        persisted_spec_rel = f"wapiti_swagger_{idx}.json"
+                        print(f"[-] Note: could not copy OpenAPI spec to discovered_openapi_specs: {_cp_err}", flush=True)
+                    swagger_info["spec_file"] = persisted_spec_rel
+                    swagger_specs_used.append({
+                        "origin": target_orig,
+                        "source_url": swagger_info.get("source_url"),
+                        "openapi_version": swagger_info.get("openapi_version"),
+                        "paths_count": swagger_info.get("paths_count", 0),
+                        "operations_count": swagger_info.get("operations_count", 0),
+                        "spec_file": persisted_spec_rel,
+                    })
+
+            eff_origin_timeout = min(_container_timeout, 120) if is_transport_only else _container_timeout
+            wap_exec_meta: Dict[str, Any] = {}
+            wap_docker_kwargs: Dict[str, Any] = {
+                "image": WAPITI_DOCKER_IMAGE,
+                "args": args,
+                "volume_dir": session_dir,
+                "timeout": eff_origin_timeout,
+                "scan_id": scan_id,
+                "extra_hosts": origin_extra_hosts,
+            }
+            try:
+                import inspect as _wap_run_inspect
+                _run_params = _wap_run_inspect.signature(run_docker_tool).parameters
+                if "exec_meta" in _run_params or any(p.kind == p.VAR_KEYWORD for p in _run_params.values()):
+                    wap_docker_kwargs["exec_meta"] = wap_exec_meta
+            except Exception:
+                pass
+            if wap_network_mode is not None:
+                wap_docker_kwargs["network_mode"] = wap_network_mode
+
+            success, output = run_docker_tool(**wap_docker_kwargs)
+            if wapiti_headless_enabled and output:
+                guard_match = re.search(
+                    r"Headless safety guard blocked (\d+) out-of-scope request\(s\) and (\d+) disallowed method\(s\)",
+                    output,
+                )
+                if guard_match:
+                    headless_guard_totals["blocked_out_of_scope_requests"] += int(guard_match.group(1))
+                    headless_guard_totals["blocked_disallowed_method_requests"] += int(guard_match.group(2))
+                if "Firefox is not installed" in output or "Could not find browser installation" in output:
+                    headless_guard_totals["runtime_degraded_origins"].append(target_orig)
+
+            # Extract strictly original discovered inputs (evil=0) from Wapiti SQLite DB BEFORE cleanup
+            orig_items: List[Dict[str, Any]] = []
+            orig_stats: Dict[str, Any] = {}
+            if os.path.exists(sess_sub_dir):
+                try:
+                    orig_items, orig_stats = extract_original_wapiti_inputs(
+                        sess_sub_dir=sess_sub_dir,
+                        target_origin=target_orig,
+                        authorized_scopes=scopes_for_origin,
+                        target_domain=wap_target_domain or (_wap_urlsplit(target_orig).hostname or ""),
+                        session_dir=session_dir,
+                        exec_ctx=wap_exec_ctx,
+                        swagger_paths=(swagger_info or {}).get("swagger_paths"),
+                        verify_lab_network=True,
+                    )
+                    _fold_origin_inputs(orig_items, orig_stats)
+                except Exception as ex_err:
+                    if is_lifecycle_abort_exception(ex_err):
+                        raise
+                    print(f"[-] Note: could not extract Wapiti session inputs for {target_orig}: {ex_err}", flush=True)
+
+                try:
+                    shutil.rmtree(sess_sub_dir, ignore_errors=True)
+                    if os.path.isfile(sess_meta_path):
+                        os.remove(sess_meta_path)
+                except Exception:
+                    pass
+            if os.path.isfile(swagger_spec_file):
+                persisted_copy = os.path.join(openapi_specs_dir, f"wapiti_swagger_{idx}.json")
+                if os.path.isfile(persisted_copy):
+                    try:
+                        os.remove(swagger_spec_file)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        os.makedirs(openapi_specs_dir, exist_ok=True)
+                        shutil.copy2(swagger_spec_file, persisted_copy)
+                        os.remove(swagger_spec_file)
+                    except Exception:
+                        pass
+
+            executed_any = True
+            targets_executed_count += 1
+            if success:
+                any_success = True
+                targets_succeeded_count += 1
+                completed_origins_count += 1
+                interrupted_at_origin = None
+                report_lifecycle_progress(
+                    scan_id,
+                    stage="phase3_vulnerabilities",
+                    tool="wapiti",
+                    work_done=targets_executed_count,
+                    work_total=len(targets_to_audit),
+                )
+            else:
+                targets_failed_count += 1
+                _raw_err = (output or "Wapiti container execution failed").strip()
+                if len(_raw_err) > 600:
+                    _err_summary = f"{_raw_err[:180]} ... {_raw_err[-400:]}"
+                else:
+                    _err_summary = _raw_err
+                fail_entry: Dict[str, Any] = {
+                    "origin": target_orig,
+                    "error": _err_summary,
+                }
+                if isinstance(wap_exec_meta, dict) and wap_exec_meta:
+                    if wap_exec_meta.get("container_termination"):
+                        fail_entry["container_termination"] = wap_exec_meta["container_termination"]
+                    if wap_exec_meta.get("operational_error"):
+                        fail_entry["operational_error"] = wap_exec_meta["operational_error"]
+                    if wap_exec_meta.get("resource_limits"):
+                        fail_entry["resource_limits"] = wap_exec_meta["resource_limits"]
+                failed_targets.append(fail_entry)
+
+            target_findings = []
+            rdata: Dict[str, Any] = {}
+            if os.path.exists(raw_output_path):
+                target_findings, counts = parse_wapiti_json_output(raw_output_path, target_orig)
+                total_raw_count += counts.get("raw_count", 0)
+                try:
+                    with open(raw_output_path, "r", encoding="utf-8", errors="replace") as rf:
+                        rdata = json.load(rf)
+                    merge_wapiti_raw_outputs(combined_raw, rdata, origin=target_orig)
+                except Exception:
+                    pass
+
+            _fold_origin_findings(target_findings)
+
+            # Runtime Circuit Breaker: detect 429 / 503 / rate-limit spikes and step down tasks safely
+            out_low = (output or "").lower()
+            rate_signals = len(re.findall(r"\b(429|too many requests|503|error 1015|connection reset)\b", out_low))
+            if rate_signals >= 3 or "rate limit" in out_low:
+                for _ in range(max(1, rate_signals)):
+                    rate_breaker.record_waf_block(provider="HTTP RateLimit/WAF", reason="runtime_429_or_503")
+                if rate_breaker.is_tripped and _wapiti_tasks > 1:
+                    _wapiti_tasks = 1
+                    _wapiti_timeout = max(int(_wapiti_timeout), 20)
+                    adaptive_throttled = True
+                    print(
+                        f"[!] [Adaptive Circuit Breaker] Rate-limit responses (429/503) detected on {target_orig}; "
+                        f"stepping down concurrency to task=1 and timeout={_wapiti_timeout}s.",
+                        flush=True,
+                    )
+
+            if success:
+                _bundle_swagger_info = swagger_info
+                if isinstance(swagger_info, dict):
+                    _bundle_swagger_info = {
+                        k: (sorted(v) if isinstance(v, (set, frozenset)) else v)
+                        for k, v in swagger_info.items()
+                    }
+                atomic_write_json(bundle_path, {
+                    "origin": target_orig,
+                    "status": "completed",
+                    "config_fingerprint": cfg_fp,
+                    "findings": target_findings,
+                    "raw_output": rdata,
+                    "extracted_inputs": orig_items,
+                    "origin_stats": orig_stats,
+                    "swagger_info": _bundle_swagger_info,
+                    "openapi_diag": swagger_diag,
+                    "adaptive_throttled": adaptive_throttled,
+                    "final_wapiti_tasks": _wapiti_tasks,
+                    "raw_count": counts.get("raw_count", 0) if os.path.exists(raw_output_path) else 0,
+                }, ensure_ascii=False)
+            origin_checkpoints.append({
+                "origin": target_orig,
+                "status": "completed" if success else "failed",
+                "config_fingerprint": cfg_fp,
+                "resumed": False,
+                "bundle": os.path.basename(bundle_path) if success else None,
+            })
+
+            try:
+                prog = min(61, 49 + int((idx / max(1, len(targets_to_audit))) * 12))
+                update_status(
+                    scan_id,
+                    progress=prog,
+                    log_message=f"اكتمل فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig} ({len(wapiti_findings)} نتيجة تراكمية).",
+                )
+            except Exception:
+                pass
+            _persist_progress("running")
+
+    except (ScanCancelledException, ScanStalledError, SoftTimeLimitExceeded):
+        _persist_progress("partial" if completed_origins_count > 0 else "timed_out")
+        raise
+
+    if waf_bypassed:
+        for f in wapiti_findings:
+            f["waf_bypassed"] = True
+            f["origin_ip"] = origin_ip
+            f["bypassed_origin"] = True
+
+    _persist_progress("final")
 
     # Clean up intermediate wapiti raw files now that combined_raw is saved
     try:
@@ -2462,69 +4525,7 @@ def run_wapiti_dast(
     except Exception:
         pass
 
-    if waf_bypassed:
-        for f in wapiti_findings:
-            f["waf_bypassed"] = True
-            f["origin_ip"] = origin_ip
-            f["bypassed_origin"] = True
-
-    with open(findings_file, "w", encoding="utf-8") as ff:
-        json.dump(wapiti_findings, ff, ensure_ascii=False, indent=2)
-
-    duration = time.time() - start_time
-    disabled_modules = [m["module"] for m in planner.matrix.get("wapiti_disabled_redundant_modules", [])]
-    review_modules = planner.matrix.get("wapiti_active_attack_modules_review", [])
-
-    crawl_policy = "read_only" if profile == "safe" else "standard"
-    allowed_methods = ["GET", "HEAD"] if profile == "safe" else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-    form_submission_enabled = profile_cfg.get("wapiti_form_submission", False)
-    blocked_count = combined_raw.get("infos", {}).get("blocked_crawler_request_count", 0)
-    blocked_methods = combined_raw.get("infos", {}).get("blocked_method_counts", {})
-
     status_completed = (any_success or not executed_any)
-    metadata = {
-        "engine": "wapiti",
-        "tool": "wapiti",
-        "version": WAPITI_ENGINE_VERSION,
-        "build_variant": WAPITI_BUILD_VARIANT,
-        "patches": WAPITI_PATCHES,
-        "docker_image": WAPITI_DOCKER_IMAGE,
-        "image_id": WAPITI_EXPECTED_IMAGE_ID,
-        "repository_digest": WAPITI_REPO_DIGEST,
-        "build_reproducibility": {
-            "base_image_pinned": True,
-            "python_dependencies_locked": True
-        },
-        "profile": profile,
-        "crawl_policy": crawl_policy,
-        "allowed_http_methods": allowed_methods,
-        "form_submission_enabled": form_submission_enabled,
-        "blocked_crawler_request_count": blocked_count,
-        "blocked_method_counts": blocked_methods,
-        "modules_executed": enabled_modules,
-        "modules_disabled_redundant": disabled_modules,
-        "modules_excluded_review": review_modules,
-        "verify_ssl": 1 if verify_ssl else 0,
-        "targets_scanned": targets_to_audit,
-        "max_origins_cap": _max_origins,
-        "cluster_pruned_origins": cluster_pruned,
-        "adaptive_throttled": adaptive_throttled,
-        "final_wapiti_tasks": _wapiti_tasks,
-        "waf_bypassed": waf_bypassed,
-        "origin_ip": origin_ip,
-        "resolved_to_origin": bool(origin_extra_hosts),
-        "waf_provider": waf_info.get("waf_provider", "None detected"),
-        "max_active_security_scanners_per_origin": 1,
-        "sequential_execution": True,
-        "status": "completed" if status_completed else "failed",
-        "raw_count": total_raw_count,
-        "finding_count": len(wapiti_findings),
-        "execution_duration_seconds": round(duration, 2)
-    }
-
-    with open(os.path.join(session_dir, "wapiti_metadata.json"), "w", encoding="utf-8") as mf:
-        json.dump(metadata, mf, ensure_ascii=False, indent=2)
-
     return status_completed, wapiti_findings
 
 def _extract_finding_archetype(item: Dict[str, Any]) -> Tuple[str, ...]:
@@ -2533,7 +4534,10 @@ def _extract_finding_archetype(item: Dict[str, Any]) -> Tuple[str, ...]:
     title = str(item.get("title", "")).lower()
     cat = str(item.get("category", "")).lower()
     path = urlparse(item.get("url", "")).path.rstrip("/").lower()
-    
+    if item.get("is_wapiti_anomaly") or fid.startswith("wap-anomaly-"):
+        anom_kind = "http500" if "500" in str(item.get("wapiti_category") or "").lower() else "resource"
+        return ("path", path, "wapiti_anomaly", anom_kind)
+
     # Server-wide security controls (scoped to hostname)
     if any(k in fid or k in title for k in ["cors"]):
         return ("server", "cors")
@@ -2967,7 +4971,12 @@ def unify_and_save_vulnerabilities(
     session_dir: str,
     scan_id: str,
     nuclei_findings: List[Dict[str, Any]],
-    wapiti_findings: List[Dict[str, Any]]
+    wapiti_findings: List[Dict[str, Any]],
+    write_canonical: bool = True,
+    update_session_status: bool = True,
+    output_path: Optional[str] = None,
+    allow_network_probes: bool = True,
+    timings_out: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Intelligently integrates, cross-deduplicates, and unifies findings from both
@@ -2981,11 +4990,13 @@ def unify_and_save_vulnerabilities(
     - If both scanners flag the same underlying issue on a target, they are correlated into a single unified record,
       preserving the highest severity, combining evidence, and crediting both tools ('Nuclei Engine + Wapiti DAST').
     """
-    print("[*] جاري توحيد ودمج نتائج فحص Nuclei و Wapiti بدون تكرار...", flush=True)
+    print("[*] Unifying and deduplicating Nuclei and Wapiti findings...", flush=True)
     
+    uni_t0 = time.perf_counter()
     severity_rank = dict(_SEVERITY_RANK_MAP)
     combined_raw = nuclei_findings + wapiti_findings
 
+    t_triage = time.perf_counter()
     # Smart Redirect-Aware Header Verification & Canonical Deduplication Triage
     combined_raw, suppressed_fps, canonicalized_count = filter_redirect_header_false_positives(combined_raw)
 
@@ -2993,9 +5004,13 @@ def unify_and_save_vulnerabilities(
     from core.waf_false_positive_filter import filter_waf_block_false_positives
     combined_raw, suppressed_waf_blocks = filter_waf_block_false_positives(combined_raw)
 
-    # Layer 3: Active Proof-Based Injection Verification Engine
+    # Layer 3: Proof-Based Injection Verification (offline-only during cancellation/timeout finalization)
     from core.injection_verifier import filter_unverified_injection_false_positives
-    combined_raw, suppressed_injections = filter_unverified_injection_false_positives(combined_raw)
+    combined_raw, suppressed_injections = filter_unverified_injection_false_positives(
+        combined_raw, allow_network_probes=allow_network_probes
+    )
+    if isinstance(timings_out, dict):
+        timings_out["triage_ms"] = round((time.perf_counter() - t_triage) * 1000.0, 2)
 
     triage_file = os.path.join(session_dir, "triage_suppressed.json")
     if suppressed_fps or canonicalized_count > 0 or suppressed_waf_blocks or suppressed_injections:
@@ -3014,9 +5029,24 @@ def unify_and_save_vulnerabilities(
             summary_parts.append(
                 f"استبعاد {len(suppressed_waf_blocks)} تنبيهات آلية كاذبة ناتجة عن صفحات حظر جدار الحماية (WAF Block Pages)"
             )
+        gate_counts: Dict[str, int] = {}
+        for _sup_inj in suppressed_injections:
+            _g = str(_sup_inj.get("rule_gate") or "unknown")
+            gate_counts[_g] = gate_counts.get(_g, 0) + 1
         if suppressed_injections:
+            gate_labels_ar = {
+                "cross_family_error_contradiction": "تناقض محرك الخطأ بين العائلات",
+                "generic_http500_input_error": "خطأ HTTP 500 عام في معالجة المدخلات",
+                "static_non_executable_resource_guard": "مورد ثابت غير تنفيذي",
+                "non_executable_redirect_guard": "نقاط إعادة توجيه 301/308",
+                "canary_dom_invariance_proof": "تطابق بنية DOM لصفحات SPA/ثابتة",
+                "deterministic_proof_gate": "فحص البرهان الحتمي للترميز المزدوج",
+            }
+            gate_details = "، ".join(
+                f"{gate_labels_ar.get(g, g)} ({cnt})" for g, cnt in sorted(gate_counts.items())
+            )
             summary_parts.append(
-                f"التحقق النشط بالبرهان واستبعاد {len(suppressed_injections)} تنبيه حقن كاذب (نقاط إعادة توجيه 301/308 أو تطابق بنية DOM لصفحات SPA/ثابتة)"
+                f"التحقق النشط بالبرهان واستبعاد {len(suppressed_injections)} تنبيه حقن كاذب ({gate_details})"
             )
 
         triage_summary_ar = "تم التحقق الشبكي المباشر و" + "، و".join(summary_parts) + "."
@@ -3026,9 +5056,11 @@ def unify_and_save_vulnerabilities(
             "redirect_suppressed_count": len(suppressed_fps),
             "waf_block_suppressed_count": len(suppressed_waf_blocks),
             "injection_suppressed_count": len(suppressed_injections),
+            "injection_suppressed_by_gate": gate_counts,
             "canonicalized_count": canonicalized_count,
             "summary_ar": triage_summary_ar,
             "suppressed_items": suppressed_fps + suppressed_injections,
+            "suppressed_false_positives": suppressed_fps + suppressed_waf_blocks + suppressed_injections,
             "waf_suppressed_items": suppressed_waf_blocks,
             "injection_suppressed_items": suppressed_injections,
         }
@@ -3037,7 +5069,12 @@ def unify_and_save_vulnerabilities(
                 json.dump(triage_payload, tf, ensure_ascii=False, indent=2)
         except Exception:
             pass
-        print(f"[*] التحقق الذكي (Smart Triage): {triage_summary_ar}", flush=True)
+        print(
+            f"[*] [Smart Triage] suppressed={len(suppressed_fps) + len(suppressed_waf_blocks) + len(suppressed_injections)} "
+            f"(redirect={len(suppressed_fps)}, waf={len(suppressed_waf_blocks)}, injection={len(suppressed_injections)}), "
+            f"canonicalized={canonicalized_count}.",
+            flush=True,
+        )
     elif os.path.exists(triage_file):
         try:
             os.remove(triage_file)
@@ -3227,10 +5264,13 @@ def unify_and_save_vulnerabilities(
             unified_map[group_key] = primary
 
     all_vulns_raw = list(unified_map.values())
-    
+    if isinstance(timings_out, dict):
+        timings_out["dedup_merge_ms"] = round((time.perf_counter() - t_triage) * 1000.0, 2) - timings_out.get("triage_ms", 0.0)
+
     # --------------------------------------------------------------------------
     # Security Normalization & Reference Standards Enrichment (CVE, CWE, CVSS, OWASP)
     # --------------------------------------------------------------------------
+    t_norm = time.perf_counter()
     from core.vuln_normalizer import normalize_vulnerability
     enrich_db = None
     try:
@@ -3388,28 +5428,33 @@ def unify_and_save_vulnerabilities(
         else:
             severity_counts["unknown"] += 1
             
-    unified_file = os.path.join(session_dir, "unified_vulnerabilities.json")
-    with open(unified_file, "w", encoding="utf-8") as f:
-        json.dump(all_vulns, f, ensure_ascii=False, indent=2)
-        
-    print(f"[+] تم توحيد النتائج: إجمالي الثغرات الفريدة بعد التكامل وإلغاء التكرار: {len(all_vulns)}", flush=True)
+    unified_file = output_path or os.path.join(session_dir, "unified_vulnerabilities.json")
+    if write_canonical or output_path:
+        from core.fs_utils import atomic_write_json
+        atomic_write_json(unified_file, all_vulns, indent=2, ensure_ascii=False, fsync=True)
+    if isinstance(timings_out, dict):
+        timings_out["normalize_enrich_ms"] = round((time.perf_counter() - t_norm) * 1000.0, 2)
+        timings_out["unification_total_ms"] = round((time.perf_counter() - uni_t0) * 1000.0, 2)
+
+    print(f"[+] Results unified: {len(all_vulns)} unique finding(s) after integration and deduplication.", flush=True)
     for sev_name, cnt in severity_counts.items():
         if cnt > 0:
             print(f"    - {sev_name.upper()}: {cnt}", flush=True)
-            
+
     triage_suffix = ""
     if suppressed_fps:
         triage_suffix = f" [Smart Triage: تم استبعاد {len(suppressed_fps)} تنبيهات تحويل كاذبة تلقائياً]"
     elif canonicalized_count > 0:
         triage_suffix = f" [Smart Triage: تم توحيد {canonicalized_count} ملاحظات تحويل مكررة]"
 
-    update_status(
-        scan_id,
-        log_message=f"تم إعداد التقرير الموحد للثغرات: الإجمالي {len(all_vulns)} ثغرة وملاحظة (تكامل بين Nuclei و Wapiti بدون تكرار).{triage_suffix}",
-        stats_update={
-            "vulnerabilities_count": len(all_vulns),
-            "vuln_by_severity": severity_counts
-        }
-    )
-    print("\n[+] تم حفظ الثغرات والتقارير بصيغة JSON.\n", flush=True)
+    if update_session_status:
+        update_status(
+            scan_id,
+            log_message=f"تم إعداد التقرير الموحد للثغرات: الإجمالي {len(all_vulns)} ثغرة وملاحظة (تكامل بين Nuclei و Wapiti بدون تكرار).{triage_suffix}",
+            stats_update={
+                "vulnerabilities_count": len(all_vulns),
+                "vuln_by_severity": severity_counts
+            }
+        )
+    print("\n[+] Saved vulnerability findings and JSON reports.\n", flush=True)
     return all_vulns

@@ -66,7 +66,7 @@ class TestEnhancedToolFlags(unittest.TestCase):
     @patch("core.stage1_discovery.run_docker_tool")
     @patch("core.stage1_discovery.update_status")
     def test_naabu_flags_and_anti_drop_tuning(self, mock_update, mock_docker):
-        """2. Verify Naabu CLI args contain -Pn, rate=100, retries=3, timeout=5s."""
+        """2. Verify Naabu unified comprehensive CLI args contain -Pn, -tp 1000, rate=150, retries=3, timeout=5s."""
         raw_file = os.path.join(self.session_dir, "naabu_raw.jsonl")
 
         def fake_docker(*args, **kwargs):
@@ -83,18 +83,20 @@ class TestEnhancedToolFlags(unittest.TestCase):
         call_kwargs = mock_docker.call_args[1] if mock_docker.call_args[1] else {}
         args = call_kwargs.get("args") or mock_docker.call_args[0][1]
 
+        self.assertIn("-tp", args)
+        self.assertEqual(args[args.index("-tp") + 1], "1000")
         self.assertIn("-Pn", args)
         self.assertIn("-timeout", args)
         self.assertEqual(args[args.index("-timeout") + 1], "5s")
         self.assertIn("-retries", args)
         self.assertEqual(args[args.index("-retries") + 1], "3")
         self.assertIn("-rate", args)
-        self.assertEqual(args[args.index("-rate") + 1], "100")
+        self.assertEqual(args[args.index("-rate") + 1], "150")
 
     @patch("core.stage1_discovery.run_docker_tool")
     @patch("core.stage1_discovery.update_status")
     def test_naabu_deep_profile_scans_top_1000_ports(self, mock_update, mock_docker):
-        """2b. Verify Naabu in 'deep' profile scans Top 1000 ports (-tp 1000) with rate 150."""
+        """2b. Verify Naabu normalizes legacy profile hints to comprehensive Top 1000 ports (-tp 1000) with rate 150."""
         raw_file = os.path.join(self.session_dir, "naabu_raw.jsonl")
 
         def fake_docker(*args, **kwargs):
@@ -121,7 +123,7 @@ class TestEnhancedToolFlags(unittest.TestCase):
         self.assertTrue(os.path.exists(meta_file))
         with open(meta_file, "r", encoding="utf-8") as mf:
             meta = json.load(mf)
-        self.assertEqual(meta.get("scan_profile"), "deep")
+        self.assertEqual(meta.get("scan_profile"), "comprehensive")
         self.assertEqual(meta.get("scanned_ports_mode"), "top-1000")
 
     @patch("core.stage2_web_probing.run_docker_tool")
@@ -237,7 +239,7 @@ class TestEnhancedToolFlags(unittest.TestCase):
     @patch("core.stage3_vulnerabilities.run_docker_tool")
     @patch("core.stage3_vulnerabilities.update_status")
     def test_wapiti_scope_and_profile_depth_levels(self, mock_update, mock_docker, mock_verify):
-        """6. Verify Wapiti CLI args contain --scope domain, and sets -l 2 -dr 2 for deep profile."""
+        """6. Verify Wapiti CLI args contain --scope subdomain, and sets -l 2 -dr 2 for deep profile."""
         mock_docker.return_value = (True, "")
 
         # Test Safe Profile
@@ -246,7 +248,7 @@ class TestEnhancedToolFlags(unittest.TestCase):
         args_safe = call_kwargs_safe.get("args") or mock_docker.call_args[0][1]
 
         self.assertIn("--scope", args_safe)
-        self.assertEqual(args_safe[args_safe.index("--scope") + 1], "domain")
+        self.assertEqual(args_safe[args_safe.index("--scope") + 1], "subdomain")
         self.assertIn("-l", args_safe)
         self.assertEqual(args_safe[args_safe.index("-l") + 1], "1")
         self.assertIn("-dr", args_safe)
@@ -261,7 +263,7 @@ class TestEnhancedToolFlags(unittest.TestCase):
         args_deep = call_kwargs_deep.get("args") or mock_docker.call_args[0][1]
 
         self.assertIn("--scope", args_deep)
-        self.assertEqual(args_deep[args_deep.index("--scope") + 1], "domain")
+        self.assertEqual(args_deep[args_deep.index("--scope") + 1], "subdomain")
         self.assertIn("-l", args_deep)
         self.assertEqual(args_deep[args_deep.index("-l") + 1], "2")
         self.assertIn("-dr", args_deep)

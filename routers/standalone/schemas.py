@@ -43,6 +43,7 @@ class OriginReconReq(BaseModel):
 
 
 class SaveStandaloneReq(BaseModel):
-    tool: str
-    target: str
-    results: Dict[str, Any]
+    scan_id: str
+    tool: Optional[str] = None
+    target: Optional[str] = None
+    results: Optional[Dict[str, Any]] = None

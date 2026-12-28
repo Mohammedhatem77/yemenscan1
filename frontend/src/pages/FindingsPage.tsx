@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, Info, RefreshCw, RotateCcw, Search, ShieldAlert, X } from 'lucide-react';
 import { FindingItem, SeverityLevel, ToolId } from '../types/yemscan';
 import { SeverityBadge } from '../components/common/Badges';
@@ -7,6 +7,7 @@ interface FindingsPageProps {
   findings: FindingItem[];
   fixedScanId?: string;
   standaloneTool?: ToolId;
+  initialToolFilter?: string;
   onOpenScanDetails: (scanId: string) => void;
   onRefresh?: () => void;
 }
@@ -15,6 +16,7 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
   findings,
   fixedScanId,
   standaloneTool,
+  initialToolFilter,
   onOpenScanDetails,
   onRefresh,
 }) => {
@@ -23,10 +25,16 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
   const isDastOrOrigin = isWapitiStandalone || isOriginStandalone;
   const [search, setSearch] = useState('');
   const [sevFilter, setSevFilter] = useState<'all' | SeverityLevel>('all');
-  const [toolFilter, setToolFilter] = useState('all');
+  const [toolFilter, setToolFilter] = useState(initialToolFilter || 'all');
   const [kevOnly, setKevOnly] = useState(false);
   const [drawerFinding, setDrawerFinding] = useState<FindingItem | null>(null);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'evidence' | 'refs' | 'remediation'>('overview');
+
+  useEffect(() => {
+    if (initialToolFilter) {
+      setToolFilter(initialToolFilter);
+    }
+  }, [initialToolFilter]);
 
   const scopedFindings = useMemo(
     () => (fixedScanId ? findings.filter((f) => f.scanId === fixedScanId) : findings),
@@ -76,17 +84,30 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
     <div className="space-y-4">
       {/* Severity Distribution Summary */}
       <div className="grid grid-cols-2 sm:grid-cols-7 gap-2.5 text-xs">
-        <div className="enterprise-card p-3 bg-[#0F1E36] text-white">
+        <button
+          type="button"
+          onClick={() => setSevFilter('all')}
+          className={`enterprise-card p-3 bg-[#0F1E36] text-white text-left transition-colors cursor-pointer ${
+            sevFilter === 'all' ? 'ring-2 ring-[#2563EB]' : 'hover:opacity-90'
+          }`}
+        >
           <div className="text-slate-300">Total Findings</div>
           <div className="tabular-tech text-xl font-bold mt-0.5">{scopedFindings.length}</div>
-        </div>
+        </button>
         {(['critical', 'high', 'medium', 'low', 'info', 'unknown'] as const).map((sev) => (
-          <div key={sev} className="enterprise-card p-3">
+          <button
+            key={sev}
+            type="button"
+            onClick={() => setSevFilter((cur) => (cur === sev ? 'all' : sev))}
+            className={`enterprise-card p-3 text-left transition-colors cursor-pointer ${
+              sevFilter === sev ? 'border-[#2563EB] ring-1 ring-[#2563EB]/20 bg-blue-50/30' : 'hover:border-[#2563EB]'
+            }`}
+          >
             <div className="capitalize text-slate-500">{sev}</div>
             <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
               {scopedFindings.filter((f) => f.severity === sev).length}
             </div>
-          </div>
+          </button>
         ))}
       </div>
 
@@ -321,9 +342,14 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                             {primaryCve ? (
                               <div className="flex flex-wrap items-center gap-1">
                                 <span className="font-semibold text-[#0F1E36]">{primaryCve}</span>
-                                {f.isCisaKev && (
+                                {f.isCisaKev === true && (
                                   <span className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 text-[#DC2626] border border-red-200">
                                     KEV
+                                  </span>
+                                )}
+                                {f.isCisaKev === undefined && f.kevStatus === 'PENDING' && (
+                                  <span className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                    KEV Pending
                                   </span>
                                 )}
                               </div>
@@ -516,6 +542,11 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                         ? drawerFinding.cweIds.join(', ')
                         : drawerFinding.cweId || 'Not Available'}
                     </span>
+                    {drawerFinding.cweStatus && (
+                      <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-700">
+                        {drawerFinding.cweStatus}
+                      </span>
+                    )}
                   </div>
                   <div>
                     <strong>OWASP Top 10 (2025):</strong>{' '}
@@ -580,16 +611,30 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                   {(!isDastOrOrigin || drawerFinding.isCisaKev) && (
                     <div>
                       <strong>CISA KEV:</strong>{' '}
-                      {drawerFinding.isCisaKev ? (
+                      {drawerFinding.isCisaKev === true ? (
                         <span className="font-bold text-[#DC2626]">
-                          Listed (Known Exploited){drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
+                          Listed (Known Exploited)
+                          {drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
+                          {drawerFinding.kevDueDate ? ` — Due (BOD 22-01): ${drawerFinding.kevDueDate}` : ''}
                           {drawerFinding.kevRansomwareUse ? ` — Ransomware: ${drawerFinding.kevRansomwareUse}` : ''}
                         </span>
+                      ) : drawerHasCve && drawerFinding.isCisaKev === false ? (
+                        <span className="font-semibold text-[#16A34A]">Not Listed (Verified)</span>
+                      ) : drawerHasCve && drawerFinding.kevStatus === 'PENDING' ? (
+                        <span className="font-semibold text-amber-700">Pending Verification (Sync Required)</span>
                       ) : drawerHasCve ? (
                         <span>{drawerFinding.kevStatus || 'Not Listed'}</span>
                       ) : (
                         <span>N/A (Applicable to CVE-backed findings only)</span>
                       )}
+                    </div>
+                  )}
+                  {drawerFinding.cweReviewNotes && drawerFinding.cweReviewNotes.length > 0 && (
+                    <div className="p-2 rounded bg-blue-50 border border-blue-200 text-slate-700 space-y-1">
+                      <div className="font-bold text-[#0F1E36]">CWE Mapping Review Notes:</div>
+                      {drawerFinding.cweReviewNotes.map((note, idx) => (
+                        <div key={idx} className="leading-snug">{note}</div>
+                      ))}
                     </div>
                   )}
                   {(!isDastOrOrigin || drawerFinding.epssScore !== undefined) && (

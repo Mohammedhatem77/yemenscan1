@@ -38,15 +38,21 @@ from core.ai_analysis.reporting.contracts import (
     ReportFormat,
 )
 from core.ai_analysis.reporting.i18n import (
+    has_arabic_content,
     label_asset_type,
     label_availability,
     label_category,
     label_claim_type,
+    label_coverage_status,
     label_enrichment_status,
+    label_evidence_type,
+    label_execution_env,
+    label_knowledge_type,
     label_obligation_status,
     label_priority,
     label_scan_mode,
     label_scan_status,
+    label_scope_status,
     label_severity,
     label_tool_status,
     label_uncertainty,
@@ -126,7 +132,11 @@ def sanitize_download_filename(report_type: str, report_id: str, ext: str) -> st
 
 def _format_cvss(enr: ReportEnrichmentEntry, is_ar: bool) -> str:
     if enr.cvss_score is None:
-        return f"غير متوفرة ({enr.cvss_status})" if is_ar else f"Unavailable ({enr.cvss_status})"
+        if is_ar:
+            if enr.cvss_status.upper() == "NOT_APPLICABLE":
+                return "غير منطبقة"
+            return f"غير متوفرة ({enr.cvss_status})"
+        return f"Unavailable ({enr.cvss_status})"
     ver = f"v{enr.cvss_version}" if enr.cvss_version else ""
     sev = enr.cvss_severity or ""
     return f"{enr.cvss_score:.1f} {ver} {sev}".strip()
@@ -134,7 +144,9 @@ def _format_cvss(enr: ReportEnrichmentEntry, is_ar: bool) -> str:
 
 def _format_epss(enr: ReportEnrichmentEntry, is_ar: bool) -> str:
     if enr.epss_score is None:
-        return f"غير متوفر ({enr.epss_status})" if is_ar else f"Unavailable ({enr.epss_status})"
+        if is_ar:
+            return "غير منطبق" if enr.epss_status.upper() == "NOT_APPLICABLE" else f"غير متوفر ({label_enrichment_status(enr.epss_status, 'ar')})"
+        return f"Unavailable ({enr.epss_status})"
     pct = f" ({enr.epss_percentile * 100:.1f}%)" if enr.epss_percentile is not None else ""
     return f"{enr.epss_score:.4f}{pct}"
 
@@ -144,7 +156,9 @@ def _format_kev(enr: ReportEnrichmentEntry, is_ar: bool) -> str:
         return "نعم — مدرج في CISA KEV" if is_ar else "Yes (Listed in CISA KEV)"
     if enr.is_cisa_kev is False:
         return "لا" if is_ar else "No"
-    return f"غير متوفر ({enr.kev_status})" if is_ar else f"Unavailable ({enr.kev_status})"
+    if is_ar:
+        return "غير منطبق" if enr.kev_status.upper() == "NOT_APPLICABLE" else f"غير متوفر ({label_enrichment_status(enr.kev_status, 'ar')})"
+    return f"Unavailable ({enr.kev_status})"
 
 
 def _severity_badge_html(sev: str, *, is_ar: bool = False) -> str:
@@ -195,17 +209,17 @@ def _render_claims_list_html(claims: Sequence[ReportClaimEntry], empty_text: str
         enr_str = ", ".join(c.enrichment_refs) if c.enrichment_refs else ""
         kb_str = ", ".join(c.knowledge_refs) if c.knowledge_refs else ("—" if is_ar else "None")
         rationale_html = (
-            f'<p class="muted"><strong>{"مبرر الأولوية" if is_ar else "Priority Rationale"}:</strong> {escape_html(c.priority_rationale)}</p>'
+            f'<p class="muted" dir="auto"><strong>{"مبرر الأولوية" if is_ar else "Priority Rationale"}:</strong> {escape_html(c.priority_rationale)}</p>'
             if c.priority_rationale
             else ""
         )
         steps_html = ""
         if c.remediation_steps:
-            step_lis = "".join(f"<li>{escape_html(s)}</li>" for s in c.remediation_steps)
+            step_lis = "".join(f'<li dir="auto">{escape_html(s)}</li>' for s in c.remediation_steps)
             steps_html = f'<ol class="sub-list">{step_lis}</ol>'
         lim_html = ""
         if c.limitations and not compact_executive:
-            lim_items = "".join(f"<li>{escape_html(x)}</li>" for x in c.limitations)
+            lim_items = "".join(f'<li dir="auto">{escape_html(x)}</li>' for x in c.limitations)
             lim_html = f'<ul class="sub-list">{lim_items}</ul>'
         asset_meta = f' | {"الأصول" if is_ar else "Assets"}: <code>{escape_html(asset_str)}</code>' if asset_str else ""
         enr_meta = f' | {"الإثراء" if is_ar else "Refs"}: <code>{escape_html(enr_str)}</code>' if enr_str else ""
@@ -238,7 +252,7 @@ def _render_claims_list_html(claims: Sequence[ReportClaimEntry], empty_text: str
                 f'<span class="pill">{escape_html(label_uncertainty(c.uncertainty_level, lang))}</span>{prio}</div>'
             )
         items.append(
-            f'<div class="claim-card">{head_html}<p>{escape_html(c.statement)}</p>{rationale_html}{steps_html}{meta_html}{lim_html}</div>'
+            f'<div class="claim-card">{head_html}<p dir="auto">{escape_html(c.statement)}</p>{rationale_html}{steps_html}{meta_html}{lim_html}</div>'
         )
     return "".join(items)
 
@@ -255,12 +269,14 @@ def _render_evidence_entry_html(e: ReportEvidenceEntry, is_ar: bool) -> str:
         if e.display_truncated
         else ("لا — معروض بالكامل دون اقتطاع عرض" if is_ar else "No — full stored excerpt rendered")
     )
+    lang = "ar" if is_ar else "en"
+    redacted_lbl = ("نعم" if e.redaction_applied else "لا") if is_ar else str(e.redaction_applied)
     meta_block = (
         f'<div class="ev-meta">'
         f'<strong>{"معرف الدليل" if is_ar else "Evidence ID"}:</strong> <code>{escape_html(e.evidence_alias)}</code> | '
-        f'<strong>{"المصدر" if is_ar else "Source"}:</strong> {escape_html(e.evidence_source)} / {escape_html(e.evidence_type)} | '
+        f'<strong>{"المصدر" if is_ar else "Source"}:</strong> {escape_html(e.evidence_source)} / {escape_html(label_evidence_type(e.evidence_type, lang))} | '
         f'<strong>SHA-256:</strong> <code>{escape_html(e.integrity_hash[:16])}...</code> | '
-        f'<strong>{"التنقيح" if is_ar else "Redacted"}:</strong> {escape_html("نعم" if (is_ar and e.redaction_applied) else str(e.redaction_applied))}'
+        f'<strong>{"التنقيح" if is_ar else "Redacted"}:</strong> {escape_html(redacted_lbl)}'
         f'<br/><strong>{"اقتطاع عند الجمع" if is_ar else "Collection-Time Truncation"}:</strong> {escape_html(coll_txt)} | '
         f'<strong>{"اقتطاع عند العرض" if is_ar else "Display Truncation"}:</strong> {escape_html(disp_txt)}'
         f"</div>"
@@ -285,11 +301,11 @@ def _render_evidence_entry_html(e: ReportEvidenceEntry, is_ar: bool) -> str:
                 f"<td>{escape_html(obs_txt)}</td><td>{repro}</td></tr>"
             )
         parsed_html = (
-            f'<table><thead><tr><th>#</th><th>{"الطلب / المسار" if is_ar else "Method / Path"}</th>'
+            f'<div class="table-wrap"><table><thead><tr><th>#</th><th>{"الطلب / المسار" if is_ar else "Method / Path"}</th>'
             f'<th>{"الوحدة" if is_ar else "Module"}</th><th>{"المعيار" if is_ar else "Standard"}</th>'
             f'<th>HTTP</th><th>{"الملاحظة المستخرجة" if is_ar else "Observed Signal"}</th>'
             f'<th>{"أمر التحقق" if is_ar else "Repro"}</th></tr></thead>'
-            f"<tbody>{''.join(p_rows)}</tbody></table>"
+            f"<tbody>{''.join(p_rows)}</tbody></table></div>"
         )
     excerpt_lbl = (
         "المقتطف الأصلي المنقّح (للتدقيق المرجعي)"
@@ -329,35 +345,46 @@ def _render_obligation_status_table_html(
 _REPORT_CSS: str = """
 :root { --navy:#0f172a; --slate:#334155; --muted:#64748b; --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --accent:#0f766e; }
 * { box-sizing:border-box; }
-body { margin:0; padding:24px; background:var(--bg); color:var(--navy); font-family:system-ui,-apple-system,'Segoe UI',Tahoma,Arial,sans-serif; line-height:1.65; }
-.container { max-width:1040px; margin:0 auto; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:32px 36px; box-shadow:0 4px 16px rgba(15,23,42,0.06); }
+body { margin:0; padding:24px; background:var(--bg); color:var(--navy); font-family:'Segoe UI',Tahoma,system-ui,-apple-system,'Noto Sans Arabic',Arial,sans-serif; line-height:1.68; }
+[dir="rtl"] body { line-height:1.78; }
+.container { max-width:1060px; margin:0 auto; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:32px 36px; box-shadow:0 4px 16px rgba(15,23,42,0.06); }
 .header { border-bottom:3px solid var(--navy); padding-bottom:18px; margin-bottom:22px; }
-.brand { font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--accent); }
-h1 { margin:6px 0 8px; font-size:24px; color:var(--navy); }
-h2 { margin:28px 0 12px; font-size:17px; color:var(--navy); border-bottom:1px solid var(--border); padding-bottom:6px; page-break-after:avoid; }
+.brand { display:inline-block; direction:ltr; unicode-bidi:isolate; font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--accent); }
+h1 { margin:6px 0 8px; font-size:24px; color:var(--navy); line-height:1.35; }
+h2 { margin:28px 0 12px; font-size:17.5px; color:var(--navy); border-bottom:2px solid var(--border); padding-bottom:6px; page-break-after:avoid; }
 h3 { margin:16px 0 8px; font-size:14.5px; color:var(--slate); }
-.banner { padding:12px 16px; border-radius:8px; margin:12px 0; font-size:13px; border:1px solid #cbd5e1; background:#f1f5f9; }
-.banner-warn { background:#fffbeb; border-color:#f59e0b; color:#92400e; }
-.banner-nonai { background:#eff6ff; border-color:#3b82f6; color:#1e3a8a; }
-.kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin:14px 0; }
+.banner { padding:12px 16px; border-radius:8px; margin:12px 0; font-size:13px; border:1px solid #cbd5e1; border-inline-start:4px solid #64748b; background:#f1f5f9; }
+.banner-warn { background:#fffbeb; border-color:#fcd34d; border-inline-start-color:#f59e0b; color:#92400e; }
+.banner-nonai { background:#eff6ff; border-color:#93c5fd; border-inline-start-color:#3b82f6; color:#1e3a8a; }
+.kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:14px 0; }
 .kpi { border:1px solid var(--border); border-radius:8px; padding:12px 14px; background:#f8fafc; }
-.kpi-label { font-size:11.5px; color:var(--muted); }
-.kpi-val { font-size:20px; font-weight:700; color:var(--navy); margin-top:4px; }
+.kpi-label { font-size:11.5px; color:var(--muted); font-weight:600; }
+.kpi-val { font-size:19px; font-weight:700; color:var(--navy); margin-top:4px; }
+.ltr { direction:ltr; unicode-bidi:isolate; display:inline-block; }
+.table-wrap { width:100%; overflow-x:auto; margin:12px 0; }
 table { width:100%; border-collapse:collapse; margin:12px 0; font-size:13px; }
-th, td { border:1px solid var(--border); padding:8px 10px; vertical-align:top; text-align:start; word-break:break-word; }
-th { background:#f1f5f9; font-weight:700; color:var(--navy); }
-.badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
-.pill { display:inline-block; padding:1px 7px; border-radius:4px; font-size:11px; background:#e2e8f0; color:#1e293b; margin-inline-end:4px; }
+.table-wrap table { margin:0; }
+th, td { border:1px solid var(--border); padding:8px 10px; vertical-align:top; text-align:start; overflow-wrap:anywhere; word-break:normal; }
+th { background:#f1f5f9; font-weight:700; color:var(--navy); white-space:nowrap; }
+tbody tr:nth-child(even) { background:#fafcff; }
+.meta-table th { width:18%; white-space:normal; }
+.meta-table td { width:32%; }
+.kv-table th { width:32%; white-space:normal; }
+.badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700; white-space:nowrap; }
+.pill { display:inline-block; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:600; background:#e2e8f0; color:#1e293b; margin-inline-end:5px; margin-bottom:2px; white-space:nowrap; }
 .claim-card, .finding-box { border:1px solid var(--border); border-radius:8px; padding:14px 16px; margin:12px 0; background:#ffffff; page-break-inside:avoid; }
-.claim-head { margin-bottom:6px; font-size:12px; }
-.claim-meta, .ev-meta { font-size:11.5px; color:var(--muted); margin-top:6px; line-height:1.55; }
-.ev-meta { background:#f8fafc; border:1px solid var(--border); border-radius:6px; padding:8px 10px; margin-bottom:8px; }
+.claim-card { border-inline-start:4px solid var(--accent); }
+.claim-head { margin-bottom:8px; font-size:12px; display:flex; flex-wrap:wrap; align-items:center; gap:4px; }
+.claim-meta, .ev-meta { font-size:11.5px; color:var(--muted); margin-top:8px; line-height:1.65; }
+.ev-meta { background:#f8fafc; border:1px solid var(--border); border-radius:6px; padding:8px 12px; margin-bottom:8px; }
 .chart-grid { display:grid; grid-template-columns:1fr; gap:14px; margin:14px 0; }
 .appendix-box { border:1px dashed #cbd5e1; border-radius:8px; padding:14px 16px; background:#f8fafc; margin-top:14px; }
-pre { background:#0f172a; color:#e2e8f0; padding:10px 12px; border-radius:6px; overflow-x:auto; font-size:12px; white-space:pre-wrap; word-break:break-word; }
-code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; }
+pre { direction:ltr; unicode-bidi:isolate; text-align:left; background:#0f172a; color:#e2e8f0; padding:12px 14px; border-radius:6px; overflow-x:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; word-break:break-word; }
+code { direction:ltr; unicode-bidi:isolate; display:inline-block; max-width:100%; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; background:#f1f5f9; color:#0f172a; padding:1px 6px; border-radius:4px; border:1px solid #e2e8f0; overflow-wrap:anywhere; word-break:break-word; vertical-align:baseline; }
+pre code { display:inline; background:transparent; color:inherit; padding:0; border:none; border-radius:0; }
 .muted { color:var(--muted); font-size:13px; }
-.sub-list { margin:6px 0 0; padding-inline-start:20px; font-size:12.5px; color:var(--slate); }
+.sub-list { margin:6px 0 0; padding-inline-start:22px; font-size:12.5px; color:var(--slate); }
+.sub-list li { margin-bottom:3px; }
 .footer { margin-top:28px; padding-top:14px; border-top:1px solid var(--border); font-size:11.5px; color:var(--muted); }
 @page { size: A4; margin: 16mm 14mm; }
 @media print {
@@ -398,6 +425,10 @@ def _render_provenance_banners_html(doc: ReportDocument) -> str:
     return "".join(out)
 
 
+def _ltr_span(text: str) -> str:
+    return f'<span class="ltr">{escape_html(text)}</span>'
+
+
 def _render_kpi_cards_html(doc: ReportDocument) -> str:
     st = doc.computed_statistics
     is_ar = doc.language == "ar"
@@ -412,7 +443,8 @@ def _render_kpi_cards_html(doc: ReportDocument) -> str:
         ("تغطية CVSS الرسمية" if is_ar else "Official CVSS Coverage", cvss_val),
     ]
     return '<div class="kpi-grid">' + "".join(
-        f'<div class="kpi"><div class="kpi-label">{escape_html(lbl)}</div><div class="kpi-val">{escape_html(val)}</div></div>'
+        f'<div class="kpi"><div class="kpi-label">{escape_html(lbl)}</div>'
+        f'<div class="kpi-val">{escape_html(val) if has_arabic_content(val) else _ltr_span(val)}</div></div>'
         for lbl, val in cards
     ) + "</div>"
 
@@ -421,32 +453,72 @@ def _render_provenance_table_html(doc: ReportDocument) -> str:
     p = doc.provenance
     is_ar = doc.language == "ar"
     lang = doc.language
-    rows = [
-        ("معرف التقرير (Report ID)" if is_ar else "Report ID", doc.report_id),
-        ("معرف التحليل (Analysis ID)" if is_ar else "Analysis ID", p.analysis_id or ("غير منطبق (Non-AI)" if is_ar else "N/A (Non-AI)")),
-        ("مصدر التقرير (report_origin)" if is_ar else "Report Origin", p.report_origin),
-        ("بيئة التنفيذ" if is_ar else "Execution Environment", p.execution_environment),
-        ("الأهلية الإنتاجية" if is_ar else "Operational Production Eligible", str(p.operational_production_eligible)),
-        ("المزود / النموذج" if is_ar else "Provider / Model", f"{p.provider_name or 'None (Non-AI)'} / {p.actual_model_id or 'None'}"),
-        ("حالة التحقق" if is_ar else "Validation Status", label_validation_status(p.validation_status.value if p.validation_status else None, lang)),
-        ("حالة التغطية" if is_ar else "Coverage Status", p.coverage_status.value),
-        ("إثبات التحقق (ValidationBindingProof)" if is_ar else "ValidationBindingProof", f"{p.binding_proof_validation_id or 'N/A'} (verified={p.binding_proof_verified})"),
-        ("بصمة اللقطة المرجعية (Snapshot SHA-256)" if is_ar else "Reference Snapshot SHA-256", p.reference_snapshot_digest),
-        ("بصمة المدخلات (input_fingerprint)" if is_ar else "Input Fingerprint", p.input_fingerprint),
-        ("بصمة التحليل (analysis_content_hash)" if is_ar else "Analysis Content Hash", p.analysis_content_hash or "N/A (Non-AI)"),
-        ("إصدار محرك التقارير والقالب" if is_ar else "Reporting / Template Version", f"{p.reporting_engine_version} / {p.template_version}"),
-        ("تاريخ الإنشاء (UTC)" if is_ar else "Generated At (UTC)", p.generated_at.isoformat()),
+    anl_cell = (
+        f"<code>{escape_html(p.analysis_id)}</code>"
+        if p.analysis_id
+        else escape_html("غير منطبق (تقرير حتمي بدون ذكاء اصطناعي)" if is_ar else "N/A (Non-AI)")
+    )
+    prod_cell = escape_html(
+        ("نعم — مؤهل للإنتاج" if p.operational_production_eligible else "لا — غير مؤهل للإنتاج")
+        if is_ar
+        else str(p.operational_production_eligible)
+    )
+    prov_model_cell = (
+        f"<code>{escape_html(p.provider_name)} / {escape_html(p.actual_model_id or '—')}</code>"
+        if p.provider_name
+        else escape_html("غير منطبق (تقرير حتمي بدون ذكاء اصطناعي)" if is_ar else "None (Non-AI) / None")
+    )
+    cov_cell = (
+        f"{escape_html(label_coverage_status(p.coverage_status.value, lang))} (<code>{escape_html(p.coverage_status.value)}</code>)"
+        if is_ar
+        else f"<code>{escape_html(p.coverage_status.value)}</code>"
+    )
+    bp_cell = (
+        (
+            f"<code>{escape_html(p.binding_proof_validation_id)}</code> "
+            f"({escape_html('متحقق منه تشفيرياً' if p.binding_proof_verified else 'غير متحقق منه')})"
+            if is_ar
+            else f"<code>{escape_html(p.binding_proof_validation_id)} (verified={escape_html(p.binding_proof_verified)})</code>"
+        )
+        if p.binding_proof_validation_id
+        else escape_html("غير منطبق (بدون ذكاء اصطناعي)" if is_ar else "N/A (Non-AI)")
+    )
+    anl_hash_cell = (
+        f"<code>{escape_html(p.analysis_content_hash)}</code>"
+        if p.analysis_content_hash
+        else escape_html("غير منطبق (بدون ذكاء اصطناعي)" if is_ar else "N/A (Non-AI)")
+    )
+    env_cell = (
+        f"{escape_html(label_execution_env(p.execution_environment, lang))} (<code>{escape_html(p.execution_environment)}</code>)"
+        if is_ar
+        else f"<code>{escape_html(p.execution_environment)}</code>"
+    )
+    rows: List[Tuple[str, str]] = [
+        ("معرف التقرير (Report ID)" if is_ar else "Report ID", f"<code>{escape_html(doc.report_id)}</code>"),
+        ("معرف التحليل (Analysis ID)" if is_ar else "Analysis ID", anl_cell),
+        ("مصدر التقرير (report_origin)" if is_ar else "Report Origin", f"<code>{escape_html(p.report_origin)}</code>"),
+        ("بيئة التنفيذ" if is_ar else "Execution Environment", env_cell),
+        ("الأهلية الإنتاجية" if is_ar else "Operational Production Eligible", prod_cell),
+        ("المزود / النموذج" if is_ar else "Provider / Model", prov_model_cell),
+        ("حالة التحقق" if is_ar else "Validation Status", escape_html(label_validation_status(p.validation_status.value if p.validation_status else None, lang))),
+        ("حالة التغطية" if is_ar else "Coverage Status", cov_cell),
+        ("إثبات التحقق (ValidationBindingProof)" if is_ar else "ValidationBindingProof", bp_cell),
+        ("بصمة اللقطة المرجعية (Snapshot SHA-256)" if is_ar else "Reference Snapshot SHA-256", f"<code>{escape_html(p.reference_snapshot_digest)}</code>"),
+        ("بصمة المدخلات (input_fingerprint)" if is_ar else "Input Fingerprint", f"<code>{escape_html(p.input_fingerprint)}</code>"),
+        ("بصمة التحليل (analysis_content_hash)" if is_ar else "Analysis Content Hash", anl_hash_cell),
+        ("إصدار محرك التقارير والقالب" if is_ar else "Reporting / Template Version", f"<code>{escape_html(p.reporting_engine_version)} / {escape_html(p.template_version)}</code>"),
+        ("تاريخ الإنشاء (UTC)" if is_ar else "Generated At (UTC)", f"<code>{escape_html(p.generated_at.isoformat())}</code>"),
     ]
     if p.versions is not None:
         rows.append(
             (
                 "إصدارات المعرفة والسياسات" if is_ar else "KB & Policy Versions",
-                f"PKB={p.versions.project_kb_version}, SKB={p.versions.security_kb_version}, "
-                f"Prompt={p.versions.system_prompt_version}, Policy={p.versions.policy_version}",
+                f"<code>PKB={escape_html(p.versions.project_kb_version)}, SKB={escape_html(p.versions.security_kb_version)}, "
+                f"Prompt={escape_html(p.versions.system_prompt_version)}, Policy={escape_html(p.versions.policy_version)}</code>",
             )
         )
-    trs = "".join(f"<tr><th>{escape_html(k)}</th><td><code>{escape_html(v)}</code></td></tr>" for k, v in rows)
-    return f"<table>{trs}</table>"
+    trs = "".join(f"<tr><th>{escape_html(k)}</th><td>{v_html}</td></tr>" for k, v_html in rows)
+    return f'<table class="kv-table">{trs}</table>'
 
 
 def _render_executive_html_body(doc: ReportDocument) -> str:
@@ -467,13 +539,18 @@ def _render_executive_html_body(doc: ReportDocument) -> str:
     ) or ("—" if is_ar else "None")
 
     # 1. Report Information & Scan Scope
+    anl_head_cell = (
+        f"<code>{escape_html(p.analysis_id)}</code>"
+        if p.analysis_id
+        else escape_html("غير منطبق (بدون ذكاء اصطناعي)" if is_ar else "N/A (Non-AI)")
+    )
     sec1 = (
         f'<h2>1. {"معلومات التقرير ونطاق الفحص" if is_ar else "Report Information & Scan Scope"}</h2>'
-        f"<table>"
+        f'<table class="meta-table">'
         f'<tr><th>{"الهدف" if is_ar else "Target"}</th><td><code>{escape_html(doc.target_display)}</code></td>'
         f'<th>{"معرف الفحص" if is_ar else "Scan ID"}</th><td><code>{escape_html(doc.scan_id)}</code></td></tr>'
         f'<tr><th>{"معرف التقرير" if is_ar else "Report ID"}</th><td><code>{escape_html(doc.report_id)}</code></td>'
-        f'<th>{"معرف التحليل" if is_ar else "Analysis ID"}</th><td><code>{escape_html(p.analysis_id or "N/A (Non-AI)")}</code></td></tr>'
+        f'<th>{"معرف التحليل" if is_ar else "Analysis ID"}</th><td>{anl_head_cell}</td></tr>'
         f'<tr><th>{"وضع الفحص" if is_ar else "Scan Mode"}</th><td>{escape_html(label_scan_mode(doc.scan_mode, lang))}</td>'
         f'<th>{"حالة الفحص" if is_ar else "Scan Status"}</th><td>{escape_html(label_scan_status(doc.scan_status, lang))}</td></tr>'
         f'<tr><th>{"الأدوات المسجلة" if is_ar else "Recorded Tools"}</th><td>{escape_html(tool_names)}</td>'
@@ -517,10 +594,10 @@ def _render_executive_html_body(doc: ReportDocument) -> str:
     sec5 = (
         f'<h2>5. {"أهم المشكلات الأمنية" if is_ar else "Top Security Issues"}</h2>'
         f'<p class="muted">{escape_html(doc.executive_top_findings_policy_note)}</p>'
-        f'<table><thead><tr><th>{"المعرف" if is_ar else "ID"}</th><th>{"المشكلة الأمنية" if is_ar else "Security Issue"}</th>'
+        f'<div class="table-wrap"><table><thead><tr><th>{"المعرف" if is_ar else "ID"}</th><th>{"المشكلة الأمنية" if is_ar else "Security Issue"}</th>'
         f'<th>{"الأصل" if is_ar else "Asset"}</th><th>{"شدة الأداة" if is_ar else "Scanner Severity"}</th>'
         f'<th>{"حالة التحقق" if is_ar else "Verification"}</th><th>{"CVSS الرسمية" if is_ar else "Official CVSS"}</th></tr></thead>'
-        f"<tbody>{top_rows}</tbody></table>"
+        f"<tbody>{top_rows}</tbody></table></div>"
     )
 
     # 6. Supported Impacts & Risk Context
@@ -589,12 +666,22 @@ def _render_executive_html_body(doc: ReportDocument) -> str:
     sec9 = f'<h2>9. {"القيود الرئيسية" if is_ar else "Key Limitations"}</h2><ul>{lim_lis}</ul>'
 
     # 10. Report Source & Compact Audit Reference Appendix
+    prov_summary_cell = (
+        f"<code>{escape_html(p.provider_name)} / {escape_html(p.actual_model_id or '—')}</code>"
+        if p.provider_name
+        else escape_html("غير منطبق (تقرير حتمي)" if is_ar else "Non-AI / None")
+    )
+    cov_summary_cell = (
+        f"{escape_html(label_coverage_status(p.coverage_status.value, lang))} (<code>{escape_html(p.coverage_status.value)}</code>)"
+        if is_ar
+        else f"<code>{escape_html(p.coverage_status.value)}</code>"
+    )
     summary_src = (
-        f"<table>"
+        f'<table class="meta-table">'
         f'<tr><th>{"مصدر التقرير" if is_ar else "Report Origin"}</th><td>{escape_html(p.provenance_label)}</td>'
-        f'<th>{"المزود / النموذج" if is_ar else "Provider / Model"}</th><td><code>{escape_html(p.provider_name or "Non-AI")} / {escape_html(p.actual_model_id or "None")}</code></td></tr>'
+        f'<th>{"المزود / النموذج" if is_ar else "Provider / Model"}</th><td>{prov_summary_cell}</td></tr>'
         f'<tr><th>{"حالة التحقق" if is_ar else "Validation Status"}</th><td>{escape_html(label_validation_status(p.validation_status.value if p.validation_status else None, lang))}</td>'
-        f'<th>{"حالة التغطية" if is_ar else "Coverage Status"}</th><td><code>{escape_html(p.coverage_status.value)}</code></td></tr>'
+        f'<th>{"حالة التغطية" if is_ar else "Coverage Status"}</th><td>{cov_summary_cell}</td></tr>'
         f'<tr><th>{"تاريخ الإنشاء (UTC)" if is_ar else "Generated At (UTC)"}</th><td colspan="3"><code>{escape_html(p.generated_at.isoformat())}</code></td></tr>'
         f"</table>"
     )
@@ -619,24 +706,43 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
     p = doc.provenance
 
     # 1. Scan Scope & Methodology
+    anl_tech_cell = (
+        f"<code>{escape_html(p.analysis_id)}</code>"
+        if p.analysis_id
+        else escape_html("غير منطبق (بدون ذكاء اصطناعي)" if is_ar else "N/A (Non-AI)")
+    )
+    is_independent = (doc.scan_mode or "").strip().lower() == "independent"
+    methodology_text = (
+        (
+            "منهجية الفحص المستقل في YemScan: تشغيل أداة فحص مستقلة واحدة مباشرة على الهدف المحدد دون تنفيذ مراحل سلسلة الاستطلاع المتسلسلة، متبوعًا بمحرك الإثراء المرجعي ومحرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع حصر التغطية في نطاق الأداة المنفَّذة فقط والتمييز الصريح بين ملاحظة الأداة والادعاء التحليلي المعتمد والثغرة المؤكدة."
+            if is_ar
+            else "YemScan Independent Scan methodology executes a single standalone tool directly against the specified target without prior sequential discovery stages, followed by authoritative reference enrichment and VG-01..VG-15 validated security analysis, with coverage explicitly bounded to the executed tool and clear separation between scanner observations, accepted AI claims, and confirmed vulnerabilities."
+        )
+        if is_independent
+        else (
+            "منهجية الفحص المتسلسل المعيارية في YemScan: فصل الاستطلاع واكتشاف سطح الهجوم وفحص الثغرات عبر مراحل متسلسلة عن محرك الإثراء المرجعي وعن محرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع التمييز الصريح بين ملاحظة أداة الفحص والادعاء التحليلي المعتمد والثغرة المؤكدة."
+            if is_ar
+            else "YemScan Sequential layered methodology separates multi-stage recon/attack-surface discovery/vulnerability scanning, authoritative reference enrichment, and VG-01..VG-15 validated security analysis, explicitly distinguishing scanner observations, accepted AI claims, and confirmed vulnerabilities."
+        )
+    )
     sec1 = (
         f'<h2>1. {"نطاق الفحص والمنهجية" if is_ar else "Scan Scope & Methodology"}</h2>'
-        f"<table>"
+        f'<table class="meta-table">'
         f'<tr><th>{"الهدف" if is_ar else "Target"}</th><td><code>{escape_html(doc.target_display)}</code></td>'
         f'<th>{"معرف الفحص" if is_ar else "Scan ID"}</th><td><code>{escape_html(doc.scan_id)}</code></td></tr>'
         f'<tr><th>{"معرف التقرير" if is_ar else "Report ID"}</th><td><code>{escape_html(doc.report_id)}</code></td>'
-        f'<th>{"معرف التحليل" if is_ar else "Analysis ID"}</th><td><code>{escape_html(p.analysis_id or "N/A (Non-AI)")}</code></td></tr>'
+        f'<th>{"معرف التحليل" if is_ar else "Analysis ID"}</th><td>{anl_tech_cell}</td></tr>'
         f'<tr><th>{"وضع الفحص" if is_ar else "Scan Mode"}</th><td>{escape_html(label_scan_mode(doc.scan_mode, lang))}</td>'
         f'<th>{"حالة الفحص" if is_ar else "Scan Status"}</th><td>{escape_html(label_scan_status(doc.scan_status, lang))}</td></tr>'
         f"</table>"
-        f"<p>{escape_html('منهجية YemScan المعيارية: فصل الاستطلاع واكتشاف سطح الهجوم وفحص الثغرات عن محرك الإثراء المرجعي وعن محرك التحليل الأمني وبوابة التحقق الدلالي (VG-01..VG-15)، مع التمييز الصريح بين ملاحظة أداة الفحص والادعاء التحليلي المعتمد والثغرة المؤكدة.' if is_ar else 'YemScan layered methodology separates recon/vulnerability scanning, authoritative reference enrichment, and VG-01..VG-15 validated security analysis, explicitly distinguishing scanner observations, accepted AI claims, and confirmed vulnerabilities.')}</p>"
+        f"<p>{escape_html(methodology_text)}</p>"
     )
 
     # 2. Tool Execution Status
     tool_rows = "".join(
         f"<tr><td><code>{escape_html(t.tool_name)}</code></td><td>{escape_html(label_tool_status(t.status, lang))}</td>"
-        f"<td>{escape_html(f'{t.duration_sec:.2f}s' if t.duration_sec is not None else '—')}</td>"
-        f"<td><code>{escape_html(t.error_code or '—')}</code></td></tr>"
+        f"<td>{_ltr_span(f'{t.duration_sec:.2f}s') if t.duration_sec is not None else '—'}</td>"
+        f"<td>{f'<code>{escape_html(t.error_code)}</code>' if t.error_code else '—'}</td></tr>"
         for t in doc.tool_executions
     ) or f'<tr><td colspan="4" class="muted">—</td></tr>'
     cov_banner = (
@@ -656,21 +762,21 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
     # 3. Assets & Technologies
     asset_rows = "".join(
         f"<tr><td><code>{escape_html(a.asset_alias)}</code></td><td>{escape_html(label_asset_type(a.asset_type, lang))}</td>"
-        f"<td><code>{escape_html(a.display_value)}</code></td><td>{escape_html(a.scope_status)}</td>"
-        f"<td>{escape_html(', '.join(map(str, a.open_ports)) or '—')}</td>"
+        f"<td><code>{escape_html(a.display_value)}</code></td><td>{escape_html(label_scope_status(a.scope_status, lang))}</td>"
+        f"<td>{_ltr_span(', '.join(map(str, a.open_ports))) if a.open_ports else '—'}</td>"
         f"<td>{escape_html(a.webserver or '—')}</td>"
         f"<td>{escape_html(', '.join(a.technologies) or '—')}</td>"
-        f"<td>{escape_html('API' if a.is_api else 'Web/Host')}</td></tr>"
+        f"<td>{escape_html(('واجهة API' if a.is_api else 'خدمة ويب / مضيف') if is_ar else ('API' if a.is_api else 'Web/Host'))}</td></tr>"
         for a in doc.assets
     ) or f'<tr><td colspan="8" class="muted">—</td></tr>'
     sec3 = (
         f'<h2>3. {"الأصول والتقنيات المكتشفة" if is_ar else "Assets & Technologies"} ({len(doc.assets)})</h2>'
         + render_chart_svg(doc.charts.asset_service_distribution, language=doc.language)
-        + f'<table><thead><tr><th>{"المعرف" if is_ar else "Alias"}</th><th>{"النوع" if is_ar else "Type"}</th>'
+        + f'<div class="table-wrap"><table><thead><tr><th>{"المعرف" if is_ar else "Alias"}</th><th>{"النوع" if is_ar else "Type"}</th>'
         f'<th>{"القيمة" if is_ar else "Value"}</th><th>{"النطاق" if is_ar else "Scope"}</th>'
         f'<th>{"المنافذ" if is_ar else "Ports"}</th><th>{"الخادم" if is_ar else "Webserver"}</th>'
         f'<th>{"التقنيات" if is_ar else "Technologies"}</th><th>{"السياق" if is_ar else "Context"}</th></tr></thead>'
-        f"<tbody>{asset_rows}</tbody></table>"
+        f"<tbody>{asset_rows}</tbody></table></div>"
     )
 
     # 4. Security Findings (KPIs + charts + ALL in-scope findings, zero silent omission!)
@@ -691,11 +797,11 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
         + render_chart_svg(doc.charts.enrichment_coverage, language=doc.language)
         + "</div>"
         + f'<p class="muted">{escape_html("يُعرض كل سجل نتيجة فريد بالكامل دون أي إسقاط صامت، مع التمييز الصريح بين شدة أداة الفحص ودرجة CVSS الرسمية وحالة التحقق." if is_ar else "Every unique in-scope finding is listed with zero silent omission, explicitly separating scanner severity, official CVSS, and verification status.")}</p>'
-        + f'<table><thead><tr><th>{"المعرف" if is_ar else "Alias"}</th><th>{"الأصل" if is_ar else "Asset"}</th>'
+        + f'<div class="table-wrap"><table><thead><tr><th>{"المعرف" if is_ar else "Alias"}</th><th>{"الأصل" if is_ar else "Asset"}</th>'
         f'<th>{"الفئة" if is_ar else "Category"}</th><th>{"العنوان" if is_ar else "Title"}</th>'
         f'<th>{"الشدة" if is_ar else "Severity"}</th><th>{"حالة التحقق" if is_ar else "Status"}</th>'
         f'<th>{"الأداة / القاعدة" if is_ar else "Tool / Rule"}</th><th>{"الموقع المتأثر" if is_ar else "Affected Location"}</th></tr></thead>'
-        f"<tbody>{all_f_rows}</tbody></table>"
+        f"<tbody>{all_f_rows}</tbody></table></div>"
     )
 
     # 5. Evidence (Structured Parsed Table FIRST + Sanitized Original Excerpt + Truncation Distinction!)
@@ -718,24 +824,34 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
             cwe_disp = f"{e.cwe_id} ({e.cwe_name})" if (e.cwe_id and e.cwe_name) else (e.cwe_id or "—")
             enr_rows.append(
                 f"<tr><td><code>{escape_html(f.finding_alias)}</code></td><td><code>{escape_html(e.enrichment_ref_alias)}</code></td>"
-                f"<td><code>{escape_html(e.cve_id or '—')}</code></td><td><code>{escape_html(cwe_disp)}</code></td>"
-                f"<td>{escape_html(_format_cvss(e, is_ar))}</td><td><code>{escape_html(e.cvss_vector or '—')}</code></td>"
+                f"<td>{f'<code>{escape_html(e.cve_id)}</code>' if e.cve_id else '—'}</td><td>{f'<code>{escape_html(cwe_disp)}</code>' if cwe_disp != '—' else '—'}</td>"
+                f"<td>{escape_html(_format_cvss(e, is_ar))}</td><td>{f'<code>{escape_html(e.cvss_vector)}</code>' if e.cvss_vector else '—'}</td>"
                 f"<td>{escape_html(_format_epss(e, is_ar))}</td><td>{escape_html(_format_kev(e, is_ar))}</td>"
                 f"<td>{escape_html(owasp_all)}</td></tr>"
             )
             if e.enrichment_ref_alias not in seen_prov_erefs:
                 seen_prov_erefs.add(e.enrichment_ref_alias)
                 links_html = "<br/>".join(_render_safe_link_html(u) for u in e.official_source_urls) or "—"
-                flags = f"stale={e.is_stale}, disputed={e.is_disputed}, divergence={e.has_source_divergence}"
+                if is_ar:
+                    ar_flag_list: List[str] = []
+                    if e.is_stale:
+                        ar_flag_list.append("قديم (Stale)")
+                    if e.is_disputed:
+                        ar_flag_list.append("محل خلاف (Disputed)")
+                    if e.has_source_divergence:
+                        ar_flag_list.append("تباين في المصادر")
+                    flags_cell = escape_html("، ".join(ar_flag_list) if ar_flag_list else "سليم (لا يوجد تقادم أو تعارض)")
+                else:
+                    flags_cell = f"<code>{escape_html(f'stale={e.is_stale}, disputed={e.is_disputed}, divergence={e.has_source_divergence}')}</code>"
                 src_disp = e.enrichment_source or e.cvss_source or "—"
                 ver_disp = e.enrichment_version or (f"CVSS v{e.cvss_version}" if e.cvss_version else "—")
                 prov_rows.append(
                     f"<tr><td><code>{escape_html(e.enrichment_ref_alias)}</code></td><td>{escape_html(src_disp)}</td>"
                     f"<td>{escape_html(ver_disp)}</td><td>{escape_html(label_enrichment_status(e.enrichment_status, lang))}</td>"
-                    f"<td><code>{escape_html(flags)}</code></td><td>{links_html}</td></tr>"
+                    f"<td>{flags_cell}</td><td>{links_html}</td></tr>"
                 )
     kb_rows = "".join(
-        f"<tr><td><code>{escape_html(k.knowledge_id)}</code></td><td>{escape_html(k.knowledge_type)}</td>"
+        f"<tr><td><code>{escape_html(k.knowledge_id)}</code></td><td>{escape_html(label_knowledge_type(k.knowledge_type, lang))}</td>"
         f"<td>{escape_html(k.title)}</td><td>{escape_html(k.source_name)} ({escape_html(k.source_version)})</td>"
         f"<td>{_render_safe_link_html(k.source_url) if k.source_url else escape_html('داخلي موثق بالمستودع (بدون رابط HTTP عام)' if is_ar else 'Repository-backed (no public HTTP URL)')}</td></tr>"
         for k in doc.knowledge_citations
@@ -743,18 +859,18 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
     sec6 = (
         f'<h2>6. {"المراجع الأمنية الرسمية" if is_ar else "Authoritative References"}</h2>'
         f'<h3>{"مراجع CVE وCWE وCVSS وEPSS وKEV وOWASP" if is_ar else "CVE, CWE, CVSS, EPSS, KEV & OWASP"}</h3>'
-        f'<table><thead><tr><th>{"النتيجة" if is_ar else "Finding"}</th><th>{"المرجع" if is_ar else "Ref"}</th>'
-        f"<th>CVE</th><th>CWE</th><th>CVSS</th><th>Vector</th><th>EPSS</th><th>KEV</th><th>OWASP</th></tr></thead>"
-        f'<tbody>{"".join(enr_rows) or "<tr><td colspan=9 class=muted>—</td></tr>"}</tbody></table>'
+        f'<div class="table-wrap"><table><thead><tr><th>{"النتيجة" if is_ar else "Finding"}</th><th>{"المرجع" if is_ar else "Ref"}</th>'
+        f'<th>CVE</th><th>CWE</th><th>CVSS</th><th>{"متجه CVSS" if is_ar else "Vector"}</th><th>EPSS</th><th>KEV</th><th>OWASP</th></tr></thead>'
+        f'<tbody>{"".join(enr_rows) or "<tr><td colspan=9 class=muted>—</td></tr>"}</tbody></table></div>'
         f'<h3>{"مصادر المراجع وإصداراتها والروابط الرسمية" if is_ar else "Reference Provenance, Versions & Official URLs"}</h3>'
-        f'<table><thead><tr><th>{"المرجع" if is_ar else "Ref"}</th><th>{"المصدر" if is_ar else "Source"}</th>'
+        f'<div class="table-wrap"><table><thead><tr><th>{"المرجع" if is_ar else "Ref"}</th><th>{"المصدر" if is_ar else "Source"}</th>'
         f'<th>{"الإصدار" if is_ar else "Version"}</th><th>{"الحالة" if is_ar else "Status"}</th>'
         f'<th>{"مؤشرات الجودة" if is_ar else "Quality Flags"}</th><th>{"الروابط الرسمية" if is_ar else "Official URLs"}</th></tr></thead>'
-        f'<tbody>{"".join(prov_rows) or "<tr><td colspan=6 class=muted>—</td></tr>"}</tbody></table>'
+        f'<tbody>{"".join(prov_rows) or "<tr><td colspan=6 class=muted>—</td></tr>"}</tbody></table></div>'
         f'<h3>{"المراجع المعرفية (PKB / SKB)" if is_ar else "Knowledge References (PKB / SKB)"}</h3>'
-        f'<table><thead><tr><th>ID</th><th>{"النوع" if is_ar else "Type"}</th><th>{"العنوان" if is_ar else "Title"}</th>'
+        f'<div class="table-wrap"><table><thead><tr><th>{"المعرف" if is_ar else "ID"}</th><th>{"النوع" if is_ar else "Type"}</th><th>{"العنوان" if is_ar else "Title"}</th>'
         f'<th>{"المصدر والإصدار" if is_ar else "Source & Version"}</th><th>{"الرابط" if is_ar else "Reference URL"}</th></tr></thead>'
-        f"<tbody>{kb_rows}</tbody></table>"
+        f"<tbody>{kb_rows}</tbody></table></div>"
     )
 
     # 7. Finding Analysis
@@ -863,8 +979,20 @@ def _render_technical_html_body(doc: ReportDocument) -> str:
 
 def render_html_report(doc: ReportDocument) -> str:
     """Renders a self-contained, CSP-hardened, XSS-escaped YemScan HTML5 Executive or Technical report."""
-    direction = "rtl" if doc.language == "ar" else "ltr"
+    is_ar = doc.language == "ar"
+    direction = "rtl" if is_ar else "ltr"
     body_html = _render_executive_html_body(doc) if doc.audience == "executive" else _render_technical_html_body(doc)
+    footer_html = (
+        f"محرك تقارير YemScan ISAE (<code>{escape_html(doc.provenance.reporting_engine_version)}</code>) | "
+        f"القالب (<code>{escape_html(doc.provenance.template_version)}</code>) | "
+        f"المصدر: <code>{escape_html(doc.provenance.report_origin)}</code> | "
+        f"بصمة اللقطة المرجعية: <code>{escape_html(doc.provenance.reference_snapshot_digest[:16])}...</code>"
+        if is_ar
+        else f"YemScan ISAE Reporting Engine {escape_html(doc.provenance.reporting_engine_version)} | "
+        f"Template {escape_html(doc.provenance.template_version)} | "
+        f"Origin: {escape_html(doc.provenance.report_origin)} | "
+        f"Snapshot: {escape_html(doc.provenance.reference_snapshot_digest[:16])}..."
+    )
     return (
         f'<!DOCTYPE html>\n<html lang="{escape_html(doc.language)}" dir="{direction}">\n<head>\n'
         f'<meta charset="UTF-8"/>\n'
@@ -879,12 +1007,7 @@ def render_html_report(doc: ReportDocument) -> str:
         f"{_render_provenance_banners_html(doc)}"
         f"</header>\n"
         f"{body_html}\n"
-        f'<footer class="footer">'
-        f"YemScan ISAE Reporting Engine {escape_html(doc.provenance.reporting_engine_version)} | "
-        f"Template {escape_html(doc.provenance.template_version)} | "
-        f"Origin: {escape_html(doc.provenance.report_origin)} | "
-        f"Snapshot: {escape_html(doc.provenance.reference_snapshot_digest[:16])}..."
-        f"</footer>\n</main>\n</body>\n</html>\n"
+        f'<footer class="footer">{footer_html}</footer>\n</main>\n</body>\n</html>\n'
     )
 
 
@@ -959,7 +1082,8 @@ def render_markdown_report(doc: ReportDocument) -> str:
         lines.append(f"## 7. {'أولويات المعالجة والتوصيات' if is_ar else 'Remediation Priorities & Recommendations'}")
         for c in doc.remediation_priorities:
             ids_disp = ", ".join(c.merged_claim_ids) if len(c.merged_claim_ids) > 1 else c.claim_id
-            lines.append(f"- `{ids_disp}` [{c.remediation_priority}] ({', '.join(c.subject_refs)}): {escape_markdown_untrusted(c.statement)}")
+            prio_tag = f" [{c.remediation_priority}]" if c.remediation_priority else ""
+            lines.append(f"- `{ids_disp}`{prio_tag} ({', '.join(c.subject_refs)}): {escape_markdown_untrusted(c.statement)}")
         for c in doc.key_recommendations:
             ids_disp = ", ".join(c.merged_claim_ids) if len(c.merged_claim_ids) > 1 else c.claim_id
             lines.append(f"- `{ids_disp}` ({', '.join(c.subject_refs)}): {escape_markdown_untrusted(c.statement)}")
@@ -972,16 +1096,22 @@ def render_markdown_report(doc: ReportDocument) -> str:
             lines.append(f"- {escape_markdown_untrusted(doc.tool_coverage_disclosure)}")
         lines.append("")
         lines.append(f"## 9. {'القيود الرئيسية' if is_ar else 'Key Limitations'}")
-        for dl in doc.data_limitations:
-            lines.append(f"- `{dl.limitation_code}` ({dl.availability_state.value}): {escape_markdown_untrusted(dl.detail)}")
-        for u in (doc.scan_wide_limitations or doc.analysis_limitations):
+        md_exec_sw = list(doc.scan_wide_limitations or doc.analysis_limitations)
+        for u in md_exec_sw:
             lines.append(f"- {escape_markdown_untrusted(u)}")
+        for dl in doc.data_limitations:
+            if dl.detail not in md_exec_sw:
+                lines.append(f"- `{dl.limitation_code}` ({dl.availability_state.value}): {escape_markdown_untrusted(dl.detail)}")
         lines.append("")
         lines.append(f"## 10. {'معلومات مصدر التقرير وملحق التدقيق' if is_ar else 'Report Source & Audit Reference'}")
     else:
         lines.append(f"## 1. {'نطاق الفحص والمنهجية' if is_ar else 'Scan Scope & Methodology'}")
         lines.append(f"- **{'الهدف' if is_ar else 'Target'}:** `{escape_markdown_untrusted(doc.target_display)}` | **Scan ID:** `{doc.scan_id}` | **Report ID:** `{doc.report_id}` | **Analysis ID:** `{p.analysis_id or 'N/A'}`")
-        lines.append(f"- **Mode:** `{doc.scan_mode}` | **Status:** `{doc.scan_status}`")
+        lines.append(f"- **Mode:** `{doc.scan_mode}` ({label_scan_mode(doc.scan_mode, doc.language)}) | **Status:** `{doc.scan_status}`")
+        if (doc.scan_mode or "").strip().lower() == "independent":
+            lines.append("- **Methodology:** Independent single-tool scan directly targeting the specified scope without prior sequential discovery stages, followed by reference enrichment and VG-01..VG-15 validated analysis.")
+        else:
+            lines.append("- **Methodology:** Sequential multi-stage pipeline separating discovery, probing, vulnerability scanning, reference enrichment, and VG-01..VG-15 validated analysis.")
         lines.append("")
         lines.append(f"## 2. {'حالة تنفيذ الأدوات' if is_ar else 'Tool Execution Status'}")
         if doc.tool_coverage_disclosure:
@@ -991,7 +1121,9 @@ def render_markdown_report(doc: ReportDocument) -> str:
         lines.append("")
         lines.append(f"## 3. {'الأصول والتقنيات المكتشفة' if is_ar else 'Assets & Technologies'}")
         for a in doc.assets:
-            lines.append(f"- `{a.asset_alias}` ({a.asset_type}): `{escape_markdown_untrusted(a.display_value)}` | ports={list(a.open_ports)} | webserver=`{a.webserver or '—'}` | tech={list(a.technologies)}")
+            ws_safe = escape_markdown_untrusted(a.webserver or "—")
+            tech_safe = ", ".join(escape_markdown_untrusted(t) for t in a.technologies) or "—"
+            lines.append(f"- `{a.asset_alias}` ({a.asset_type}): `{escape_markdown_untrusted(a.display_value)}` | ports={list(a.open_ports)} | webserver=`{ws_safe}` | tech={tech_safe}")
         lines.append("")
         lines.append(f"## 4. {'النتائج الأمنية' if is_ar else 'Security Findings'} ({len(doc.findings)})")
         lines.append(f"- Assets={len(doc.assets)}, AssetsWithFindings={doc.assets_with_findings_count}, Unique={doc.unique_finding_count}, DistinctTypes={doc.distinct_issue_type_count or doc.unique_finding_count}, Vuln={st.vulnerability_count}, VerifiedCVSS={st.vulnerabilities_with_verified_cvss_count}/{st.vulnerability_count}")
@@ -1001,15 +1133,20 @@ def render_markdown_report(doc: ReportDocument) -> str:
         lines.append(f"## 5. {'الأدلة المنقّحة' if is_ar else 'Evidence'}")
         for f in doc.findings:
             for e in f.evidence_entries:
-                lines.append(f"- `{f.finding_alias}` -> `{e.evidence_alias}` ({e.evidence_source}/{e.evidence_type}, collection_truncated={e.collection_truncated}, display_truncated={e.display_truncated}, SHA-256 `{e.integrity_hash[:16]}...`)")
+                lines.append(f"- `{f.finding_alias}` -> `{e.evidence_alias}` ({escape_markdown_untrusted(e.evidence_source)}/{escape_markdown_untrusted(e.evidence_type)}, collection_truncated={e.collection_truncated}, display_truncated={e.display_truncated}, SHA-256 `{e.integrity_hash[:16]}...`)")
                 for it in e.parsed_items:
                     std_tag = ", ".join(it.wstg_tags) if it.wstg_tags else (it.module or "—")
-                    lines.append(f"  - `{it.method or ''} {it.path or ''}` [{it.module or ''} | {std_tag}] HTTP {it.status_code or '—'}: {escape_markdown_untrusted(it.info or it.subkey or '—')}")
+                    lines.append(f"  - `{escape_markdown_untrusted((it.method or '') + ' ' + (it.path or '')).strip()}` [{escape_markdown_untrusted(it.module or '')} | {escape_markdown_untrusted(std_tag)}] HTTP {it.status_code or '—'}: {escape_markdown_untrusted(it.info or it.subkey or '—')}")
+                safe_excerpt = escape_markdown_untrusted(e.sanitized_excerpt).replace("```", "` ` `")
+                lines.append("  ```text")
+                for ex_ln in safe_excerpt.splitlines():
+                    lines.append(f"  {ex_ln}")
+                lines.append("  ```")
         lines.append("")
         lines.append(f"## 6. {'المراجع الأمنية الرسمية' if is_ar else 'Authoritative References'}")
         for f in doc.findings:
             for e in f.enrichment_references:
-                lines.append(f"- `{f.finding_alias}` / `{e.enrichment_ref_alias}`: CVE=`{e.cve_id or '—'}`, CWE=`{e.cwe_id or '—'}`, CVSS=`{_format_cvss(e, is_ar)}`, EPSS=`{_format_epss(e, is_ar)}`, KEV=`{_format_kev(e, is_ar)}`, source=`{e.enrichment_source or '—'}`")
+                lines.append(f"- `{f.finding_alias}` / `{e.enrichment_ref_alias}`: CVE=`{e.cve_id or '—'}`, CWE=`{e.cwe_id or '—'}`, CVSS=`{_format_cvss(e, is_ar)}`, EPSS=`{_format_epss(e, is_ar)}`, KEV=`{_format_kev(e, is_ar)}`, source=`{escape_markdown_untrusted(e.enrichment_source or '—')}`")
         for k in doc.knowledge_citations:
             lines.append(f"- `{k.knowledge_id}` ({k.knowledge_type}): {escape_markdown_untrusted(k.title)} — {escape_markdown_untrusted(k.source_name)} ({k.source_version})")
         lines.append("")
@@ -1042,7 +1179,8 @@ def render_markdown_report(doc: ReportDocument) -> str:
         lines.append(f"## 12. {'أولويات المعالجة' if is_ar else 'Remediation Priorities'}")
         for c in (doc.remediation_priorities or tuple(cl for f in doc.findings for cl in f.accepted_priority_claims)):
             ids_disp = ", ".join(c.merged_claim_ids) if len(c.merged_claim_ids) > 1 else c.claim_id
-            lines.append(f"- `{ids_disp}` [{c.remediation_priority}] ({', '.join(c.subject_refs)}): {escape_markdown_untrusted(c.statement)}")
+            prio_tag = f" [{c.remediation_priority}]" if c.remediation_priority else ""
+            lines.append(f"- `{ids_disp}`{prio_tag} ({', '.join(c.subject_refs)}): {escape_markdown_untrusted(c.statement)}")
         lines.append("")
         lines.append(f"## 13. {'القيود وعدم اليقين' if is_ar else 'Limitations'}")
         md_sw = list(doc.scan_wide_limitations or doc.analysis_limitations)
@@ -1084,7 +1222,14 @@ def render_report(
     *,
     now: Optional[datetime] = None,
 ) -> RenderedReportArtifact:
-    """Renders `doc` into the requested format (`html`, `markdown`, `json`, `pdf`) with SHA-256 content hash."""
+    """Renders `doc` into the requested format (`html` supports `ar`/`en`; `markdown`/`json`/`pdf` support `en` only)."""
+    if doc.language == "ar" and report_format != "html":
+        from core.ai_analysis.exceptions import ContractViolationError
+
+        raise ContractViolationError(
+            f"LANGUAGE_FORMAT_UNSUPPORTED: Arabic ('ar') is supported only for 'html' reports (got {report_format!r}); "
+            "other formats ('markdown', 'json', 'pdf') support English ('en') only."
+        )
     ts = now if now is not None else datetime.now(timezone.utc)
     if report_format == "html":
         raw_bytes = render_html_report(doc).encode("utf-8")

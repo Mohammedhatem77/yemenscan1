@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
@@ -56,9 +56,28 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
 
   const [previewReport, setPreviewReport] = useState<ISAEReportMetadata | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const previewPdfUrlRef = useRef<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  const revokePreviewPdfUrl = useCallback(() => {
+    if (previewPdfUrlRef.current) {
+      URL.revokeObjectURL(previewPdfUrlRef.current);
+      previewPdfUrlRef.current = null;
+    }
+    setPreviewPdfUrl(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewPdfUrlRef.current) {
+        URL.revokeObjectURL(previewPdfUrlRef.current);
+        previewPdfUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const effectiveScanId = selectedScanId || scans[0]?.scanId || '';
 
@@ -87,8 +106,11 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
       setLiveAnalyses(anlRes.analyses || []);
     } catch (err) {
       setLiveReports([]);
+      setLiveAnalyses([]);
       if (err instanceof ISAEApiError) {
         setActionError({ code: err.errorCode, message: err.message });
+      } else {
+        setActionError({ code: 'LOAD_FAILED', message: 'Failed to load reports for the selected scan.' });
       }
     } finally {
       setLoadingList(false);
@@ -117,10 +139,11 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     setGenerating(true);
     setActionError(null);
     try {
+      const effectiveFormat: ISAEReportFormat = language === 'ar' ? 'html' : reportFormat;
       await createIsaeReport(effectiveScanId, {
         audience,
         language,
-        report_format: reportFormat,
+        report_format: effectiveFormat,
       });
       await loadReportingState(effectiveScanId);
     } catch (err) {
@@ -135,15 +158,22 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   };
 
   const handlePreview = async (rep: ISAEReportMetadata) => {
+    revokePreviewPdfUrl();
     setPreviewReport(rep);
     setPreviewText(null);
     setPreviewError(null);
     setLoadingPreview(true);
+    const fmt = (rep.report_format || 'html').toLowerCase();
     try {
       const dl = await fetchIsaeReportDownload(rep.scan_id, rep.report_id, rep.filename || undefined);
-      const fmt = (rep.report_format || 'html').toLowerCase();
       if (fmt === 'pdf') {
-        setPreviewText(null);
+        const pdfBlob =
+          dl.blob.type === 'application/pdf'
+            ? dl.blob
+            : new Blob([dl.blob], { type: 'application/pdf' });
+        const objectUrl = URL.createObjectURL(pdfBlob);
+        previewPdfUrlRef.current = objectUrl;
+        setPreviewPdfUrl(objectUrl);
       } else {
         const text = await dl.blob.text();
         setPreviewText(text);
@@ -164,6 +194,11 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     } catch (err) {
       if (err instanceof ISAEApiError) {
         setActionError({ code: err.errorCode, message: err.message });
+      } else {
+        setActionError({
+          code: 'DOWNLOAD_FAILED',
+          message: err instanceof Error ? err.message : 'Failed to download report.',
+        });
       }
     } finally {
       setDownloadingId(null);
@@ -179,7 +214,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   }, [liveReports, searchTerm]);
 
   const role = String(authUser?.role || '').toLowerCase();
-  const canCreate = role === 'admin' || role === 'analyst';
+  const canCreate = role === 'admin' || role === 'user';
   const execCount = liveReports.filter((r) => r.audience === 'executive').length;
   const techCount = liveReports.filter((r) => r.audience === 'technical').length;
 
@@ -244,7 +279,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             ) : (
               scans.map((s) => (
                 <option key={s.scanId} value={s.scanId}>
-                  {s.target} — {s.scanId}
+                  {s.target} — {s.scanId} [{s.mode === 'independent' ? `Independent${s.tool ? `: ${s.tool}` : ''}` : 'Sequential'}]
                 </option>
               ))
             )}
@@ -296,7 +331,13 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             <select
               id="report-language-select"
               value={language}
-              onChange={(e) => setLanguage(e.target.value as ISAEReportLanguage)}
+              onChange={(e) => {
+                const nextLang = e.target.value as ISAEReportLanguage;
+                setLanguage(nextLang);
+                if (nextLang === 'ar') {
+                  setReportFormat('html');
+                }
+              }}
               className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px]"
             >
               <option value="ar">Arabic (RTL)</option>
@@ -310,14 +351,18 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             </label>
             <select
               id="report-format-select"
-              value={reportFormat}
+              value={language === 'ar' ? 'html' : reportFormat}
               onChange={(e) => setReportFormat(e.target.value as ISAEReportFormat)}
               className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px]"
             >
               <option value="html">HTML</option>
-              <option value="markdown">Markdown</option>
-              <option value="json">JSON</option>
-              <option value="pdf">PDF</option>
+              {language === 'en' && (
+                <>
+                  <option value="markdown">Markdown</option>
+                  <option value="json">JSON</option>
+                  <option value="pdf">PDF</option>
+                </>
+              )}
             </select>
           </div>
 
@@ -422,10 +467,12 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         <ReportPreviewModal
           report={previewReport}
           contentText={previewText}
+          pdfUrl={previewPdfUrl}
           loadingContent={loadingPreview}
           previewError={previewError}
           downloading={downloadingId === previewReport.report_id}
           onClose={() => {
+            revokePreviewPdfUrl();
             setPreviewReport(null);
             setPreviewText(null);
             setPreviewError(null);

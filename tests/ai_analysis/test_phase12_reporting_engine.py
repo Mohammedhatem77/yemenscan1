@@ -106,7 +106,7 @@ def _seed_zero_findings_scan(db, *, owner_username: str) -> tuple[int, str]:
     user = TargetUser(
         username=f"{owner_username}_{uuid.uuid4().hex[:6]}",
         password_hash="synthetic-hash-only",
-        role="analyst",
+        role="user",
         status="active",
         encryption_metadata={},
     )
@@ -158,7 +158,7 @@ def _seed_multi_finding_scan(db, *, owner_username: str, count: int = 12) -> tup
     user = TargetUser(
         username=f"{owner_username}_{uuid.uuid4().hex[:6]}",
         password_hash="synthetic-hash-only",
-        role="analyst",
+        role="user",
         status="active",
         encryption_metadata={},
     )
@@ -361,14 +361,18 @@ class TestPhase12ReportingEngine(unittest.TestCase):
             access=access, analysis_id=an_id, audience="technical", report_format="html", language="ar"
         )
         _, _, art_em = rep_svc.generate_ai_validated_report(
-            access=access, analysis_id=an_id, audience="executive", report_format="markdown", language="ar"
+            access=access, analysis_id=an_id, audience="executive", report_format="markdown", language="en"
         )
         _, _, art_tj = rep_svc.generate_ai_validated_report(
-            access=access, analysis_id=an_id, audience="technical", report_format="json", language="ar"
+            access=access, analysis_id=an_id, audience="technical", report_format="json", language="en"
         )
         _, _, art_ep = rep_svc.generate_ai_validated_report(
-            access=access, analysis_id=an_id, audience="executive", report_format="pdf", language="ar"
+            access=access, analysis_id=an_id, audience="executive", report_format="pdf", language="en"
         )
+        with self.assertRaises(ContractViolationError):
+            rep_svc.generate_ai_validated_report(
+                access=access, analysis_id=an_id, audience="executive", report_format="pdf", language="ar"
+            )
 
         # Exact statistics & reference parity between Executive and Technical reports
         self.assertEqual(doc_e.computed_statistics, doc_t.computed_statistics)
@@ -378,12 +382,13 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         self.assertTrue(doc_e.provenance.contains_fake_provider_output)
         self.assertEqual(doc_e.provenance.provider_name, "fake_provider")
 
-        # All 13 Executive & 16 Technical numbered headings + inline SVG + CSP present
+        # All template-2.0.0 numbered headings (10 Executive + Audit Reference Appendix, 14 Technical) + inline SVG + CSP
         eh_str = art_eh.content_bytes.decode("utf-8")
         th_str = art_th.content_bytes.decode("utf-8")
-        for n in range(1, 14):
+        for n in range(1, 11):
             self.assertIn(f"<h2>{n}. ", eh_str)
-        for n in range(1, 17):
+        self.assertIn("ملحق التدقيق المرجعي", eh_str)
+        for n in range(1, 15):
             self.assertIn(f"<h2>{n}. ", th_str)
         self.assertIn("<svg ", eh_str)
         self.assertIn("<svg ", th_str)
@@ -392,7 +397,7 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         self.assertNotIn("<script", th_str.lower())
 
         # Markdown, JSON, and offline PDF 1.4 validity
-        self.assertIn("## 13.", art_em.content_bytes.decode("utf-8"))
+        self.assertIn("## 10.", art_em.content_bytes.decode("utf-8"))
         parsed_json = json.loads(art_tj.content_bytes.decode("utf-8"))
         self.assertEqual(parsed_json["provenance"]["report_origin"], "ai_assisted_validated")
         self.assertTrue(art_ep.content_bytes.startswith(b"%PDF-1.4\n"))
@@ -570,7 +575,7 @@ class TestPhase12ReportingEngine(unittest.TestCase):
             access=access, audience="technical", report_format="html", explicit_non_ai_request=True
         )
         _, _, art_md = rep_svc.generate_deterministic_report(
-            access=access, audience="technical", report_format="markdown", explicit_non_ai_request=True
+            access=access, audience="technical", report_format="markdown", language="en", explicit_non_ai_request=True
         )
         html_txt = art_html.content_bytes.decode("utf-8")
         md_txt = art_md.content_bytes.decode("utf-8")
@@ -640,7 +645,7 @@ class TestPhase12ReportingEngine(unittest.TestCase):
 
         # Direct repository ADR-007 guard ALSO blocks real_scan / production with ZERO files written!
         _, doc, art = rep_svc.generate_deterministic_report(
-            access=access, audience="executive", report_format="json", explicit_non_ai_request=True
+            access=access, audience="executive", report_format="json", language="en", explicit_non_ai_request=True
         )
         before_files = set(self.storage_root.rglob("*"))
         with self.SessionLocal() as db:
@@ -667,7 +672,7 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         acc_a, an_a = self._run_accepted_analysis("p12_own_a")
         with self.SessionLocal() as db:
             with db.begin():
-                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_other", role="analyst")
+                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_other", role="user")
                 admin_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_admin", role="admin")
                 # Second scan belonging to SAME owner A
                 scan_b_id = uuid.uuid4()
@@ -780,9 +785,9 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         acc_owner, an_id = self._run_accepted_analysis("p12_api_owner")
         with self.SessionLocal() as db:
             with db.begin():
-                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_api_other", role="analyst")
+                other_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_api_other", role="user")
                 admin_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_api_admin", role="admin")
-                viewer_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_api_viewer", role="viewer")
+                viewer_id, _, _ = _seed_synthetic_db3_scan(db, owner_username="p12_api_viewer", role="invalid_role")
 
         app = FastAPI()
         app.include_router(isae_reports_router)
@@ -793,8 +798,15 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         r_401 = client.request("POST", base_url, json_body={"analysis_id": an_id})
         self.assertEqual(r_401.status_code, 401)
 
-        # 2. Default production dependency -> HTTP 503 (`ISAE_REPORTING_PRODUCTION_BLOCKED`)
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=acc_owner.owner_id, role="analyst", is_active=True)
+        # 2. ProductionModeBlockedError -> HTTP 503 (`ISAE_REPORTING_PRODUCTION_BLOCKED`)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=acc_owner.owner_id, role="user", is_active=True)
+
+        class _BlockedReportSvc:
+            def generate_ai_validated_report(self, **kwargs):
+                del kwargs
+                raise ProductionModeBlockedError("ISAE_REPORTING_PRODUCTION_BLOCKED: production disabled")
+
+        app.dependency_overrides[get_isae_report_service] = lambda: _BlockedReportSvc()
         r_503 = client.request("POST", base_url, json_body={"analysis_id": an_id})
         self.assertEqual(r_503.status_code, 503)
         self.assertIn("ISAE_REPORTING_PRODUCTION_BLOCKED", r_503.text)
@@ -804,11 +816,11 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         app.dependency_overrides[get_isae_report_service] = lambda: rep_svc
 
         # 4. Viewer role attempting POST -> 403
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=viewer_id, role="viewer", is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=viewer_id, role="invalid_role", is_active=True)
         self.assertEqual(client.request("POST", base_url, json_body={"analysis_id": an_id}).status_code, 403)
 
         # 5. Extra forbidden field (`publishable`) -> 422
-        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=acc_owner.owner_id, role="analyst", is_active=True)
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=acc_owner.owner_id, role="user", is_active=True)
         self.assertEqual(
             client.request("POST", base_url, json_body={"analysis_id": an_id, "publishable": True}).status_code,
             422,
@@ -837,11 +849,11 @@ class TestPhase12ReportingEngine(unittest.TestCase):
         r_qtok = client.request("GET", f"{base_url}/{rep_id}/download", query_string="token=leaked-jwt")
         self.assertEqual(r_qtok.status_code, 400)
 
-        # 8. Other user AND Admin strictly denied -> 403!
-        for uid, urole in ((other_id, "analyst"), (admin_id, "admin")):
+        # 8. Other user AND Admin strictly denied -> HTTP 404 (IAM.4.8 anti-enumeration)!
+        for uid, urole in ((other_id, "user"), (admin_id, "admin")):
             app.dependency_overrides[get_current_user] = lambda u=uid, r=urole: SimpleNamespace(id=u, role=r, is_active=True)
-            self.assertEqual(client.request("GET", base_url).status_code, 403)
-            self.assertEqual(client.request("GET", f"{base_url}/{rep_id}/download").status_code, 403)
+            self.assertEqual(client.request("GET", base_url).status_code, 404)
+            self.assertEqual(client.request("GET", f"{base_url}/{rep_id}/download").status_code, 404)
 
 
 if __name__ == "__main__":

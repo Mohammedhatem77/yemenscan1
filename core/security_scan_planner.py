@@ -2,8 +2,8 @@ import os
 import re
 import json
 import hashlib
-from typing import Dict, List, Set, Any, Optional, Tuple
-from urllib.parse import urlparse
+from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, urlparse
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATRIX_PATH = os.path.join(BASE_DIR, "scan_capability_matrix.json")
@@ -43,9 +43,9 @@ WAPITI_DAST_LIGHT_MODULES: List[str] = [
     "redirect"
 ]
 
-# Deep profile: activates non-destructive active injection modules
-# (SQL Boolean/Time-based, Reflected XSS, File Inclusion, SSRF, CRLF, LDAP)
-# for use ONLY on authorised benchmark targets.
+# Deep / Comprehensive active profile: activates non-destructive active injection
+# & bypass modules (SQL Error/Boolean + Blind Time-based SQLi, Reflected + Stored XSS,
+# File Inclusion, SSRF, CRLF, LDAP, Htaccess bypass) for authorised targets.
 WAPITI_DEEP_MODULES: List[str] = [
     "http_headers",
     "csp",
@@ -58,11 +58,14 @@ WAPITI_DEEP_MODULES: List[str] = [
     "csrf",
     "redirect",
     "sql",
+    "timesql",
     "xss",
+    "permanentxss",
     "file",
     "ssrf",
     "crlf",
-    "ldap"
+    "ldap",
+    "htaccess"
 ]
 
 WAPITI_VERIFIED_PASSIVE_MODULES: Set[str] = {
@@ -76,8 +79,23 @@ WAPITI_VERIFIED_PASSIVE_MODULES: Set[str] = {
     "unsecure_password"
 }
 
-# Valid scan profiles for validation
+# Unified Comprehensive Sequential Policy (replaces Safe/Deep profile splits in sequential scans)
+UNIFIED_SEQUENTIAL_POLICY: str = "comprehensive"
+WAPITI_COMPREHENSIVE_MODULES: List[str] = list(WAPITI_DEEP_MODULES)
+
+# Valid scan profiles for independent/legacy matrix lookups
 VALID_SCAN_PROFILES: Set[str] = {"safe", "dast_light", "deep"}
+ALL_SCAN_PROFILES: Set[str] = {UNIFIED_SEQUENTIAL_POLICY} | VALID_SCAN_PROFILES
+
+
+def normalize_sequential_scan_policy(scan_profile: Optional[str] = None) -> str:
+    """
+    Enforce one unified comprehensive sequential policy regardless of any
+    legacy safe/deep caller hint, keeping coverage rules identical across
+    authorized local lab and public targets.
+    """
+    _ = scan_profile
+    return UNIFIED_SEQUENTIAL_POLICY
 
 def is_same_origin(seed_url: str, target_orig: str) -> bool:
     """Verifies that seed_url shares the exact same scheme, hostname, and port as target_orig."""
@@ -202,7 +220,23 @@ def classify_canonical_vs_redirect_targets(
                 sc_int = int(sc) if sc is not None else 0
             except (TypeError, ValueError):
                 sc_int = 0
-            is_redir = (sc_int in _REDIRECT_CODES) or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
+            chain_codes = rec.get("chain_status_codes")
+            first_chain_code = 0
+            if isinstance(chain_codes, list) and chain_codes:
+                try:
+                    first_chain_code = int(chain_codes[0])
+                except (TypeError, ValueError):
+                    first_chain_code = 0
+            is_chain_http_to_https = (
+                first_chain_code in (301, 308)
+                and str(rec.get("scheme") or "").lower() == "http"
+                and str(rec.get("final_url") or "").lower().startswith("https://")
+            )
+            is_redir = (
+                (sc_int in _REDIRECT_CODES)
+                or is_chain_http_to_https
+                or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
+            )
             dest_raw = str(rec.get("final_url") or rec.get("redirect_url") or rec.get("location") or "").strip()
             dest_orig = _dedup_host_scheme_origin(dest_raw) if dest_raw else ""
 
@@ -254,6 +288,199 @@ def classify_canonical_vs_redirect_targets(
 _PRIORITY_KEYWORDS_HIGH = ("api", "admin", "auth", "sso", "oauth", "gateway", "graphql", "backend", "portal", "login")
 _PRIORITY_KEYWORDS_MED = ("app", "dev", "stage", "staging", "beta", "internal", "dashboard", "panel", "shop", "www")
 _PRIORITY_KEYWORDS_LOW = ("cdn", "static", "assets", "media", "images", "img", "mail", "smtp")
+
+
+def deduplicate_mirror_origins(
+    origins: Sequence[str],
+    active_records: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Conservative Mirror-Origin Unification (Task 3.2):
+      - NEVER merges two ports by guessing or port-number assumptions.
+      - Rule 1: `http://host(:80)` deterministically redirecting (301/308, directly
+        or via `chain_status_codes[0]`) to `https://host(:443)/` (same hostname,
+        canonical HTTPS origin already in `origins`). Preserves the HTTP origin in
+        `http_redirect_transport_check_origins` so Wapiti still validates HSTS /
+        `https_redirect` transport security without duplicating full crawl/scans.
+      - Rule 2: Two origins on the SAME normalized hostname whose HTTPX records
+        share identical strong evidence: `status_code > 0`, non-empty `title`,
+        `content_length > 0`, `webserver`, normalized `tech` signature, and any
+        present `favicon_hash` / `body_hash`. Picks canonical representative
+        preferring HTTPS first, then standard port (`443`/`80`), then sort order.
+      - Distinct status/title/size/tech origins ALWAYS stay separate and independent.
+    """
+    orig_list = [str(o).strip().rstrip("/") for o in (origins or ()) if str(o).strip()]
+    if not orig_list or not active_records:
+        return {
+            "canonical_origins": orig_list,
+            "deduplicated_mirror_origins": [],
+            "mirror_to_canonical": {},
+            "http_redirect_transport_check_origins": [],
+        }
+
+    records_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in active_records:
+        if not isinstance(rec, dict):
+            continue
+        rec_u = str(rec.get("url") or "").strip()
+        if not rec_u:
+            continue
+        rk = _normalize_origin_key(rec_u)
+        if rk:
+            records_by_key.setdefault(rk, []).append(rec)
+
+    orig_by_key: Dict[str, str] = {}
+    for o in orig_list:
+        ok = _normalize_origin_key(o)
+        if ok and ok not in orig_by_key:
+            orig_by_key[ok] = o
+
+    mirror_to_canonical: Dict[str, str] = {}
+    dedup_records: List[Dict[str, Any]] = []
+    http_transport_checks: List[str] = []
+
+    # Rule 1: Deterministic HTTP -> HTTPS 301/308 redirect on SAME hostname
+    for o in orig_list:
+        try:
+            p = urlparse(o)
+            o_scheme = (p.scheme or "").lower()
+            o_host = (p.hostname or "").lower().rstrip(".")
+            o_port = p.port or (443 if o_scheme == "https" else 80)
+        except Exception:
+            continue
+        if o_scheme != "http" or not o_host:
+            continue
+        recs = records_by_key.get(_normalize_origin_key(o), [])
+        for rec in recs:
+            sc_raw = rec.get("status_code")
+            try:
+                sc_int = int(sc_raw) if sc_raw is not None else 0
+            except (TypeError, ValueError):
+                sc_int = 0
+            chain_codes = rec.get("chain_status_codes")
+            first_chain = 0
+            if isinstance(chain_codes, list) and chain_codes:
+                try:
+                    first_chain = int(chain_codes[0])
+                except (TypeError, ValueError):
+                    first_chain = 0
+            is_det_redir = (sc_int in (301, 308)) or (first_chain in (301, 308))
+            if not is_det_redir:
+                continue
+            dest_raw = str(rec.get("final_url") or rec.get("redirect_url") or rec.get("location") or "").strip()
+            if not dest_raw:
+                continue
+            try:
+                dp = urlparse(dest_raw)
+                d_scheme = (dp.scheme or "").lower()
+                d_host = (dp.hostname or "").lower().rstrip(".")
+                d_path = dp.path or "/"
+            except Exception:
+                continue
+            if d_scheme != "https" or d_host != o_host:
+                continue
+            if d_path not in ("/", ""):
+                continue
+            dest_key = _normalize_origin_key(dest_raw)
+            canon_orig = orig_by_key.get(dest_key)
+            if not canon_orig or canon_orig == o:
+                continue
+            # Also require explicit port 80 for Rule 1 unless HTTPX directly returned 301/308
+            if o_port != 80 and sc_int not in (301, 308):
+                continue
+            mirror_to_canonical[o] = canon_orig
+            http_transport_checks.append(o)
+            dedup_records.append({
+                "mirror_origin": o,
+                "canonical_origin": canon_orig,
+                "reason": "deterministic_http_to_https_redirect",
+                "evidence": {
+                    "status_code": sc_int,
+                    "chain_status_codes": list(chain_codes) if isinstance(chain_codes, list) else None,
+                    "final_url": dest_raw,
+                },
+            })
+            break
+
+    # Rule 2: Exact HTTPX fingerprint mirrors on SAME hostname (never cross-host, never guessing)
+    remaining = [o for o in orig_list if o not in mirror_to_canonical]
+    fp_groups: Dict[Tuple[Any, ...], List[Tuple[str, Dict[str, Any]]]] = {}
+    for o in remaining:
+        try:
+            p = urlparse(o)
+            o_host = (p.hostname or "").lower().rstrip(".")
+        except Exception:
+            continue
+        recs = records_by_key.get(_normalize_origin_key(o), [])
+        if not recs or not o_host:
+            continue
+        rec = recs[0]
+        try:
+            sc_int = int(rec.get("status_code") or 0)
+        except (TypeError, ValueError):
+            sc_int = 0
+        try:
+            cl_int = int(rec.get("content_length") or 0)
+        except (TypeError, ValueError):
+            cl_int = 0
+        title_norm = str(rec.get("title") or "").strip().lower()
+        ws_norm = str(rec.get("webserver") or "").strip().lower()
+        tech_list = rec.get("tech") or rec.get("technologies") or []
+        tech_sig = tuple(sorted({str(t).strip().lower() for t in tech_list if str(t).strip()})) if isinstance(tech_list, list) else ()
+        fav_hash = str(rec.get("favicon_hash") or "").strip()
+        body_hash_val = rec.get("body_hash")
+        if not body_hash_val and isinstance(rec.get("hash"), dict):
+            body_hash_val = rec["hash"].get("body_mmh3") or rec["hash"].get("body_sha256")
+        body_hash = str(body_hash_val or "").strip()
+
+        # Require strong non-empty HTTPX evidence: status_code > 0, content_length > 0, non-empty title
+        if sc_int <= 0 or cl_int <= 0 or not title_norm:
+            continue
+
+        fp_key = (o_host, sc_int, title_norm, cl_int, ws_norm, tech_sig, fav_hash, body_hash)
+        fp_groups.setdefault(fp_key, []).append((o, {
+            "status_code": sc_int,
+            "title": str(rec.get("title") or "").strip(),
+            "content_length": cl_int,
+            "webserver": ws_norm,
+            "tech": list(tech_sig),
+            "favicon_hash": fav_hash or None,
+            "body_hash": body_hash or None,
+        }))
+
+    def _canon_rank(orig_str: str) -> Tuple[int, int, str]:
+        try:
+            p = urlparse(orig_str)
+            sc = (p.scheme or "").lower()
+            pt = p.port or (443 if sc == "https" else 80)
+            return (0 if sc == "https" else 1, 0 if pt in (443, 80) else 1, orig_str)
+        except Exception:
+            return (2, 2, orig_str)
+
+    for _fp_key, members in fp_groups.items():
+        if len(members) < 2:
+            continue
+        members_sorted = sorted(members, key=lambda pair: _canon_rank(pair[0]))
+        canon_orig, canon_ev = members_sorted[0]
+        for mirror_orig, mirror_ev in members_sorted[1:]:
+            mirror_to_canonical[mirror_orig] = canon_orig
+            dedup_records.append({
+                "mirror_origin": mirror_orig,
+                "canonical_origin": canon_orig,
+                "reason": "identical_httpx_fingerprint_mirror",
+                "evidence": {
+                    "mirror": mirror_ev,
+                    "canonical": canon_ev,
+                },
+            })
+
+    canonical_origins = [o for o in orig_list if o not in mirror_to_canonical]
+    return {
+        "canonical_origins": canonical_origins,
+        "deduplicated_mirror_origins": dedup_records,
+        "mirror_to_canonical": mirror_to_canonical,
+        "http_redirect_transport_check_origins": http_transport_checks,
+    }
 
 
 def _origin_priority_key(orig: str) -> Tuple[int, int, str]:
@@ -334,8 +561,9 @@ def cluster_similar_live_origins(
 
 def deduplicate_seed_url_patterns(seed_urls: List[str], max_seeds: int = 15) -> List[str]:
     """
-    Normalizes numeric/UUID path IDs in seed URLs so Wapiti invests crawl budget
-    in structurally unique routes instead of repeated entity clones (/items/1, /items/2).
+    Normalizes numeric/UUID path IDs in seed URLs (and preserves distinct query
+    parameter names) so Wapiti invests crawl budget in structurally unique routes
+    instead of repeated entity clones (/items/1, /items/2).
     """
     unique: List[str] = []
     seen_patterns: Set[str] = set()
@@ -344,7 +572,12 @@ def deduplicate_seed_url_patterns(seed_urls: List[str], max_seeds: int = 15) -> 
             p = urlparse(s)
             norm_path = re.sub(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=/|$)", "/{uuid}", p.path, flags=re.IGNORECASE)
             norm_path = re.sub(r"/\d+(?=/|$)", "/{id}", norm_path)
-            pat_key = f"{p.scheme}://{p.netloc}{norm_path}"
+            q_sig = ""
+            if p.query:
+                q_names = sorted({k for k, _ in parse_qsl(p.query, keep_blank_values=True) if k})
+                if q_names:
+                    q_sig = "?" + ",".join(q_names)
+            pat_key = f"{p.scheme}://{p.netloc}{norm_path}{q_sig}"
             if pat_key not in seen_patterns:
                 seen_patterns.add(pat_key)
                 unique.append(s)
@@ -411,7 +644,11 @@ class SecurityScanPlanner:
         for k, v in capabilities.items():
             if v.get("primary", "").lower() == scanner.lower():
                 if profile is not None:
-                    if v.get("profile") == profile:
+                    cap_prof = v.get("profile")
+                    if profile == UNIFIED_SEQUENTIAL_POLICY:
+                        if cap_prof in ("safe", "dast_light", "deep", UNIFIED_SEQUENTIAL_POLICY):
+                            res.append(k)
+                    elif cap_prof == profile:
                         res.append(k)
                 else:
                     res.append(k)
@@ -439,6 +676,8 @@ class SecurityScanPlanner:
         verify_server_headless: bool = True,
         allow_loopback_for_tests: bool = False,
         save_manifest: bool = True,
+        owner_id: Optional[str] = None,
+        protected_input_store: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Phase 7.3.1 integration hook replacing legacy `generate_nuclei_scan_plan`.
@@ -456,6 +695,8 @@ class SecurityScanPlanner:
             require_active_version=require_active_version,
             verify_server_headless=verify_server_headless,
             allow_loopback_for_tests=allow_loopback_for_tests,
+            protected_input_store=protected_input_store,
+            owner_id=owner_id,
         )
         manifest_meta: Optional[Dict[str, Any]] = None
         if save_manifest:
@@ -481,13 +722,14 @@ class SecurityScanPlanner:
         use_comprehensive_nuclei_planner: bool = False,
         repository_version_id: Optional[str] = None,
         scan_job_id: Optional[str] = None,
+        skip_legacy_nuclei_plan: bool = False,
     ) -> Dict[str, Any]:
         """
         Builds the unified, non-overlapping Joint Security Scan Plan
         generating joint_scan_plan.json, nuclei_scan_plan.json, and wapiti_scan_plan.json.
         """
-        # Validate profile
-        if wapiti_profile not in VALID_SCAN_PROFILES:
+        # Validate profile (support unified sequential 'comprehensive' plus independent profiles)
+        if wapiti_profile not in ALL_SCAN_PROFILES:
             wapiti_profile = "safe"
 
         is_valid, duplicates = self.validate_capability_ownership()
@@ -520,26 +762,92 @@ class SecurityScanPlanner:
             except Exception:
                 pass
 
-        # 2. Load API discovery routes
+        # 2. Load API discovery routes (prefer rich api_endpoints.json ahead of api_endpoints.txt)
         api_routes: List[str] = []
+        api_json_file = os.path.join(session_dir, "api_endpoints.json")
+        if os.path.isfile(api_json_file):
+            try:
+                with open(api_json_file, "r", encoding="utf-8", errors="replace") as fj:
+                    raw_api_json = json.load(fj)
+                if isinstance(raw_api_json, list):
+                    def _api_seed_rank(ep: Any) -> Tuple[int, float]:
+                        if not isinstance(ep, dict):
+                            return (2, 0.0)
+                        c_low = str(ep.get("classification") or "").strip().lower()
+                        r_idx = 0 if c_low == "confirmed" else (1 if c_low == "uncertain" else 2)
+                        try:
+                            cf = float(ep.get("confidence") or 0.0)
+                        except (TypeError, ValueError):
+                            cf = 0.0
+                        return (r_idx, -cf)
+
+                    for ep in sorted(raw_api_json, key=_api_seed_rank):
+                        if not isinstance(ep, dict):
+                            continue
+                        if str(ep.get("classification") or "").strip().lower() == "rejected":
+                            continue
+                        ep_u = str(ep.get("url") or "").strip()
+                        if ep_u:
+                            api_routes.append(ep_u)
+            except Exception:
+                pass
         if os.path.exists(api_endpoints_file):
             try:
                 with open(api_endpoints_file, "r", encoding="utf-8") as f:
-                    api_routes = [l.strip() for l in f if l.strip()]
+                    for l in f:
+                        ls = l.strip()
+                        if ls and ls not in api_routes:
+                            api_routes.append(ls)
+            except Exception:
+                pass
+        # Also include non-root / parameterized HTTPX active URLs as Wapiti seeds
+        for rec in active_records:
+            ru = str(rec.get("url") or "").strip()
+            if not ru:
+                continue
+            try:
+                rp = urlparse(ru)
+                if ((rp.path and rp.path != "/") or rp.query) and ru not in api_routes:
+                    api_routes.append(ru)
             except Exception:
                 pass
 
         # 3. Generate Nuclei Plan
-        # Phase 7.3.1 integration seam: when `use_comprehensive_nuclei_planner=True`,
+        # Phase 7.3.1/7.3.3 integration seam: when `use_comprehensive_nuclei_planner=True`,
         # strictly routes through SequentialExecutionPlanner (NO silent legacy fallback on error).
-        # Default stays False until Phase 7.3.2 activates the shared execution engine.
+        # Also reuses an already-persisted valid `nuclei_execution_manifest.json`, and when
+        # `skip_legacy_nuclei_plan=True` avoids invoking the deprecated legacy selector while
+        # Wapiti executes prior to Nuclei in comprehensive sequential scans.
         is_uncapped = profile_cfg.get("uncapped_templates", True)
+        nuclei_is_comprehensive = bool(use_comprehensive_nuclei_planner)
+        existing_manifest_path = os.path.join(session_dir, "nuclei_execution_manifest.json")
         if use_comprehensive_nuclei_planner:
             nuclei_plan = self.generate_sequential_nuclei_execution_plan(
                 session_dir=session_dir,
                 scan_job_id=scan_job_id,
                 repository_version_id=repository_version_id,
             )
+        elif os.path.isfile(existing_manifest_path):
+            try:
+                loaded_plan = SequentialExecutionPlan.load_manifest(existing_manifest_path)
+                nuclei_plan = loaded_plan.to_manifest_dict()
+                nuclei_is_comprehensive = True
+            except Exception:
+                if skip_legacy_nuclei_plan:
+                    nuclei_plan = {"summary": {}, "deferred_to_comprehensive_nuclei_planner": True}
+                    nuclei_is_comprehensive = True
+                else:
+                    nuclei_plan = generate_nuclei_scan_plan(
+                        session_dir=session_dir,
+                        origins=origins,
+                        active_urls_json=active_urls_json,
+                        api_endpoints_file=api_endpoints_file,
+                        scan_wide_pair_budget=scan_wide_pair_budget,
+                        uncapped=is_uncapped
+                    )
+        elif skip_legacy_nuclei_plan:
+            nuclei_plan = {"summary": {}, "deferred_to_comprehensive_nuclei_planner": True}
+            nuclei_is_comprehensive = True
         else:
             nuclei_plan = generate_nuclei_scan_plan(
                 session_dir=session_dir,
@@ -570,14 +878,13 @@ class SecurityScanPlanner:
         ]
         excluded_review = self.matrix.get("wapiti_active_attack_modules_review", [])
 
-        # Select modules according to profile
-        if wapiti_profile == "deep":
-            enabled_modules = list(WAPITI_DEEP_MODULES)
-            # In deep profile, active injection modules are intentionally included
-            # Remove them from the excluded_review list to allow execution
+        # Select modules according to profile (unified comprehensive sequential policy restores the original Deep module set + safe additions)
+        if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY):
+            enabled_modules = list(WAPITI_DEEP_MODULES) if wapiti_profile == "deep" else list(WAPITI_COMPREHENSIVE_MODULES)
+            # In deep/comprehensive profile, non-destructive active injection & bypass modules are intentionally included
             excluded_review = [
                 m for m in excluded_review
-                if m not in {"sql", "xss", "file", "ssrf", "crlf", "ldap", "redirect", "csrf"}
+                if m not in {"sql", "timesql", "xss", "permanentxss", "file", "ssrf", "crlf", "ldap", "redirect", "csrf", "htaccess"}
             ]
         elif wapiti_profile == "dast_light":
             enabled_modules = list(WAPITI_DAST_LIGHT_MODULES)
@@ -591,10 +898,16 @@ class SecurityScanPlanner:
 
         # Layer 1: Classify Canonical Live Origins vs Pure Redirect Gateways
         target_classification = classify_canonical_vs_redirect_targets(origins, active_records)
-        live_list = target_classification.get("live_canonical_origins", [])
+        # Task 3.2: Conservative Mirror-Origin Unification (never guesses by port number)
+        mirror_info = deduplicate_mirror_origins(origins, active_records)
+        target_classification["deduplicated_mirror_origins"] = mirror_info["deduplicated_mirror_origins"]
+        target_classification["http_redirect_transport_check_origins"] = mirror_info["http_redirect_transport_check_origins"]
+        mirror_excluded_set = set(mirror_info["mirror_to_canonical"].keys())
+
+        live_list = [o for o in target_classification.get("live_canonical_origins", []) if o not in mirror_excluded_set]
         live_set = set(live_list)
         redundant_set = set(target_classification.get("redundant_redirect_origins", []))
-        unfollowed_redir_list = target_classification.get("unfollowed_redirect_origins", [])
+        unfollowed_redir_list = [o for o in target_classification.get("unfollowed_redirect_origins", []) if o not in mirror_excluded_set]
         unfollowed_redir_set = set(unfollowed_redir_list)
         redir_dests = target_classification.get("redirect_destinations", {})
 
@@ -615,7 +928,7 @@ class SecurityScanPlanner:
         wapiti_targets = []
         for orig in origins:
             raw_seeds = [s for s in seeds_by_origin.get(orig, []) if is_same_origin(s, orig)]
-            max_seeds = 15 if wapiti_profile == "deep" else 8
+            max_seeds = 30 if wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY) else 8
             valid_seeds = deduplicate_seed_url_patterns(raw_seeds, max_seeds=max_seeds)
 
             if orig in redundant_set:
@@ -636,40 +949,45 @@ class SecurityScanPlanner:
                 "seed_count": len(valid_seeds)
             })
 
-        # Determine crawl policy based on profile
-        is_read_only = (wapiti_profile == "safe")
+        # Determine crawl policy based on profile (comprehensive sequential policy restores original Deep standard crawling)
+        is_read_only = wapiti_profile == "safe"
+        _is_deep_like = wapiti_profile in ("deep", UNIFIED_SEQUENTIAL_POLICY)
         allowed_methods = (
             ["GET", "HEAD"] if is_read_only
             else ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
         )
 
-        default_max_orig = 25 if wapiti_profile == "deep" else (15 if wapiti_profile == "dast_light" else 10)
-        default_max_params = 120 if wapiti_profile == "deep" else (50 if wapiti_profile == "dast_light" else 30)
-        default_max_links = 150 if wapiti_profile == "deep" else (80 if wapiti_profile == "dast_light" else 50)
-        default_max_files = 120 if wapiti_profile == "deep" else (60 if wapiti_profile == "dast_light" else 30)
+        default_max_orig = 25 if _is_deep_like else (15 if wapiti_profile == "dast_light" else 10)
+        default_max_params = 120 if _is_deep_like else (50 if wapiti_profile == "dast_light" else 30)
+        default_max_links = 150 if _is_deep_like else (80 if wapiti_profile == "dast_light" else 50)
+        default_max_files = 120 if _is_deep_like else (60 if wapiti_profile == "dast_light" else 30)
+
+        _exec_order = ["wapiti", "nuclei"] if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY else ["nuclei", "wapiti"]
+        _wapiti_exec_pol = (
+            {"max_active_security_scanners_per_origin": 1, "sequential_before": "nuclei"}
+            if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY
+            else {"max_active_security_scanners_per_origin": 1, "sequential_after": "nuclei"}
+        )
 
         wapiti_plan = {
             "tool": "wapiti",
             "version": "3.3.2",
             "build_variant": "yemscan-safe1",
-            "patches": ["no-form-submission-safe-profile"],
+            "patches": ["no-form-submission-safe-profile", "fix-explorer-standard-form-crawl", "spa-headless-crawl-fix"],
             "docker_image": "yemscan/wapiti:3.3.2",
-            "image_id": "sha256:611a8feb8521736d9b91a5776db861323b89ae401909683476c65f239f0dace1",
+            "image_id": "sha256:c36c0b4cd13ca062d0a6b86c143c8878868169f3dfd73b81fccf70bb509acca6",
             "repository_digest": None,
             "profile": wapiti_profile,
             "crawl_policy": "read_only" if is_read_only else "standard",
             "allowed_http_methods": allowed_methods,
             "form_submission_enabled": profile_cfg.get("wapiti_form_submission", False),
-            "execution_policy": {
-                "max_active_security_scanners_per_origin": 1,
-                "sequential_after": "nuclei"
-            },
+            "execution_policy": _wapiti_exec_pol,
             "enabled_modules": enabled_modules,
             "disabled_redundant_modules": disabled_redundant,
             "excluded_review_modules": excluded_review,
             "target_classification": target_classification,
             "configuration": {
-                "scan_profile": "normal",
+                "scan_profile": UNIFIED_SEQUENTIAL_POLICY if wapiti_profile == UNIFIED_SEQUENTIAL_POLICY else "normal",
                 "max_origins": profile_cfg.get("wapiti_max_origins", default_max_orig),
                 "tasks": profile_cfg.get("wapiti_tasks", 4),
                 "max_depth": profile_cfg.get("wapiti_depth", 3),
@@ -706,7 +1024,7 @@ class SecurityScanPlanner:
             "description": "Unified Pre-Scan Intelligence and Coordination Plan for YemenScan",
             "coordination_policy": {
                 "max_active_security_scanners_per_origin": 1,
-                "execution_order": ["nuclei", "wapiti"],
+                "execution_order": _exec_order,
                 "single_primary_scanner": True,
                 "disallow_duplicate_families": True,
                 "no_phantom_coverage": True
@@ -728,19 +1046,19 @@ class SecurityScanPlanner:
                     "engine_version": "v3.11.1",
                     "selected_templates_count": (
                         nuclei_plan.get("coverage_statistics", {}).get("unique_planned_templates_count")
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("selected_template_count", 0)
                     ),
                     "estimated_requests": (
                         nuclei_plan.get("coverage_statistics", {}).get("planned_template_target_pairs_count", 0)
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("estimated_request_count", 0)
                     ),
                     "rate_limit": nuclei_plan.get("summary", {}).get("rate_limit", 10),
                     "concurrency": nuclei_plan.get("summary", {}).get("concurrency", 5),
                     "profiles_count": (
                         nuclei_plan.get("coverage_statistics", {}).get("execution_groups_count", 0)
-                        if use_comprehensive_nuclei_planner
+                        if nuclei_is_comprehensive
                         else nuclei_plan.get("summary", {}).get("profile_count", 0)
                     )
                 },

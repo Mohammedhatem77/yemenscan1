@@ -72,6 +72,7 @@ from core.ai_analysis.contracts.provenance import (
 )
 from core.ai_analysis.contracts.provider import ModelConfig
 from core.ai_analysis.contracts.validation import ValidationReport
+from core.ai_analysis.coverage import VULN_SCANNER_TOOLS, resolve_zero_findings_status
 from core.ai_analysis.engine.batch_executor import (
     SucceededBatchCheckpoint,
     resolve_model_capability_offline,
@@ -111,6 +112,7 @@ from core.ai_analysis.scan_normalizers import (
     _VALID_TOOL_NAMES,
     _extract_tech_and_webserver,
     _normalize_tool_name,
+    _resolve_live_scan_mode_and_tool,
     _safe_http_urls,
     _safe_parse_tech_stack,
 )
@@ -184,6 +186,7 @@ from core.ai_analysis.validation.contracts import (
     verify_validation_binding_proof,
 )
 from core.ai_analysis.validation.gateway import ValidationGateway
+from core.scan_access import assert_scan_owner_id as _assert_scan_owner_id
 from models.scan import (
     Assets,
     CWEDefinition,
@@ -611,19 +614,74 @@ def _parse_enrichment_status(raw: Optional[str], *, default: EnrichmentVerificat
     return default
 
 
-def _normalize_cvss_assessments(raw: Any) -> Tuple[CVSSAssessmentRecord, ...]:
+_CNA_EMAIL_SOURCE_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b"
+)
+_KNOWN_CNA_EMAIL_LABELS: Dict[str, str] = {
+    "nvd@nist.gov": "NIST NVD",
+    "cve@mitre.org": "MITRE CVE",
+    "cert@cert.org": "CERT/CC",
+    "cret@cert.org": "CERT/CC",
+    "ics-cert@hq.dhs.gov": "CISA ICS-CERT",
+}
+
+
+def _sanitize_enrichment_source_label(raw: Optional[str], *, max_len: int = 200) -> Optional[str]:
+    """
+    Normalizes official NVD/MITRE/CNA source identifiers that use email syntax
+    (e.g. 'nvd@nist.gov' -> 'NIST NVD', 'psirt@vendor.com' -> 'CNA (vendor.com)')
+    so provenance labels never carry raw email addresses into outbound wire payloads.
+    """
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+
+    def _replace_email(match: re.Match[str]) -> str:
+        local_part = match.group(1)
+        domain = match.group(2).lower()
+        full_lower = match.group(0).lower()
+        if full_lower in _KNOWN_CNA_EMAIL_LABELS:
+            return _KNOWN_CNA_EMAIL_LABELS[full_lower]
+        for email_key, label in _KNOWN_CNA_EMAIL_LABELS.items():
+            if full_lower.endswith("_" + email_key) or full_lower.endswith(":" + email_key):
+                prefix = match.group(0)[: len(match.group(0)) - len(email_key)]
+                return f"{prefix}{label.replace(' ', '_')}"
+        if "_" in local_part and local_part.lower().startswith("official_cvss_"):
+            last_sep = local_part.rfind("_")
+            prefix = local_part[: last_sep + 1]
+            return f"{prefix}cna_{domain}"
+        return f"CNA ({domain})"
+
+    normalized = _CNA_EMAIL_SOURCE_RE.sub(_replace_email, cleaned).strip()
+    return normalized[:max_len] if normalized else None
+
+
+def _normalize_cvss_assessments(
+    raw: Any,
+    *,
+    redactor: Optional[SensitiveDataRedactor] = None,
+    pseudonymizer: Optional[StrictPseudonymizer] = None,
+) -> Tuple[CVSSAssessmentRecord, ...]:
     if not isinstance(raw, list):
         return ()
     records: List[CVSSAssessmentRecord] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
-        ver = str(item.get("version") or "").strip()
-        sev = str(item.get("severity") or "").strip().upper()
-        vec = str(item.get("vector") or "").strip()
-        src = str(item.get("source") or "NVD").strip()[:200]
-        src_type = str(item.get("source_type") or "Primary").strip()[:64]
-        score = item.get("score")
+        ver = str(item.get("version") or item.get("cvss_version") or "").strip()
+        sev = str(item.get("severity") or item.get("cvss_severity") or "").strip().upper()
+        vec = str(item.get("vector") or item.get("cvss_vector") or "").strip()
+        raw_src = str(item.get("source") or item.get("cvss_source") or "NVD").strip()
+        src = _sanitize_enrichment_source_label(raw_src, max_len=200) or "NVD"
+        if redactor is not None:
+            src = redactor.redact_text(src).redacted_text
+        if pseudonymizer is not None:
+            src = pseudonymizer.pseudonymize_text(src)
+        src = src.strip()[:200]
+        src_type = str(item.get("source_type") or item.get("cvss_source_type") or "Primary").strip()[:64]
+        score = item.get("score") if item.get("score") is not None else item.get("cvss_score")
         if (
             ver not in _VALID_CVSS_VERSIONS
             or sev not in _VALID_CVSS_SEVERITIES
@@ -635,7 +693,7 @@ def _normalize_cvss_assessments(raw: Any) -> Tuple[CVSSAssessmentRecord, ...]:
         score_f = float(score)
         if not (0.0 <= score_f <= 10.0):
             continue
-        ref_url = item.get("reference_url")
+        ref_url = item.get("reference_url") or item.get("cvss_reference_url")
         if ref_url is not None and not str(ref_url).startswith(("https://", "http://")):
             ref_url = None
         records.append(
@@ -712,6 +770,16 @@ class LiveScanAnalysisInputBuilder:
         self._db = db
         self._redactor = SensitiveDataRedactor()
 
+    def _assert_pg_scan_ownership(self, db: Session, access: AccessContext) -> ScanSessions:
+        try:
+            return _assert_scan_owner_id(db, access.scan_id, access.owner_id)
+        except ValueError as exc:
+            raise ContractViolationError(f"INVALID_SCAN_ID: {exc}") from exc
+        except LookupError as exc:
+            raise RepositoryAccessError(str(exc)) from exc
+        except PermissionError as exc:
+            raise CrossTenantViolationError(str(exc)) from exc
+
     def build_input_and_pseudonymizer(
         self,
         *,
@@ -719,15 +787,7 @@ class LiveScanAnalysisInputBuilder:
         analysis_id: str,
         versions: VersionManifest,
     ) -> Tuple[DeepImmutableSnapshot, StrictPseudonymizer]:
-        scan: Optional[ScanSessions] = (
-            self._db.query(ScanSessions).filter(ScanSessions.scan_id == access.scan_id).first()
-        )
-        if scan is None:
-            raise RepositoryAccessError(f"SCAN_NOT_FOUND: Scan {access.scan_id!r} does not exist.")
-        if scan.owner_id is None or int(scan.owner_id) != access.owner_id:
-            raise CrossTenantViolationError(
-                "CROSS_TENANT_ACCESS_DENIED: Requested scan belongs to a different owner."
-            )
+        scan: ScanSessions = self._assert_pg_scan_ownership(self._db, access)
 
         target_row: Optional[Targets] = (
             self._db.query(Targets).filter(Targets.id == scan.target_id).first()
@@ -980,7 +1040,12 @@ class LiveScanAnalysisInputBuilder:
                 owasp_api = _safe_string_tuple(cat.owasp_api_2023_categories or ([cat.owasp_api_category] if cat.owasp_api_category else []))
 
                 primary_cwe_def = cwe_def_by_id.get(cwes[0]) if cwes else None
-                cwe_name_val = primary_cwe_def.name[:256] if (primary_cwe_def and primary_cwe_def.name) else None
+                raw_cwe_name = primary_cwe_def.name[:256] if (primary_cwe_def and primary_cwe_def.name) else None
+                cwe_name_val = (
+                    pseudo.pseudonymize_text(self._redactor.redact_text(raw_cwe_name).redacted_text)[:256]
+                    if raw_cwe_name
+                    else None
+                )
 
                 extra_urls: List[Any] = []
                 if cat.cvss_reference_url:
@@ -995,18 +1060,39 @@ class LiveScanAnalysisInputBuilder:
                             for uk in ("url", "reference_url", "source_url"):
                                 if prov_val.get(uk):
                                     extra_urls.append(prov_val[uk])
-                urls = _safe_http_urls(extra_urls)
+                urls = tuple(
+                    u for u in _safe_http_urls(extra_urls)
+                    if not self._redactor.contains_residual_secret(u)[0]
+                )
+
+                clean_cvss_source = _sanitize_enrichment_source_label(cat.cvss_source, max_len=200)
+                if clean_cvss_source:
+                    clean_cvss_source = pseudo.pseudonymize_text(
+                        self._redactor.redact_text(clean_cvss_source).redacted_text
+                    )[:200]
 
                 enr_sources: List[str] = []
-                if cat.cvss_source:
-                    enr_sources.append(str(cat.cvss_source).strip())
-                if cat.enrichment_source and str(cat.enrichment_source).strip() not in enr_sources:
-                    enr_sources.append(str(cat.enrichment_source).strip())
-                if primary_cwe_def and primary_cwe_def.source and primary_cwe_def.source not in enr_sources:
-                    enr_sources.append(primary_cwe_def.source)
-                if cat.owasp_mapping_source and str(cat.owasp_mapping_source).strip() not in enr_sources:
-                    enr_sources.append(str(cat.owasp_mapping_source).strip())
+                for candidate_src in (
+                    clean_cvss_source,
+                    _sanitize_enrichment_source_label(cat.enrichment_source, max_len=200),
+                    _sanitize_enrichment_source_label(primary_cwe_def.source if primary_cwe_def else None, max_len=200),
+                    _sanitize_enrichment_source_label(cat.owasp_mapping_source, max_len=200),
+                ):
+                    if candidate_src and candidate_src not in enr_sources:
+                        enr_sources.append(candidate_src)
                 enr_source_str = "; ".join(enr_sources)[:200] if enr_sources else None
+                if enr_source_str:
+                    enr_source_str = pseudo.pseudonymize_text(
+                        self._redactor.redact_text(enr_source_str).redacted_text
+                    )[:200]
+
+                clean_ransomware_use = (
+                    pseudo.pseudonymize_text(
+                        self._redactor.redact_text(str(cat.cisa_ransomware_use)[:128]).redacted_text
+                    )[:128]
+                    if cat.cisa_ransomware_use
+                    else None
+                )
 
                 enr_versions: List[str] = []
                 if cvss_ver:
@@ -1035,17 +1121,21 @@ class LiveScanAnalysisInputBuilder:
                     cvss_vector=cat.cvss_vector[:256] if cat.cvss_vector else None,
                     cvss_version=cvss_ver,  # type: ignore[arg-type]
                     cvss_severity=cvss_sev,  # type: ignore[arg-type]
-                    cvss_source=cat.cvss_source[:200] if cat.cvss_source else None,
+                    cvss_source=clean_cvss_source,
                     cvss_source_type=cat.cvss_source_type[:64] if cat.cvss_source_type else None,
                     cvss_status=cvss_status,
-                    cvss_assessments=_normalize_cvss_assessments(cat.cvss_assessments),
+                    cvss_assessments=_normalize_cvss_assessments(
+                        cat.cvss_assessments,
+                        redactor=self._redactor,
+                        pseudonymizer=pseudo,
+                    ),
                     epss_score=epss_score,
                     epss_percentile=epss_pct,
                     epss_date=cat.epss_date[:32] if cat.epss_date else None,
                     epss_status=_parse_enrichment_status(cat.epss_status, default=EnrichmentVerificationStatus.NOT_APPLICABLE),
                     is_cisa_kev=cat.is_cisa_kev if isinstance(cat.is_cisa_kev, bool) else None,
                     kev_status=_parse_enrichment_status(cat.kev_status, default=EnrichmentVerificationStatus.NOT_APPLICABLE),
-                    cisa_ransomware_use=cat.cisa_ransomware_use[:128] if cat.cisa_ransomware_use else None,
+                    cisa_ransomware_use=clean_ransomware_use,
                     owasp_2025_categories=owasp25,
                     owasp_2021_categories=owasp21,
                     owasp_api_2023_categories=owasp_api,
@@ -1087,6 +1177,25 @@ class LiveScanAnalysisInputBuilder:
             if norm_f_tool and norm_f_tool not in tools_seen:
                 tools_seen.append(norm_f_tool)
 
+            raw_sev_source = (f_row.severity_source or f"scanner_{(f_row.source or 'unknown').lower()}")[:80]
+            safe_sev_source = (
+                _sanitize_enrichment_source_label(raw_sev_source, max_len=80)
+                or f"scanner_{(f_row.source or 'unknown').lower()}"
+            )
+            safe_sev_source = pseudo.pseudonymize_text(
+                self._redactor.redact_text(safe_sev_source).redacted_text
+            )[:80]
+
+            raw_src_rule = (
+                (cat_primary.cve_id if (cat_primary and cat_primary.cve_id) else None)
+                or getattr(cat_primary, "template_id", None)
+                or getattr(f_row, "template_id", None)
+                or f"{(f_row.source or 'scanner').strip()}-finding-{f_row.id}"
+            )
+            safe_src_rule = pseudo.pseudonymize_text(
+                self._redactor.redact_text(str(raw_src_rule)[:128]).redacted_text
+            )[:128]
+
             findings.append(
                 InternalFindingRecord(
                     finding_id=fid_str,
@@ -1097,17 +1206,12 @@ class LiveScanAnalysisInputBuilder:
                     title_sanitized=safe_title,
                     description_sanitized=safe_desc,
                     source_tool=(norm_f_tool or (f_row.source or "scanner").strip()[:64]),
-                    source_rule=(
-                        (cat_primary.cve_id if (cat_primary and cat_primary.cve_id) else None)
-                        or getattr(cat_primary, "template_id", None)
-                        or getattr(f_row, "template_id", None)
-                        or f"{(f_row.source or 'scanner').strip()}-finding-{f_row.id}"
-                    ),
+                    source_rule=safe_src_rule,
                     real_affected_url=real_url,
                     pseudonymized_affected_url=pseudo_url,
                     scanner_severity=_normalize_live_severity(f_row.scanner_severity or f_row.severity),
                     effective_severity=_normalize_live_severity(f_row.effective_severity or f_row.severity),
-                    severity_source=(f_row.severity_source or f"scanner_{(f_row.source or 'unknown').lower()}")[:80],
+                    severity_source=safe_sev_source,
                     verification_status=_normalize_verification_status(f_row.status),
                     is_api_context=bool(f_row.is_api_context),
                     evidence_aliases=tuple(ev_aliases),
@@ -1115,37 +1219,47 @@ class LiveScanAnalysisInputBuilder:
                 )
             )
 
-        # Build ToolExecutionSummaries strictly from real observed finding sources, scan logs, and asset discovery stages
+        # Resolve authoritative scan mode ('sequential' vs 'independent') and standalone tool if applicable
+        scan_mode, standalone_tool = _resolve_live_scan_mode_and_tool(
+            access.scan_id,
+            scan.stats_summary,
+        )
+
+        # Build ToolExecutionSummaries strictly from real observed finding sources, scan metadata, logs, and discovery stages
         # (NEVER blindly default to 'nuclei' when findings came from 'wapiti' or another tool!)
         normalized_tools: List[str] = []
+        if scan_mode == "independent" and standalone_tool:
+            normalized_tools.append(standalone_tool)
         for t in tools_seen:
             nt = _normalize_tool_name(t)
             if nt and nt not in normalized_tools:
                 normalized_tools.append(nt)
 
-        # Also inspect scan.execution_logs for actually executed YemScan stages (without guessing unexecuted tools)
-        if isinstance(scan.execution_logs, list):
-            joined_logs = "\n".join(str(x) for x in scan.execution_logs[:400]).lower()
-            for candidate_tool in _VALID_TOOL_NAMES:
-                if candidate_tool in joined_logs and candidate_tool not in normalized_tools:
-                    # Only include if mentioned as executed/started/completed/found/running (not merely skipped)
-                    if any(
-                        marker in joined_logs
-                        for marker in (
-                            f"starting {candidate_tool}",
-                            f"running {candidate_tool}",
-                            f"{candidate_tool} completed",
-                            f"{candidate_tool} finished",
-                            f"[{candidate_tool}]",
-                            f"{candidate_tool}:",
-                        )
-                    ):
-                        normalized_tools.append(candidate_tool)
-        elif isinstance(scan.execution_logs, dict):
-            for k in scan.execution_logs.keys():
-                nt = _normalize_tool_name(str(k))
-                if nt and nt not in normalized_tools:
-                    normalized_tools.append(nt)
+        # For sequential scans (or independent scans where standalone_tool could not be inferred),
+        # inspect scan.execution_logs for actually executed YemScan stages (without guessing unexecuted tools)
+        if scan_mode == "sequential" or not normalized_tools:
+            if isinstance(scan.execution_logs, list):
+                joined_logs = "\n".join(str(x) for x in scan.execution_logs[:400]).lower()
+                for candidate_tool in _VALID_TOOL_NAMES:
+                    if candidate_tool in joined_logs and candidate_tool not in normalized_tools:
+                        # Only include if mentioned as executed/started/completed/found/running (not merely skipped)
+                        if any(
+                            marker in joined_logs
+                            for marker in (
+                                f"starting {candidate_tool}",
+                                f"running {candidate_tool}",
+                                f"{candidate_tool} completed",
+                                f"{candidate_tool} finished",
+                                f"[{candidate_tool}]",
+                                f"{candidate_tool}:",
+                            )
+                        ):
+                            normalized_tools.append(candidate_tool)
+            elif isinstance(scan.execution_logs, dict):
+                for k in scan.execution_logs.keys():
+                    nt = _normalize_tool_name(str(k))
+                    if nt and nt not in normalized_tools:
+                        normalized_tools.append(nt)
 
         # Infer discovery stage only if assets carry real HTTPX / Kiterunner evidence and no tool recorded yet
         if not normalized_tools:
@@ -1186,6 +1300,19 @@ class LiveScanAnalysisInputBuilder:
                     detail=f"Scan session ended with status {scan_status_norm!r}; coverage may be incomplete.",
                 )
             )
+        if scan_mode == "independent":
+            indep_tool_label = standalone_tool or (", ".join(ordered_tools) if ordered_tools else "standalone tool")
+            limitations.append(
+                DataLimitationRecord(
+                    limitation_code="INDEPENDENT_SINGLE_TOOL_SCOPE",
+                    availability_state=DataAvailabilityState.NOT_COLLECTED,
+                    affected_scope="scan_session",
+                    detail=(
+                        f"Scan executed in independent single-tool mode ({indep_tool_label}); "
+                        "multi-stage sequential discovery and other scanner stages were intentionally not executed."
+                    ),
+                )
+            )
         limitations.append(
             DataLimitationRecord(
                 limitation_code="EXTERNAL_SCAN_BOUNDARY",
@@ -1216,15 +1343,32 @@ class LiveScanAnalysisInputBuilder:
         scan_status_effective = (
             scan_status_norm if scan_status_norm in ("completed", "partial", "failed") else "completed"
         )
+        waf_present: Optional[bool] = None
+        waf_provider: Optional[str] = None
+        waf_bypassed: Optional[bool] = None
+        origin_ip_availability = DataAvailabilityState.NOT_COLLECTED
+
+        if isinstance(scan.stats_summary, dict) and isinstance(scan.stats_summary.get("waf_telemetry"), dict):
+            wt = scan.stats_summary["waf_telemetry"]
+            waf_present = bool(wt.get("is_behind_waf"))
+            raw_prov = str(wt.get("waf_provider") or "").strip()
+            waf_provider = raw_prov[:128] if (raw_prov and raw_prov.lower() != "none detected") else None
+            waf_bypassed = bool(wt.get("waf_bypassed", False))
+            origin_ip_availability = (
+                DataAvailabilityState.AVAILABLE
+                if wt.get("origin_exposure_detected")
+                else DataAvailabilityState.UNAVAILABLE
+            )
+
         input_fp = compute_input_fingerprint(
             scan_id=access.scan_id,
-            scan_mode="sequential",
+            scan_mode=scan_mode,
             scan_status=scan_status_effective,
             target_domain_real=target_domain_real,
-            waf_present=None,
-            waf_provider=None,
-            waf_bypassed=None,
-            origin_ip_availability=DataAvailabilityState.NOT_COLLECTED,
+            waf_present=waf_present,
+            waf_provider=waf_provider,
+            waf_bypassed=waf_bypassed,
+            origin_ip_availability=origin_ip_availability,
             assets=tuple(assets),
             findings=tuple(findings),
             evidence_records=tuple(evidence_records),
@@ -1242,9 +1386,12 @@ class LiveScanAnalysisInputBuilder:
             scan_id=access.scan_id,
             target_domain_real=target_domain_real,
             target_domain_alias=target_domain_alias,
-            scan_mode="sequential",
+            scan_mode=scan_mode,
             scan_status=scan_status_effective,
-            origin_ip_availability=DataAvailabilityState.NOT_COLLECTED,
+            waf_present=waf_present,
+            waf_provider=waf_provider,
+            waf_bypassed=waf_bypassed,
+            origin_ip_availability=origin_ip_availability,
             assets=tuple(assets),
             findings=tuple(findings),
             enrichment_references=tuple(enrichment_references),
@@ -1736,6 +1883,50 @@ class EphemeralISAERuntimeStore:
             entry.last_accessed_at = datetime.now(timezone.utc)
             self._sync_analysis_to_ipc(entry)
 
+    def cancel_active_analyses_for_owner(
+        self,
+        owner_id: int,
+        *,
+        reason: str = "Account disabled by administrator.",
+    ) -> List[str]:
+        """
+        IAM.4.6: Safely cancels all active (pending/preparing/analyzing/validating)
+        ISAE analyses belonging to `owner_id` using the existing `cancel_event`
+        mechanism without touching completed analyses or other users' entries.
+        """
+        active_states = (
+            ExecutionStatus.PENDING,
+            ExecutionStatus.PREPARING,
+            ExecutionStatus.ANALYZING,
+            ExecutionStatus.VALIDATING,
+        )
+        now = datetime.now(timezone.utc)
+        cancelled_ids: List[str] = []
+        with self._lock:
+            self._load_missing_from_ipc()
+            for entry in self._analyses.values():
+                if int(entry.owner_id) != int(owner_id):
+                    continue
+                if entry.status not in active_states:
+                    continue
+                entry.cancel_requested = True
+                entry.cancel_event.set()
+                entry.status = ExecutionStatus.CANCELLED
+                entry.publishable = False
+                entry.operational_production_publishable = False
+                entry.cancelled_at = now
+                entry.completed_at = now
+                entry.error_message = reason
+                entry.last_accessed_at = now
+                if entry.future is not None:
+                    try:
+                        entry.future.cancel()
+                    except Exception:
+                        pass
+                self._sync_analysis_to_ipc(entry)
+                cancelled_ids.append(entry.analysis_id)
+        return cancelled_ids
+
     @staticmethod
     def _to_list_dict(e: _RuntimeAnalysisEntry) -> Dict[str, Any]:
         return {
@@ -2134,6 +2325,28 @@ class LiveRuntimeAnalysisService:
             )
 
         now = datetime.now(timezone.utc)
+        inp_init = snapshot.analysis_input
+        if not inp_init.findings:
+            _vuln_ran = any(
+                t.tool_name in VULN_SCANNER_TOOLS and t.status in ("success", "empty")
+                for t in inp_init.tool_executions
+            )
+            _vuln_failed = any(
+                t.tool_name in VULN_SCANNER_TOOLS and t.status in ("failed", "timeout")
+                for t in inp_init.tool_executions
+            )
+            initial_coverage_status = (
+                CoverageStatus.ZERO_FINDINGS_INCOMPLETE_SCAN
+                if not inp_init.tool_executions
+                else resolve_zero_findings_status(
+                    inp_init.scan_status,
+                    vuln_scanner_ran=_vuln_ran,
+                    vuln_scanner_failed=_vuln_failed,
+                )
+            )
+        else:
+            initial_coverage_status = CoverageStatus.INCOMPLETE
+
         entry = _RuntimeAnalysisEntry(
             owner_id=access.owner_id,
             scan_id=access.scan_id,
@@ -2144,11 +2357,7 @@ class LiveRuntimeAnalysisService:
             effective_config_hash=eff_hash,
             status=ExecutionStatus.PENDING,
             validation_status=ValidationDecision.NOT_VALIDATED,
-            coverage_status=(
-                CoverageStatus.ZERO_FINDINGS_COMPLETED_SCAN
-                if not snapshot.analysis_input.findings
-                else CoverageStatus.INCOMPLETE
-            ),
+            coverage_status=initial_coverage_status,
             publishable=False,
             operational_production_publishable=False,
             created_at=now,
@@ -2195,6 +2404,28 @@ class LiveRuntimeAnalysisService:
                 analysis_id,
                 status=ExecutionStatus.CANCELLED,
                 cancelled_at=datetime.now(timezone.utc),
+            )
+            return
+
+        # IAM.4.5: Refuse queued ISAE execution if owner account was disabled in PostgreSQL
+        try:
+            from core.account_lifecycle import is_user_active_in_db
+            with self._session_factory() as active_db:
+                owner_active = is_user_active_in_db(active_db, access.owner_id)
+        except Exception:
+            owner_active = True
+        if not owner_active:
+            entry.cancel_event.set()
+            now_disabled = datetime.now(timezone.utc)
+            self._store.update_analysis(
+                analysis_id,
+                status=ExecutionStatus.CANCELLED,
+                cancel_requested=True,
+                cancelled_at=now_disabled,
+                completed_at=now_disabled,
+                publishable=False,
+                operational_production_publishable=False,
+                error_message="Cancelled safely because owner account is disabled.",
             )
             return
 
@@ -2656,7 +2887,7 @@ class LiveRuntimeAnalysisService:
 
         def _repair_callback(req: RepairRequestContract) -> Tuple[DraftSecurityClaim, ...]:
             existing_pairs = batch_drafts_by_id.get(req.batch_id, [])
-            if cancel_event.is_set() or not existing_pairs:
+            if cancel_event.is_set() or (not existing_pairs and not any(v.subject_refs for v in req.violations)):
                 return tuple(c for _, c in existing_pairs)
 
             affected_ids = set(req.affected_claim_ids)
@@ -2679,6 +2910,9 @@ class LiveRuntimeAnalysisService:
             target_eids: List[str] = []
             ev_by_alias = {e.evidence_alias: e.evidence_id for e in inp.evidence_records}
 
+            orig_batch = batch_by_id.get(req.batch_id)
+            orig_batch_fids = set(orig_batch.finding_ids) if orig_batch is not None else set()
+
             for sref in sorted(affected_subjects):
                 if sref in finding_by_alias:
                     f_obj = finding_by_alias[sref]
@@ -2694,8 +2928,20 @@ class LiveRuntimeAnalysisService:
                     a_obj = asset_by_alias[sref]
                     if a_obj.asset_id not in target_aids:
                         target_aids.append(a_obj.asset_id)
+                    # Preserve finding/evidence visibility that existed in the original batch for this asset
+                    # so targeted repair never receives an empty evidence list when repairing asset claims.
+                    for f_obj in inp.findings:
+                        if f_obj.asset_id == a_obj.asset_id and (not orig_batch_fids or f_obj.finding_id in orig_batch_fids):
+                            if f_obj.finding_id not in target_fids:
+                                target_fids.append(f_obj.finding_id)
+                            for ea in f_obj.evidence_aliases:
+                                eid = ev_by_alias.get(ea)
+                                if eid and eid not in target_eids:
+                                    target_eids.append(eid)
+                    for e_obj in inp.evidence_records:
+                        if e_obj.asset_id == a_obj.asset_id and e_obj.finding_id is None and e_obj.evidence_id not in target_eids:
+                            target_eids.append(e_obj.evidence_id)
 
-            orig_batch = batch_by_id.get(req.batch_id)
             task_type = orig_batch.task_type if orig_batch is not None else AnalysisTaskType.FINDING_ANALYSIS
             owned_units: List[str] = []
             for fid in target_fids:
@@ -2876,10 +3122,13 @@ class LiveRuntimeAnalysisService:
                     used_keys.add(rc.draft_claim_key)
                     deduped_repaired.append(rc)
                 merged = tuple(untouched_claims + deduped_repaired)
-                # Update cached batch draft list in case attempt 2 is needed
+                # Update cached batch draft list in case attempt 2 is needed (must match repair.py ClaimId format)
+                orig_batch_idx = orig_batch.batch_index if orig_batch is not None else 0
                 batch_drafts_by_id[req.batch_id] = [
                     (
-                        existing_pairs[i][0] if i < len(existing_pairs) else f"CLM-R{req.attempt_number}-{i+1:04d}",
+                        existing_pairs[i][0]
+                        if i < len(existing_pairs)
+                        else f"CLM-R{req.attempt_number}B{orig_batch_idx:02d}-{i+1:04d}",
                         cl,
                     )
                     for i, cl in enumerate(merged)
@@ -2964,7 +3213,7 @@ class LiveRuntimeAnalysisService:
                     task_type=AnalysisTaskType.FINAL_ANALYSIS_SYNTHESIS,
                     payload_scope="batch",
                     finding_ids=(),
-                    asset_ids=tuple(a.asset_id for a in inp.assets[:25]),
+                    asset_ids=(),
                     shared_context_asset_ids=(),
                     evidence_ids=(),
                     stage_names=tuple(sorted({t.tool_name for t in inp.tool_executions})),
@@ -3077,17 +3326,24 @@ class LiveRuntimeAnalysisService:
         finally:
             pseudo.mapping.release(access=access, analysis_id=snapshot.analysis_input.analysis_id)
 
-    def list_scan_analyses(self, *, access: AccessContext) -> Tuple[Dict[str, Any], ...]:
-        # Verify scan exists & belongs to caller before returning runs
+    def _verify_pg_scan_access(self, access: AccessContext) -> None:
         with self._session_factory() as db:
-            scan = db.query(ScanSessions).filter(ScanSessions.scan_id == access.scan_id).first()
-            if scan is None:
-                raise RepositoryAccessError(f"SCAN_NOT_FOUND: Scan {access.scan_id!r} does not exist.")
-            if scan.owner_id is None or int(scan.owner_id) != access.owner_id:
-                raise CrossTenantViolationError("CROSS_TENANT_ACCESS_DENIED: Scan belongs to another owner.")
+            try:
+                _assert_scan_owner_id(db, access.scan_id, access.owner_id)
+            except ValueError as exc:
+                raise ContractViolationError(f"INVALID_SCAN_ID: {exc}") from exc
+            except LookupError as exc:
+                raise RepositoryAccessError(str(exc)) from exc
+            except PermissionError as exc:
+                raise CrossTenantViolationError(str(exc)) from exc
+
+    def list_scan_analyses(self, *, access: AccessContext) -> Tuple[Dict[str, Any], ...]:
+        # Verify scan exists & belongs to caller strictly in PostgreSQL before returning runs (IAM.2.5)
+        self._verify_pg_scan_access(access)
         return self._store.list_analyses(access)
 
     def get_analysis_status(self, *, access: AccessContext, analysis_id: str) -> Dict[str, Any]:
+        self._verify_pg_scan_access(access)
         e = self._store.get_analysis_checked(access, analysis_id)
         return {
             "analysis_id": e.analysis_id,
@@ -3115,6 +3371,7 @@ class LiveRuntimeAnalysisService:
         }
 
     def request_cancellation(self, *, access: AccessContext, analysis_id: str) -> Dict[str, Any]:
+        self._verify_pg_scan_access(access)
         e = self._store.get_analysis_checked(access, analysis_id)
         e.cancel_event.set()
         if e.status in (ExecutionStatus.PENDING, ExecutionStatus.PREPARING, ExecutionStatus.ANALYZING):
@@ -3140,6 +3397,7 @@ class LiveRuntimeAnalysisService:
         }
 
     def get_authorized_result(self, *, access: AccessContext, analysis_id: str) -> Dict[str, Any]:
+        self._verify_pg_scan_access(access)
         with self._store.pin_analysis(access, analysis_id) as e:
             out = e.analysis_output or (e.outcome.analysis_output if e.outcome is not None else None)
             bp = e.binding_proof or (e.outcome.binding_proof if e.outcome is not None else None)
@@ -3224,6 +3482,7 @@ class LiveRuntimeAnalysisService:
             return {
                 "analysis_id": e.analysis_id,
                 "scan_id": e.scan_id,
+                "scan_mode": inp.scan_mode,
                 "provider_name": out.execution_metadata.provider_name,
                 "model_name": out.execution_metadata.model_name,
                 "status": out.execution_metadata.status.value,
@@ -3283,6 +3542,7 @@ class LiveRuntimeReportService:
         self._session_factory = session_factory
         self._store = runtime_store
         self._trust_keys = trust_keys
+        self._trust_keys.apply_to_validation_runtime()
         self._pkb = pkb_registry or ProjectKnowledgeRegistry.load_default()
         self._skb = skb_registry or SecurityKnowledgeRegistry.load_default(require_all_trusted=True)
         self._builder = report_builder or ReportDataBuilder()
@@ -3297,6 +3557,17 @@ class LiveRuntimeReportService:
             redaction_policy_version=REDACTION_POLICY_VERSION,
         )
 
+    def _verify_pg_scan_access(self, access: AccessContext) -> None:
+        with self._session_factory() as db:
+            try:
+                _assert_scan_owner_id(db, access.scan_id, access.owner_id)
+            except ValueError as exc:
+                raise ContractViolationError(f"INVALID_SCAN_ID: {exc}") from exc
+            except LookupError as exc:
+                raise RepositoryAccessError(str(exc)) from exc
+            except PermissionError as exc:
+                raise CrossTenantViolationError(str(exc)) from exc
+
     def resolve_latest_eligible_analysis(self, *, access: AccessContext) -> str:
         """
         Automatically resolves the latest validated, publishable AI analysis linked to
@@ -3304,11 +3575,6 @@ class LiveRuntimeReportService:
         NEVER silently falls back to Non-AI deterministic reporting!
         """
         with self._session_factory() as db:
-            scan = db.query(ScanSessions).filter(ScanSessions.scan_id == access.scan_id).first()
-            if scan is None:
-                raise RepositoryAccessError(f"SCAN_NOT_FOUND: Scan {access.scan_id!r} does not exist.")
-            if scan.owner_id is None or int(scan.owner_id) != access.owner_id:
-                raise CrossTenantViolationError("CROSS_TENANT_ACCESS_DENIED: Scan belongs to another owner.")
             builder = LiveScanAnalysisInputBuilder(db)
             current_snap, _ = builder.build_input_and_pseudonymizer(
                 access=access,
@@ -3338,6 +3604,12 @@ class LiveRuntimeReportService:
         language: ReportLanguage = "ar",
         executive_top_findings_limit: int = DEFAULT_EXECUTIVE_TOP_FINDINGS_LIMIT,
     ) -> Tuple[Dict[str, Any], ReportDocument, RenderedReportArtifact]:
+        if language == "ar" and report_format != "html":
+            raise ContractViolationError(
+                f"LANGUAGE_FORMAT_UNSUPPORTED: Arabic ('ar') is supported only for 'html' reports (got {report_format!r})."
+            )
+        self._verify_pg_scan_access(access)
+        self._trust_keys.apply_to_validation_runtime()
         resolved_id = analysis_id if (analysis_id and analysis_id.strip()) else self.resolve_latest_eligible_analysis(access=access)
         with self._store.pin_analysis(access, resolved_id) as entry:
             out = entry.analysis_output or (entry.outcome.analysis_output if entry.outcome is not None else None)
@@ -3377,6 +3649,10 @@ class LiveRuntimeReportService:
     ) -> Tuple[Dict[str, Any], ReportDocument, RenderedReportArtifact]:
         if explicit_non_ai_request is not True:
             raise ContractViolationError("explicit_non_ai_request=true is required for deterministic reports.")
+        if language == "ar" and report_format != "html":
+            raise ContractViolationError(
+                f"LANGUAGE_FORMAT_UNSUPPORTED: Arabic ('ar') is supported only for 'html' reports (got {report_format!r})."
+            )
         report_id = str(uuid.uuid4())
         with self._session_factory() as db:
             builder = LiveScanAnalysisInputBuilder(db)
@@ -3414,9 +3690,10 @@ class LiveRuntimeReportService:
             "report_id": doc.report_id,
             "owner_id": access.owner_id,
             "scan_id": access.scan_id,
+            "scan_mode": doc.scan_mode,
             "analysis_id": analysis_id,
             "report_origin": p.report_origin,
-            "report_type": f"{doc.audience}_{art.report_format}",
+            "report_type": art.report_type,
             "report_format": art.report_format,
             "audience": doc.audience,
             "language": doc.language,
@@ -3455,28 +3732,21 @@ class LiveRuntimeReportService:
         return meta, doc, art
 
     def list_scan_reports(self, *, access: AccessContext) -> Tuple[Dict[str, Any], ...]:
-        with self._session_factory() as db:
-            scan = db.query(ScanSessions).filter(ScanSessions.scan_id == access.scan_id).first()
-            if scan is None:
-                raise RepositoryAccessError(f"SCAN_NOT_FOUND: Scan {access.scan_id!r} does not exist.")
-            if scan.owner_id is None or int(scan.owner_id) != access.owner_id:
-                raise CrossTenantViolationError("CROSS_TENANT_ACCESS_DENIED: Scan belongs to another owner.")
+        self._verify_pg_scan_access(access)
         return self._store.list_reports(access)
 
     def get_report_metadata(self, *, access: AccessContext, report_id: str) -> Dict[str, Any]:
+        self._verify_pg_scan_access(access)
         return dict(self._store.get_report_checked(access, report_id).metadata)
 
     def download_report(self, *, access: AccessContext, report_id: str) -> Tuple[Dict[str, Any], bytes]:
+        self._verify_pg_scan_access(access)
         entry = self._store.get_report_checked(access, report_id)
-        digest = sha256_canonical({"bytes_b64_sha": sha256_canonical(entry.content_bytes.hex())})
-        import hashlib
-
         raw_sha = hashlib.sha256(entry.content_bytes).hexdigest()
-        if raw_sha != entry.content_hash:
+        if not hmac.compare_digest(raw_sha, entry.content_hash):
             from core.ai_analysis.integration.report_repository import ReportIntegrityError
 
             raise ReportIntegrityError("REPORT_HASH_MISMATCH: Stored report bytes failed SHA-256 verification.")
-        del digest
         meta = dict(entry.metadata)
         meta["integrity_verified"] = True
         return meta, entry.content_bytes

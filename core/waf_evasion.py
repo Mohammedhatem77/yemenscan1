@@ -44,36 +44,37 @@ class WAFEvasionConfig:
     waf_bypassed_via_origin: bool = False
     waf_provider: Optional[str] = None
     evasion_active: bool = False
-    spoofed_headers: Dict[str, str] = field(default_factory=lambda: dict(DEFAULT_SPOOFED_HEADERS))
+    spoofed_headers: Dict[str, str] = field(default_factory=dict)
     user_agent: str = REALISTIC_USER_AGENTS[0]
     nuclei_delay: Optional[str] = None
     wapiti_tasks: Optional[int] = None
+    policy: str = "passive_telemetry_only"
 
 
 class WAFEvasionEngine:
     """
-    Coordinates application-layer evasion, header simulation, and rate throttling
-    for security tools (Nuclei, Wapiti, HTTPX).
+    Coordinates explicit opt-in application-layer evasion headers while keeping
+    the unified comprehensive sequential scan unmodified and free from automatic
+    spoofed-header distortion or legacy safe/deep profile splits.
     """
 
     @staticmethod
     def resolve_evasion_config(
         session_dir: str,
-        scan_profile: str = "safe",
+        scan_profile: str = "comprehensive",
         force_evasion: bool = False
     ) -> WAFEvasionConfig:
         """
-        Determines whether WAF evasion should be activated based on Stage 0 WAF detection
-        and scan profile.
-        
-        Logic:
-          - If origin IP is verified and bypassed at network layer (waf_bypassed==True):
-            network routing handles it, evasion_active=False (unless deep profile or forced).
-          - If target is behind WAF and origin IP was NOT found:
-            evasion_active=True (applies header spoofing + User-Agent masking + throttling).
-          - If scan_profile == 'deep':
-            evasion_active=True (ensures stealth and header bypass on benchmark targets).
+        Resolves WAF telemetry and explicit evasion opt-in for a scan session.
+
+        Unified Policy:
+          - Stage 0 WAF/CDN detection provides passive telemetry only and NEVER
+            injects spoofed proxy headers or throttles scan tools automatically.
+          - Legacy 'safe'/'deep' profile flags are ignored in sequential scans.
+          - Evasion header injection is active ONLY when explicitly opted in via
+            `force_evasion=True`.
         """
+        _ = scan_profile
         from core.origin_recon import load_waf_bypass_info
         waf_info = load_waf_bypass_info(session_dir)
 
@@ -81,49 +82,36 @@ class WAFEvasionEngine:
         waf_bypassed = bool(waf_info.get("waf_bypassed") and waf_info.get("verified_origins"))
         waf_provider = waf_info.get("waf_provider")
 
-        evasion_active = False
-        if force_evasion:
-            evasion_active = True
-        elif is_behind_waf and not waf_bypassed:
-            evasion_active = True
-        elif scan_profile == "deep":
-            evasion_active = True
+        evasion_active = bool(force_evasion)
 
         cfg = WAFEvasionConfig(
             is_behind_waf=is_behind_waf,
             waf_bypassed_via_origin=waf_bypassed,
             waf_provider=waf_provider,
             evasion_active=evasion_active,
-            user_agent=REALISTIC_USER_AGENTS[0]
+            spoofed_headers={},
+            user_agent=REALISTIC_USER_AGENTS[0],
+            nuclei_delay=None,
+            wapiti_tasks=None,
+            policy="explicit_opt_in" if evasion_active else "passive_telemetry_only",
         )
-
-        if evasion_active:
-            # Set throttling delay if behind WAF to prevent rate-limit IP block
-            if is_behind_waf:
-                cfg.nuclei_delay = "500ms"
-                cfg.wapiti_tasks = 1  # single-thread stealth crawl
 
         return cfg
 
     @staticmethod
     def build_nuclei_args(config: WAFEvasionConfig) -> List[str]:
         """
-        Builds extra Nuclei CLI flags for WAF evasion.
-        Returns empty list if evasion_active is False to preserve standard baseline.
+        Builds extra Nuclei CLI flags for explicit opt-in evasion.
+        Returns empty list if evasion_active is False. Never emits unsupported -delay.
         """
         if not config.evasion_active:
             return []
 
         args: List[str] = []
-        # Custom headers
         for h_name, h_val in config.spoofed_headers.items():
             args.extend(["-H", f"{h_name}: {h_val}"])
-        # User-Agent header
         if config.user_agent:
             args.extend(["-H", f"User-Agent: {config.user_agent}"])
-        # Delay throttling
-        if config.nuclei_delay:
-            args.extend(["-delay", config.nuclei_delay])
 
         return args
 

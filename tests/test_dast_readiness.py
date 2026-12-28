@@ -588,9 +588,9 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert eval_seq_bare.dast_input_summary is not None
         assert "covered_by_wapiti_in_sequential" not in eval_seq_bare.dast_input_summary
         assert eval_seq_bare.dast_detailed_breakdown == {
-            "dast_missing_query_parameters": 200,
+            "dast_missing_query_parameters": 201,
             "dast_missing_query_or_body_inputs": 40,
-            "dast_missing_query_or_path_inputs": 2,
+            "dast_missing_query_or_path_inputs": 1,
             "dast_missing_query_body_or_path_inputs": 1,
             "dast_missing_request_inputs": 1,
         }
@@ -620,11 +620,11 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         )
         assert eval_seq_kr.total_evaluated == 244
         assert eval_seq_kr.ineligible_count == 0
-        # 4 non-OAST path/request templates unlock (google-storage-csp-bypass, dom-xss, reflected-xss, sqli-error-based)
-        assert eval_seq_kr.ready_count == 4
-        assert eval_seq_kr.readiness_breakdown["missing_dast_inputs"] == 240
+        # 3 non-OAST path/request templates unlock (dom-xss, reflected-xss, sqli-error-based)
+        assert eval_seq_kr.ready_count == 3
+        assert eval_seq_kr.readiness_breakdown["missing_dast_inputs"] == 241
         assert eval_seq_kr.dast_detailed_breakdown == {
-            "dast_missing_query_parameters": 200,
+            "dast_missing_query_parameters": 201,
             "dast_missing_query_or_body_inputs": 40,
         }
 
@@ -655,7 +655,8 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert by_id["python-code-injection"].overall_ready is False
         assert "operational_policy_active_command_execution" in by_id["python-code-injection"].blocking_reasons
         assert by_id["reflected-xss"].overall_ready is True
-        assert by_id["dom-xss"].overall_ready is True
+        assert by_id["dom-xss"].overall_ready is False
+        assert "dast_missing_query_parameters" in by_id["dom-xss"].blocking_reasons
         assert by_id["sqli-error-based"].overall_ready is True
         assert "dast_incompatible_http_method" in by_id["CVE-2020-9402"].blocking_reasons
 
@@ -678,7 +679,7 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert eval_ind_q.readiness_breakdown["missing_variables"] == 0
         assert eval_ind_q.readiness_breakdown["missing_headless"] == 0
         assert eval_ind_q.readiness_breakdown["missing_oast"] == 32
-        assert eval_ind_q.readiness_breakdown["operational_policy_restricted"] == 16
+        assert eval_ind_q.readiness_breakdown["operational_policy_restricted"] == 19
         assert eval_ind_q.ready_count == 209  # 194 Headless+DAST + 15 safe Plain HTTP DAST (3 non-OAST active cmd/polyglot DAST blocked operationally)
 
         # Scenario E: Independent parameterized URL when Headless is unavailable
@@ -694,6 +695,6 @@ def test_07_real_catalog_244_dast_readiness_sequential_and_independent(tmp_path)
         assert eval_ind_no_hl.ready_count == 15
         assert eval_ind_no_hl.readiness_breakdown["missing_headless"] == 194
         assert eval_ind_no_hl.readiness_breakdown["missing_oast"] == 32
-        assert eval_ind_no_hl.readiness_breakdown["operational_policy_restricted"] == 16
+        assert eval_ind_no_hl.readiness_breakdown["operational_policy_restricted"] == 19
     finally:
         db.close()

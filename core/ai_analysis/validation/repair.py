@@ -22,6 +22,7 @@ from core.ai_analysis.contracts.claims import DraftSecurityClaim
 from core.ai_analysis.contracts.validation import ValidationIssue
 from core.ai_analysis.engine.contracts import CollectedDraftClaimRecord
 from core.ai_analysis.enums import ValidationDecision
+from core.ai_analysis.prompts.registry import AnalysisTaskType
 from core.ai_analysis.validation.contracts import (
     DEFAULT_MAX_ANALYSIS_REPAIR_ATTEMPTS,
     MAX_REPAIR_ATTEMPTS,
@@ -74,12 +75,15 @@ class RepairPlanner:
         repair_violations: List[RepairViolationItem] = []
         affected_ids: List[str] = []
 
+        missing_subjects = find_unanalyzed_finding_subjects(ctx=ctx, batch_id=batch_id, items=affected_items)
         for issue in issues:
             if issue.severity != "blocking_reject":
                 continue
             if issue.claim_id and issue.claim_id not in affected_ids:
                 affected_ids.append(issue.claim_id)
             subj_refs = item_by_id[issue.claim_id].record.claim.subject_refs if issue.claim_id in item_by_id else ()
+            if issue.claim_id is None and issue.violation_code == "MISSING_ANALYTICAL_OBLIGATION":
+                subj_refs = missing_subjects
             safe_detail = (issue.detail or "").strip()
             detail_suffix = f" ({safe_detail[:180]})" if safe_detail else ""
             repair_violations.append(
@@ -96,7 +100,11 @@ class RepairPlanner:
             )
 
         if not affected_ids:
-            affected_ids = [it.claim_id for it in affected_items] or ["CLM-BATCH-0001"]
+            if missing_subjects:
+                # Scope repair strictly to omitted subjects; never re-send already-analyzed claims.
+                affected_ids = [f"CLM-MISSING-{batch_id}"[:64]]
+            else:
+                affected_ids = [it.claim_id for it in affected_items] or ["CLM-BATCH-0001"]
 
         auth_subjects = tuple(sorted((vis.finding_aliases | vis.asset_aliases) if vis else ()))
         auth_evidence = tuple(sorted(vis.evidence_aliases if vis else ()))
@@ -124,6 +132,42 @@ class RepairPlanner:
 
 def MAX_REPAIRABLE_ATTEMPTS_GUARD() -> int:
     return MAX_REPAIR_ATTEMPTS
+
+
+def find_unanalyzed_finding_subjects(
+    *,
+    ctx: ValidationContext,
+    batch_id: str,
+    items: Sequence[DraftClaimEvaluationItem],
+) -> Tuple[str, ...]:
+    """
+    Returns finding aliases planned for `batch_id` that received NO claim at all from the model
+    (silent omission). These are repairable analytical-obligation gaps: the targeted repair is
+    scoped to exactly these subjects.
+    """
+    planned = next((b for b in ctx.batch_plan.batches if b.batch_id == batch_id), None)
+    if (
+        planned is None
+        or planned.task_type != AnalysisTaskType.FINDING_ANALYSIS
+        or not planned.finding_ids
+    ):
+        return ()
+    owned_finding_ids = {
+        k.split(":", 1)[1]
+        for k in planned.owned_unit_keys
+        if k.startswith("finding_analysis:")
+    }
+    if not owned_finding_ids or owned_finding_ids != set(planned.finding_ids):
+        return ()
+    alias_by_id = {f.finding_id: f.finding_alias for f in ctx.analysis_input.findings}
+    covered = {s for it in items for s in it.record.claim.subject_refs}
+    return tuple(
+        sorted(
+            alias
+            for fid in planned.finding_ids
+            if (alias := alias_by_id.get(fid)) is not None and alias not in covered
+        )
+    )
 
 
 class RepairBudgetLedger:
@@ -275,6 +319,7 @@ class BoundedRepairController:
         required_subjects: Set[str] = {
             s for it in initial_items for s in it.record.claim.subject_refs
         }
+        required_subjects |= set(find_unanalyzed_finding_subjects(ctx=ctx, batch_id=batch_id, items=initial_items))
         subject_sig = tuple(sorted(required_subjects))
         already_used = self._ledger.get_effective_attempts(
             analysis_id=ctx.analysis_id,

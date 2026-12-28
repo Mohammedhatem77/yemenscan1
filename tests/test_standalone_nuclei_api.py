@@ -24,7 +24,14 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from core.security import create_access_token, get_password_hash
+from core.security import get_password_hash
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    create_session,
+    revoke_all_user_sessions,
+)
 from core.session import get_session_dir
 from core.standalone_nuclei_service import _selection_file_path
 from database import Base, SessionLocal, engine
@@ -40,8 +47,16 @@ def _sha256(seed: str) -> str:
 
 
 def _headers_for(user: User) -> Dict[str, str]:
-    token = create_access_token({"sub": user.username, "user_id": user.id, "role": user.role})
-    return {"Authorization": f"Bearer {token}"}
+    rec = create_session(
+        user_id=int(user.id),
+        username=user.username,
+        role=user.role,
+        auth_version=int(getattr(user, "auth_version", 1) or 1),
+    )
+    return {
+        "Cookie": f"{SESSION_COOKIE_NAME}={rec['session_id']}; {CSRF_COOKIE_NAME}={rec['csrf_token']}",
+        CSRF_HEADER_NAME: rec["csrf_token"],
+    }
 
 
 def _make_template_row(
@@ -146,21 +161,21 @@ def api_env():
             username=f"nuc_analyst_a_{run_tag}",
             email=f"nuc_a_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         analyst_b = User(
             username=f"nuc_analyst_b_{run_tag}",
             email=f"nuc_b_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.analyst.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         viewer_c = User(
             username=f"nuc_viewer_{run_tag}",
             email=f"nuc_v_{run_tag}@example.test",
             hashed_password=pw_hash,
-            role=UserRole.viewer.value,
+            role=UserRole.user.value,
             is_active=True,
         )
         admin_u = User(
@@ -369,6 +384,11 @@ def api_env():
             "track_selection": created_selection_ids.append,
         }
     finally:
+        for uid in created_user_ids:
+            try:
+                revoke_all_user_sessions(uid, reason="test_teardown")
+            except Exception:
+                pass
         # Clean up selections files
         for sid in created_selection_ids:
             try:
@@ -435,18 +455,27 @@ def test_01_auth_and_rbac_enforcement(api_env: Dict[str, Any]):
         json={"version_id": active_vid, "target": "https://example.com", "template_ids": ["tid-http-ready-1"]},
     ).status_code == 401
 
-    # 2. Viewer CAN read catalog versions/templates, CANNOT manage selections or start scans
+    # 2. Standard user CAN read catalog versions; unrecognized role CANNOT manage selections or start scans (403)
     assert client.get("/api/tools/nuclei/versions", headers=api_env["headers_viewer"]).status_code == 200
-    assert client.post(
-        "/api/tools/nuclei/selections/manage",
-        headers=api_env["headers_viewer"],
-        json={"version_id": active_vid, "add_ids": ["tid-http-ready-1"]},
-    ).status_code == 403
-    assert client.post(
-        "/api/tools/nuclei/scans",
-        headers=api_env["headers_viewer"],
-        json={"version_id": active_vid, "target": "https://example.com", "template_ids": ["tid-http-ready-1"]},
-    ).status_code == 403
+    from core.dependencies import get_current_user
+    prev_override = app.dependency_overrides.get(get_current_user)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        id=999991, username="invalid_role_probe", role="invalid_role", is_active=True
+    )
+    try:
+        assert client.post(
+            "/api/tools/nuclei/selections/manage",
+            json={"version_id": active_vid, "add_ids": ["tid-http-ready-1"]},
+        ).status_code == 403
+        assert client.post(
+            "/api/tools/nuclei/scans",
+            json={"version_id": active_vid, "target": "https://example.com", "template_ids": ["tid-http-ready-1"]},
+        ).status_code == 403
+    finally:
+        if prev_override is not None:
+            app.dependency_overrides[get_current_user] = prev_override
+        else:
+            app.dependency_overrides.pop(get_current_user, None)
 
 
 def test_02_versions_filters_and_paginated_tags(api_env: Dict[str, Any]):
@@ -644,17 +673,17 @@ def test_04_selection_management_and_ownership(api_env: Dict[str, Any]):
     )
     assert rej_seq.status_code == 400
 
-    # 4. Ownership isolation: analyst_b cannot read or mutate analyst_a's selection -> 403
-    assert client.get(f"/api/tools/nuclei/selections/{sid}", headers=headers_b).status_code == 403
+    # 4. Ownership isolation: analyst_b cannot read or mutate analyst_a's selection -> 404 (IAM.4.8 anti-enumeration)
+    assert client.get(f"/api/tools/nuclei/selections/{sid}", headers=headers_b).status_code == 404
     assert client.post(
         "/api/tools/nuclei/selections/manage",
         headers=headers_b,
         json={"version_id": active_vid, "selection_id": sid, "add_ids": ["tid-http-ready-1"]},
-    ).status_code == 403
+    ).status_code == 404
 
     # Admin is strictly isolated from another user's private selection (Deny-by-Default)
     admin_get = client.get(f"/api/tools/nuclei/selections/{sid}?page=1&page_size=10", headers=headers_admin)
-    assert admin_get.status_code == 403
+    assert admin_get.status_code == 404
 
     # 5. Cross-version mixing rejected -> 409
     mix_resp = client.post(
@@ -791,13 +820,13 @@ def test_05_preview_and_five_dimension_readiness(api_env: Dict[str, Any]):
     assert sc_item["in_scope"] is False
     assert sc_item["overall_ready"] is False
 
-    # 4. SSRF blocked -> 400
+    # 4. SSRF / loopback blocked -> 403 via Unified Target Validation (no bypass allowed)
     ssrf_resp = client.post(
         "/api/tools/nuclei/evaluate",
         headers=headers,
         json={"version_id": active_vid, "target": "http://127.0.0.1:8080", "template_ids": ["tid-http-ready-1"]},
     )
-    assert ssrf_resp.status_code == 400
+    assert ssrf_resp.status_code == 403
 
     # 5. Client readiness spoofing / extra fields forbidden -> 422
     spoof_resp = client.post(
@@ -917,10 +946,10 @@ def test_06_scan_lifecycle_staging_block_and_isolation(api_env: Dict[str, Any]):
     list_b = client.get("/api/tools/nuclei/scans", headers=headers_b).json()
     assert not any(item["scan_id"] == scan_id for item in list_b["scans"])
 
-    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_b).status_code == 403
-    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/results", headers=headers_b).status_code == 403
-    assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_b).status_code == 403
-    assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_viewer).status_code == 403
+    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_b).status_code == 404
+    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/results", headers=headers_b).status_code == 404
+    assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_b).status_code == 404
+    assert client.post(f"/api/tools/nuclei/scans/{scan_id}/stop", headers=headers_viewer).status_code == 404
 
     # Owner can inspect status & results; admin is strictly isolated from other users' scans
     st_a = client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_a)
@@ -932,8 +961,8 @@ def test_06_scan_lifecycle_staging_block_and_isolation(api_env: Dict[str, Any]):
     assert res_a.json()["is_completed"] is False
 
     st_adm = client.get(f"/api/tools/nuclei/scans/{scan_id}/status", headers=headers_admin)
-    assert st_adm.status_code == 403
-    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/results", headers=headers_admin).status_code == 403
+    assert st_adm.status_code == 404
+    assert client.get(f"/api/tools/nuclei/scans/{scan_id}/results", headers=headers_admin).status_code == 404
     list_adm = client.get("/api/tools/nuclei/scans", headers=headers_admin).json()
     assert not any(item["scan_id"] == scan_id for item in list_adm["scans"])
 

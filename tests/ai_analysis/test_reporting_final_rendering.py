@@ -608,7 +608,9 @@ class TestReportingFinalRendering(unittest.TestCase):
         self.assertNotIn("Technology Detecti<", html_exec)
         self.assertNotIn("Failed/Tim<", html_exec)
 
-        # Technical EN & AR render structured evidence + valid PDFs
+        # Technical AR supports HTML only; Technical EN supports all 4 formats (HTML, PDF, Markdown, JSON)
+        from core.ai_analysis.exceptions import ContractViolationError
+
         for lang in ("ar", "en"):
             doc_tech = builder.build_ai_validated_report(
                 access=access,
@@ -622,16 +624,21 @@ class TestReportingFinalRendering(unittest.TestCase):
                 execution_environment="production",
             )
             tech_html = render_report(doc_tech, "html").content_bytes.decode("utf-8")
-            tech_pdf = render_report(doc_tech, "pdf").content_bytes
-            tech_md = render_report(doc_tech, "markdown").content_bytes.decode("utf-8")
-            tech_json = json.loads(render_report(doc_tech, "json").content_bytes.decode("utf-8"))
             self.assertIn("WSTG-CONF-12", tech_html)
-            self.assertIn("WSTG-CONF-12", tech_md)
             self.assertTrue(doc_tech.findings[0].evidence_entries[0].collection_truncated)
             self.assertFalse(doc_tech.findings[0].evidence_entries[0].display_truncated)
-            self.assertTrue(tech_pdf.startswith(b"%PDF-1.4\n"))
-            self.assertIn(b"/CIDFontType2", tech_pdf)
-            self.assertEqual(tech_json["assets_with_findings_count"], 2)
+            if lang == "ar":
+                for non_html_fmt in ("pdf", "markdown", "json"):
+                    with self.assertRaises(ContractViolationError):
+                        render_report(doc_tech, non_html_fmt)  # type: ignore[arg-type]
+            else:
+                tech_pdf = render_report(doc_tech, "pdf").content_bytes
+                tech_md = render_report(doc_tech, "markdown").content_bytes.decode("utf-8")
+                tech_json = json.loads(render_report(doc_tech, "json").content_bytes.decode("utf-8"))
+                self.assertIn("WSTG-CONF-12", tech_md)
+                self.assertTrue(tech_pdf.startswith(b"%PDF-1.4\n"))
+                self.assertIn(b"/CIDFontType2", tech_pdf)
+                self.assertEqual(tech_json["assets_with_findings_count"], 2)
 
         # Verify PDF metric-aware smart wrapping never breaks short tokens mid-word & wraps long URLs at delimiters
         pdf = _RichPdfBuilder(is_ar=False, running_title="Test", running_footer="Footer")

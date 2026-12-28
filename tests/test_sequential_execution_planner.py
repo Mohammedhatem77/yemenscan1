@@ -817,11 +817,21 @@ def test_04_live_v1051_comprehensive_plan_and_integration_hooks():
             assert set(stats["planned_by_protocol"].keys()) >= {"http", "headless", "dns", "ssl", "network"}
             # Every template carries 64-hex SHA-256 content_hash
             assert all(len(t.content_hash) == 64 for t in plan.planned_templates)
-            # Staging repo MUST block real execution while producing inspectable manifest
-            assert plan.repository_status == "staging"
-            assert plan.staging_blocked is True
-            assert plan.execution_permitted is False
-            with pytest.raises(StagingExecutionBlockedError):
+            # Match live DB status accurately (active after Phase 7.3.3 Task 1 publish; staging remains blocked in test_03/test_05)
+            live_status = db.execute(
+                text("SELECT status FROM template_repository_versions WHERE id = :vid"),
+                {"vid": LIVE_VERSION_ID},
+            ).scalar_one()
+            assert plan.repository_status == live_status
+            if live_status == "staging":
+                assert plan.staging_blocked is True
+                assert plan.execution_permitted is False
+                with pytest.raises(StagingExecutionBlockedError):
+                    validate_plan_for_execution(plan, db=db, verify_template_hashes=False)
+            else:
+                assert live_status == "active"
+                assert plan.staging_blocked is False
+                assert plan.execution_permitted is True
                 validate_plan_for_execution(plan, db=db, verify_template_hashes=False)
 
             # Verify stage3 + SecurityScanPlanner integration seams (using staging plan inspection & preserving Wapiti!)

@@ -17,9 +17,11 @@ import json
 import logging
 import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import requests
 from sqlalchemy.orm import Session
@@ -46,12 +48,14 @@ from core.threat_intel_client import (
     CISA_KEV_FEED_URL,
     FIRST_EPSS_API_URL,
     _get_redis_client,
+    build_resilient_http_session,
     fetch_cisa_kev_feed,
     fetch_epss_batch,
     fetch_mitre_cve,
     fetch_mitre_cwe,
     fetch_mitre_cwe_version,
     fetch_nvd_cve,
+    resilient_get,
 )
 from models import (
     CISAKEVEntry,
@@ -196,7 +200,7 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
             "description": meta.get("description"),
             "abstraction": meta.get("abstraction"),
             "status": meta.get("status"),
-            "cwe_version": CWE_CONTENT_VERSION,
+            "cwe_version": cwe_kb.CWE_CONTENT_VERSION,
             "mapping_usage": meta.get("mapping_usage"),
             "mapping_rationale": meta.get("mapping_rationale"),
             "owasp_2025": ow25,
@@ -239,12 +243,12 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
         db=db,
         source_name="mitre_cwe",
         source_url="https://cwe-api.mitre.org/api/v1/",
-        source_version=CWE_CONTENT_VERSION,
-        source_published_at=CWE_CONTENT_DATE,
+        source_version=cwe_kb.CWE_CONTENT_VERSION,
+        source_published_at=cwe_kb.CWE_CONTENT_DATE,
         record_count=len(rows),
         status="VERIFIED",
         succeeded=True,
-        details=REFERENCE_METADATA,
+        details=cwe_kb.REFERENCE_METADATA,
     )
     _record_sync_metadata(
         db=db,
@@ -283,6 +287,7 @@ def seed_cwe_definitions_to_db(db: Session) -> int:
 
 def check_mitre_cwe_release_version(db: Session) -> Dict[str, Any]:
     """Queries MITRE CWE REST API `/api/v1/cwe/version` to check upstream release status."""
+    cwe_kb.ensure_official_dataset_fresh()
     local_ver = cwe_kb.CWE_CONTENT_VERSION
     local_date = cwe_kb.CWE_CONTENT_DATE
     try:
@@ -380,6 +385,59 @@ def _extract_owasp_doc_cwes(markdown_text: str, marker: str) -> List[str]:
     return [f"CWE-{n}" for n in nums]
 
 
+def _format_mitre_weakness_record(
+    w: Dict[str, Any],
+    owasp_2025_map: Dict[str, List[str]],
+    owasp_2021_map: Dict[str, List[str]],
+    owasp_api_map: Dict[str, List[str]],
+) -> Dict[str, Any]:
+    cid = f"CWE-{w['ID']}"
+    mn = w.get("MappingNotes") or {}
+    mit_parts = [
+        re.sub(r"\s+", " ", str(m.get("Description") or "")).strip()
+        for m in (w.get("PotentialMitigations") or [])[:3]
+        if m.get("Description")
+    ]
+    return {
+        "cwe_id": cid,
+        "name": str(w.get("Name") or cid),
+        "abstraction": w.get("Abstraction"),
+        "status": w.get("Status"),
+        "description": re.sub(r"\s+", " ", str(w.get("Description") or "")).strip() or None,
+        "mapping_usage": mn.get("Usage"),
+        "mapping_rationale": mn.get("Rationale"),
+        "remediation": " ".join(mit_parts) if mit_parts else None,
+        "source_url": f"https://cwe.mitre.org/data/definitions/{w['ID']}.html",
+        "owasp_2025": list(owasp_2025_map.get(cid) or []),
+        "owasp_2021": list(owasp_2021_map.get(cid) or []),
+        "owasp_api_2023": list(owasp_api_map.get(cid) or []),
+    }
+
+
+def _format_mitre_category_record(
+    c: Dict[str, Any],
+    owasp_2025_map: Dict[str, List[str]],
+    owasp_2021_map: Dict[str, List[str]],
+    owasp_api_map: Dict[str, List[str]],
+) -> Dict[str, Any]:
+    cid = f"CWE-{c['ID']}"
+    mn = c.get("MappingNotes") or {}
+    return {
+        "cwe_id": cid,
+        "name": str(c.get("Name") or cid),
+        "abstraction": "Category",
+        "status": c.get("Status"),
+        "description": re.sub(r"\s+", " ", str(c.get("Summary") or "")).strip() or None,
+        "mapping_usage": mn.get("Usage") or "Prohibited",
+        "mapping_rationale": mn.get("Rationale"),
+        "remediation": None,
+        "source_url": f"https://cwe.mitre.org/data/definitions/{c['ID']}.html",
+        "owasp_2025": list(owasp_2025_map.get(cid) or []),
+        "owasp_2021": list(owasp_2021_map.get(cid) or []),
+        "owasp_api_2023": list(owasp_api_map.get(cid) or []),
+    }
+
+
 def sync_official_cwe_owasp_dataset(
     db: Session,
     timeout: int = 30,
@@ -389,11 +447,13 @@ def sync_official_cwe_owasp_dataset(
     (`core/data/mitre_cwe_owasp_official.json` + PostgreSQL `cwe_definitions`).
 
     Steps:
-      1. Records `last_attempt_at` in `enrichment_sync_metadata['mitre_cwe']`.
-      2. Fetches official MITRE CWE API v1 release version + official OWASP Top 10:2025
-         Final, OWASP Top 10:2021 Final, and OWASP API Security Top 10:2023 CWE lists.
-      3. Fetches official MITRE CWE REST API v1 metadata for all mapped CWEs (plus
-         category endpoint fallback for deprecated/category CWEs listed by OWASP).
+      1. Fetches official MITRE CWE API v1 release version.
+      2. Fetches all 30 official OWASP Top 10:2025 Final, OWASP Top 10:2021 Final,
+         and OWASP API Security Top 10:2023 docs concurrently via thread-local
+         resilient HTTP sessions (max_workers=6).
+      3. Splits known MITRE Categories from Weaknesses and batch-fetches each via its
+         dedicated official endpoint (`/category/{nums}` vs `/weakness/{nums}`)
+         concurrently (max_workers=4 for weaknesses, max_workers=2 for categories).
       4. Validates schema & minimum integrity invariants BEFORE touching disk or DB.
       5. Atomically replaces `mitre_cwe_owasp_official.json` via temp sibling + os.replace,
          reloads in-memory KB (`reload_official_dataset`), and upserts `cwe_definitions`.
@@ -403,27 +463,67 @@ def sync_official_cwe_owasp_dataset(
     headers = {"User-Agent": "YemenScan-ReferenceEnrichment/2.0"}
     now_iso = datetime.now(timezone.utc).isoformat()
     existing_json = cwe_kb._load_official_dataset()
+    existing_ver = str(existing_json.get("metadata", {}).get("cwe_content_version") or "")
+
+    tls = threading.local()
+    created_sessions: List[requests.Session] = []
+    sessions_lock = threading.Lock()
+
+    def _get_thread_session() -> requests.Session:
+        sess = getattr(tls, "session", None)
+        if sess is None:
+            sess = build_resilient_http_session()
+            tls.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
 
     try:
         # 1. Fetch official MITRE CWE release metadata
-        live_ver = fetch_mitre_cwe_version(timeout=min(timeout, 20))
+        live_ver = fetch_mitre_cwe_version(timeout=min(timeout, 25), session=_get_thread_session())
         if not live_ver or not live_ver.get("content_version"):
             raise RuntimeError("Failed to retrieve official MITRE CWE version from cwe-api.mitre.org")
         cwe_ver = str(live_ver["content_version"]).strip()
         cwe_date = str(live_ver.get("content_date") or "").strip() or now_iso[:10]
+        logger.info(
+            "[CWE/OWASP Sync] MITRE upstream version=%s (date=%s), local=%s",
+            cwe_ver,
+            cwe_date,
+            existing_ver or "unknown",
+        )
 
-        # 2. Fetch official OWASP Top 10:2025 Final, 2021 Final, and API 2023 CWE lists
+        # 2. Fetch all 30 official OWASP docs concurrently (preserving deterministic order)
+        base_top10 = "https://raw.githubusercontent.com/OWASP/Top10/master"
+        base_api = "https://raw.githubusercontent.com/OWASP/API-Security/master/editions/2023/en"
+        owasp_specs: List[Tuple[str, str, str, str, bool]] = []
+        for cat_label, fname in _OWASP_2025_OFFICIAL_FILES:
+            owasp_specs.append(("2025", cat_label, f"{base_top10}/2025/docs/en/{fname}", "List of Mapped CWEs", True))
+        for cat_label, fname in _OWASP_2021_OFFICIAL_FILES:
+            owasp_specs.append(("2021", cat_label, f"{base_top10}/2021/docs/en/{fname}", "List of Mapped CWEs", True))
+        for cat_label, fname in _OWASP_API_2023_OFFICIAL_FILES:
+            owasp_specs.append(("api2023", cat_label, f"{base_api}/{fname}", "### External", False))
+
+        def _fetch_owasp_doc(spec: Tuple[str, str, str, str, bool]) -> Tuple[str, List[str]]:
+            std_key, cat_label, url, marker, require_nonempty = spec
+            resp = resilient_get(url, headers=headers, timeout=timeout, session=_get_thread_session())
+            resp.raise_for_status()
+            cwes = _extract_owasp_doc_cwes(resp.text, marker)
+            if require_nonempty and not cwes:
+                raise ValueError(f"OWASP {std_key} category '{cat_label}' parsed 0 CWEs from {url}")
+            return url, cwes
+
+        fetched_owasp: Dict[str, List[str]] = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(_fetch_owasp_doc, spec) for spec in owasp_specs]
+            for fut in as_completed(futures):
+                url, cwes = fut.result()
+                fetched_owasp[url] = cwes
+
         owasp_2025_cats: Dict[str, Dict[str, Any]] = {}
         owasp_2025_map: Dict[str, List[str]] = {}
-        base_top10 = "https://raw.githubusercontent.com/OWASP/Top10/master"
-
         for cat_label, fname in _OWASP_2025_OFFICIAL_FILES:
             url = f"{base_top10}/2025/docs/en/{fname}"
-            resp = requests.get(url, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            cwes = _extract_owasp_doc_cwes(resp.text, "List of Mapped CWEs")
-            if not cwes:
-                raise ValueError(f"OWASP 2025 category '{cat_label}' parsed 0 CWEs from {url}")
+            cwes = fetched_owasp[url]
             prev_cat = dict((existing_json.get("owasp_2025_categories") or {}).get(cat_label) or {})
             prev_cat.update({"official_name": cat_label, "source_url": url, "cwes": cwes})
             owasp_2025_cats[cat_label] = prev_cat
@@ -436,11 +536,7 @@ def sync_official_cwe_owasp_dataset(
         owasp_2021_map: Dict[str, List[str]] = {}
         for cat_label, fname in _OWASP_2021_OFFICIAL_FILES:
             url = f"{base_top10}/2021/docs/en/{fname}"
-            resp = requests.get(url, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            cwes = _extract_owasp_doc_cwes(resp.text, "List of Mapped CWEs")
-            if not cwes:
-                raise ValueError(f"OWASP 2021 category '{cat_label}' parsed 0 CWEs from {url}")
+            cwes = fetched_owasp[url]
             prev_cat = dict((existing_json.get("owasp_2021_categories") or {}).get(cat_label) or {})
             prev_cat.update({"official_name": cat_label, "source_url": url, "cwes": cwes})
             owasp_2021_cats[cat_label] = prev_cat
@@ -451,12 +547,9 @@ def sync_official_cwe_owasp_dataset(
 
         owasp_api_cats: Dict[str, Dict[str, Any]] = {}
         owasp_api_map: Dict[str, List[str]] = {}
-        base_api = "https://raw.githubusercontent.com/OWASP/API-Security/master/editions/2023/en"
         for cat_label, fname in _OWASP_API_2023_OFFICIAL_FILES:
             url = f"{base_api}/{fname}"
-            resp = requests.get(url, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            cwes = _extract_owasp_doc_cwes(resp.text, "### External")
+            cwes = fetched_owasp[url]
             prev_cat = dict((existing_json.get("owasp_api_2023_categories") or {}).get(cat_label) or {})
             prev_cat.update({"official_name": cat_label, "source_url": url, "cwes": cwes})
             owasp_api_cats[cat_label] = prev_cat
@@ -464,6 +557,13 @@ def sync_official_cwe_owasp_dataset(
                 owasp_api_map.setdefault(cid, [])
                 if cat_label not in owasp_api_map[cid]:
                     owasp_api_map[cid].append(cat_label)
+
+        logger.info(
+            "[CWE/OWASP Sync] Fetched 30 OWASP docs (2025=%d CWEs, 2021=%d CWEs, API2023=%d CWEs).",
+            len(owasp_2025_map),
+            len(owasp_2021_map),
+            len(owasp_api_map),
+        )
 
         # 3. Collect union of all mapped CWEs + existing weaknesses and refresh from MITRE CWE API v1
         all_cwe_ids = sorted(
@@ -475,7 +575,7 @@ def sync_official_cwe_owasp_dataset(
         )
 
         # Only fetch CWEs from MITRE API that are missing or when CWE release version changed
-        version_changed = cwe_ver != str(existing_json.get("metadata", {}).get("cwe_content_version") or "")
+        version_changed = cwe_ver != existing_ver
         weaknesses: Dict[str, Dict[str, Any]] = {}
         existing_weaknesses = existing_json.get("weaknesses") or {}
         ids_to_fetch: List[str] = []
@@ -489,67 +589,143 @@ def sync_official_cwe_owasp_dataset(
             else:
                 ids_to_fetch.append(cid)
 
-        # Batch fetch any missing/updated CWE entries from MITRE CWE API v1
-        for i in range(0, len(ids_to_fetch), 25):
-            chunk = ids_to_fetch[i : i + 25]
-            nums = ",".join(c.split("-")[1] for c in chunk)
-            r_w = requests.get(
-                f"https://cwe-api.mitre.org/api/v1/cwe/weakness/{nums}",
+        # Pre-split known MITRE Categories from Weaknesses so `/weakness/{nums}` batches
+        # do not fail with HTTP 404 and fall back to hundreds of single-ID requests.
+        category_ids: List[str] = [
+            cid
+            for cid in ids_to_fetch
+            if str((existing_weaknesses.get(cid) or {}).get("abstraction") or "").strip().lower() == "category"
+        ]
+        category_id_set: Set[str] = set(category_ids)
+        weakness_ids: List[str] = [cid for cid in ids_to_fetch if cid not in category_id_set]
+        weakness_batches = [weakness_ids[i : i + 25] for i in range(0, len(weakness_ids), 25)]
+
+        logger.info(
+            "[CWE/OWASP Sync] Fetching %d weaknesses (%d batches) and %d categories in parallel...",
+            len(weakness_ids),
+            len(weakness_batches),
+            len(category_ids),
+        )
+
+        def _apply_single_fallback(cid: str) -> None:
+            single = fetch_mitre_cwe(cid, timeout=timeout, session=_get_thread_session())
+            if single:
+                weaknesses[cid] = {
+                    "cwe_id": cid,
+                    "name": single["name"],
+                    "abstraction": single.get("abstraction"),
+                    "status": single.get("status"),
+                    "description": single.get("description"),
+                    "mapping_usage": single.get("mapping_usage"),
+                    "mapping_rationale": single.get("mapping_rationale"),
+                    "remediation": single.get("remediation"),
+                    "source_url": single.get("source_url"),
+                    "owasp_2025": list(owasp_2025_map.get(cid) or []),
+                    "owasp_2021": list(owasp_2021_map.get(cid) or []),
+                    "owasp_api_2023": list(owasp_api_map.get(cid) or []),
+                }
+            elif cid in existing_weaknesses:
+                rec = dict(existing_weaknesses[cid])
+                rec["owasp_2025"] = list(owasp_2025_map.get(cid) or [])
+                rec["owasp_2021"] = list(owasp_2021_map.get(cid) or [])
+                rec["owasp_api_2023"] = list(owasp_api_map.get(cid) or [])
+                weaknesses[cid] = rec
+
+        def _fetch_weakness_batch(
+            batch_ids: List[str],
+        ) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+            remaining = list(batch_ids)
+            fetched_records: Dict[str, Dict[str, Any]] = {}
+            found_in_chunk: Set[str] = set()
+            discovered_cats: List[str] = []
+            sess = _get_thread_session()
+            while remaining:
+                nums = ",".join(c.split("-")[1] for c in remaining)
+                r_w = resilient_get(
+                    f"https://cwe-api.mitre.org/api/v1/cwe/weakness/{nums}",
+                    headers=headers,
+                    timeout=timeout,
+                    session=sess,
+                )
+                if r_w.status_code == 200:
+                    for w in (r_w.json().get("Weaknesses") or []):
+                        cid = f"CWE-{w['ID']}"
+                        found_in_chunk.add(cid)
+                        fetched_records[cid] = _format_mitre_weakness_record(
+                            w, owasp_2025_map, owasp_2021_map, owasp_api_map
+                        )
+                    break
+                if r_w.status_code == 404 and "category endpoint" in (r_w.text or "").lower():
+                    m = re.search(r"cwe\s*\((\d+)\)\s*not found", r_w.text or "", re.IGNORECASE)
+                    if m:
+                        cat_cid = f"CWE-{int(m.group(1))}"
+                        if cat_cid in remaining:
+                            remaining.remove(cat_cid)
+                            if cat_cid not in category_id_set and cat_cid not in discovered_cats:
+                                discovered_cats.append(cat_cid)
+                            continue
+                break
+            missing_ids = [cid for cid in remaining if cid not in found_in_chunk]
+            return fetched_records, discovered_cats, missing_ids
+
+        discovered_category_ids: List[str] = []
+        missing_weakness_ids: List[str] = []
+        if weakness_batches:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(_fetch_weakness_batch, batch) for batch in weakness_batches]
+                for fut in as_completed(futures):
+                    recs, disc_cats, miss_ids = fut.result()
+                    weaknesses.update(recs)
+                    for cat_cid in disc_cats:
+                        if cat_cid not in discovered_category_ids:
+                            discovered_category_ids.append(cat_cid)
+                    missing_weakness_ids.extend(miss_ids)
+
+        for cid in missing_weakness_ids:
+            _apply_single_fallback(cid)
+
+        # 3b. Batch fetch known + newly discovered Category IDs via `/category/{nums}`
+        all_category_ids = list(category_ids) + discovered_category_ids
+        category_batches = [all_category_ids[i : i + 25] for i in range(0, len(all_category_ids), 25)]
+
+        def _fetch_category_batch(
+            batch_ids: List[str],
+        ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+            nums = ",".join(c.split("-")[1] for c in batch_ids)
+            r_c = resilient_get(
+                f"https://cwe-api.mitre.org/api/v1/cwe/category/{nums}",
                 headers=headers,
                 timeout=timeout,
+                session=_get_thread_session(),
             )
-            found_in_chunk: Set[str] = set()
-            if r_w.status_code == 200:
-                for w in (r_w.json().get("Weaknesses") or []):
-                    cid = f"CWE-{w['ID']}"
-                    found_in_chunk.add(cid)
-                    mn = w.get("MappingNotes") or {}
-                    mit_parts = [
-                        re.sub(r"\s+", " ", str(m.get("Description") or "")).strip()
-                        for m in (w.get("PotentialMitigations") or [])[:3]
-                        if m.get("Description")
-                    ]
-                    weaknesses[cid] = {
-                        "cwe_id": cid,
-                        "name": str(w.get("Name") or cid),
-                        "abstraction": w.get("Abstraction"),
-                        "status": w.get("Status"),
-                        "description": re.sub(r"\s+", " ", str(w.get("Description") or "")).strip() or None,
-                        "mapping_usage": mn.get("Usage"),
-                        "mapping_rationale": mn.get("Rationale"),
-                        "remediation": " ".join(mit_parts) if mit_parts else None,
-                        "source_url": f"https://cwe.mitre.org/data/definitions/{w['ID']}.html",
-                        "owasp_2025": list(owasp_2025_map.get(cid) or []),
-                        "owasp_2021": list(owasp_2021_map.get(cid) or []),
-                        "owasp_api_2023": list(owasp_api_map.get(cid) or []),
-                    }
-            # Per-ID fallback via `fetch_mitre_cwe` so a chunk containing a MITRE Category
-            # (e.g. CWE-19, CWE-16) never drops valid Weaknesses in the same 25-ID batch
-            for cid in chunk:
-                if cid in found_in_chunk:
-                    continue
-                single = fetch_mitre_cwe(cid, timeout=timeout)
-                if single:
-                    weaknesses[cid] = {
-                        "cwe_id": cid,
-                        "name": single["name"],
-                        "abstraction": single.get("abstraction"),
-                        "status": single.get("status"),
-                        "description": single.get("description"),
-                        "mapping_usage": single.get("mapping_usage"),
-                        "mapping_rationale": single.get("mapping_rationale"),
-                        "remediation": single.get("remediation"),
-                        "source_url": single.get("source_url"),
-                        "owasp_2025": list(owasp_2025_map.get(cid) or []),
-                        "owasp_2021": list(owasp_2021_map.get(cid) or []),
-                        "owasp_api_2023": list(owasp_api_map.get(cid) or []),
-                    }
-                elif cid in existing_weaknesses:
-                    rec = dict(existing_weaknesses[cid])
-                    rec["owasp_2025"] = list(owasp_2025_map.get(cid) or [])
-                    rec["owasp_2021"] = list(owasp_2021_map.get(cid) or [])
-                    rec["owasp_api_2023"] = list(owasp_api_map.get(cid) or [])
-                    weaknesses[cid] = rec
+            fetched_records: Dict[str, Dict[str, Any]] = {}
+            found_cats: Set[str] = set()
+            if r_c.status_code == 200:
+                for c in (r_c.json().get("Categories") or []):
+                    cid = f"CWE-{c['ID']}"
+                    found_cats.add(cid)
+                    fetched_records[cid] = _format_mitre_category_record(
+                        c, owasp_2025_map, owasp_2021_map, owasp_api_map
+                    )
+            missing = [cid for cid in batch_ids if cid not in found_cats]
+            return fetched_records, missing
+
+        missing_category_ids: List[str] = []
+        if category_batches:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(_fetch_category_batch, batch) for batch in category_batches]
+                for fut in as_completed(futures):
+                    recs, miss_ids = fut.result()
+                    weaknesses.update(recs)
+                    missing_category_ids.extend(miss_ids)
+
+        for cid in missing_category_ids:
+            _apply_single_fallback(cid)
+
+        logger.info(
+            "[CWE/OWASP Sync] Collected %d MITRE CWE definitions; validating and writing atomically...",
+            len(weaknesses),
+        )
 
         # 4. Strict integrity validation BEFORE atomic disk/DB swap
         if len(owasp_2025_cats) != 10:
@@ -594,6 +770,11 @@ def sync_official_cwe_owasp_dataset(
 
         cwe_kb.reload_official_dataset()
         seeded_count = seed_cwe_definitions_to_db(db)
+        logger.info(
+            "[CWE/OWASP Sync] Atomic swap & DB seed complete: v%s (%d definitions).",
+            cwe_ver,
+            seeded_count,
+        )
 
         return {
             "status": "VERIFIED",
@@ -621,6 +802,12 @@ def sync_official_cwe_owasp_dataset(
         )
         db.commit()
         raise
+    finally:
+        for sess in created_sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def ensure_cwe_definition(
@@ -676,7 +863,7 @@ def ensure_cwe_definition(
             description=kb_meta.get("description"),
             abstraction=kb_meta.get("abstraction"),
             status=kb_meta.get("status"),
-            cwe_version=CWE_CONTENT_VERSION,
+            cwe_version=cwe_kb.CWE_CONTENT_VERSION,
             mapping_usage=kb_meta.get("mapping_usage"),
             mapping_rationale=kb_meta.get("mapping_rationale"),
             owasp_2025=ow25,
@@ -714,7 +901,7 @@ def ensure_cwe_definition(
         description=remote.get("description"),
         abstraction=remote.get("abstraction"),
         status=remote.get("status"),
-        cwe_version=CWE_CONTENT_VERSION,
+        cwe_version=cwe_kb.CWE_CONTENT_VERSION,
         mapping_usage=remote.get("mapping_usage"),
         mapping_rationale=remote.get("mapping_rationale"),
         owasp_2025=ow_direct["owasp_2025_categories"],
@@ -1640,9 +1827,9 @@ def enrich_cve_batch(
                 prov["mitre_cwe"] = {
                     "source_name": "MITRE CWE",
                     "source_url": (cwe_meta or {}).get("source_url") or f"https://cwe.mitre.org/data/definitions/{primary_cwe.split('-')[1]}.html",
-                    "source_version": CWE_CONTENT_VERSION,
+                    "source_version": cwe_kb.CWE_CONTENT_VERSION,
                     "source_record_id": primary_cwe,
-                    "source_last_modified": CWE_CONTENT_DATE,
+                    "source_last_modified": cwe_kb.CWE_CONTENT_DATE,
                     "fetched_at": now_iso,
                     "last_successful_sync": now_iso,
                     "verification_status": cat.cwe_status,
@@ -1662,8 +1849,8 @@ def enrich_cve_batch(
                     cat.cwe_status = cwe_policy["cwe_status"]
                     prov["mitre_cwe"] = {
                         "source_name": "MITRE CWE",
-                        "source_version": CWE_CONTENT_VERSION,
-                        "source_last_modified": CWE_CONTENT_DATE,
+                        "source_version": cwe_kb.CWE_CONTENT_VERSION,
+                        "source_last_modified": cwe_kb.CWE_CONTENT_DATE,
                         "fetched_at": now_iso,
                         "verification_status": cat.cwe_status,
                         "cwe_mapping_usage": cwe_policy["cwe_mapping_usage"],
@@ -1766,6 +1953,37 @@ def enrich_cve_batch(
                 record_count=nvd_records_ok,
                 status="VERIFIED",
                 succeeded=True,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    if epss_map and not epss_api_failed:
+        try:
+            latest_epss_date: Optional[str] = None
+            epss_ver: Optional[str] = None
+            for ev in epss_map.values():
+                if not isinstance(ev, dict):
+                    continue
+                d_val = ev.get("epss_date")
+                if d_val and (latest_epss_date is None or str(d_val)[:10] > latest_epss_date):
+                    latest_epss_date = str(d_val)[:10]
+                if not epss_ver and ev.get("source_version"):
+                    epss_ver = str(ev["source_version"])
+            _record_sync_metadata(
+                db=db,
+                source_name="first_epss",
+                source_url=FIRST_EPSS_API_URL,
+                source_version=epss_ver or "1.0",
+                source_published_at=latest_epss_date,
+                record_count=len(epss_map),
+                status="VERIFIED",
+                succeeded=True,
+                details={
+                    "source_trigger": "enrich_cve_batch",
+                    "requested": len(to_process),
+                    "updated": len(epss_map),
+                },
             )
             db.commit()
         except Exception:

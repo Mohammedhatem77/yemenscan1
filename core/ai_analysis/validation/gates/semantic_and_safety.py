@@ -983,6 +983,13 @@ class EvidenceSupportRelevanceGate(ValidationGate):
                             auth_parts.append(fr.finding.description_sanitized or "")
                             auth_parts.append(fr.finding.source_tool)
                             auth_parts.append(fr.finding.pseudonymized_affected_url)
+                            for meta_val in (
+                                fr.finding.effective_severity,
+                                fr.finding.scanner_severity,
+                                fr.finding.finding_category,
+                            ):
+                                if meta_val:
+                                    auth_parts.append(str(getattr(meta_val, "value", meta_val)))
                             auth_parts.extend(fr.cves)
                             auth_parts.extend(fr.cwes)
                             auth_parts.extend(fr.owasp_2025)
@@ -1003,8 +1010,17 @@ class EvidenceSupportRelevanceGate(ValidationGate):
                         if kref is not None:
                             auth_parts.append(kref.title)
                             auth_parts.extend(kref.applicability)
+                    claim_text_for_support = " ".join(
+                        p
+                        for p in (
+                            c.statement,
+                            c.priority_rationale or "",
+                            *c.remediation_steps,
+                        )
+                        if p
+                    )
                     pos_ok, pos_reason = evaluate_positive_evidence_grounding(
-                        claim_statement=c.statement,
+                        claim_statement=claim_text_for_support,
                         bound_evidence_excerpts=ev_excerpts,
                         authoritative_subject_corpus=" ".join(auth_parts),
                     )

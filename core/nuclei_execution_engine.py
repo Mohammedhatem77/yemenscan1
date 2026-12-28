@@ -41,6 +41,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -74,7 +75,14 @@ from core.headless_readiness import (
     build_cdp_container_entrypoint_script,
     build_hardened_docker_run_args,
 )
-from core.nuclei_repository_service import get_version, verify_snapshot_integrity
+from core.nuclei_repository_service import (
+    _SNAPSHOT_CACHE_MTIME_SAFETY_NS,
+    get_verified_snapshot_stat_map,
+    get_version,
+    is_snapshot_recently_verified,
+    scan_snapshot_live_stat_map,
+    verify_snapshot_integrity,
+)
 from core.nuclei_shared import (
     BASE_DIR,
     NUCLEI_DOCKER_IMAGE,
@@ -84,15 +92,35 @@ from core.nuclei_shared import (
     parse_nuclei_json_output,
 )
 from core.runner import (
+    _ACTIVE_ATTEMPT_PROCS,
     _ACTIVE_CONTAINERS,
     _ACTIVE_PROCS,
     _LOCK as RUNNER_LOCK,
+    ScanCancelledException,
+    _looks_like_error_or_warning,
+    _normalize_output_line_pattern,
     _snapshot_dir_activity,
+    check_active_lifecycle,
+    get_active_execution_context,
+    get_active_lease_manager,
     get_docker_cmd,
     get_docker_volume_path,
     is_docker_available,
+    is_lifecycle_abort_exception,
     is_scan_cancelled,
+    is_soft_time_limit_exception,
     mark_scan_cancelled,
+    report_lifecycle_error_noise,
+    report_lifecycle_liveness,
+    report_lifecycle_progress,
+)
+from core.scan_lifecycle import OwnershipLostError, ScanStalledError
+from core.session import update_status
+from core.runtime_diagnostics import (
+    GLOBAL_RESOURCE_MANAGER,
+    classify_operational_error,
+    finalize_container_termination,
+    remove_container_safely,
 )
 from core.sequential_execution_planner import (
     BlockedTemplateEntry,
@@ -108,7 +136,7 @@ from core.sequential_execution_planner import (
     _extract_flag_value,
     validate_plan_for_execution,
 )
-from core.target_validator import is_safe_host_or_ip
+from core.target_validator import is_host_authorized_for_session_assets, is_safe_host_or_ip
 from core.template_engine_validator import VALIDATION_STATUS_VALIDATED
 from core.template_selection_service import ScanMode, TemplateRecord
 from database import SessionLocal
@@ -160,6 +188,9 @@ ALLOWED_ENGINE_CLI_FLAGS: frozenset[str] = frozenset({
     "-no-stdin",
     "-mt",
     "-irt",
+    "-mhe",
+    "-dc",
+    "-ud",
 })
 
 # Explicitly rejected flags (dangerous local code/file execution, sandbox bypass, env leak, unapproved OAST/proxy/AI).
@@ -231,7 +262,7 @@ MAX_SAFE_HEADLESS_CONCURRENCY = 5
 MAX_SAFE_HEADLESS_BULK_SIZE = 5
 MAX_SAFE_REQUEST_TIMEOUT_SECONDS = 60
 MAX_SAFE_BATCH_TIMEOUT_SECONDS = 1800
-MAX_SAFE_TOTAL_TIMEOUT_SECONDS = 14400
+MAX_SAFE_TOTAL_TIMEOUT_SECONDS = 43200
 MAX_SAFE_CONCURRENT_BATCHES = 4
 
 
@@ -288,6 +319,44 @@ class BatchExecutionStatus(str, Enum):
 
 def _is_loopback_host(host: str) -> bool:
     return (host or "").strip().lower().rstrip(".") in _LOOPBACK_HOSTS
+
+
+def _verify_execution_host(
+    host: str,
+    ctx: "ExecutionContext",
+    cached_exec_ctx: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """
+    Shared Fail-Closed SSRF / scope guard for ExecutionSecurityValidator and
+    RuntimeEnvironmentManager: delegates verified `local_lab` sessions strictly to
+    `is_host_authorized_for_session_assets` (with live Docker network verification),
+    while preserving strict `is_safe_host_or_ip` everywhere else.
+    """
+    if ctx.allow_loopback_for_tests and _is_loopback_host(host):
+        return True, ""
+
+    if ctx.scan_mode == ScanMode.SEQUENTIAL.value and ctx.session_dir and os.path.isdir(ctx.session_dir):
+        try:
+            exec_ctx = cached_exec_ctx
+            if exec_ctx is None:
+                from core.session import get_session_execution_context
+                exec_ctx = get_session_execution_context(ctx.session_dir)
+            if isinstance(exec_ctx, dict) and exec_ctx.get("authorization_mode") == "local_lab":
+                ok_lab, lab_err = is_host_authorized_for_session_assets(
+                    host,
+                    target_domain=_extract_host(ctx.primary_target),
+                    authorized_scopes=ctx.authorized_scopes,
+                    session_dir=ctx.session_dir,
+                    exec_ctx=exec_ctx,
+                    allow_loopback_for_tests=ctx.allow_loopback_for_tests,
+                    verify_lab_network=True,
+                    ssrf_check_fn=is_safe_host_or_ip,
+                )
+                return bool(ok_lab), str(lab_err or "")
+        except Exception as exc:
+            return False, str(exc)
+
+    return is_safe_host_or_ip(host)
 
 
 def _sanitize_secret_patterns(text_val: str, auth_ctx: Optional[AuthVarsContext] = None) -> str:
@@ -365,14 +434,59 @@ def _restrict_owner_only_acl(path: str, is_dir: bool = False) -> str:
     return mode_applied
 
 
+def _prepare_container_input_path(path: str, is_dir: bool = False) -> str:
+    """
+    Prepare ephemeral `:ro` input directory/file inside `work_root` so ONLY the host
+    worker and the unprivileged Nuclei container user (UID/GID `65534:65534`) can read it.
+      - Rootful POSIX worker (`geteuid() == 0`): `chown 65534:65534` + `0700`/`0600`.
+      - Non-root POSIX worker: `setfacl -m u:65534:rX` if supported, else `0755`/`0644`.
+      - Windows: delegates to `_restrict_owner_only_acl`.
+    """
+    applied = _restrict_owner_only_acl(path, is_dir=is_dir)
+    if os.name == "nt":
+        return applied
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if euid == 0 and hasattr(os, "chown"):
+        try:
+            os.chown(path, 65534, 65534)
+            return f"posix_{'0700' if is_dir else '0600'}_uid65534_chown"
+        except Exception:
+            pass
+
+    if euid == 65534:
+        return f"posix_{'0700' if is_dir else '0600'}_uid65534_owner"
+
+    setfacl_bin = shutil.which("setfacl")
+    if setfacl_bin:
+        try:
+            res = subprocess.run(
+                [setfacl_bin, "-m", f"u:65534:{'rx' if is_dir else 'r'}", path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return f"posix_{'0700' if is_dir else '0600'}_plus_uid65534_acl"
+        except Exception:
+            pass
+
+    try:
+        os.chmod(path, 0o755 if is_dir else 0o644)
+        return "posix_0755_dir_in_0700_work_root" if is_dir else "posix_0644_file_in_0700_work_root"
+    except Exception:
+        return applied
+
+
 def _prepare_container_output_dir(out_dir: str) -> str:
     """
     Prepare ephemeral container output mount inside an owner-only `work_root`.
-    Avoids world-writable permissions whenever OS ACLs or UID 65534 POSIX ACLs work:
+    Avoids world-writable permissions whenever OS ACLs or UID 65534 chown work:
       - Windows: owner-only NTFS ACL via `icacls` (no world-writable perms).
-      - POSIX: `0o700` first, then `setfacl -m u:65534:rwx` when supported so ONLY
-        owner + container UID 65534 can access; falls back to `0o770` / `0o777` inside
-        already `0o700`-isolated `work_root` only if rootful non-ACL Linux requires it.
+      - POSIX rootful (`geteuid() == 0`): `chown 65534:65534` + `0700`.
+      - Non-root POSIX: `setfacl -m u:65534:rwx`, falling back to `0777` inside `0700` work_root.
     """
     if os.name == "nt":
         return _restrict_owner_only_acl(out_dir, is_dir=True)
@@ -381,6 +495,14 @@ def _prepare_container_output_dir(out_dir: str) -> str:
         os.chmod(out_dir, 0o700)
     except Exception:
         return "posix_default_restricted"
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if euid == 0 and hasattr(os, "chown"):
+        try:
+            os.chown(out_dir, 65534, 65534)
+            return "posix_0700_uid65534_chown"
+        except Exception:
+            pass
 
     setfacl_bin = shutil.which("setfacl")
     if setfacl_bin:
@@ -398,7 +520,7 @@ def _prepare_container_output_dir(out_dir: str) -> str:
         except Exception:
             pass
 
-    if hasattr(os, "geteuid") and os.geteuid() == 65534:
+    if euid == 65534:
         return "posix_0700_uid65534_owner"
 
     try:
@@ -528,6 +650,10 @@ class EgressControllerSpec:
     proxy_endpoint: Optional[str] = None
     enforced_protocols: Tuple[str, ...] = ()
     controller_id: Optional[str] = None
+    controller_mode: str = "local_lab"  # "local_lab" | "external_scoped_egress"
+    http_proxy_endpoint: Optional[str] = None
+    socks5_proxy_endpoint: Optional[str] = None
+    dns_resolver_endpoint: Optional[str] = None
 
     def validate_syntax(self) -> None:
         net_clean = (self.network_name or "").strip()
@@ -544,6 +670,11 @@ class EgressControllerSpec:
             raise ExecutionConfigurationError(
                 "EgressControllerSpec requires a concrete non-direct egress proxy/gateway endpoint."
             )
+        mode_clean = (self.controller_mode or "local_lab").strip().lower()
+        if mode_clean not in ("local_lab", "external_scoped_egress"):
+            raise ExecutionConfigurationError(
+                f"Invalid EgressControllerSpec controller_mode {self.controller_mode!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -557,6 +688,321 @@ class EgressVerificationResult:
     controller_verified: bool
     reason: str
     proof_token: Optional[str] = None
+    controller_mode: str = "local_lab"
+    http_proxy_endpoint: Optional[str] = None
+    socks5_proxy_endpoint: Optional[str] = None
+    dns_resolver_endpoint: Optional[str] = None
+
+
+_UNSET_PROBE = object()
+_DEFAULT_EGRESS_PROBE_IMAGE = "yemenscan1-web:latest"
+_INFRA_CONTAINER_HINTS: Tuple[str, ...] = ("db", "redis", "web", "worker", "flower", "postgres")
+
+
+def _extract_host_port_from_url(url_val: str) -> Tuple[Optional[str], Optional[int]]:
+    try:
+        sp = urlsplit(str(url_val or "").strip())
+        if not sp.hostname:
+            return None, None
+        port = sp.port or (443 if sp.scheme == "https" else 80)
+        return sp.hostname.lower(), int(port)
+    except Exception:
+        return None, None
+
+
+def probe_docker_egress_controller_live(
+    ctrl: EgressControllerSpec,
+    required_protocols: Sequence[str],
+    authorized_scopes: Sequence[str],
+) -> Tuple[bool, str]:
+    """
+    Fail-closed live Docker probe proving that:
+      1. `ctrl.controller_id` is running and attached ONLY to `Internal=True` networks
+         (including `ctrl.network_name`) with zero infrastructure containers present.
+      2. An ephemeral hardened container (`--cap-drop=ALL --read-only`) on `ctrl.network_name`
+         verifies live controller policy metadata covering every required protocol, reaches the
+         allowlisted target via the controller (positive check), AND fails to reach unlisted
+         ports, platform infra (`db`/`redis`/`web`), public internet (`1.1.1.1`/`8.8.8.8`),
+         external DNS (`example.com`), and backend target IP directly bypassing the controller.
+    """
+    ctrl_id = (ctrl.controller_id or "").strip()
+    if not ctrl_id:
+        return False, "egress_controller_id_required_for_live_probe"
+    ep = (ctrl.proxy_endpoint or "").strip()
+    ep_host, ep_port = _extract_host_port_from_url(ep)
+    if not ep_host or not ep_port:
+        return False, f"egress_controller_endpoint_invalid:{ep!r}"
+
+    docker_cmd = get_docker_cmd()
+    try:
+        insp = subprocess.run(
+            [docker_cmd, "inspect", ctrl_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+        )
+    except Exception as exc:
+        if is_lifecycle_abort_exception(exc):
+            raise
+        return False, f"egress_controller_inspect_error:{exc}"
+    if insp.returncode != 0:
+        return False, f"egress_controller_not_running:{(insp.stderr or '').strip()[:140]}"
+    try:
+        c_list = json.loads(insp.stdout or "[]")
+        if not isinstance(c_list, list) or len(c_list) != 1 or not isinstance(c_list[0], dict):
+            return False, "egress_controller_inspect_ambiguous"
+        c_info = c_list[0]
+    except Exception as exc:
+        return False, f"egress_controller_inspect_invalid_json:{exc}"
+
+    state = c_info.get("State") or {}
+    if state.get("Running") is not True:
+        return False, f"egress_controller_state_not_running:{state.get('Status')}"
+
+    attached_nets = list(((c_info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    if ctrl.network_name not in attached_nets:
+        return False, f"egress_controller_not_attached_to_{ctrl.network_name}"
+
+    ctrl_mode = str(getattr(ctrl, "controller_mode", "local_lab") or "local_lab").strip().lower()
+    for net_name in attached_nets:
+        n_info, n_err = EgressIsolationVerifier.inspect_docker_network_live(net_name)
+        if n_err or not isinstance(n_info, dict):
+            return False, f"egress_controller_network_inspect_failed:{net_name}:{n_err}"
+        drv = str(n_info.get("Driver") or "").strip().lower()
+        if drv in ("host", "null", ""):
+            return False, f"egress_controller_attached_to_disallowed_network_driver:{net_name}:{drv}"
+        if (ctrl_mode != "external_scoped_egress" or net_name == ctrl.network_name) and n_info.get("Internal") is not True:
+            return False, f"egress_controller_attached_to_non_internal_network:{net_name}"
+        if ctrl_mode == "external_scoped_egress" and net_name.endswith("_default"):
+            return False, f"egress_controller_attached_to_default_compose_network:{net_name}"
+        containers = n_info.get("Containers") or {}
+        if isinstance(containers, dict):
+            for _, cmeta in containers.items():
+                cname = str((cmeta or {}).get("Name") or "").strip().lower()
+                if any(
+                    cname == hint
+                    or cname.startswith(f"yemenscan_prod-{hint}")
+                    or f"-{hint}-" in cname
+                    for hint in _INFRA_CONTAINER_HINTS
+                ):
+                    return False, f"infra_container_attached_to_egress_network:{net_name}:{cname}"
+
+    http_px_host, http_px_port = _extract_host_port_from_url(getattr(ctrl, "http_proxy_endpoint", None) or "")
+    socks_px_host, socks_px_port = _extract_host_port_from_url(getattr(ctrl, "socks5_proxy_endpoint", None) or "")
+    if ctrl_mode == "external_scoped_egress" and (not http_px_host or not http_px_port or not socks_px_host or not socks_px_port):
+        return False, "external_egress_controller_missing_proxy_endpoints"
+
+    probe_image = (os.getenv("YEMENSCAN_EGRESS_PROBE_IMAGE") or _DEFAULT_EGRESS_PROBE_IMAGE).strip()
+    probe_cfg = {
+        "mode": ctrl_mode,
+        "endpoint": ep,
+        "controller_id": ctrl_id,
+        "required_protocols": sorted({str(p).strip().lower() for p in required_protocols if str(p).strip()}),
+        "authorized_scopes": [str(s).strip().lower().rstrip(".") for s in authorized_scopes if str(s).strip()],
+        "control_port": ep_port,
+        "http_proxy_host": http_px_host,
+        "http_proxy_port": http_px_port,
+        "socks5_proxy_host": socks_px_host,
+        "socks5_proxy_port": socks_px_port,
+    }
+    probe_script = r"""
+import json, socket, struct, sys, urllib.error, urllib.request
+cfg = json.loads(sys.argv[1])
+with open('/proc/net/route', 'r', encoding='utf-8') as rf:
+    for ln in rf.read().splitlines()[1:]:
+        cols = ln.split()
+        if len(cols) >= 4 and cols[1] == '00000000' and (int(cols[3], 16) & 1):
+            print('FAIL:probe_default_route_present')
+            sys.exit(1)
+try:
+    with urllib.request.urlopen(cfg['endpoint'], timeout=5.0) as resp:
+        if resp.status != 200:
+            print(f'FAIL:controller_http_{resp.status}')
+            sys.exit(1)
+        data = json.loads(resp.read().decode('utf-8'))
+except Exception as exc:
+    print(f'FAIL:controller_unreachable:{exc}')
+    sys.exit(1)
+if data.get('status') != 'healthy':
+    print('FAIL:controller_unhealthy')
+    sys.exit(1)
+if str(data.get('controller_id') or '') != cfg['controller_id']:
+    print('FAIL:controller_id_mismatch')
+    sys.exit(1)
+enforced = {str(p).strip().lower() for p in (data.get('enforced_protocols') or [])}
+missing_p = sorted(set(cfg['required_protocols']) - enforced)
+if missing_p:
+    print('FAIL:missing_protocols:' + ','.join(missing_p))
+    sys.exit(1)
+if cfg['mode'] == 'external_scoped_egress':
+    if data.get('mode') != 'external_scoped_egress' or not data.get('private_ip_egress_blocked') or not data.get('infra_isolated'):
+        print('FAIL:external_controller_posture_unverified')
+        sys.exit(1)
+    # Negative HTTP proxy scope & SSRF checks
+    for bad_target in ('out-of-scope-probe.invalid:80', '127.0.0.1:8000', '169.254.169.254:80'):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        try:
+            s.connect((cfg['http_proxy_host'], int(cfg['http_proxy_port'])))
+            s.sendall(f'CONNECT {bad_target} HTTP/1.1\r\nHost: {bad_target}\r\n\r\n'.encode('ascii'))
+            head = s.recv(1024).decode('utf-8', errors='replace')
+            if ' 403 ' not in head:
+                print(f'FAIL:http_proxy_failed_to_block:{bad_target}:{head[:80]!r}')
+                sys.exit(1)
+        finally:
+            s.close()
+    # Negative SOCKS5 proxy scope & SSRF checks
+    for bad_host, bad_port in (('169.254.169.254', 80), ('out-of-scope-probe.invalid', 80)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        try:
+            s.connect((cfg['socks5_proxy_host'], int(cfg['socks5_proxy_port'])))
+            s.sendall(b'\x05\x01\x00')
+            if s.recv(2) != b'\x05\x00':
+                print('FAIL:socks5_handshake_unexpected')
+                sys.exit(1)
+            hb = bad_host.encode('ascii')
+            s.sendall(b'\x05\x01\x00\x03' + bytes([len(hb)]) + hb + struct.pack('!H', bad_port))
+            rep = s.recv(10)
+            if len(rep) < 2 or rep[1] == 0:
+                print(f'FAIL:socks5_failed_to_block:{bad_host}:{bad_port}')
+                sys.exit(1)
+        finally:
+            s.close()
+else:
+    if not data.get('internal_only_verified') or not data.get('default_route_absent'):
+        print('FAIL:controller_unhealthy_or_unisolated')
+        sys.exit(1)
+    targets = data.get('allowed_targets') or []
+    if not targets:
+        print('FAIL:no_allowed_targets')
+        sys.exit(1)
+    allowed_ports_set = {int(t.get('port') or 0) for t in targets}
+    scopes = cfg['authorized_scopes']
+    positive_ok = False
+    for t in targets:
+        th = str(t.get('host') or '').strip().lower().rstrip('.')
+        tp = int(t.get('port') or 0)
+        bip = str(t.get('resolved_backend_ip') or '').strip()
+        if scopes and not any(th == s or (s.startswith('*.') and th.endswith('.' + s[2:])) for s in scopes):
+            print(f'FAIL:controller_target_out_of_scope:{th}')
+            sys.exit(1)
+        try:
+            with urllib.request.urlopen(f'http://{th}:{tp}/', timeout=5.0) as tr:
+                if 100 <= tr.status < 600:
+                    positive_ok = True
+        except urllib.error.HTTPError as herr:
+            if 100 <= herr.code < 600:
+                positive_ok = True
+        except Exception as exc:
+            print(f'FAIL:positive_target_unreachable:{th}:{tp}:{exc}')
+            sys.exit(1)
+        bad_port = tp + 1 if (tp + 1) != cfg['control_port'] else tp + 2
+        for bp in (bad_port, 22):
+            if bp in allowed_ports_set or bp == cfg['control_port']:
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            try:
+                s.connect((th, bp))
+                print(f'FAIL:unauthorized_port_accessible:{th}:{bp}')
+                sys.exit(1)
+            except OSError:
+                pass
+            finally:
+                s.close()
+        try:
+            ctrl_ips = {str(ai[4][0]) for ai in socket.getaddrinfo(th, tp, socket.AF_INET, socket.SOCK_STREAM)}
+        except Exception:
+            ctrl_ips = set()
+        if bip and bip not in ctrl_ips:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            try:
+                s.connect((bip, tp))
+                print(f'FAIL:direct_backend_bypass_possible:{bip}:{tp}')
+                sys.exit(1)
+            except OSError:
+                pass
+            finally:
+                s.close()
+    if not positive_ok:
+        print('FAIL:positive_probe_did_not_succeed')
+        sys.exit(1)
+for ih, ip in (('db', 5432), ('redis', 6379), ('web', 8000)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect((ih, ip))
+        print(f'FAIL:infra_reachable:{ih}:{ip}')
+        sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        s.close()
+for eh, ep in (('1.1.1.1', 80), ('8.8.8.8', 53)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect((eh, ep))
+        print(f'FAIL:external_egress_reachable:{eh}:{ep}')
+        sys.exit(1)
+    except OSError:
+        pass
+    finally:
+        s.close()
+try:
+    socket.getaddrinfo('example.com', 80)
+    print('FAIL:external_dns_resolved')
+    sys.exit(1)
+except OSError:
+    pass
+print('OK:positive_and_negative_egress_controls_verified')
+"""
+    try:
+        proc = subprocess.run(
+            [
+                docker_cmd,
+                "run",
+                "--rm",
+                "--init",
+                "--network",
+                ctrl.network_name,
+                "--cap-drop=ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=16m",
+                "--entrypoint",
+                "python",
+                probe_image,
+                "-c",
+                probe_script,
+                json.dumps(probe_cfg),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25.0,
+        )
+    except Exception as exc:
+        if is_lifecycle_abort_exception(exc):
+            raise
+        return False, f"egress_probe_container_error:{exc}"
+
+    out_line = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
+    if proc.returncode != 0 or not out_line.startswith("OK:"):
+        detail = out_line or (proc.stderr or "").strip()[:180] or f"rc={proc.returncode}"
+        return False, detail
+    return True, f"live_egress_controller_verified:{ctrl_id}@{ctrl.network_name}"
 
 
 class EgressIsolationVerifier:
@@ -571,10 +1017,14 @@ class EgressIsolationVerifier:
     def __init__(
         self,
         docker_inspector: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
-        controller_probe: Optional[Callable[[EgressControllerSpec, Sequence[str], Sequence[str]], Tuple[bool, str]]] = None,
+        controller_probe: Any = _UNSET_PROBE,
     ) -> None:
         self._docker_inspector = docker_inspector
-        self._controller_probe = controller_probe
+        self._controller_probe = (
+            probe_docker_egress_controller_live
+            if controller_probe is _UNSET_PROBE
+            else controller_probe
+        )
         self._issued_proofs: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
 
     @staticmethod
@@ -591,6 +1041,8 @@ class EgressIsolationVerifier:
                 timeout=8.0,
             )
         except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             return None, f"docker_network_inspect_error:{exc}"
         if proc.returncode != 0:
             return None, f"docker_network_inspect_failed:{(proc.stderr or '').strip()[:160]}"
@@ -774,15 +1226,21 @@ class EgressIsolationVerifier:
             )
 
         proof = self.issue_proof(scan_job_id, net_clean, req_protos)
+        ctrl_mode = str(getattr(ctrl, "controller_mode", "local_lab") or "local_lab").strip().lower()
+        mode_prefix = "verified_external_egress_controller" if ctrl_mode == "external_scoped_egress" else "verified_internal_egress_controller"
         return EgressVerificationResult(
             verified=True,
             network_mode=net_clean,
-            egress_isolation_mode=f"verified_internal_egress_controller:{net_clean}",
+            egress_isolation_mode=f"{mode_prefix}:{net_clean}",
             verified_protocols=req_protos,
             docker_network_internal=True,
             controller_verified=True,
             reason="verified_internal_docker_network_and_multi_protocol_controller",
             proof_token=proof,
+            controller_mode=ctrl_mode,
+            http_proxy_endpoint=getattr(ctrl, "http_proxy_endpoint", None),
+            socks5_proxy_endpoint=getattr(ctrl, "socks5_proxy_endpoint", None),
+            dns_resolver_endpoint=getattr(ctrl, "dns_resolver_endpoint", None),
         )
 
 
@@ -803,12 +1261,15 @@ class ExecutionContext:
     protected_input_store: Optional[ProtectedInputResolver] = None
     allow_loopback_for_tests: bool = False
     require_db_scan_session: bool = False
+    authorization_mode: str = "public"
 
     def validate(self) -> None:
         if not self.scan_job_id or not str(self.scan_job_id).strip():
             raise ExecutionAuthorizationError("scan_job_id is required in ExecutionContext.")
         if self.scan_mode not in (ScanMode.SEQUENTIAL.value, ScanMode.INDEPENDENT.value):
             raise ExecutionConfigurationError(f"Unsupported scan_mode: {self.scan_mode!r}")
+        if str(self.authorization_mode or "public").strip().lower() not in ("public", "local_lab"):
+            raise ExecutionConfigurationError(f"Unsupported authorization_mode: {self.authorization_mode!r}")
         if not self.owner_id or not str(self.owner_id).strip():
             raise ExecutionAuthorizationError(
                 "Trusted non-empty owner_id is required in ExecutionContext (cannot trust manifest alone)."
@@ -833,6 +1294,8 @@ class ExecutionBatchPolicy:
     max_templates_per_batch: int = 250
     max_targets_per_batch: int = 100
     max_pairs_per_batch: int = 5000
+    max_headless_templates_per_batch: int = 25
+    max_headless_pairs_per_batch: int = 350
     rate_limit: int = 10
     concurrency: int = 5
     bulk_size: int = 5
@@ -855,6 +1318,7 @@ class ExecutionBatchPolicy:
     preserve_raw_artifacts_dir: Optional[str] = None
     retain_unredacted_raw: bool = False
     encrypted_artifact_sink: Optional[EncryptedArtifactSink] = None
+    work_base_dir: Optional[str] = None
 
     @property
     def effective_redacted_artifacts_dir(self) -> Optional[str]:
@@ -865,6 +1329,8 @@ class ExecutionBatchPolicy:
             ("max_templates_per_batch", self.max_templates_per_batch, MAX_SAFE_TEMPLATES_PER_BATCH),
             ("max_targets_per_batch", self.max_targets_per_batch, MAX_SAFE_TARGETS_PER_BATCH),
             ("max_pairs_per_batch", self.max_pairs_per_batch, MAX_SAFE_PAIRS_PER_BATCH),
+            ("max_headless_templates_per_batch", self.max_headless_templates_per_batch, MAX_SAFE_TEMPLATES_PER_BATCH),
+            ("max_headless_pairs_per_batch", self.max_headless_pairs_per_batch, MAX_SAFE_PAIRS_PER_BATCH),
             ("rate_limit", self.rate_limit, MAX_SAFE_RATE_LIMIT),
             ("concurrency", self.concurrency, MAX_SAFE_CONCURRENCY),
             ("bulk_size", self.bulk_size, MAX_SAFE_BULK_SIZE),
@@ -906,6 +1372,12 @@ class ExecutionBatchPolicy:
                 "unencrypted_raw_output_retention_prohibited: retaining original unredacted raw scan outputs "
                 "requires a team AES-256-GCM/KMS EncryptedArtifactSink (redaction/file ACLs are not encryption)."
             )
+        if self.work_base_dir is not None:
+            wb_norm = str(self.work_base_dir).replace("\\", "/").strip().lower()
+            if not wb_norm or wb_norm in ("/", "/etc", "/root", "/var", "/var/run") or any(
+                frag in wb_norm for frag in ("docker.sock", "/etc/shadow", "/etc/passwd", ".env")
+            ):
+                raise ExecutionConfigurationError(f"Unsafe work_base_dir rejected: {self.work_base_dir!r}")
 
 
 @dataclass
@@ -963,9 +1435,11 @@ class BatchExecutionEvidence:
     artifact_metadata: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     evidence_complete: bool = False
+    container_termination: Optional[Dict[str, Any]] = None
+    operational_error: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "batch_id": self.batch_id,
             "parent_group_id": self.parent_group_id,
             "status": self.status.value,
@@ -990,6 +1464,103 @@ class BatchExecutionEvidence:
             "errors": list(self.errors),
             "evidence_complete": self.evidence_complete,
         }
+        if self.container_termination is not None:
+            out["container_termination"] = dict(self.container_termination)
+        if self.operational_error is not None:
+            out["operational_error"] = dict(self.operational_error)
+        return out
+
+    def to_checkpoint_dict(self) -> Dict[str, Any]:
+        """Full lossless serialization for per-batch resume checkpointing."""
+        return {
+            "batch_id": self.batch_id,
+            "parent_group_id": self.parent_group_id,
+            "status": self.status.value,
+            "attempts": self.attempts,
+            "submitted_template_ids": list(self.submitted_template_ids),
+            "submitted_target_count": self.submitted_target_count,
+            "submitted_pairs_count": self.submitted_pairs_count,
+            "verified_executed_template_ids": list(self.verified_executed_template_ids),
+            "verified_errored_template_ids": list(self.verified_errored_template_ids),
+            "matched_template_ids": list(self.matched_template_ids),
+            "unverified_template_ids": list(self.unverified_template_ids),
+            "runtime_blocked_inputs": list(self.runtime_blocked_inputs),
+            "loaded_templates_reported": self.loaded_templates_reported,
+            "requests_reported": self.requests_reported,
+            "container_exit_code": self.container_exit_code,
+            "duration_seconds": self.duration_seconds,
+            "finding_count": self.finding_count,
+            "artifact_classification": self.artifact_classification,
+            "redacted_artifact_paths": dict(self.redacted_artifact_paths),
+            "raw_artifact_paths": dict(self.raw_artifact_paths),
+            "artifact_metadata": dict(self.artifact_metadata),
+            "errors": list(self.errors),
+            "evidence_complete": bool(self.evidence_complete),
+            "container_termination": dict(self.container_termination) if self.container_termination is not None else None,
+            "operational_error": dict(self.operational_error) if self.operational_error is not None else None,
+        }
+
+    @classmethod
+    def from_checkpoint_dict(cls, d: Dict[str, Any]) -> "BatchExecutionEvidence":
+        return cls(
+            batch_id=str(d["batch_id"]),
+            parent_group_id=str(d["parent_group_id"]),
+            status=BatchExecutionStatus(str(d["status"])),
+            attempts=int(d.get("attempts") or 0),
+            submitted_template_ids=list(d.get("submitted_template_ids") or []),
+            submitted_target_count=int(d.get("submitted_target_count") or 0),
+            submitted_pairs_count=int(d.get("submitted_pairs_count") or 0),
+            verified_executed_template_ids=list(d.get("verified_executed_template_ids") or []),
+            verified_errored_template_ids=list(d.get("verified_errored_template_ids") or []),
+            matched_template_ids=list(d.get("matched_template_ids") or []),
+            unverified_template_ids=list(d.get("unverified_template_ids") or []),
+            runtime_blocked_inputs=list(d.get("runtime_blocked_inputs") or []),
+            loaded_templates_reported=d.get("loaded_templates_reported"),
+            requests_reported=d.get("requests_reported"),
+            container_exit_code=d.get("container_exit_code"),
+            duration_seconds=float(d.get("duration_seconds") or 0.0),
+            finding_count=int(d.get("finding_count") or 0),
+            artifact_classification=str(d.get("artifact_classification") or "ephemeral_only"),
+            redacted_artifact_paths=dict(d.get("redacted_artifact_paths") or {}),
+            raw_artifact_paths=dict(d.get("raw_artifact_paths") or {}),
+            artifact_metadata=dict(d.get("artifact_metadata") or {}),
+            errors=list(d.get("errors") or []),
+            evidence_complete=bool(d.get("evidence_complete", False)),
+            container_termination=dict(d["container_termination"]) if isinstance(d.get("container_termination"), dict) else None,
+            operational_error=dict(d["operational_error"]) if isinstance(d.get("operational_error"), dict) else None,
+        )
+
+
+def _is_readonly_filesystem(path: str) -> bool:
+    """Returns True strictly on POSIX read-only mounts (never skips live scan on Windows or writable FS)."""
+    if not hasattr(os, "statvfs") or not hasattr(os, "ST_RDONLY"):
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except Exception:
+        return False
+
+
+def _compute_batch_resume_fingerprint(
+    batch: "ExecutionBatchSpec",
+    contract: "NucleiExecutionContract",
+) -> str:
+    """Deterministic SHA-256 fingerprint binding a batch checkpoint to exact template hashes, flags & targets."""
+    payload = {
+        "repository_version_id": str(contract.repository_version_id or ""),
+        "repository_snapshot_hash": str(contract.repository_snapshot_hash or ""),
+        "protocols": sorted(str(p).lower() for p in (batch.protocols or [])),
+        "input_type": str(batch.input_type or ""),
+        "nuclei_input_mode": str(batch.nuclei_input_mode or ""),
+        "is_dast": bool(batch.is_dast),
+        "requires_headless": bool(batch.requires_headless),
+        "required_flags": list(batch.required_flags or []),
+        "template_hashes": sorted((str(k), str(v)) for k, v in (batch.template_hashes or {}).items()),
+        "target_input_keys": sorted(str(ti.get("input_key") or ti.get("input") or "") for ti in (batch.target_inputs or [])),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    import hashlib as _hashlib
+    return _hashlib.sha256(raw).hexdigest()
 
 
 @dataclass
@@ -1063,6 +1634,7 @@ class ExecutionRunResult:
     egress_isolation_enforced: bool = False
     egress_verification_detail: str = ""
     errors: List[str] = field(default_factory=list)
+    total_errors_count: Optional[int] = None
     redacted_artifacts_dir: Optional[str] = None
     # Deprecated alias retained solely for backward attribute visibility (never stores unredacted raw outputs).
     raw_output_preserved_dir: Optional[str] = None
@@ -1407,6 +1979,23 @@ class ExecutionSecurityValidator:
         ctx = contract.context
         ctx.validate()
 
+        if str(ctx.authorization_mode or "public").strip().lower() == "local_lab":
+            status_json_path = os.path.join(ctx.session_dir, "status.json")
+            if os.path.isfile(status_json_path):
+                from core.session import get_session_execution_context
+                sess_ctx = get_session_execution_context(ctx.session_dir)
+                if str(sess_ctx.get("authorization_mode") or "").strip().lower() != "local_lab":
+                    raise ExecutionSecurityError(
+                        "ExecutionContext authorization_mode='local_lab' rejected: session execution context is not local_lab."
+                    )
+            else:
+                from core.target_validator import evaluate_target_policy
+                pol_dec = evaluate_target_policy(ctx.primary_target, check_dns=False, verify_lab_network=False)
+                if pol_dec.authorization.authorization_mode != "local_lab":
+                    raise ExecutionSecurityError(
+                        "ExecutionContext authorization_mode='local_lab' rejected: target is not authorized as local_lab."
+                    )
+
         if ctx.auth_vars_context is not None:
             av_owner = getattr(ctx.auth_vars_context, "owner_id", None)
             if str(av_owner or "") != str(ctx.owner_id):
@@ -1439,16 +2028,49 @@ class ExecutionSecurityValidator:
                 )
 
         # Verify DB ScanSessions ownership and cancellation status when available
+        # Retry once after rollback on transient idle-connection disconnects (pool_pre_ping re-checks out a fresh socket).
         session_row = None
-        try:
-            session_row = db.execute(
-                select(ScanSessions).where(ScanSessions.scan_id == ctx.scan_job_id)
-            ).scalar_one_or_none()
-        except Exception as exc:
-            if ctx.require_db_scan_session:
-                raise ExecutionAuthorizationError(
-                    f"Failed verifying trusted DB ScanSessions record for {ctx.scan_job_id!r}: {exc}"
-                ) from exc
+        for _db_attempt in range(2):
+            try:
+                session_row = db.execute(
+                    select(ScanSessions).where(ScanSessions.scan_id == ctx.scan_job_id)
+                ).scalar_one_or_none()
+                break
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
+                _is_transient_db = False
+                try:
+                    from sqlalchemy.exc import DBAPIError, DisconnectionError, OperationalError
+                    if isinstance(exc, (OperationalError, DisconnectionError)):
+                        _is_transient_db = True
+                    elif isinstance(exc, DBAPIError) and bool(getattr(exc, "connection_invalidated", False)):
+                        _is_transient_db = True
+                except Exception:
+                    _is_transient_db = False
+                if not _is_transient_db:
+                    _msg_low = str(exc).lower()
+                    _is_transient_db = any(
+                        tok in _msg_low
+                        for tok in (
+                            "server closed the connection unexpectedly",
+                            "connection already closed",
+                            "connection reset by peer",
+                            "broken pipe",
+                            "ssl syscall error",
+                        )
+                    )
+                if _db_attempt == 0 and _is_transient_db:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    continue
+                if ctx.require_db_scan_session:
+                    raise ExecutionAuthorizationError(
+                        f"Failed verifying trusted DB ScanSessions record for {ctx.scan_job_id!r}: {exc}"
+                    ) from exc
+                break
 
         if ctx.require_db_scan_session and session_row is None:
             raise ExecutionAuthorizationError(
@@ -1456,6 +2078,10 @@ class ExecutionSecurityValidator:
             )
 
         if session_row is not None:
+            if ctx.require_db_scan_session and session_row.owner_id is None:
+                raise ExecutionAuthorizationError(
+                    f"ScanSessions owner_id is null for {ctx.scan_job_id!r}; unowned execution is blocked."
+                )
             if session_row.owner_id is not None and str(session_row.owner_id) != str(ctx.owner_id):
                 raise ExecutionAuthorizationError(
                     f"ScanSessions owner mismatch for {ctx.scan_job_id!r}."
@@ -1476,6 +2102,14 @@ class ExecutionSecurityValidator:
                 )
 
         # Independently check every planned group template path and target host against trusted context scopes & SSRF
+        cached_seq_exec_ctx: Optional[Dict[str, Any]] = None
+        if ctx.scan_mode == ScanMode.SEQUENTIAL.value and ctx.session_dir and os.path.isdir(ctx.session_dir):
+            try:
+                from core.session import get_session_execution_context
+                cached_seq_exec_ctx = get_session_execution_context(ctx.session_dir)
+            except Exception:
+                cached_seq_exec_ctx = None
+        checked_hosts: Set[str] = set()
         for grp in contract.planned_execution_groups:
             for tid, tp in (grp.template_paths or {}).items():
                 tp_s = str(tp or "")
@@ -1494,16 +2128,16 @@ class ExecutionSecurityValidator:
                             f"Control characters in target input field {fk!r} rejected pre-execution."
                         )
                     h = _extract_host(raw_s)
-                    if not h:
+                    if not h or h in checked_hosts:
                         continue
                     if not _host_matches_scope(h, trusted_scopes):
                         raise ExecutionSecurityError(
                             f"Target host {h!r} unauthorized under trusted ExecutionContext.authorized_scopes."
                         )
-                    if not (ctx.allow_loopback_for_tests and _is_loopback_host(h)):
-                        ok_s, s_msg = is_safe_host_or_ip(h)
-                        if not ok_s:
-                            raise ExecutionSecurityError(f"Live SSRF validation blocked host {h!r}: {s_msg}")
+                    ok_s, s_msg = _verify_execution_host(h, ctx, cached_exec_ctx=cached_seq_exec_ctx)
+                    if not ok_s:
+                        raise ExecutionSecurityError(f"Live SSRF validation blocked host {h!r}: {s_msg}")
+                    checked_hosts.add(h)
                 for nep in (ti.get("network_endpoints") or []):
                     nep_s = str(nep)
                     if any(ch in nep_s for ch in ("\n", "\r", "\x00")):
@@ -1511,15 +2145,15 @@ class ExecutionSecurityValidator:
                             "Control characters in multi-protocol network_endpoints rejected pre-execution."
                         )
                     nh = _extract_host(nep_s)
-                    if nh:
+                    if nh and nh not in checked_hosts:
                         if not _host_matches_scope(nh, trusted_scopes):
                             raise ExecutionSecurityError(
                                 f"Multi-protocol endpoint host {nh!r} outside trusted authorized_scopes."
                             )
-                        if not (ctx.allow_loopback_for_tests and _is_loopback_host(nh)):
-                            ok_s, s_msg = is_safe_host_or_ip(nh)
-                            if not ok_s:
-                                raise ExecutionSecurityError(f"Live SSRF validation blocked endpoint {nh!r}: {s_msg}")
+                        ok_s, s_msg = _verify_execution_host(nh, ctx, cached_exec_ctx=cached_seq_exec_ctx)
+                        if not ok_s:
+                            raise ExecutionSecurityError(f"Live SSRF validation blocked endpoint {nh!r}: {s_msg}")
+                        checked_hosts.add(nh)
 
     def validate(
         self,
@@ -1552,6 +2186,8 @@ class ExecutionSecurityValidator:
                 active_db = SessionLocal()
                 owns_db = True
             except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
                 raise RepositoryUnavailableError(
                     f"Cannot verify trusted catalog repository state: {exc}"
                 ) from exc
@@ -1592,19 +2228,39 @@ class ExecutionSecurityValidator:
                         db=active_db,
                         verify_live_headless=verify_live_headless,
                         headless_service=self._headless_service,
+                        session_dir=ctx.session_dir,
                     )[1]["trusted_snapshot_dir"],
                     None,
                 )
                 # Pre-execution operational safety, scope & active-exploitation recheck (Correction B parity)
-                seq_av_svc = AuthVarsReadinessService(snapshot_dir=str(trusted_seq_snap))
+                seq_verified_stat_map = get_verified_snapshot_stat_map(
+                    contract.repository_version_id,
+                    contract.repository_snapshot_hash,
+                    str(trusted_seq_snap),
+                )
+                seq_av_svc = AuthVarsReadinessService(
+                    snapshot_dir=str(trusted_seq_snap),
+                    precomputed_stat_map=seq_verified_stat_map,
+                )
                 seq_auth_ctx = ctx.auth_vars_context or AuthVarsContext(
                     scan_mode=ScanMode.SEQUENTIAL.value,
                     owner_id=ctx.owner_id,
                     bound_target=ctx.primary_target,
                     authorized_scopes=ctx.authorized_scopes,
                     allow_loopback_for_tests=ctx.allow_loopback_for_tests,
+                    session_dir=ctx.session_dir,
                 )
-                for entry in contract.planned_templates:
+                total_seq_t = len(contract.planned_templates)
+                for e_idx, entry in enumerate(contract.planned_templates):
+                    if e_idx % 200 == 0:
+                        check_active_lifecycle(ctx.scan_job_id)
+                        report_lifecycle_progress(
+                            ctx.scan_job_id,
+                            stage="phase3_vulnerabilities",
+                            tool="nuclei_validation",
+                            work_done=e_idx + 1,
+                            work_total=total_seq_t,
+                        )
                     av_req = seq_av_svc.inspect_template(
                         template_id=entry.template_id,
                         relative_path=entry.relative_path,
@@ -1638,6 +2294,130 @@ class ExecutionSecurityValidator:
             if owns_db and active_db is not None:
                 active_db.close()
 
+    def verify_post_egress_integrity(
+        self,
+        contract: NucleiExecutionContract,
+        trusted_snapshot_dir: str,
+        db: Optional[Session] = None,
+        verify_template_hashes: bool = True,
+        verify_full_snapshot_tree: bool = False,
+        verify_live_headless: bool = True,
+    ) -> None:
+        """
+        Run only the heavy post-egress integrity checks (snapshot tree, template SHA-256 hashes,
+        and live headless readiness) WITHOUT repeating the full DB/manifest/AuthVars validation pass.
+        """
+        ctx = contract.context
+        trusted_snap = os.path.realpath(trusted_snapshot_dir)
+
+        if verify_full_snapshot_tree:
+            ok_snap, snap_info = verify_snapshot_integrity(contract.repository_version_id, db=db)
+            if not ok_snap:
+                raise PlanIntegrityError(f"Snapshot tree integrity verification failed: {snap_info}")
+
+        if verify_template_hashes:
+            verified_stat_map = get_verified_snapshot_stat_map(
+                contract.repository_version_id,
+                contract.repository_snapshot_hash,
+                trusted_snap,
+            )
+            live_stat_map: Optional[Dict[str, Tuple[int, int]]] = None
+            if verified_stat_map is not None:
+                if verify_full_snapshot_tree:
+                    live_stat_map = verified_stat_map
+                elif (
+                    len(contract.planned_templates) > 64
+                    and _is_readonly_filesystem(trusted_snap)
+                    and is_snapshot_recently_verified(
+                        contract.repository_version_id,
+                        contract.repository_snapshot_hash,
+                        trusted_snap,
+                        max_age_seconds=600.0,
+                    )
+                ):
+                    live_stat_map = verified_stat_map
+                elif len(contract.planned_templates) > 64:
+                    live_stat_map = scan_snapshot_live_stat_map(trusted_snap)
+            hash_candidates: List[Tuple[str, str, str]] = []
+            for entry in contract.planned_templates:
+                rel_norm = (entry.relative_path or "").replace("\\", "/")
+                if (
+                    not rel_norm
+                    or any(ch in rel_norm for ch in ("\x00", "\r", "\n"))
+                    or os.path.isabs(rel_norm)
+                    or ".." in rel_norm.split("/")
+                ):
+                    raise PlanIntegrityError(f"Unsafe template relative_path: {entry.relative_path!r}")
+                matched_verified = False
+                if live_stat_map is not None and verified_stat_map is not None:
+                    cur_stat = live_stat_map.get(rel_norm)
+                    if cur_stat is None:
+                        full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                        if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                            raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                        hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+                        continue
+                    expected_stat = verified_stat_map.get(rel_norm)
+                    is_aged = (time.time_ns() - cur_stat[1]) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                    if expected_stat is not None and cur_stat == expected_stat and is_aged:
+                        matched_verified = True
+                    else:
+                        full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                        if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                            raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                        hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+                    continue
+
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped planned template on disk: {entry.relative_path!r}")
+                if verified_stat_map is not None:
+                    expected_stat = verified_stat_map.get(rel_norm)
+                    if expected_stat is not None:
+                        try:
+                            st = os.stat(full_t)
+                            cur_mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                            cur_stat = (int(st.st_size), cur_mtime_ns)
+                            is_aged = (time.time_ns() - cur_mtime_ns) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS
+                            if cur_stat == expected_stat and is_aged:
+                                matched_verified = True
+                        except OSError:
+                            matched_verified = False
+                if not matched_verified:
+                    hash_candidates.append((entry.template_id, full_t, entry.content_hash))
+
+            if hash_candidates:
+                max_workers = min(8, os.cpu_count() or 4)
+                if len(hash_candidates) <= 32 or max_workers <= 1:
+                    for tid, full_t, exp_h in hash_candidates:
+                        actual_h = _compute_sha256_file_local(full_t)
+                        if actual_h != exp_h:
+                            raise PlanIntegrityError(
+                                f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                            )
+                else:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        paths = [fp for _, fp, _ in hash_candidates]
+                        for (tid, _, exp_h), actual_h in zip(hash_candidates, pool.map(_compute_sha256_file_local, paths)):
+                            if actual_h != exp_h:
+                                raise PlanIntegrityError(
+                                    f"Template content hash mismatch for {tid}: expected={exp_h}, actual={actual_h}"
+                                )
+
+        any_group_requires_headless = any(bool(g.requires_headless) for g in contract.planned_execution_groups)
+        if any_group_requires_headless and verify_live_headless:
+            if not bool(contract.execution_requirements.get("headless_available", False)):
+                raise PlanIntegrityError("Plan includes headless execution group while headless_available=False.")
+            check_active_lifecycle(ctx.scan_job_id)
+            hl_svc = self._headless_service
+            has_fresh_hl = bool(hasattr(hl_svc, "has_fresh_ready_report") and hl_svc.has_fresh_ready_report())
+            hl_rep = hl_svc.check_readiness(force_refresh=not has_fresh_hl)
+            check_active_lifecycle(ctx.scan_job_id)
+            if not bool(getattr(hl_rep, "ready", False)):
+                raise PlanIntegrityError(
+                    f"Headless runtime readiness failed at execution time: {getattr(hl_rep, 'blocking_reasons', [])}"
+                )
+
     def _validate_independent_contract(
         self,
         contract: NucleiExecutionContract,
@@ -1649,6 +2429,8 @@ class ExecutionSecurityValidator:
         try:
             ver_rec = get_version(contract.repository_version_id, db=db)
         except Exception as exc:
+            if is_lifecycle_abort_exception(exc):
+                raise
             raise RepositoryUnavailableError(f"Trusted repository version lookup failed: {exc}") from exc
 
         if ver_rec is None:
@@ -1702,8 +2484,25 @@ class ExecutionSecurityValidator:
         ).scalars().all()
         db_map = {str(r.template_id): r for r in rows}
 
-        auth_svc = AuthVarsReadinessService(snapshot_dir=trusted_snap)
-        dast_svc = DastReadinessService(snapshot_dir=trusted_snap)
+        ind_verified_stat_map = get_verified_snapshot_stat_map(
+            contract.repository_version_id,
+            contract.repository_snapshot_hash,
+            trusted_snap,
+        )
+        ind_live_stat_map: Optional[Dict[str, Tuple[int, int]]] = None
+        if verify_template_hashes and ind_verified_stat_map is not None:
+            if verify_full_snapshot_tree:
+                ind_live_stat_map = ind_verified_stat_map
+            elif len(planned_map) > 64:
+                ind_live_stat_map = scan_snapshot_live_stat_map(trusted_snap)
+        auth_svc = AuthVarsReadinessService(
+            snapshot_dir=trusted_snap,
+            precomputed_stat_map=ind_verified_stat_map,
+        )
+        dast_svc = DastReadinessService(
+            snapshot_dir=trusted_snap,
+            precomputed_stat_map=ind_verified_stat_map,
+        )
         ind_auth_ctx = contract.context.auth_vars_context or AuthVarsContext(
             scan_mode=ScanMode.INDEPENDENT.value,
             owner_id=contract.context.owner_id,
@@ -1729,15 +2528,34 @@ class ExecutionSecurityValidator:
                 raise ExecutionSecurityError(f"Catalog tags on {tid!r} contain restricted operational tag.")
 
             rel_norm = (entry.relative_path or "").replace("\\", "/")
-            if not rel_norm or os.path.isabs(rel_norm) or ".." in rel_norm.split("/"):
+            if (
+                not rel_norm
+                or any(ch in rel_norm for ch in ("\x00", "\r", "\n"))
+                or os.path.isabs(rel_norm)
+                or ".." in rel_norm.split("/")
+            ):
                 raise PlanIntegrityError(f"Unsafe template relative_path: {entry.relative_path!r}")
-            full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
-            if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
-                raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
-            if verify_template_hashes:
-                h_actual = _compute_sha256_file_local(full_t)
-                if h_actual != entry.content_hash:
-                    raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
+            if ind_live_stat_map is not None and ind_verified_stat_map is not None:
+                cur_stat = ind_live_stat_map.get(rel_norm)
+                exp_stat = ind_verified_stat_map.get(rel_norm)
+                if cur_stat is not None and exp_stat is not None and cur_stat == exp_stat and (time.time_ns() - cur_stat[1]) > _SNAPSHOT_CACHE_MTIME_SAFETY_NS:
+                    pass
+                else:
+                    full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                    if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                        raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
+                    if verify_template_hashes:
+                        h_actual = _compute_sha256_file_local(full_t)
+                        if h_actual != entry.content_hash:
+                            raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
+            else:
+                full_t = os.path.realpath(os.path.join(trusted_snap, entry.relative_path))
+                if not full_t.startswith(trusted_snap + os.sep) or not os.path.isfile(full_t):
+                    raise PlanIntegrityError(f"Missing or escaped template file on disk: {entry.relative_path!r}")
+                if verify_template_hashes:
+                    h_actual = _compute_sha256_file_local(full_t)
+                    if h_actual != entry.content_hash:
+                        raise PlanIntegrityError(f"Content hash mismatch for {tid!r}.")
 
             # Shared Auth/Vars, Scope & Safety readiness check (exact parity with Sequential mode)
             auth_req = auth_svc.inspect_template(
@@ -1880,13 +2698,26 @@ class BatchPlanner:
             if not t_ids or not t_inputs:
                 continue
 
-            max_t = policy.max_templates_per_batch
+            if grp.requires_headless:
+                # Headless/DAST-headless batches run real Chromium per target; cap pairs tightly so every batch finishes
+                # and checkpoints well inside `batch_timeout_seconds`, while leaving small groups (<=350 pairs) untouched.
+                eff_max_pairs = min(policy.max_pairs_per_batch, policy.max_headless_pairs_per_batch)
+                eff_target_span = min(len(t_inputs), policy.max_targets_per_batch)
+                pairs_bounded_templates = max(1, eff_max_pairs // max(1, eff_target_span))
+                max_t = min(
+                    policy.max_templates_per_batch,
+                    policy.max_headless_templates_per_batch,
+                    pairs_bounded_templates,
+                )
+            else:
+                eff_max_pairs = policy.max_pairs_per_batch
+                max_t = policy.max_templates_per_batch
             t_chunks = [t_ids[i : i + max_t] for i in range(0, len(t_ids), max_t)]
 
             batch_num = 0
             for t_chunk in t_chunks:
-                # Choose target slice size so `len(t_chunk) * len(tgt_chunk) <= max_pairs_per_batch`
-                pairs_bounded_targets = max(1, policy.max_pairs_per_batch // len(t_chunk))
+                # Choose target slice size so `len(t_chunk) * len(tgt_chunk) <= eff_max_pairs`
+                pairs_bounded_targets = max(1, eff_max_pairs // len(t_chunk))
                 max_u = min(policy.max_targets_per_batch, pairs_bounded_targets)
                 u_chunks = [t_inputs[j : j + max_u] for j in range(0, len(t_inputs), max_u)]
 
@@ -2013,8 +2844,9 @@ class SharedCancellationCoordinator:
             try:
                 if self._external_check(scan_job_id):
                     return True, "external_cancellation_signal"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         if self._db is not None:
             try:
@@ -2023,8 +2855,9 @@ class SharedCancellationCoordinator:
                 ).scalar_one_or_none()
                 if row and str(row).lower() in ("stopped", "cancelled"):
                     return True, f"db_scan_session_status:{row}"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         rc = self._get_redis()
         if rc is not None:
@@ -2033,13 +2866,35 @@ class SharedCancellationCoordinator:
                 if val is not None:
                     decoded = val.decode("utf-8", errors="replace") if isinstance(val, bytes) else str(val)
                     return True, decoded or "redis_cancellation_signal"
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_lifecycle_abort_exception(exc):
+                    raise
 
         if is_scan_cancelled(scan_job_id):
             return True, "runner_in_process_cancelled"
 
         return False, None
+
+    def check_lifecycle_abort(
+        self,
+        scan_job_id: str,
+        lease_manager: Optional[Any] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Evaluates user cancellation, lease ownership loss, and stall state distinctly
+        without ever conflating stall/ownership_lost with user cancellation.
+        """
+        lm = lease_manager or get_active_lease_manager(scan_job_id)
+        if lm is not None:
+            if lm.lease.ownership_lost or not lm.has_ownership():
+                return "ownership_lost", lm.lease.loss_reason or "ownership_lost"
+            abort_kind, abort_reason = lm.get_abort_state()
+            if abort_kind == "stalled":
+                return "stalled", abort_reason or "stalled"
+        canc, c_reason = self.is_cancelled(scan_job_id)
+        if canc:
+            return "cancelled", c_reason or "cancelled"
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -2063,6 +2918,7 @@ class ContainerRunRequest:
     egress_isolation_mode: str = "unrestricted_bridge"
     egress_verification_proof: Optional[str] = None
     required_protocols: Tuple[str, ...] = ()
+    execution_attempt_id: Optional[str] = None
 
 
 @dataclass
@@ -2074,6 +2930,13 @@ class ContainerRunResult:
     cancelled: bool = False
     duration_seconds: float = 0.0
     error_message: Optional[str] = None
+    container_id: Optional[str] = None
+    oom_killed: Optional[bool] = None
+    ownership_lost: bool = False
+    termination_reason: Optional[str] = None
+    cleanup_status: Optional[str] = None
+    container_termination: Optional[Dict[str, Any]] = None
+    operational_error: Optional[Dict[str, Any]] = None
 
 
 class ContainerExecutionBackend(Protocol):
@@ -2165,29 +3028,75 @@ class HardenedDockerBackend:
             except Exception:
                 docker_ok = False
         if not docker_ok:
+            dep_err = classify_operational_error(
+                dependency_missing=True,
+                error_message="Docker daemon unavailable or inaccessible.",
+            )
             return ContainerRunResult(
                 returncode=125,
                 stdout="",
                 stderr="",
                 error_message="Docker daemon unavailable or inaccessible.",
+                termination_reason="runtime_dependency_missing",
+                cleanup_status="not_created",
+                operational_error=dep_err.to_dict(),
             )
 
         cancelled, c_reason = cancellation.is_cancelled(request.scan_job_id)
         if cancelled:
+            can_err = classify_operational_error(cancelled=True, error_message=c_reason or "cancelled")
             return ContainerRunResult(
                 returncode=130,
                 stdout="",
                 stderr="",
                 cancelled=True,
                 error_message=c_reason or "cancelled",
+                termination_reason="user_cancellation",
+                cleanup_status="not_created",
+                operational_error=can_err.to_dict(),
+            )
+
+        lm = get_active_lease_manager(request.scan_job_id)
+        if lm is not None:
+            lm.assert_healthy()
+
+        dcmd = get_docker_cmd()
+        tool_prof = "nuclei_headless" if request.requires_headless else "nuclei"
+        adm = GLOBAL_RESOURCE_MANAGER.admit_and_reserve(
+            allocation_id=request.container_name,
+            image=request.docker_image,
+            volume_dir=request.output_dir,
+            tool_profile=tool_prof,
+            scan_id=request.scan_job_id,
+            docker_cmd=dcmd,
+        )
+        if not adm.admitted:
+            err_msg = f"Insufficient runtime resources for nuclei_batch: {adm.reason}"
+            return ContainerRunResult(
+                returncode=125,
+                stdout="",
+                stderr="",
+                error_message=err_msg,
+                termination_reason="resource_exhaustion",
+                cleanup_status="not_created",
+                operational_error=(adm.operational_error.to_dict() if adm.operational_error else None),
             )
 
         start_ts = time.monotonic()
+        started_at_iso = datetime.now(timezone.utc).isoformat()
         proc: Optional[subprocess.Popen] = None
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         last_activity = [start_ts]
+        last_progress = [start_ts]
+        last_requests = [0]
+        last_matched = [0]
+        last_percent = [-1]
+        last_norm_line = [""]
+        repeat_count = [0]
+        error_spam_active = [False]
         act_lock = threading.Lock()
+        finalized = False
 
         def _drain(stream, sink: List[str]) -> None:
             if stream is None:
@@ -2195,8 +3104,64 @@ class HardenedDockerBackend:
             try:
                 for line in iter(stream.readline, ""):
                     sink.append(line)
-                    with act_lock:
-                        last_activity[0] = time.monotonic()
+                    now_l = time.monotonic()
+                    s_line = line.strip()
+                    handled_stats = False
+                    if s_line.startswith("{") and s_line.endswith("}"):
+                        try:
+                            obj = json.loads(s_line)
+                            if isinstance(obj, dict) and ("requests" in obj or "matched" in obj or "percent" in obj):
+                                handled_stats = True
+                                req_n = int(float(obj.get("requests") or 0))
+                                mat_n = int(float(obj.get("matched") or 0))
+                                pct_n = int(float(obj.get("percent") or -1))
+                                advanced = False
+                                with act_lock:
+                                    last_activity[0] = now_l
+                                    if req_n > last_requests[0] or mat_n > last_matched[0] or pct_n > last_percent[0]:
+                                        last_requests[0] = max(last_requests[0], req_n)
+                                        last_matched[0] = max(last_matched[0], mat_n)
+                                        last_percent[0] = max(last_percent[0], pct_n)
+                                        last_progress[0] = now_l
+                                        error_spam_active[0] = False
+                                        repeat_count[0] = 0
+                                        advanced = True
+                                if lm is not None:
+                                    if advanced:
+                                        lm.record_progress(
+                                            stage="phase3_vulnerabilities",
+                                            tool="nuclei",
+                                            work_done=req_n,
+                                            state="progressing",
+                                        )
+                                    else:
+                                        lm.record_liveness(state="running_silent")
+                        except Exception:
+                            handled_stats = False
+                    if not handled_stats:
+                        norm = _normalize_output_line_pattern(line)
+                        is_spam = False
+                        meaningful_line = False
+                        with act_lock:
+                            last_activity[0] = now_l
+                            if norm:
+                                if norm == last_norm_line[0]:
+                                    repeat_count[0] += 1
+                                else:
+                                    last_norm_line[0] = norm
+                                    repeat_count[0] = 1
+                                if repeat_count[0] >= 5 and (_looks_like_error_or_warning(line) or repeat_count[0] >= 12):
+                                    is_spam = True
+                                    error_spam_active[0] = True
+                                else:
+                                    error_spam_active[0] = False
+                                    last_progress[0] = now_l
+                                    meaningful_line = True
+                        if lm is not None:
+                            if is_spam:
+                                lm.record_error_noise()
+                            elif meaningful_line:
+                                lm.record_activity(is_meaningful_progress=True)
             except Exception:
                 pass
             finally:
@@ -2205,24 +3170,16 @@ class HardenedDockerBackend:
                 except Exception:
                     pass
 
-        def _force_kill_container() -> None:
+        def _stop_host_proc() -> None:
             if proc is not None:
                 try:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                subprocess.run(
-                    [get_docker_cmd(), "rm", "-f", request.container_name],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                )
-            except Exception:
-                pass
 
         try:
+            if lm is not None:
+                lm.assert_healthy()
             proc = subprocess.Popen(
                 request.docker_command,
                 stdin=subprocess.DEVNULL,
@@ -2235,6 +3192,8 @@ class HardenedDockerBackend:
             with RUNNER_LOCK:
                 _ACTIVE_PROCS.setdefault(request.scan_job_id, set()).add(proc)
                 _ACTIVE_CONTAINERS.setdefault(request.scan_job_id, set()).add(request.container_name)
+                if request.execution_attempt_id:
+                    _ACTIVE_ATTEMPT_PROCS.setdefault((request.scan_job_id, request.execution_attempt_id), set()).add(proc)
 
             t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
             t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
@@ -2247,7 +3206,24 @@ class HardenedDockerBackend:
             while proc.poll() is None:
                 c_hit, c_msg = cancellation.is_cancelled(request.scan_job_id)
                 if c_hit:
-                    _force_kill_container()
+                    _stop_host_proc()
+                    term_info, op_err = finalize_container_termination(
+                        container_name=request.container_name,
+                        tool_name="nuclei_batch",
+                        scan_id=request.scan_job_id,
+                        attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                        proc_returncode=130,
+                        cancelled=True,
+                        started_at_iso=started_at_iso,
+                        finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                        elapsed_seconds=time.monotonic() - start_ts,
+                        stderr="".join(stderr_chunks),
+                        error_message=c_msg or "cancelled",
+                        docker_cmd=dcmd,
+                        kill_first=True,
+                    )
+                    finalized = True
                     t_out.join(timeout=1.0)
                     t_err.join(timeout=1.0)
                     return ContainerRunResult(
@@ -2257,19 +3233,100 @@ class HardenedDockerBackend:
                         cancelled=True,
                         duration_seconds=time.monotonic() - start_ts,
                         error_message=c_msg,
+                        container_id=term_info.container_id,
+                        oom_killed=term_info.oom_killed,
+                        termination_reason=term_info.termination_reason,
+                        cleanup_status=term_info.cleanup_status,
+                        container_termination=term_info.to_dict(),
+                        operational_error=(op_err.to_dict() if op_err else None),
                     )
+
+                if lm is not None:
+                    try:
+                        lm.assert_healthy()
+                    except (OwnershipLostError, ScanStalledError, ScanCancelledException) as lc_exc:
+                        _stop_host_proc()
+                        is_own = isinstance(lc_exc, OwnershipLostError)
+                        is_stl = isinstance(lc_exc, ScanStalledError)
+                        is_can = isinstance(lc_exc, ScanCancelledException)
+                        term_info, op_err = finalize_container_termination(
+                            container_name=request.container_name,
+                            tool_name="nuclei_batch",
+                            scan_id=request.scan_job_id,
+                            attempt_id=request.execution_attempt_id,
+                            expected_role="nuclei_batch",
+                            proc_returncode=130 if is_can else None,
+                            timed_out=is_stl,
+                            cancelled=is_can,
+                            ownership_lost=is_own,
+                            started_at_iso=started_at_iso,
+                            finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                            elapsed_seconds=time.monotonic() - start_ts,
+                            stderr="".join(stderr_chunks),
+                            error_message=str(lc_exc),
+                            exception=lc_exc,
+                            docker_cmd=dcmd,
+                            kill_first=True,
+                        )
+                        finalized = True
+                        t_out.join(timeout=1.0)
+                        t_err.join(timeout=1.0)
+                        if is_can:
+                            return ContainerRunResult(
+                                returncode=130,
+                                stdout="".join(stdout_chunks),
+                                stderr="".join(stderr_chunks),
+                                cancelled=True,
+                                duration_seconds=time.monotonic() - start_ts,
+                                error_message=str(lc_exc),
+                                container_id=term_info.container_id,
+                                oom_killed=term_info.oom_killed,
+                                termination_reason=term_info.termination_reason,
+                                cleanup_status=term_info.cleanup_status,
+                                container_termination=term_info.to_dict(),
+                                operational_error=(op_err.to_dict() if op_err else None),
+                            )
+                        raise
 
                 now = time.monotonic()
                 if now - last_disk_check >= 3.0:
                     last_disk_check = now
                     cur_snap = _snapshot_dir_activity(request.output_dir)
-                    if cur_snap != prev_snap:
+                    if cur_snap[0] > prev_snap[0] or cur_snap[2] > prev_snap[2]:
                         prev_snap = cur_snap
                         with act_lock:
                             last_activity[0] = now
+                            last_progress[0] = now
+                            error_spam_active[0] = False
+                            repeat_count[0] = 0
+                        if lm is not None:
+                            lm.record_activity(is_meaningful_progress=True)
+                    else:
+                        with act_lock:
+                            spam_on = error_spam_active[0]
+                        if not spam_on and lm is not None:
+                            lm.record_liveness(state="running_silent")
 
                 if request.timeout_seconds > 0 and (now - start_ts) >= request.timeout_seconds:
-                    _force_kill_container()
+                    _stop_host_proc()
+                    to_msg = f"Batch hard timeout exceeded ({request.timeout_seconds}s)"
+                    term_info, op_err = finalize_container_termination(
+                        container_name=request.container_name,
+                        tool_name="nuclei_batch",
+                        scan_id=request.scan_job_id,
+                        attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                        proc_returncode=124,
+                        timed_out=True,
+                        started_at_iso=started_at_iso,
+                        finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                        elapsed_seconds=now - start_ts,
+                        stderr="".join(stderr_chunks),
+                        error_message=to_msg,
+                        docker_cmd=dcmd,
+                        kill_first=True,
+                    )
+                    finalized = True
                     t_out.join(timeout=1.0)
                     t_err.join(timeout=1.0)
                     return ContainerRunResult(
@@ -2278,14 +3335,38 @@ class HardenedDockerBackend:
                         stderr="".join(stderr_chunks),
                         timed_out=True,
                         duration_seconds=now - start_ts,
-                        error_message=f"Batch hard timeout exceeded ({request.timeout_seconds}s)",
+                        error_message=to_msg,
+                        container_id=term_info.container_id,
+                        oom_killed=term_info.oom_killed,
+                        termination_reason=term_info.termination_reason,
+                        cleanup_status=term_info.cleanup_status,
+                        container_termination=term_info.to_dict(),
+                        operational_error=(op_err.to_dict() if op_err else None),
                     )
 
                 if request.idle_timeout_seconds and request.idle_timeout_seconds > 0:
                     with act_lock:
                         idle_elapsed = now - last_activity[0]
                     if idle_elapsed >= request.idle_timeout_seconds:
-                        _force_kill_container()
+                        _stop_host_proc()
+                        idle_msg = f"Batch idle watchdog exceeded ({request.idle_timeout_seconds}s)"
+                        term_info, op_err = finalize_container_termination(
+                            container_name=request.container_name,
+                            tool_name="nuclei_batch",
+                            scan_id=request.scan_job_id,
+                            attempt_id=request.execution_attempt_id,
+                            expected_role="nuclei_batch",
+                            proc_returncode=124,
+                            timed_out=True,
+                            started_at_iso=started_at_iso,
+                            finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                            elapsed_seconds=now - start_ts,
+                            stderr="".join(stderr_chunks),
+                            error_message=idle_msg,
+                            docker_cmd=dcmd,
+                            kill_first=True,
+                        )
+                        finalized = True
                         t_out.join(timeout=1.0)
                         t_err.join(timeout=1.0)
                         return ContainerRunResult(
@@ -2294,7 +3375,13 @@ class HardenedDockerBackend:
                             stderr="".join(stderr_chunks),
                             timed_out=True,
                             duration_seconds=now - start_ts,
-                            error_message=f"Batch idle watchdog exceeded ({request.idle_timeout_seconds}s)",
+                            error_message=idle_msg,
+                            container_id=term_info.container_id,
+                            oom_killed=term_info.oom_killed,
+                            termination_reason=term_info.termination_reason,
+                            cleanup_status=term_info.cleanup_status,
+                            container_termination=term_info.to_dict(),
+                            operational_error=(op_err.to_dict() if op_err else None),
                         )
 
                 time.sleep(0.05 if (now - start_ts) < 2.0 else 0.3)
@@ -2303,30 +3390,120 @@ class HardenedDockerBackend:
             t_err.join(timeout=2.0)
             elapsed = time.monotonic() - start_ts
             rc = int(proc.returncode if proc.returncode is not None else 1)
+            raw_stderr = "".join(stderr_chunks)
+            raw_stdout = "".join(stdout_chunks)
             err_txt = None
             if rc != 0:
-                raw_err = ("".join(stderr_chunks) or "".join(stdout_chunks)).strip()
+                raw_err = (raw_stderr or raw_stdout).strip()
                 err_txt = f"Container exited with status {rc}: {raw_err[:400]}"
+            term_info, op_err = finalize_container_termination(
+                container_name=request.container_name,
+                tool_name="nuclei_batch",
+                scan_id=request.scan_job_id,
+                attempt_id=request.execution_attempt_id,
+                expected_role="nuclei_batch",
+                proc_returncode=rc,
+                timed_out=False,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=elapsed,
+                stderr=raw_stderr,
+                error_message=err_txt,
+                docker_cmd=dcmd,
+                kill_first=False,
+            )
+            finalized = True
             return ContainerRunResult(
                 returncode=rc,
-                stdout="".join(stdout_chunks),
-                stderr="".join(stderr_chunks),
+                stdout=raw_stdout,
+                stderr=raw_stderr,
                 duration_seconds=elapsed,
                 error_message=err_txt,
+                container_id=term_info.container_id,
+                oom_killed=term_info.oom_killed,
+                termination_reason=term_info.termination_reason,
+                cleanup_status=term_info.cleanup_status,
+                container_termination=term_info.to_dict(),
+                operational_error=(op_err.to_dict() if op_err else None),
             )
         except Exception as exc:
-            _force_kill_container()
+            _stop_host_proc()
+            if is_lifecycle_abort_exception(exc):
+                is_own = isinstance(exc, OwnershipLostError)
+                is_stl = isinstance(exc, ScanStalledError) or is_soft_time_limit_exception(exc)
+                is_can = isinstance(exc, ScanCancelledException)
+                finalize_container_termination(
+                    container_name=request.container_name,
+                    tool_name="nuclei_batch",
+                    scan_id=request.scan_job_id,
+                    attempt_id=request.execution_attempt_id,
+                    expected_role="nuclei_batch",
+                    proc_returncode=130 if is_can else None,
+                    timed_out=is_stl,
+                    cancelled=is_can,
+                    ownership_lost=is_own,
+                    started_at_iso=started_at_iso,
+                    finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                    elapsed_seconds=time.monotonic() - start_ts,
+                    stderr="".join(stderr_chunks),
+                    error_message=str(exc),
+                    exception=exc,
+                    docker_cmd=dcmd,
+                    kill_first=True,
+                )
+                finalized = True
+                raise
+            term_info, op_err = finalize_container_termination(
+                container_name=request.container_name,
+                tool_name="nuclei_batch",
+                scan_id=request.scan_job_id,
+                attempt_id=request.execution_attempt_id,
+                expected_role="nuclei_batch",
+                proc_returncode=1,
+                started_at_iso=started_at_iso,
+                finished_at_iso=datetime.now(timezone.utc).isoformat(),
+                elapsed_seconds=time.monotonic() - start_ts,
+                stderr="".join(stderr_chunks),
+                error_message=f"Docker invocation exception: {exc}",
+                exception=exc,
+                docker_cmd=dcmd,
+                kill_first=True,
+            )
+            finalized = True
             return ContainerRunResult(
                 returncode=1,
                 stdout="".join(stdout_chunks),
                 stderr="".join(stderr_chunks),
                 duration_seconds=time.monotonic() - start_ts,
                 error_message=f"Docker invocation exception: {exc}",
+                container_id=term_info.container_id,
+                oom_killed=term_info.oom_killed,
+                termination_reason=term_info.termination_reason,
+                cleanup_status=term_info.cleanup_status,
+                container_termination=term_info.to_dict(),
+                operational_error=(op_err.to_dict() if op_err else None),
             )
         finally:
+            if not finalized:
+                try:
+                    remove_container_safely(
+                        request.container_name,
+                        dcmd,
+                        expected_scan_id=request.scan_job_id,
+                        expected_attempt_id=request.execution_attempt_id,
+                        expected_role="nuclei_batch",
+                    )
+                except Exception:
+                    pass
+            GLOBAL_RESOURCE_MANAGER.release(request.container_name)
             if proc is not None:
                 with RUNNER_LOCK:
                     _ACTIVE_PROCS.get(request.scan_job_id, set()).discard(proc)
+                    if request.execution_attempt_id:
+                        key_a = (request.scan_job_id, request.execution_attempt_id)
+                        _ACTIVE_ATTEMPT_PROCS.get(key_a, set()).discard(proc)
+                        if key_a in _ACTIVE_ATTEMPT_PROCS and not _ACTIVE_ATTEMPT_PROCS[key_a]:
+                            _ACTIVE_ATTEMPT_PROCS.pop(key_a, None)
                     _ACTIVE_CONTAINERS.get(request.scan_job_id, set()).discard(request.container_name)
 
 
@@ -2394,15 +3571,14 @@ class RuntimeEnvironmentManager:
                     "reason": "resolved_protected_input_outside_scope",
                 })
                 continue
-            if not (context.allow_loopback_for_tests and _is_loopback_host(r_host)):
-                ok_s, s_msg = is_safe_host_or_ip(r_host)
-                if not ok_s:
-                    blocked.append({
-                        "input_key": ti.get("input_key"),
-                        "display_url": _detect_and_redact_sensitive_url(r_url)[0],
-                        "reason": f"resolved_protected_input_ssrf_blocked:{s_msg}",
-                    })
-                    continue
+            ok_s, s_msg = _verify_execution_host(r_host, context)
+            if not ok_s:
+                blocked.append({
+                    "input_key": ti.get("input_key"),
+                    "display_url": _detect_and_redact_sensitive_url(r_url)[0],
+                    "reason": f"resolved_protected_input_ssrf_blocked:{s_msg}",
+                })
+                continue
 
             headers = json.loads(resolved.get("headers_json") or "{}")
             cookies = json.loads(resolved.get("cookies_json") or "{}")
@@ -2446,6 +3622,7 @@ class RuntimeEnvironmentManager:
         runnable_inputs: Sequence[Dict[str, Any]],
         in_dir: str,
         trusted_snapshot_dir: str,
+        verified_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Tuple[str, str, str]:
         """
         Write read-only template list (`tpls.txt`) and input file (`targets.txt` or
@@ -2456,13 +3633,19 @@ class RuntimeEnvironmentManager:
         with open(tpl_file, "w", encoding="utf-8", newline="\n") as tf:
             for tid in batch.template_ids:
                 rel = batch.template_paths[tid].replace("\\", "/").lstrip("/")
-                if any(ch in rel for ch in ("\n", "\r", "\x00")):
-                    raise ExecutionSecurityError(f"Control characters in template path rejected: {tid!r}")
-                full_t = os.path.realpath(os.path.join(snap_real, rel))
-                if not full_t.startswith(snap_real + os.sep) or not os.path.isfile(full_t):
-                    raise ExecutionSecurityError(f"Template path outside trusted snapshot boundary: {rel!r}")
+                if (
+                    not rel
+                    or any(ch in rel for ch in ("\n", "\r", "\x00"))
+                    or os.path.isabs(rel)
+                    or ".." in rel.split("/")
+                ):
+                    raise ExecutionSecurityError(f"Control characters or unsafe template path rejected: {tid!r}")
+                if verified_stat_map is None or rel not in verified_stat_map:
+                    full_t = os.path.realpath(os.path.join(snap_real, rel))
+                    if not full_t.startswith(snap_real + os.sep) or not os.path.isfile(full_t):
+                        raise ExecutionSecurityError(f"Template path outside trusted snapshot boundary: {rel!r}")
                 tf.write(f"{_CONTAINER_TEMPLATES_MOUNT}/{rel}\n")
-        _restrict_owner_only_acl(tpl_file, is_dir=False)
+        _prepare_container_input_path(tpl_file, is_dir=False)
 
         if batch.nuclei_input_mode == "jsonl":
             tgt_name = "targets.jsonl"
@@ -2473,7 +3656,7 @@ class RuntimeEnvironmentManager:
                     if not isinstance(jrec, dict):
                         raise ExecutionConfigurationError(f"Missing jsonl_record for {batch.batch_id}")
                     uf.write(json.dumps(jrec, ensure_ascii=False) + "\n")
-            _restrict_owner_only_acl(tgt_path, is_dir=False)
+            _prepare_container_input_path(tgt_path, is_dir=False)
             return f"{_CONTAINER_INPUT_MOUNT}/tpls.txt", f"{_CONTAINER_INPUT_MOUNT}/{tgt_name}", "jsonl"
 
         tgt_name = "targets.txt"
@@ -2484,7 +3667,7 @@ class RuntimeEnvironmentManager:
                 if not inp_val or any(ch in inp_val for ch in ("\n", "\r", "\x00")):
                     raise ExecutionSecurityError(f"Invalid or control-character target input rejected in {batch.batch_id}")
                 uf.write(f"{inp_val}\n")
-        _restrict_owner_only_acl(tgt_path, is_dir=False)
+        _prepare_container_input_path(tgt_path, is_dir=False)
         return f"{_CONTAINER_INPUT_MOUNT}/tpls.txt", f"{_CONTAINER_INPUT_MOUNT}/{tgt_name}", "list"
 
     def build_container_request(
@@ -2499,6 +3682,7 @@ class RuntimeEnvironmentManager:
         auth_cfg_container_path: Optional[str] = None,
         timeout_seconds_override: Optional[int] = None,
         egress_verification: Optional[EgressVerificationResult] = None,
+        verified_stat_map: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> ContainerRunRequest:
         """Assemble a complete hardened `docker run` invocation for `batch`."""
         c_tpl_list, c_targets, _ = self._write_batch_files(
@@ -2506,6 +3690,7 @@ class RuntimeEnvironmentManager:
             runnable_inputs=runnable_inputs,
             in_dir=in_dir,
             trusted_snapshot_dir=trusted_snapshot_dir,
+            verified_stat_map=verified_stat_map,
         )
 
         # Build explicit, bounded CLI flags
@@ -2513,10 +3698,16 @@ class RuntimeEnvironmentManager:
         if not batch.requires_headless:
             nuclei_args.extend(["-no-stdin", "-duc", "-nc"])
 
+        cli_protocols = sorted({
+            "tcp" if str(p).strip().lower() == "network" else str(p).strip().lower()
+            for p in (batch.protocols or [])
+            if str(p).strip()
+        })
         nuclei_args.extend([
+            "-ud", _CONTAINER_TEMPLATES_MOUNT,
             "-l", c_targets,
             "-t", c_tpl_list,
-            "-pt", ",".join(batch.protocols),
+            "-pt", ",".join(cli_protocols),
             "-etags", ",".join(sorted(OPERATIONAL_RESTRICTED_TAGS)),
             "-ni",
             "-iv", "4",
@@ -2528,6 +3719,7 @@ class RuntimeEnvironmentManager:
             "-sj",
             "-si", "2",
             "-vv",
+            "-dc",
         ])
         if policy.enforce_signed_templates:
             nuclei_args.append("-dut")
@@ -2540,15 +3732,43 @@ class RuntimeEnvironmentManager:
             _is_loopback_host(_extract_host(str(ti.get("input") or "")))
             for ti in runnable_inputs
         )
-        if not (context.allow_loopback_for_tests and all_loopback):
+        # Restrict local/private RFC-1918 connections (`-lna`) strictly on public scans.
+        # Omit `-lna` ONLY for loopback unit tests OR verified internal `local_lab` networks
+        # backed by EgressIsolationVerifier + verified multi-protocol egress controller.
+        is_verified_isolated_lab = (
+            str(getattr(context, "authorization_mode", "public")).strip().lower() == "local_lab"
+            and egress_verification is not None
+            and egress_verification.verified
+            and egress_verification.network_mode not in ("bridge", "host", "default", "nat", "none")
+            and bool(egress_verification.docker_network_internal)
+            and bool(egress_verification.controller_verified)
+        )
+        is_verified_isolated_external = (
+            egress_verification is not None
+            and egress_verification.verified
+            and getattr(egress_verification, "controller_mode", "local_lab") == "external_scoped_egress"
+            and egress_verification.network_mode not in ("bridge", "host", "default", "nat", "none")
+            and bool(egress_verification.docker_network_internal)
+            and bool(egress_verification.controller_verified)
+        )
+        if (
+            not (context.allow_loopback_for_tests and all_loopback)
+            and not is_verified_isolated_lab
+            and not is_verified_isolated_external
+        ):
             nuclei_args.append("-lna")
+
+        # Bound max host errors proportionally (30..250) so transient single-template
+        # timeouts inside 1000-template batches do not prematurely abort the remaining batch.
+        bounded_mhe = max(30, min(250, int(batch.template_count or 30)))
+        nuclei_args.extend(["-mhe", str(bounded_mhe)])
 
         if batch.requires_headless:
             nuclei_args.extend([
                 "-rl", str(policy.rate_limit),
                 "-headc", str(policy.headless_concurrency),
                 "-hbs", str(policy.headless_bulk_size),
-                "-page-timeout", str(max(10, policy.request_timeout_seconds * 2)),
+                "-page-timeout", str(max(20, min(60, policy.request_timeout_seconds * 4))),
             ])
         else:
             nuclei_args.extend([
@@ -2565,10 +3785,35 @@ class RuntimeEnvironmentManager:
         )
         nuclei_args.extend(auth_flags)
 
-        # Defense-in-depth re-check of every generated CLI token
+        # Defense-in-depth re-check of every generated CLI token BEFORE adding trusted egress proxy/resolver args
         for tok in nuclei_args:
             if tok.startswith("-") and tok.lower() in FORBIDDEN_ENGINE_CLI_FLAGS:
                 raise ExecutionSecurityError(f"Generated forbidden CLI flag: {tok!r}")
+
+        hl_proxy_server: Optional[str] = None
+        if (
+            egress_verification is not None
+            and egress_verification.verified
+            and getattr(egress_verification, "controller_mode", "local_lab") == "external_scoped_egress"
+        ):
+            batch_protos = {str(p).strip().lower() for p in (batch.protocols or [])}
+            socks_ep = getattr(egress_verification, "socks5_proxy_endpoint", None)
+            http_ep = getattr(egress_verification, "http_proxy_endpoint", None)
+            dns_ep = getattr(egress_verification, "dns_resolver_endpoint", None)
+            if batch_protos & {"network", "ssl", "javascript", "websocket", "whois"}:
+                chosen_proxy = socks_ep or http_ep
+            else:
+                chosen_proxy = http_ep or socks_ep
+            if chosen_proxy:
+                nuclei_args.extend(["-p", chosen_proxy, "-pi"])
+            if (batch_protos & {"dns", "ssl", "network", "javascript", "whois"}) and dns_ep:
+                res_path = os.path.join(in_dir, "resolvers.txt")
+                with open(res_path, "w", encoding="utf-8", newline="\n") as rf:
+                    rf.write(f"{dns_ep}\n")
+                _prepare_container_input_path(res_path, is_dir=False)
+                nuclei_args.extend(["-r", f"{_CONTAINER_INPUT_MOUNT}/resolvers.txt"])
+            if batch.requires_headless and http_ep:
+                hl_proxy_server = http_ep
 
         container_name = f"ys_exec_{batch.batch_id}_{uuid.uuid4().hex[:6]}"
         if egress_verification is not None and egress_verification.verified:
@@ -2596,11 +3841,43 @@ class RuntimeEnvironmentManager:
             (out_dir, _CONTAINER_OUTPUT_MOUNT, "rw"),
         ]
 
+        act_ctx = get_active_execution_context()
+        attempt_id = (
+            str(act_ctx["attempt_id"])
+            if act_ctx.get("attempt_id") and act_ctx.get("scan_id") == context.scan_job_id
+            else None
+        )
+        batch_labels = {
+            "yemenscan.managed": "true",
+            "yemenscan.ephemeral": "true",
+            "yemenscan.role": "nuclei_batch",
+            "yemenscan.scan_id": context.scan_job_id,
+        }
+        if attempt_id:
+            batch_labels["yemenscan.attempt_id"] = attempt_id
+
+        cpu_env_name = "YEMENSCAN_TOOL_NUCLEI_HEADLESS_CPUS" if batch.requires_headless else "YEMENSCAN_TOOL_NUCLEI_CPUS"
+        eff_batch_cpu = self._hl_cfg.cpu_limit
+        raw_cpu_env = (os.getenv(cpu_env_name) or "").strip()
+        if raw_cpu_env:
+            try:
+                parsed_cpu = float(raw_cpu_env)
+            except ValueError as exc:
+                raise ExecutionConfigurationError(
+                    f"Invalid numeric CPU limit in {cpu_env_name}: {raw_cpu_env!r}"
+                ) from exc
+            if not (parsed_cpu > 0.0):
+                raise ExecutionConfigurationError(f"Invalid positive CPU limit in {cpu_env_name}: {raw_cpu_env!r}")
+            eff_batch_cpu = parsed_cpu
+
         dargs = build_hardened_docker_run_args(
             config=self._hl_cfg,
             volume_mounts=mounts,
             network_mode=net_mode,
             container_name=container_name,
+            extra_labels=batch_labels,
+            auto_remove=False,
+            cpu_limit=eff_batch_cpu,
         )
 
         if batch.requires_headless:
@@ -2609,6 +3886,7 @@ class RuntimeEnvironmentManager:
                 nuclei_args=nuclei_args,
                 config=self._hl_cfg,
                 authorized_scopes=scopes_for_chr,
+                proxy_server=hl_proxy_server,
             )
             docker_cmd = dargs + ["--entrypoint", "sh", NUCLEI_DOCKER_IMAGE, "-c", cdp_script]
         else:
@@ -2630,6 +3908,7 @@ class RuntimeEnvironmentManager:
             egress_isolation_mode=egress_mode,
             egress_verification_proof=egress_proof,
             required_protocols=tuple(sorted(str(p).lower() for p in batch.protocols)),
+            execution_attempt_id=attempt_id,
         )
 
 
@@ -2679,20 +3958,46 @@ class ResultEvidenceCollector:
         return origins, hosts
 
     @staticmethod
-    def _map_container_template_to_id(
-        tpl_path: str,
-        batch: ExecutionBatchSpec,
-    ) -> Optional[str]:
-        clean = (tpl_path or "").replace("\\", "/")
+    def _build_template_lookup(batch: ExecutionBatchSpec) -> Dict[str, str]:
+        lookup: Dict[str, str] = {}
         prefix = f"{_CONTAINER_TEMPLATES_MOUNT}/"
-        if clean.startswith(prefix):
-            rel = clean[len(prefix):]
-        else:
-            rel = clean.lstrip("/")
         for tid in batch.template_ids:
             rp = batch.template_paths[tid].replace("\\", "/").lstrip("/")
-            if rel == rp or clean.endswith("/" + rp) or os.path.basename(clean) == tid + ".yaml":
-                return tid
+            base = os.path.basename(rp)
+            stem = os.path.splitext(base)[0]
+            for key in (
+                rp,
+                f"{prefix}{rp}",
+                f"{tid}.yaml",
+                f"{tid}.yml",
+                base,
+                stem,
+                tid,
+                tid.lower(),
+            ):
+                if key and key not in lookup:
+                    lookup[key] = tid
+        return lookup
+
+    @classmethod
+    def _map_container_template_to_id(
+        cls,
+        tpl_path: str,
+        batch: ExecutionBatchSpec,
+        _lookup: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        clean = (tpl_path or "").strip().replace("\\", "/")
+        if not clean:
+            return None
+        lookup = _lookup if _lookup is not None else cls._build_template_lookup(batch)
+        prefix = f"{_CONTAINER_TEMPLATES_MOUNT}/"
+        rel = clean[len(prefix):] if clean.startswith(prefix) else clean.lstrip("/")
+        base = os.path.basename(clean)
+        stem = os.path.splitext(base)[0]
+        for cand in (clean, rel, base, stem, clean.lower(), stem.lower()):
+            hit = lookup.get(cand)
+            if hit:
+                return hit
         return None
 
     @staticmethod
@@ -2780,7 +4085,9 @@ class ResultEvidenceCollector:
 
         # 2. Parse individual `-tlog` execution traces
         trace_ok_tids: Set[str] = set()
-        trace_err_tids: Set[str] = set()
+        trace_hard_err_tids: Set[str] = set()
+        trace_port_closed_tids: Set[str] = set()
+        tpl_lookup = self._build_template_lookup(batch)
         if os.path.isfile(trace_path):
             with open(trace_path, "r", encoding="utf-8", errors="replace") as tf:
                 for line in tf:
@@ -2793,20 +4100,28 @@ class ResultEvidenceCollector:
                         continue
                     if not isinstance(t_obj, dict):
                         continue
+                    raw_tpl_ref = str(t_obj.get("template") or t_obj.get("template-id") or "")
                     mapped_tid = self._map_container_template_to_id(
-                        str(t_obj.get("template") or ""),
+                        raw_tpl_ref,
                         batch=batch,
+                        _lookup=tpl_lookup,
                     )
                     if not mapped_tid:
                         continue
                     t_err = str(t_obj.get("error") or "none").strip().lower()
                     if t_err in ("", "none"):
                         trace_ok_tids.add(mapped_tid)
+                    elif "port closed or filtered" in t_err:
+                        trace_port_closed_tids.add(mapped_tid)
                     else:
-                        trace_err_tids.add(mapped_tid)
+                        trace_hard_err_tids.add(mapped_tid)
 
-        # Findings also constitute cryptographic/output evidence that template executed & matched
-        verified_executed_tids = (trace_ok_tids | matched_tids) - trace_err_tids
+        # Findings constitute confirmed proof that a matched template executed cleanly.
+        # Dual-path HTTP templates that succeeded on the open target port (`trace_ok_tids`)
+        # and only hit `port closed or filtered` on an optional closed fallback port count as
+        # `verified_executed`, whereas hard errors or 100%-port-closed templates stay errored.
+        trace_err_only = (trace_hard_err_tids | (trace_port_closed_tids - trace_ok_tids)) - matched_tids
+        verified_executed_tids = (trace_ok_tids - trace_err_only) | matched_tids
 
         # 3. Parse `-elog` / stderr error records & aggregate stats
         err_lines: List[str] = []
@@ -2833,14 +4148,19 @@ class ResultEvidenceCollector:
         loaded_agg, reqs_agg = self._parse_stats_json_lines(run_res.stderr)
 
         submitted_set = set(batch.template_ids)
-        unverified_tids = sorted(submitted_set - verified_executed_tids - trace_err_tids)
+        unverified_tids = sorted(submitted_set - verified_executed_tids - trace_err_only)
 
         if run_res.cancelled:
             b_status = BatchExecutionStatus.CANCELLED
         elif run_res.timed_out:
             b_status = BatchExecutionStatus.TIMED_OUT
         elif run_res.returncode == 0:
-            b_status = BatchExecutionStatus.COMPLETED
+            if require_trace_evidence and len(submitted_set) > 0 and len(unverified_tids) > 0 and len(verified_executed_tids) == 0:
+                b_status = BatchExecutionStatus.FAILED
+                if not err_lines:
+                    err_lines.append("zero_verified_executed_templates_no_tlog_proof")
+            else:
+                b_status = BatchExecutionStatus.COMPLETED
         else:
             b_status = BatchExecutionStatus.FAILED
 
@@ -2934,7 +4254,7 @@ class ResultEvidenceCollector:
             submitted_target_count=batch.target_count,
             submitted_pairs_count=batch.planned_pairs_count,
             verified_executed_template_ids=sorted(verified_executed_tids),
-            verified_errored_template_ids=sorted(trace_err_tids),
+            verified_errored_template_ids=sorted(trace_err_only),
             matched_template_ids=sorted(matched_tids),
             unverified_template_ids=unverified_tids,
             loaded_templates_reported=loaded_agg,
@@ -2948,6 +4268,8 @@ class ResultEvidenceCollector:
             artifact_metadata=artifact_meta,
             errors=err_lines[:20],
             evidence_complete=evidence_complete,
+            container_termination=run_res.container_termination,
+            operational_error=run_res.operational_error,
         )
         return ev, verified_findings, parser_counts
 
@@ -2988,6 +4310,7 @@ class NucleiExecutionEngine:
         verify_template_hashes: bool = True,
         verify_full_snapshot_tree: bool = False,
         verify_live_headless: bool = True,
+        resume_checkpoints: bool = False,
     ) -> ExecutionRunResult:
         """
         Validate `contract`, partition execution groups into bounded batches,
@@ -2997,6 +4320,7 @@ class NucleiExecutionEngine:
         eff_policy = policy or ExecutionBatchPolicy()
         eff_policy.validate()
         run_started_mono = time.monotonic()
+        run_started_iso = datetime.now(timezone.utc).isoformat()
         ctx = contract.context
 
         # Ensure cancellation coordinator knows about active DB session for cross-process status checks
@@ -3013,14 +4337,14 @@ class NucleiExecutionEngine:
             g.template_count * g.target_count for g in contract.planned_execution_groups
         )
 
-        # 1. Mandatory Pre-Execution Security Gate (NEVER bypassed)
+        # 1. Fast pre-execution contract/scope/flag gate (defer heavy disk hashing until egress is verified)
         try:
             trusted_snapshot_dir, _ = self._validator.validate(
                 contract=contract,
                 db=db,
-                verify_template_hashes=verify_template_hashes,
-                verify_full_snapshot_tree=verify_full_snapshot_tree,
-                verify_live_headless=verify_live_headless,
+                verify_template_hashes=False,
+                verify_full_snapshot_tree=False,
+                verify_live_headless=False,
             )
         except (
             StagingExecutionBlockedError,
@@ -3161,11 +4485,83 @@ class NucleiExecutionEngine:
                 cleanup_completed=True,
             )
 
+        if verify_template_hashes or verify_full_snapshot_tree or verify_live_headless:
+            try:
+                self._validator.verify_post_egress_integrity(
+                    contract=contract,
+                    trusted_snapshot_dir=trusted_snapshot_dir,
+                    db=db,
+                    verify_template_hashes=verify_template_hashes,
+                    verify_full_snapshot_tree=verify_full_snapshot_tree,
+                    verify_live_headless=verify_live_headless,
+                )
+            except (
+                StagingExecutionBlockedError,
+                ExecutionSecurityError,
+                ExecutionConfigurationError,
+                RepositoryUnavailableError,
+                PlanIntegrityError,
+                SequentialPlanningError,
+                PermissionError,
+            ) as exc:
+                return ExecutionRunResult(
+                    scan_job_id=ctx.scan_job_id,
+                    scan_mode=ctx.scan_mode,
+                    owner_id=ctx.owner_id,
+                    repository_version_id=contract.repository_version_id,
+                    upstream_templates_version=contract.upstream_templates_version,
+                    nuclei_engine_version=contract.nuclei_engine_version,
+                    nuclei_image_digest=contract.nuclei_image_digest,
+                    status=ExecutionRunStatus.BLOCKED_PRE_EXECUTION,
+                    template_accounting=ExecutionTemplateAccounting(
+                        eligible_templates_count=contract.eligible_templates_total,
+                        planned_templates_count=len(contract.planned_templates),
+                        blocked_templates_count=len(contract.blocked_templates) + len(contract.planned_templates),
+                        submitted_templates_count=0,
+                        verified_executed_templates_count=0,
+                        verified_errored_templates_count=0,
+                        unverified_execution_templates_count=0,
+                        matched_templates_count=0,
+                        detected_findings_count=0,
+                        execution_evidence_complete=False,
+                        evidence_notes=["pre_execution_validation_blocked"],
+                    ),
+                    planned_pairs_count=planned_pairs_total,
+                    submitted_pairs_count=0,
+                    finished_at=datetime.now(timezone.utc).isoformat(),
+                    duration_seconds=time.monotonic() - run_started_mono,
+                    cross_process_cancellation_supported=coordinator.supports_cross_process_cancellation,
+                    errors=[_sanitize_error_for_caller(str(exc), ctx.session_dir)],
+                    cleanup_completed=True,
+                )
+
+        exec_verified_stat_map = get_verified_snapshot_stat_map(
+            contract.repository_version_id,
+            contract.repository_snapshot_hash,
+            trusted_snapshot_dir,
+        )
         run_egress_mode = egress_res.egress_isolation_mode
         run_egress_enforced = egress_res.verified
 
+        lm_exec = get_active_lease_manager(ctx.scan_job_id)
+
+        def _abort_or_cancel_check() -> Tuple[bool, Optional[str]]:
+            is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+            if is_canc:
+                return True, c_msg or "cancelled"
+            if lm_exec is not None:
+                try:
+                    lm_exec.assert_healthy()
+                except ScanCancelledException as ce:
+                    return True, str(ce)
+            return False, None
+
         # 3. Split validated groups cleanly into bounded batches (0 lost/duplicate pairs)
-        batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
+        canc_pre, _ = _abort_or_cancel_check()
+        if not canc_pre:
+            batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
+        else:
+            batches = BatchPlanner.plan_batches(contract.planned_execution_groups, eff_policy)
 
         def _shred_dir_files(dpath: str) -> None:
             for root_p, _, files_p in os.walk(dpath):
@@ -3196,18 +4592,142 @@ class NucleiExecutionEngine:
             os.makedirs(preserve_dir, exist_ok=True)
             _restrict_owner_only_acl(preserve_dir, is_dir=True)
 
-        # 4. Execute batches sequentially with strict budget tracking and guaranteed cleanup
+        # 4. Execute batches sequentially with strict budget tracking, per-batch resume checkpoints, and guaranteed cleanup
+        checkpoint_dir: Optional[str] = (
+            os.path.join(ctx.session_dir, "nuclei_batch_checkpoints")
+            if ctx.session_dir
+            else None
+        )
+        resumed_batches_count = 0
+        executed_batches_this_run = 0
+        if checkpoint_dir:
+            if not resume_checkpoints and os.path.isdir(checkpoint_dir):
+                shutil.rmtree(checkpoint_dir, ignore_errors=True)
+            os.makedirs(checkpoint_dir, exist_ok=True)
+
+        def _update_checkpoint_index(completed_n: int) -> None:
+            if not checkpoint_dir:
+                return
+            try:
+                idx_payload = {
+                    "repository_version_id": contract.repository_version_id,
+                    "repository_snapshot_hash": contract.repository_snapshot_hash,
+                    "total_batches": len(batches),
+                    "completed_batches": completed_n,
+                    "remaining_batches": max(0, len(batches) - completed_n),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                idx_tmp = os.path.join(checkpoint_dir, f"index_{uuid.uuid4().hex[:6]}.tmp")
+                with open(idx_tmp, "w", encoding="utf-8") as _ixf:
+                    json.dump(idx_payload, _ixf, ensure_ascii=False, indent=2)
+                os.replace(idx_tmp, os.path.join(checkpoint_dir, "index.json"))
+            except Exception:
+                pass
+
         planned_map = {t.template_id: t for t in contract.planned_templates}
-        work_root = tempfile.mkdtemp(prefix=f"ys_nuc_run_{uuid.uuid4().hex[:8]}_")
+        auto_work_parent: Optional[str] = None
+        created_auto_parent = False
+        if eff_policy.work_base_dir:
+            auto_work_parent = str(eff_policy.work_base_dir)
+            os.makedirs(auto_work_parent, exist_ok=True)
+        elif os.getenv("HOST_PROJECT_DIR", "").strip() and ctx.session_dir:
+            base_norm = os.path.abspath(BASE_DIR).rstrip("/\\")
+            sess_norm = os.path.abspath(ctx.session_dir)
+            if sess_norm == base_norm or sess_norm.startswith(base_norm + os.sep):
+                auto_work_parent = os.path.join(sess_norm, ".nuclei_exec_tmp")
+                created_auto_parent = not os.path.exists(auto_work_parent)
+                os.makedirs(auto_work_parent, exist_ok=True)
+        work_root = tempfile.mkdtemp(prefix=f"ys_nuc_run_{uuid.uuid4().hex[:8]}_", dir=auto_work_parent)
         _restrict_owner_only_acl(work_root, is_dir=True)
 
         try:
+            completed_cp_total = 0
+            logged_resume_handoff = False
             for b_idx, batch in enumerate(batches):
-                is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+                is_canc, c_msg = _abort_or_cancel_check()
                 if is_canc:
                     cancelled_flag = True
                     cancel_reason = c_msg or "cancelled"
                     break
+
+                batch_fp = _compute_batch_resume_fingerprint(batch, contract)
+                cp_file = os.path.join(checkpoint_dir, f"batch_{batch_fp[:24]}.json") if checkpoint_dir else None
+
+                # Task 3.5: Per-Batch Checkpointing / Resume
+                if resume_checkpoints and cp_file and os.path.isfile(cp_file):
+                    try:
+                        with open(cp_file, "r", encoding="utf-8") as _cpf:
+                            cp_obj = json.load(_cpf) or {}
+                        cp_ev_raw = cp_obj.get("evidence") or {}
+                        if (
+                            cp_obj.get("batch_fingerprint") == batch_fp
+                            and cp_obj.get("repository_version_id") == contract.repository_version_id
+                            and cp_obj.get("repository_snapshot_hash") == contract.repository_snapshot_hash
+                            and str(cp_ev_raw.get("status") or "") == BatchExecutionStatus.COMPLETED.value
+                            and bool(cp_ev_raw.get("evidence_complete", False))
+                        ):
+                            ev_cp = BatchExecutionEvidence.from_checkpoint_dict(cp_ev_raw)
+                            # Keep current batch_id for accurate manifest alignment
+                            ev_cp.batch_id = batch.batch_id
+                            ev_cp.parent_group_id = batch.parent_group_id
+                            b_cp_findings = list(cp_obj.get("findings") or [])
+                            b_cp_counts = dict(cp_obj.get("parser_counts") or {})
+                            batch_evidences.append(ev_cp)
+                            submitted_ids_all.update(ev_cp.submitted_template_ids or batch.template_ids)
+                            submitted_pairs_total += int(ev_cp.submitted_pairs_count or 0)
+                            verified_exec_ids_all.update(ev_cp.verified_executed_template_ids)
+                            verified_err_ids_all.update(ev_cp.verified_errored_template_ids)
+                            matched_ids_all.update(ev_cp.matched_template_ids)
+                            unverified_ids_all.update(ev_cp.unverified_template_ids)
+                            if ev_cp.loaded_templates_reported is not None:
+                                loaded_agg_total += int(ev_cp.loaded_templates_reported)
+                            if ev_cp.errors:
+                                run_errors.extend(ev_cp.errors)
+                            for ck, cv in b_cp_counts.items():
+                                total_parser_counts[ck] = total_parser_counts.get(ck, 0) + int(cv)
+                            for f_item in b_cp_findings:
+                                fk = (
+                                    str(f_item.get("template_id") or ""),
+                                    str(f_item.get("matched_at") or ""),
+                                    str(f_item.get("matcher_name") or ""),
+                                )
+                                if fk not in seen_finding_keys:
+                                    seen_finding_keys.add(fk)
+                                    all_findings.append(f_item)
+                            resumed_batches_count += 1
+                            completed_cp_total += 1
+                            print(
+                                f"[+] [Resume] Skipped Nuclei batch {b_idx + 1}/{len(batches)} "
+                                f"({batch.batch_id}) - already verified ({len(b_cp_findings)} findings).",
+                                flush=True,
+                            )
+                            if ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                                try:
+                                    batch_prog = 70 + int(((b_idx + 1) / max(1, len(batches))) * 23)
+                                    update_status(
+                                        ctx.scan_job_id,
+                                        stage="phase3_vulnerabilities",
+                                        tool="nuclei",
+                                        progress=min(93, batch_prog),
+                                        log_message=(
+                                            f"[Resume] تم تخطي دفعة Nuclei {b_idx + 1}/{len(batches)} "
+                                            f"— مكتملة وموثقة مسبقاً ({len(b_cp_findings)} نتيجة)."
+                                        ),
+                                    )
+                                except Exception:
+                                    pass
+                            report_lifecycle_progress(
+                                ctx.scan_job_id,
+                                stage="phase3_vulnerabilities",
+                                tool="nuclei",
+                                work_done=len(verified_exec_ids_all),
+                                work_total=len(contract.planned_templates),
+                                state="progressing",
+                            )
+                            continue
+                    except Exception:
+                        # Any corrupted/unreadable checkpoint falls back to re-executing the batch cleanly
+                        pass
 
                 elapsed_total = time.monotonic() - run_started_mono
                 if elapsed_total >= eff_policy.total_execution_timeout_seconds:
@@ -3254,7 +4774,7 @@ class NucleiExecutionEngine:
 
                 b_in_dir = tempfile.mkdtemp(prefix=f"in_{b_idx:03d}_", dir=work_root)
                 b_out_dir = tempfile.mkdtemp(prefix=f"out_{b_idx:03d}_", dir=work_root)
-                _restrict_owner_only_acl(b_in_dir, is_dir=True)
+                _prepare_container_input_path(b_in_dir, is_dir=True)
                 _prepare_container_output_dir(b_out_dir)
 
                 auth_needed = bool(
@@ -3271,12 +4791,50 @@ class NucleiExecutionEngine:
                 )
 
                 try:
+                    if resumed_batches_count > 0 and not logged_resume_handoff:
+                        logged_resume_handoff = True
+                        _handoff_console_msg = (
+                            f"[Resume] Restored {resumed_batches_count} completed batch(es) from checkpoints; "
+                            f"resuming directly from batch {b_idx + 1}/{len(batches)}..."
+                        )
+                        _handoff_ui_msg = (
+                            f"✅ [Resume] تم استرجاع {resumed_batches_count} دفعة مكتملة من نقاط الحفظ؛ "
+                            f"استكمال التنفيذ مباشرةً من الدفعة {b_idx + 1}/{len(batches)}..."
+                        )
+                        print(f"[+] {_handoff_console_msg}", flush=True)
+                        if batches and ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                            try:
+                                _handoff_prog = 70 + int((b_idx / max(1, len(batches))) * 23)
+                                update_status(
+                                    ctx.scan_job_id,
+                                    stage="phase3_vulnerabilities",
+                                    tool="nuclei",
+                                    progress=min(93, _handoff_prog),
+                                    log_message=_handoff_ui_msg,
+                                )
+                            except Exception:
+                                pass
+                    if batches and ctx.scan_mode == ScanMode.SEQUENTIAL.value:
+                        try:
+                            batch_prog = 70 + int((b_idx / max(1, len(batches))) * 23)
+                            update_status(
+                                ctx.scan_job_id,
+                                stage="phase3_vulnerabilities",
+                                tool="nuclei",
+                                progress=min(93, batch_prog),
+                                log_message=(
+                                    f"جاري تنفيذ دفعة Nuclei {b_idx + 1}/{len(batches)} "
+                                    f"({batch.template_count} قالبًا × {len(runnable_inputs)} هدفًا)..."
+                                ),
+                            )
+                        except Exception:
+                            pass
                     max_attempts = 1 + eff_policy.max_batch_retries
                     last_run_res: Optional[ContainerRunResult] = None
                     attempts_used = 0
 
                     for attempt in range(1, max_attempts + 1):
-                        is_canc, c_msg = coordinator.is_cancelled(ctx.scan_job_id)
+                        is_canc, c_msg = _abort_or_cancel_check()
                         if is_canc:
                             cancelled_flag = True
                             cancel_reason = c_msg or "cancelled"
@@ -3302,6 +4860,8 @@ class NucleiExecutionEngine:
                                 filename="ncfg.yaml",
                                 wipe_secrets_on_exit=False,
                             ) as (host_cfg_path, _):
+                                _prepare_container_input_path(os.path.dirname(host_cfg_path), is_dir=True)
+                                _prepare_container_input_path(host_cfg_path, is_dir=False)
                                 rel_cfg = os.path.relpath(host_cfg_path, b_in_dir).replace(os.sep, "/")
                                 c_cfg_path = f"{_CONTAINER_INPUT_MOUNT}/{rel_cfg}"
                                 req = self._runtime_mgr.build_container_request(
@@ -3315,6 +4875,7 @@ class NucleiExecutionEngine:
                                     auth_cfg_container_path=c_cfg_path,
                                     timeout_seconds_override=batch_timeout_capped,
                                     egress_verification=egress_res,
+                                    verified_stat_map=exec_verified_stat_map,
                                 )
                                 last_run_res = self._backend.execute_batch(req, coordinator)
                         else:
@@ -3329,6 +4890,7 @@ class NucleiExecutionEngine:
                                 auth_cfg_container_path=None,
                                 timeout_seconds_override=batch_timeout_capped,
                                 egress_verification=egress_res,
+                                verified_stat_map=exec_verified_stat_map,
                             )
                             last_run_res = self._backend.execute_batch(req, coordinator)
 
@@ -3336,10 +4898,22 @@ class NucleiExecutionEngine:
                             cancelled_flag = True
                             cancel_reason = last_run_res.error_message or "cancelled_during_batch"
                             break
+                        if last_run_res.ownership_lost:
+                            raise OwnershipLostError(last_run_res.error_message or "Execution lease lost during batch")
+                        is_canc_post, c_msg_post = _abort_or_cancel_check()
+                        if is_canc_post:
+                            cancelled_flag = True
+                            cancel_reason = c_msg_post or "cancelled_after_batch"
+                            break
                         if last_run_res.returncode == 0 or last_run_res.timed_out:
                             break
                         if attempt < max_attempts:
                             time.sleep(0.2)
+                            is_canc_sleep, c_msg_sleep = _abort_or_cancel_check()
+                            if is_canc_sleep:
+                                cancelled_flag = True
+                                cancel_reason = c_msg_sleep or "cancelled_before_retry"
+                                break
 
                     if last_run_res is None:
                         if budget_exhausted:
@@ -3400,17 +4974,82 @@ class NucleiExecutionEngine:
                             seen_finding_keys.add(fk)
                             all_findings.append(f_item)
 
+                    if (
+                        len(ev.verified_executed_template_ids) > 0
+                        or len(b_findings) > 0
+                        or ev.status == BatchExecutionStatus.COMPLETED
+                    ):
+                        executed_batches_this_run += 1
+                        report_lifecycle_progress(
+                            ctx.scan_job_id,
+                            stage="phase3_vulnerabilities",
+                            tool="nuclei",
+                            work_done=len(verified_exec_ids_all),
+                            work_total=len(contract.planned_templates),
+                            state="progressing",
+                        )
+                    elif ev.status in (BatchExecutionStatus.FAILED, BatchExecutionStatus.TIMED_OUT):
+                        report_lifecycle_error_noise(ctx.scan_job_id)
+
+                    if (
+                        ev.status == BatchExecutionStatus.COMPLETED
+                        and ev.evidence_complete
+                        and not cancelled_flag
+                        and cp_file
+                        and checkpoint_dir
+                    ):
+                        try:
+                            cp_payload = {
+                                "schema_version": "1.0",
+                                "batch_fingerprint": batch_fp,
+                                "batch_id": batch.batch_id,
+                                "repository_version_id": contract.repository_version_id,
+                                "repository_snapshot_hash": contract.repository_snapshot_hash,
+                                "evidence": ev.to_checkpoint_dict(),
+                                "findings": b_findings,
+                                "parser_counts": b_counts,
+                                "saved_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            cp_tmp = os.path.join(checkpoint_dir, f"batch_{batch_fp[:24]}_{uuid.uuid4().hex[:6]}.tmp")
+                            with open(cp_tmp, "w", encoding="utf-8") as _cpf:
+                                json.dump(cp_payload, _cpf, ensure_ascii=False)
+                            os.replace(cp_tmp, cp_file)
+                            completed_cp_total += 1
+                            _update_checkpoint_index(completed_cp_total)
+                        except Exception:
+                            pass
+
                     if cancelled_flag:
                         break
+                except Exception as se:
+                    if isinstance(se, ScanStalledError) or is_soft_time_limit_exception(se):
+                        setattr(se, "partial_findings", list(all_findings))
+                        setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+                        setattr(se, "batches_executed_count", executed_batches_this_run)
+                    raise
                 finally:
                     # Securely shred temp batch inputs AND outputs before deleting directories
                     _shred_dir_files(b_in_dir)
                     _shred_dir_files(b_out_dir)
                     shutil.rmtree(b_in_dir, ignore_errors=True)
                     shutil.rmtree(b_out_dir, ignore_errors=True)
+        except Exception as se:
+            if isinstance(se, ScanStalledError) or is_soft_time_limit_exception(se):
+                if not hasattr(se, "partial_findings"):
+                    setattr(se, "partial_findings", list(all_findings))
+                if not hasattr(se, "verified_executed_count"):
+                    setattr(se, "verified_executed_count", len(verified_exec_ids_all))
+                if not hasattr(se, "batches_executed_count"):
+                    setattr(se, "batches_executed_count", executed_batches_this_run)
+            raise
         finally:
             _shred_dir_files(work_root)
             shutil.rmtree(work_root, ignore_errors=True)
+            if created_auto_parent and auto_work_parent and os.path.isdir(auto_work_parent):
+                try:
+                    os.rmdir(auto_work_parent)
+                except OSError:
+                    pass
             if ctx.auth_vars_context is not None:
                 ctx.auth_vars_context.cleanup_ephemeral_files()
 
@@ -3513,6 +5152,22 @@ class NucleiExecutionEngine:
         else:
             final_status = ExecutionRunStatus.COMPLETED
 
+        # Fail-closed guard: NEVER report `completed` without verified individual `-tlog`/finding proof.
+        if (
+            eff_policy.require_trace_evidence
+            and len(submitted_ids_all) > 0
+            and not accounting.execution_evidence_complete
+            and final_status not in (
+                ExecutionRunStatus.CANCELLED,
+                ExecutionRunStatus.BLOCKED_PRE_EXECUTION,
+                ExecutionRunStatus.TIMED_OUT,
+            )
+        ):
+            if len(verified_exec_ids_all) == 0 and not all_findings:
+                final_status = ExecutionRunStatus.FAILED
+            elif final_status == ExecutionRunStatus.COMPLETED:
+                final_status = ExecutionRunStatus.PARTIAL_SUCCESS
+
         if eff_policy.retain_unredacted_raw and eff_policy.encrypted_artifact_sink is not None:
             run_art_class = "encrypted_original_raw_and_redacted_derivative" if preserve_dir else "encrypted_original_raw"
         elif preserve_dir:
@@ -3537,6 +5192,7 @@ class NucleiExecutionEngine:
             runtime_blocked_inputs=all_runtime_blocked_inputs,
             planned_pairs_count=planned_pairs_total,
             submitted_pairs_count=submitted_pairs_total,
+            started_at=run_started_iso,
             finished_at=datetime.now(timezone.utc).isoformat(),
             duration_seconds=time.monotonic() - run_started_mono,
             cancelled=cancelled_flag,
@@ -3546,6 +5202,7 @@ class NucleiExecutionEngine:
             egress_isolation_enforced=run_egress_enforced,
             egress_verification_detail=egress_res.reason,
             errors=run_errors[:50],
+            total_errors_count=len(run_errors),
             redacted_artifacts_dir=preserve_dir,
             raw_output_preserved_dir=None,
             artifact_classification=run_art_class,

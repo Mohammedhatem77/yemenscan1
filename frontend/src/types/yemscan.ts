@@ -38,6 +38,9 @@ export type ScanStageStatus =
   | 'Pending'
   | 'Running'
   | 'Completed'
+  | 'Partial'
+  | 'Not Applicable'
+  | 'Timed Out'
   | 'Failed'
   | 'Blocked'
   | 'Skipped'
@@ -53,9 +56,11 @@ export interface AuthUser {
   id: string;
   fullName: string;
   username: string;
+  email?: string;
   role: UserRole;
   status: 'Active' | 'Disabled';
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface ScanStageItem {
@@ -125,6 +130,9 @@ export interface FindingItem {
   cveIds?: string[];
   cweId?: string;
   cweIds?: string[];
+  cweStatus?: string;
+  cweMappingSource?: string;
+  cweReviewNotes?: string[];
   owaspCategory?: string;
   owasp2025Categories?: string[];
   owasp2021Categories?: string[];
@@ -185,7 +193,7 @@ export interface ArtifactItem {
   createdAt: string;
   attempt: number;
   contentHash: string;
-  protectionStatus: 'Original Raw (AES-256-GCM)' | 'Redacted Copy' | 'Unavailable';
+  protectionStatus: 'Server-Side (Encryption Pending)' | 'Redacted Copy' | 'Unavailable';
   previewText?: string;
 }
 
@@ -337,10 +345,12 @@ export interface AdminUserRecord {
   userId: string;
   fullName: string;
   username: string;
+  email?: string;
   role: UserRole;
   status: 'Active' | 'Disabled';
   createdAt: string;
   updatedAt: string;
+  activeSessionsCount?: number;
 }
 
 export interface AdminLogRecord {
@@ -350,7 +360,12 @@ export interface AdminLogRecord {
   eventType: string;
   severity: 'Info' | 'Warning' | 'High' | 'Critical';
   actor: string;
+  actorRole?: string | null;
+  targetType?: string | null;
+  targetId?: string | null;
   component: string;
   outcome: 'Success' | 'Denied' | 'Failed';
   summary: string;
+  ipAddress?: string | null;
+  details?: Record<string, unknown>;
 }

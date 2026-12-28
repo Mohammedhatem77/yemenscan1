@@ -72,6 +72,7 @@ class TemplateRepositoryVersion(Base):
             "status",
             unique=True,
             postgresql_where=(status == "active"),
+            sqlite_where=(status == "active"),
         ),
     )
 

@@ -19,11 +19,12 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
 from database import Base, SessionLocal, engine
 from models import (
+    AuditLog,
     Targets,
     ScanSessions,
     Assets,
@@ -43,6 +44,8 @@ from core.db_service import (
     get_or_set_system_setting,
 )
 
+from core.log_sanitizer import install_operational_log_sanitizer
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +53,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("yemenscan.init_db")
+install_operational_log_sanitizer(logger)
 
 
 def _migrate_nuclei_templates_to_17_columns_pg(conn) -> None:
@@ -121,23 +125,163 @@ def migrate_schema() -> bool:
 
     if dialect == "postgresql":
         pg_migrations = [
+            # Normalize legacy roles to the two-role model (admin, user) & enforce DB3-aligned role check
+            "UPDATE users SET role = 'user' WHERE role NOT IN ('admin', 'user');",
+            # IAM Phase 04: Profile persistence (full_name, updated_at) & atomic session revocation fence (auth_version)
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_version INTEGER NOT NULL DEFAULT 1;",
+            # IAM Phase 05 (IAM.5.1): Persistent, append-only immutable audit_logs table & PostgreSQL triggers
+            """CREATE TABLE IF NOT EXISTS audit_logs (
+                id SERIAL PRIMARY KEY,
+                event_id VARCHAR(64) NOT NULL UNIQUE,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                category VARCHAR(40) NOT NULL,
+                event_type VARCHAR(80) NOT NULL,
+                severity VARCHAR(20) NOT NULL DEFAULT 'Info',
+                actor_user_id INTEGER NULL,
+                actor_username VARCHAR(120) NULL,
+                actor_role VARCHAR(40) NULL,
+                target_type VARCHAR(60) NULL,
+                target_id VARCHAR(120) NULL,
+                component VARCHAR(60) NOT NULL DEFAULT 'IAM',
+                outcome VARCHAR(20) NOT NULL,
+                summary VARCHAR(500) NOT NULL,
+                ip_address VARCHAR(64) NULL,
+                details JSONB NULL
+            );""",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_created_at ON audit_logs (created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_category ON audit_logs (category);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_event_type ON audit_logs (event_type);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_outcome ON audit_logs (outcome);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_user_id ON audit_logs (actor_user_id);",
+            "CREATE INDEX IF NOT EXISTS ix_audit_logs_actor_username ON audit_logs (actor_username);",
+            """CREATE OR REPLACE FUNCTION prevent_audit_logs_mutation()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                RAISE EXCEPTION 'audit_logs is append-only and immutable: % operations are strictly prohibited.', TG_OP;
+            END;
+            $$ LANGUAGE plpgsql;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgname = 'trg_audit_logs_block_update_delete'
+                      AND tgrelid = 'audit_logs'::regclass
+                ) THEN
+                    CREATE TRIGGER trg_audit_logs_block_update_delete
+                    BEFORE UPDATE OR DELETE ON audit_logs
+                    FOR EACH ROW EXECUTE FUNCTION prevent_audit_logs_mutation();
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_trigger
+                    WHERE tgname = 'trg_audit_logs_block_truncate'
+                      AND tgrelid = 'audit_logs'::regclass
+                ) THEN
+                    CREATE TRIGGER trg_audit_logs_block_truncate
+                    BEFORE TRUNCATE ON audit_logs
+                    FOR EACH STATEMENT EXECUTE FUNCTION prevent_audit_logs_mutation();
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'ck_users_role_valid' AND conrelid = 'users'::regclass
+                ) THEN
+                    ALTER TABLE users ADD CONSTRAINT ck_users_role_valid CHECK (role IN ('admin', 'user'));
+                END IF;
+            END $$;""",
             # Targets
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS organization VARCHAR(255);",
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS description TEXT;",
             "ALTER TABLE targets ADD COLUMN IF NOT EXISTS last_scanned_at TIMESTAMP WITH TIME ZONE;",
-            "ALTER TABLE targets ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL;",
+            "ALTER TABLE targets ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE RESTRICT;",
+            # IAM.2.2 & IAM.2.8: Replace legacy global domain_name uniqueness with owner-scoped (owner_id, domain_name)
+            "DROP INDEX IF EXISTS ix_targets_domain_name;",
+            """DO $$ DECLARE
+                c_name TEXT;
+            BEGIN
+                FOR c_name IN
+                    SELECT con.conname
+                    FROM pg_constraint con
+                    JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
+                    WHERE con.conrelid = 'targets'::regclass
+                      AND con.contype = 'u'
+                      AND array_length(con.conkey, 1) = 1
+                      AND att.attname = 'domain_name'
+                LOOP
+                    EXECUTE format('ALTER TABLE targets DROP CONSTRAINT IF EXISTS %I', c_name);
+                END LOOP;
+            END $$;""",
+            "CREATE INDEX IF NOT EXISTS ix_targets_domain_name_lookup ON targets (domain_name);",
+            "CREATE INDEX IF NOT EXISTS ix_targets_owner_id ON targets (owner_id);",
+            """DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'uq_targets_owner_domain' AND conrelid = 'targets'::regclass
+                ) THEN
+                    IF NOT EXISTS (
+                        SELECT owner_id, domain_name FROM targets
+                        WHERE owner_id IS NOT NULL
+                        GROUP BY owner_id, domain_name HAVING COUNT(*) > 1
+                    ) THEN
+                        ALTER TABLE targets ADD CONSTRAINT uq_targets_owner_domain UNIQUE (owner_id, domain_name);
+                    END IF;
+                END IF;
+            END $$;""",
             # ScanSessions
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS current_stage VARCHAR(50);",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS progress INTEGER DEFAULT 0;",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS stats_summary JSONB;",
             "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS execution_logs JSONB;",
-            "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL;",
+            "ALTER TABLE scan_sessions ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE RESTRICT;",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_id ON scan_sessions (owner_id);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_started ON scan_sessions (owner_id, started_at DESC);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_status ON scan_sessions (status);",
+            # IAM.2.8 (DB3-aligned): Tighten owner_id FKs to ON DELETE RESTRICT & NOT NULL once unowned rows are cleared
+            """DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'targets_owner_id_fkey'
+                      AND conrelid = 'targets'::regclass
+                      AND confdeltype <> 'r'
+                ) THEN
+                    ALTER TABLE targets DROP CONSTRAINT targets_owner_id_fkey;
+                    ALTER TABLE targets ADD CONSTRAINT targets_owner_id_fkey
+                        FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE RESTRICT;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'scan_sessions_owner_id_fkey'
+                      AND conrelid = 'scan_sessions'::regclass
+                      AND confdeltype <> 'r'
+                ) THEN
+                    ALTER TABLE scan_sessions DROP CONSTRAINT scan_sessions_owner_id_fkey;
+                    ALTER TABLE scan_sessions ADD CONSTRAINT scan_sessions_owner_id_fkey
+                        FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE RESTRICT;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM targets WHERE owner_id IS NULL) THEN
+                    ALTER TABLE targets ALTER COLUMN owner_id SET NOT NULL;
+                END IF;
+            END $$;""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM scan_sessions WHERE owner_id IS NULL) THEN
+                    ALTER TABLE scan_sessions ALTER COLUMN owner_id SET NOT NULL;
+                END IF;
+            END $$;""",
             # Assets
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS asset_type VARCHAR(50) DEFAULT 'web_service';",
             "ALTER TABLE assets ADD COLUMN IF NOT EXISTS status_code INTEGER;",
             # VulnerabilityCatalog (Reference-Only Security Enrichment Extensions)
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS reference_links JSONB;",
+            "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_vector VARCHAR(255);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cve_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_ids JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cwe_status VARCHAR(30) NOT NULL DEFAULT 'UNAVAILABLE';",
@@ -145,6 +289,7 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_version VARCHAR(10);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_severity VARCHAR(20);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_source_type VARCHAR(50);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_reference_url VARCHAR(500);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS cvss_fetched_at TIMESTAMP WITH TIME ZONE;",
@@ -176,7 +321,11 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS vuln_status VARCHAR(50);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS is_disputed BOOLEAN NOT NULL DEFAULT FALSE;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_status VARCHAR(30) NOT NULL DEFAULT 'PENDING';",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_status SET DEFAULT 'PENDING';",
+            "ALTER TABLE system_settings ALTER COLUMN description TYPE TEXT;",
+            "ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_source VARCHAR(160);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS enrichment_error TEXT;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS source_provenance JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS legacy_audit_snapshot JSONB;",
@@ -212,12 +361,8 @@ def migrate_schema() -> bool:
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_2021_list JSONB;",
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS owasp_api_2023_list JSONB;",
             "ALTER TABLE cwe_definitions ADD COLUMN IF NOT EXISTS source_url VARCHAR(500);",
-            # Non-destructively clear deprecated default CVSS columns if they still exist in legacy PG table
-            """DO $$ BEGIN
-                IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='cwe_definitions' AND column_name='default_cvss_score') THEN
-                    UPDATE cwe_definitions SET default_cvss_score = NULL, default_cvss_vector = NULL WHERE default_cvss_score IS NOT NULL OR default_cvss_vector IS NOT NULL;
-                END IF;
-            END $$;""",
+            # Remove deprecated default CVSS columns from legacy PG table (removed from CWEDefinition ORM)
+            "ALTER TABLE cwe_definitions DROP COLUMN IF EXISTS default_cvss_score, DROP COLUMN IF EXISTS default_cvss_vector;",
             # CISAKEVEntry Atomic Mirror Table Extensions
             """CREATE TABLE IF NOT EXISTS cisa_kev_entries (
                 cve_id VARCHAR(50) PRIMARY KEY,
@@ -275,6 +420,9 @@ def migrate_schema() -> bool:
             # AIReports
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS model_used VARCHAR(100);",
             "ALTER TABLE ai_reports ADD COLUMN IF NOT EXISTS report_metadata JSONB;",
+            # SystemSettings
+            "ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS description TEXT;",
+            "ALTER TABLE system_settings ALTER COLUMN description TYPE TEXT;",
             # TemplateRepositoryVersions
             """CREATE TABLE IF NOT EXISTS template_repository_versions (
                 id VARCHAR(36) PRIMARY KEY,
@@ -289,8 +437,8 @@ def migrate_schema() -> bool:
                 published_at TIMESTAMP WITH TIME ZONE
             );""",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_template_repo_single_active ON template_repository_versions (status) WHERE status = 'active';",
-            "CREATE INDEX IF NOT EXISTS ix_template_repo_version_commit ON template_repository_versions (upstream_commit);",
-            "CREATE INDEX IF NOT EXISTS ix_template_repo_version_hash ON template_repository_versions (snapshot_hash);",
+            "DROP INDEX IF EXISTS ix_template_repo_version_commit;",
+            "DROP INDEX IF EXISTS ix_template_repo_version_hash;",
             # NucleiTemplates Catalog
             """CREATE TABLE IF NOT EXISTS nuclei_templates (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -315,7 +463,7 @@ def migrate_schema() -> bool:
                 CONSTRAINT uq_nuclei_templates_repo_tid UNIQUE (repository_version_id, template_id),
                 CONSTRAINT uq_nuclei_templates_repo_path UNIQUE (repository_version_id, relative_path)
             );""",
-            "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_id ON nuclei_templates (repository_version_id);",
+            "DROP INDEX IF EXISTS ix_nuclei_templates_repo_id;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_template_id ON nuclei_templates (template_id);",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_severity ON nuclei_templates (severity);",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_repo_sev ON nuclei_templates (repository_version_id, severity);",
@@ -326,47 +474,109 @@ def migrate_schema() -> bool:
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_name_fts ON nuclei_templates USING gin (to_tsvector('english', COALESCE(name, '')));",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_seq_eligible ON nuclei_templates (repository_version_id) WHERE sequential_eligible = TRUE;",
             "CREATE INDEX IF NOT EXISTS ix_nuclei_templates_ind_eligible ON nuclei_templates (repository_version_id) WHERE independent_eligible = TRUE;",
-            # Performance & Reference Enrichment Indexes
+            # Performance & Reference Enrichment Indexes (drop redundant/unused indexes)
+            "CREATE INDEX IF NOT EXISTS ix_targets_owner_id ON targets (owner_id);",
+            "CREATE INDEX IF NOT EXISTS ix_scan_sessions_owner_id ON scan_sessions (owner_id);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_source ON vulnerability_findings (source);",
-            "CREATE INDEX IF NOT EXISTS ix_vulnerability_findings_raw_gin ON vulnerability_findings USING gin (raw_output);",
+            "DROP INDEX IF EXISTS ix_vulnerability_findings_raw_gin;",
+            "DROP INDEX IF EXISTS ix_cwe_definitions_owasp2021;",
+            "DROP INDEX IF EXISTS ix_cisa_kev_entries_ransomware;",
+            "DROP INDEX IF EXISTS ix_ai_reports_id;",
+            "DROP INDEX IF EXISTS ix_assets_id;",
+            "DROP INDEX IF EXISTS ix_audit_logs_id;",
+            "DROP INDEX IF EXISTS ix_finding_cve_links_id;",
+            "DROP INDEX IF EXISTS ix_scan_sessions_id;",
+            "DROP INDEX IF EXISTS ix_system_settings_id;",
+            "DROP INDEX IF EXISTS ix_targets_id;",
+            "DROP INDEX IF EXISTS ix_users_id;",
+            "DROP INDEX IF EXISTS ix_vulnerability_catalog_id;",
+            "DROP INDEX IF EXISTS ix_vulnerability_findings_id;",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_is_cisa_kev ON vulnerability_catalog (is_cisa_kev);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cvss_status ON vulnerability_catalog (cvss_status);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_enrichment_status ON vulnerability_catalog (enrichment_status);",
-            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp ON vulnerability_catalog (owasp_category);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_owasp_category ON vulnerability_catalog (owasp_category);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_refs_gin ON vulnerability_catalog USING gin (reference_links);",
             "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_cwe_ids_gin ON vulnerability_catalog USING gin (cwe_ids);",
+            "CREATE INDEX IF NOT EXISTS ix_vulnerability_catalog_identity_key ON vulnerability_catalog ((source_provenance->>'catalog_identity_key')) WHERE cve_id IS NULL;",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_finding_id ON finding_cve_links (finding_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_catalog_id ON finding_cve_links (catalog_id);",
             "CREATE INDEX IF NOT EXISTS ix_finding_cve_links_cve_id ON finding_cve_links (cve_id);",
-            "CREATE INDEX IF NOT EXISTS ix_cwe_definitions_owasp2021 ON cwe_definitions (owasp_2021);",
             "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_active ON cisa_kev_entries (is_active);",
-            "CREATE INDEX IF NOT EXISTS ix_cisa_kev_entries_ransomware ON cisa_kev_entries (known_ransomware_campaign_use);",
             "CREATE INDEX IF NOT EXISTS ix_assets_asset_type ON assets (asset_type);",
             "CREATE INDEX IF NOT EXISTS ix_system_settings_key ON system_settings (key);",
             # Synchronize sequences after migrations/imports
-            "SELECT setval(pg_get_serial_sequence('targets', 'id'), COALESCE(max(id), 1)) FROM targets;",
-            "SELECT setval(pg_get_serial_sequence('scan_sessions', 'id'), COALESCE(max(id), 1)) FROM scan_sessions;",
-            "SELECT setval(pg_get_serial_sequence('assets', 'id'), COALESCE(max(id), 1)) FROM assets;",
-            "SELECT setval(pg_get_serial_sequence('vulnerability_catalog', 'id'), COALESCE(max(id), 1)) FROM vulnerability_catalog;",
-            "SELECT setval(pg_get_serial_sequence('vulnerability_findings', 'id'), COALESCE(max(id), 1)) FROM vulnerability_findings;",
-            "SELECT setval(pg_get_serial_sequence('finding_cve_links', 'id'), COALESCE(max(id), 1)) FROM finding_cve_links;",
-            "SELECT setval(pg_get_serial_sequence('ai_reports', 'id'), COALESCE(max(id), 1)) FROM ai_reports;",
-            "SELECT setval(pg_get_serial_sequence('system_settings', 'id'), COALESCE(max(id), 1)) FROM system_settings;",
+            "SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM users HAVING pg_get_serial_sequence('users', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('targets', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM targets HAVING pg_get_serial_sequence('targets', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('scan_sessions', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM scan_sessions HAVING pg_get_serial_sequence('scan_sessions', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('assets', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM assets HAVING pg_get_serial_sequence('assets', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('vulnerability_catalog', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM vulnerability_catalog HAVING pg_get_serial_sequence('vulnerability_catalog', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('vulnerability_findings', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM vulnerability_findings HAVING pg_get_serial_sequence('vulnerability_findings', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('finding_cve_links', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM finding_cve_links HAVING pg_get_serial_sequence('finding_cve_links', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('ai_reports', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM ai_reports HAVING pg_get_serial_sequence('ai_reports', 'id') IS NOT NULL;",
+            "SELECT setval(pg_get_serial_sequence('system_settings', 'id'), COALESCE(max(id), 1), max(id) IS NOT NULL) FROM system_settings HAVING pg_get_serial_sequence('system_settings', 'id') IS NOT NULL;",
         ]
 
         with engine.begin() as conn:
-            for stmt in pg_migrations:
+            for idx, stmt in enumerate(pg_migrations, start=1):
                 try:
                     with conn.begin_nested():
                         conn.execute(text(stmt))
                 except Exception as ex:
-                    logger.warning("Migration statement note: %s (%s)", stmt.strip()[:120], ex)
-            _migrate_nuclei_templates_to_17_columns_pg(conn)
+                    raise RuntimeError(
+                        f"PostgreSQL migration failed at statement #{idx}: "
+                        f"{stmt.strip()[:160]} -> {ex}"
+                    ) from ex
 
-        logger.info("PostgreSQL schema migration completed successfully.")
+            _migrate_nuclei_templates_to_17_columns_pg(conn)
+            _verify_pg_schema(conn)
+
+        logger.info("PostgreSQL schema migration and verification completed successfully.")
         return True
 
     raise RuntimeError(f"Unsupported database dialect '{dialect}'. YemenScan requires PostgreSQL.")
+
+
+def _verify_pg_schema(conn) -> None:
+    """
+    Fail-closed post-migration schema verification against Base.metadata.
+    Ensures every ORM table, column, and key index exists in PostgreSQL.
+    """
+    insp = sa_inspect(conn)
+    schema = conn.execute(text("SELECT current_schema()")).scalar() or "public"
+    existing_tables = set(insp.get_table_names(schema=schema))
+
+    missing_tables = sorted(set(Base.metadata.tables.keys()) - existing_tables)
+    if missing_tables:
+        raise RuntimeError(f"Post-migration missing tables: {missing_tables}")
+
+    missing_columns: Dict[str, List[str]] = {}
+    missing_indexes: Dict[str, List[str]] = {}
+
+    for table_name, table_obj in Base.metadata.tables.items():
+        db_cols = {c["name"] for c in insp.get_columns(table_name, schema=schema)}
+        expected_cols = {c.name for c in table_obj.columns}
+        diff_cols = sorted(expected_cols - db_cols)
+        if diff_cols:
+            missing_columns[table_name] = diff_cols
+
+        db_indexes = {ix["name"] for ix in insp.get_indexes(table_name, schema=schema) if ix.get("name")}
+        db_uqs = {uq["name"] for uq in insp.get_unique_constraints(table_name, schema=schema) if uq.get("name")}
+        expected_indexes = {ix.name for ix in table_obj.indexes if ix.name}
+        diff_idx = sorted(expected_indexes - db_indexes - db_uqs)
+        if diff_idx:
+            missing_indexes[table_name] = diff_idx
+
+    if missing_columns or missing_indexes:
+        raise RuntimeError(
+            f"Post-migration schema verification failed: "
+            f"missing_columns={missing_columns}, missing_indexes={missing_indexes}"
+        )
+
+    nuclei_cols = [c["name"] for c in insp.get_columns("nuclei_templates", schema=schema)]
+    if len(nuclei_cols) != 17 or "created_at" in nuclei_cols:
+        raise RuntimeError(
+            f"nuclei_templates schema invariant violated: expected 17 columns without created_at, found {len(nuclei_cols)}"
+        )
 
 
 def audit_and_quarantine_legacy_catalog(db: Session) -> Dict[str, int]:
@@ -819,18 +1029,12 @@ def init_database() -> bool:
 
         with SessionLocal() as session:
             seed_system_settings(session)
-            try:
-                from core.enrichment_service import seed_cwe_definitions_to_db
-                cwe_count = seed_cwe_definitions_to_db(session)
-                logger.info("Seeded/verified %d official MITRE CWE v4.21 definitions in PostgreSQL.", cwe_count)
-            except Exception as cwe_err:
-                logger.warning("CWE definitions seed note: %s", cwe_err)
+            from core.enrichment_service import seed_cwe_definitions_to_db
+            cwe_count = seed_cwe_definitions_to_db(session)
+            logger.info("Seeded/verified %d official MITRE CWE v4.21 definitions in PostgreSQL.", cwe_count)
 
-            try:
-                audit_stats = audit_and_quarantine_legacy_catalog(session)
-                logger.info("Legacy catalog quarantine stats: %s", audit_stats)
-            except Exception as audit_err:
-                logger.warning("Legacy catalog quarantine note: %s", audit_err)
+            audit_stats = audit_and_quarantine_legacy_catalog(session)
+            logger.info("Legacy catalog quarantine stats: %s", audit_stats)
 
         logger.info("Verified all YemenScan database tables:")
         for table_name in Base.metadata.tables.keys():

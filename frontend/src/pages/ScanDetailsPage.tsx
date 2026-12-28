@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   ChevronDown,
   ChevronUp,
   Cpu,
@@ -20,6 +21,7 @@ import {
   AiAnalysisItem,
   ArtifactItem,
   AssetItem,
+  AssetType,
   FindingItem,
   ReportItem,
   ScanJobItem,
@@ -64,10 +66,20 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   onNavigateToReports,
 }) => {
   const [tab, setTab] = useState<'overview' | 'assets' | 'findings' | 'artifacts' | 'ai' | 'reports'>('overview');
+  const [assetInitialTab, setAssetInitialTab] = useState<'all' | AssetType>('all');
+  const [findingInitialTool, setFindingInitialTool] = useState<string>('all');
   const [expandedStageId, setExpandedStageId] = useState<string | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
   const [resuming, setResuming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const stageTimelineRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setTab('overview');
+    setAssetInitialTab('all');
+    setFindingInitialTool('all');
+    setExpandedStageId(null);
+  }, [scan.scanId]);
 
   const scanAssets = assets.filter((a) => a.scanId === scan.scanId);
   const scanFindings = findings.filter((f) => f.scanId === scan.scanId);
@@ -76,6 +88,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   const scanReports = reports.filter((r) => r.scanId === scan.scanId);
 
   const isIndependent = scan.mode === 'independent';
+  const isSequential = scan.mode === 'sequential';
   const showFindingsTab =
     !isIndependent ||
     scan.tool === 'wapiti' ||
@@ -89,6 +102,49 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
       setTab('overview');
     }
   }, [tab, showFindingsTab, isIndependent, scan.scanId]);
+
+  const displayAssetsCount = scanAssets.length > 0 ? scanAssets.length : scan.assetsCount;
+  const displayFindingsCount = scanFindings.length > 0 ? scanFindings.length : scan.findingsCount;
+  const completedStagesCount = scan.stages.filter((s) => s.status === 'Completed').length;
+
+  const openAssetsFiltered = (nextAssetTab: 'all' | AssetType = 'all') => {
+    setAssetInitialTab(nextAssetTab);
+    setTab('assets');
+  };
+
+  const openFindingsFiltered = (nextToolFilter = 'all') => {
+    setFindingInitialTool(nextToolFilter);
+    setTab('findings');
+  };
+
+  const getSequentialStageTarget = (
+    stageId: string
+  ): { label: string; onOpen: () => void } | null => {
+    if (!isSequential) return null;
+    switch (stageId) {
+      case 'st-1':
+        return { label: 'View Subdomains', onOpen: () => openAssetsFiltered('domain') };
+      case 'st-2':
+        return { label: 'View Open Ports', onOpen: () => openAssetsFiltered('host_port') };
+      case 'st-3':
+        return { label: 'View Web Services', onOpen: () => openAssetsFiltered('web_service') };
+      case 'st-4':
+        return { label: 'View Scoped Services', onOpen: () => openAssetsFiltered('web_service') };
+      case 'st-5':
+        return { label: 'View API Endpoints', onOpen: () => openAssetsFiltered('api_endpoint') };
+      case 'st-6':
+        return { label: 'View Nuclei Findings', onOpen: () => openFindingsFiltered('nuclei') };
+      case 'st-7':
+        return { label: 'View Wapiti Findings', onOpen: () => openFindingsFiltered('wapiti') };
+      case 'st-8':
+        return { label: 'View All Findings', onOpen: () => openFindingsFiltered('all') };
+      default:
+        return null;
+    }
+  };
+
+  const isActiveScan = ['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(scan.status);
+  const isFailedOrBlocked = ['Failed', 'Blocked — No Targets', 'Scheduling Failed'].includes(scan.status);
 
   const canCancel = ['Created', 'Scheduled', 'Running'].includes(scan.status);
   const canResume =
@@ -203,7 +259,11 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <button
               key={t.id}
               type="button"
-              onClick={() => setTab(t.id)}
+              onClick={() => {
+                if (t.id === 'assets') openAssetsFiltered('all');
+                else if (t.id === 'findings') openFindingsFiltered('all');
+                else setTab(t.id);
+              }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
                 tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
               }`}
@@ -262,33 +322,88 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
 
           {/* Results Summary */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-            <div className="enterprise-card p-3.5">
-              <div className="text-slate-500">Total Assets</div>
-              <div className="tabular-tech text-2xl font-bold text-[#0F1E36] mt-1">{scan.assetsCount}</div>
-            </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-slate-500">Total Findings</div>
-              <div className="tabular-tech text-2xl font-bold text-[#DC2626] mt-1">{scan.findingsCount}</div>
-            </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-slate-500">Completed Stages</div>
-              <div className="tabular-tech text-2xl font-bold text-[#16A34A] mt-1">
-                {scan.stages.filter((s) => s.status === 'Completed').length}
+            <button
+              type="button"
+              onClick={() => openAssetsFiltered('all')}
+              className="enterprise-card p-3.5 text-left hover:border-[#2563EB] transition-colors cursor-pointer group"
+            >
+              <div className="flex items-center justify-between text-slate-500">
+                <span>Total Assets</span>
+                {isSequential && (
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#2563EB]" />
+                )}
               </div>
-            </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-slate-500">Evidence Status</div>
+              <div className="tabular-tech text-2xl font-bold text-[#0F1E36] mt-1">{displayAssetsCount}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => openFindingsFiltered('all')}
+              className="enterprise-card p-3.5 text-left hover:border-[#2563EB] transition-colors cursor-pointer group"
+            >
+              <div className="flex items-center justify-between text-slate-500">
+                <span>Total Findings</span>
+                {isSequential && (
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#2563EB]" />
+                )}
+              </div>
+              <div className="tabular-tech text-2xl font-bold text-[#DC2626] mt-1">{displayFindingsCount}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                stageTimelineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                if (scan.stages.length > 0) {
+                  const firstInteresting =
+                    scan.stages.find((s) => s.status === 'Running' || s.status === 'Failed' || s.outputCount > 0) ||
+                    scan.stages[0];
+                  setExpandedStageId((cur) => (cur === firstInteresting.id ? null : firstInteresting.id));
+                }
+              }}
+              className="enterprise-card p-3.5 text-left hover:border-[#2563EB] transition-colors cursor-pointer group"
+            >
+              <div className="flex items-center justify-between text-slate-500">
+                <span>Completed Stages</span>
+                {isSequential && (
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#2563EB]" />
+                )}
+              </div>
+              <div className="tabular-tech text-2xl font-bold text-[#16A34A] mt-1">
+                {completedStagesCount}
+                {scan.stages.length > 0 && (
+                  <span className="text-xs font-medium text-slate-400 ml-1">/ {scan.stages.length}</span>
+                )}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (scanArtifacts.length > 0) setTab('artifacts');
+                else if (displayFindingsCount > 0) openFindingsFiltered('all');
+                else openAssetsFiltered('all');
+              }}
+              className="enterprise-card p-3.5 text-left hover:border-[#2563EB] transition-colors cursor-pointer group"
+            >
+              <div className="flex items-center justify-between text-slate-500">
+                <span>Evidence Status</span>
+                {isSequential && (
+                  <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#2563EB]" />
+                )}
+              </div>
               <div className="mt-1.5 font-semibold text-[#0F1E36]">
                 {scan.status === 'Partially Completed' || scan.status === 'Cancelled' ? (
                   <span className="text-amber-700 flex items-center gap-1">
                     <AlertTriangle className="w-3.5 h-3.5" />
                     Incomplete Evidence
                   </span>
+                ) : isActiveScan ? (
+                  <span className="text-[#2563EB]">Collecting...</span>
+                ) : isFailedOrBlocked ? (
+                  <span className="text-[#DC2626]">Unavailable</span>
                 ) : (
-                  'Verified'
+                  <span className="text-[#16A34A]">Verified</span>
                 )}
               </div>
-            </div>
+            </button>
           </div>
 
           {/* Rich Standalone Tool Diagnostics & Outputs (All 7 Independent Tools) */}
@@ -302,52 +417,112 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
           )}
 
           {/* Stage Timeline */}
-          <div className="enterprise-card p-4 space-y-2.5">
+          <div ref={stageTimelineRef} className="enterprise-card p-4 space-y-2.5">
             <h3 className="text-sm font-bold text-[#0F1E36]">Stage Timeline</h3>
             <div className="space-y-2">
-              {scan.stages.map((st) => {
-                const isExpanded = expandedStageId === st.id;
-                return (
-                  <div key={st.id} className="border border-[#E2E8F0] rounded-[6px] overflow-hidden">
-                    <div className="p-3 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2.5">
-                        <ScanStatusBadge status={st.status} />
-                        <span className="font-bold text-[#0F1E36]">{st.name}</span>
-                        <span className="tabular-tech px-2 py-0.5 text-[10px] font-bold bg-[#0F1E36] text-sky-300 rounded-[4px]">
-                          {st.tool}
-                        </span>
+              {scan.stages.length === 0 ? (
+                <div className="py-4 text-center text-xs text-slate-500">
+                  No stage telemetry available yet.
+                </div>
+              ) : (
+                scan.stages.map((st) => {
+                  const isExpanded = expandedStageId === st.id;
+                  const stageTarget = getSequentialStageTarget(st.id);
+                  return (
+                    <div
+                      key={st.id}
+                      className={`border rounded-[6px] overflow-hidden transition-colors ${
+                        isExpanded ? 'border-[#2563EB]' : 'border-[#E2E8F0]'
+                      }`}
+                    >
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setExpandedStageId(isExpanded ? null : st.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setExpandedStageId(isExpanded ? null : st.id);
+                          }
+                        }}
+                        className="p-3 bg-white hover:bg-slate-50 transition-colors cursor-pointer flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <ScanStatusBadge status={st.status} />
+                          <span className="font-bold text-[#0F1E36]">{st.name}</span>
+                          <span className="tabular-tech px-2 py-0.5 text-[10px] font-bold bg-[#0F1E36] text-sky-300 rounded-[4px]">
+                            {st.tool}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          {st.outputSummary.includes('awaiting unification') && (
+                            <span className="px-2 py-0.5 text-[10px] font-medium bg-amber-50 text-amber-700 border border-amber-200 rounded-[4px]">
+                              Awaiting unification with Nuclei
+                            </span>
+                          )}
+                          {stageTarget ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                stageTarget.onOpen();
+                              }}
+                              className="tabular-tech px-2 py-0.5 rounded-[4px] border border-[#E2E8F0] bg-slate-50 hover:border-[#2563EB] hover:text-[#2563EB] text-slate-600 inline-flex items-center gap-1 transition-colors"
+                              title={stageTarget.label}
+                            >
+                              <span>
+                                Outputs: <strong className="text-[#0F1E36]">{st.outputCount}</strong>
+                              </span>
+                              <ArrowUpRight className="w-3 h-3" />
+                            </button>
+                          ) : (
+                            <span className="tabular-tech text-slate-500">
+                              Outputs: <strong className="text-[#0F1E36]">{st.outputCount}</strong>
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedStageId(isExpanded ? null : st.id);
+                            }}
+                            className="px-2 py-1 text-[11px] font-medium border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 flex items-center gap-1"
+                          >
+                            <span>{isExpanded ? 'Hide Details' : 'Expand Details'}</span>
+                            {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3">
-                        <span className="tabular-tech text-slate-500">
-                          Outputs: <strong className="text-[#0F1E36]">{st.outputCount}</strong>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setExpandedStageId(isExpanded ? null : st.id)}
-                          className="px-2 py-1 text-[11px] font-medium border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
-                        >
-                          <span>Expand Details</span>
-                          {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                        </button>
-                      </div>
+                      {isExpanded && (
+                        <div className="px-3.5 py-2.5 bg-slate-50 border-t border-[#E2E8F0] text-xs space-y-1.5 text-slate-600">
+                          <div>
+                            Attempt Count: <span className="tabular-tech font-semibold">{st.attemptCount}</span> •
+                            Started: <span className="tabular-tech">{st.startedAt || '—'}</span> •
+                            Finished: <span className="tabular-tech">{st.finishedAt || '—'}</span>
+                          </div>
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span>Safe Summary:</span>
+                            <span dir="auto">{st.outputSummary}</span>
+                          </div>
+                          {st.reason && <div className="text-amber-700">Reason: {st.reason}</div>}
+                          {stageTarget && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={stageTarget.onOpen}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#2563EB] bg-white border border-[#2563EB]/30 rounded-[4px] hover:bg-blue-50"
+                              >
+                                <span>{stageTarget.label}</span>
+                                <ArrowUpRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    {isExpanded && (
-                      <div className="px-3.5 py-2.5 bg-slate-50 border-t border-[#E2E8F0] text-xs space-y-1 text-slate-600">
-                        <div>
-                          Attempt Count: <span className="tabular-tech font-semibold">{st.attemptCount}</span> •
-                          Started: <span className="tabular-tech">{st.startedAt || '—'}</span> •
-                          Finished: <span className="tabular-tech">{st.finishedAt || '—'}</span>
-                        </div>
-                        <div className="flex flex-wrap items-baseline gap-1.5">
-                          <span>Safe Summary:</span>
-                          <span dir="auto">{st.outputSummary}</span>
-                        </div>
-                        {st.reason && <div className="text-amber-700">Reason: {st.reason}</div>}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
         </div>
@@ -359,6 +534,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
           assets={scanAssets}
           fixedScanId={scan.scanId}
           standaloneTool={isIndependent ? scan.tool : undefined}
+          initialTab={assetInitialTab}
           onOpenScanDetails={() => {}}
         />
       )}
@@ -369,6 +545,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
           findings={scanFindings}
           fixedScanId={scan.scanId}
           standaloneTool={isIndependent ? scan.tool : undefined}
+          initialToolFilter={findingInitialTool}
           onOpenScanDetails={() => {}}
         />
       )}
@@ -380,7 +557,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <h3 className="text-xs font-bold text-[#0F1E36]">Technical Artifacts</h3>
             <span className="text-[11px] text-slate-500 flex items-center gap-1">
               <Lock className="w-3 h-3 text-[#16A34A]" />
-              Authenticated API Access Only (AES-256-GCM Protected)
+              Authenticated Owner-Isolated API Access Only (At-Rest Encryption Pending ADR-007)
             </span>
           </div>
           <div className="overflow-x-auto">

@@ -31,6 +31,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import patch
 
 from core.ai_analysis.enums import ExecutionStatus
 from core.ai_analysis.integration.data_protection import DataProtectionStorageGuard
@@ -288,8 +289,15 @@ class TestISAERuntimeActivation(unittest.TestCase):
         import main
         from database import Base, SessionLocal, engine
         from core.db_service import create_target_and_session, ingest_vulnerabilities
-        from core.security import create_access_token, get_password_hash
-        from models.scan import AIReports, Assets
+        from core.security import get_password_hash
+        from core.session_store import (
+            CSRF_COOKIE_NAME,
+            CSRF_HEADER_NAME,
+            SESSION_COOKIE_NAME,
+            create_session,
+            revoke_all_user_sessions,
+        )
+        from models.scan import AIReports, Assets, FindingCVELink, ScanSessions, Targets, VulnerabilityFindings
         from models.user import User
 
         Base.metadata.create_all(bind=engine)
@@ -299,26 +307,99 @@ class TestISAERuntimeActivation(unittest.TestCase):
         cls.User = User
         cls.AIReports = AIReports
         cls.Assets = Assets
+        cls.FindingCVELink = FindingCVELink
+        cls.ScanSessions = ScanSessions
+        cls.Targets = Targets
+        cls.VulnerabilityFindings = VulnerabilityFindings
         cls.create_target_and_session = staticmethod(create_target_and_session)
         cls.ingest_vulnerabilities = staticmethod(ingest_vulnerabilities)
-        cls.create_access_token = staticmethod(create_access_token)
+        cls.create_session = staticmethod(create_session)
+        cls.revoke_all_user_sessions = staticmethod(revoke_all_user_sessions)
+        cls.SESSION_COOKIE_NAME = SESSION_COOKIE_NAME
+        cls.CSRF_COOKIE_NAME = CSRF_COOKIE_NAME
+        cls.CSRF_HEADER_NAME = CSRF_HEADER_NAME
         cls.get_password_hash = staticmethod(get_password_hash)
+        cls._cleanup_test_records()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._cleanup_test_records()
+
+    @classmethod
+    def _cleanup_test_records(cls) -> None:
+        db = cls.SessionLocal()
+        try:
+            test_scans = (
+                db.query(cls.ScanSessions)
+                .filter(cls.ScanSessions.scan_id.like("isae_rt_scan_%"))
+                .all()
+            )
+            test_scan_ids = [s.scan_id for s in test_scans]
+            if test_scan_ids:
+                fids = [
+                    f.id
+                    for f in db.query(cls.VulnerabilityFindings)
+                    .filter(cls.VulnerabilityFindings.scan_id.in_(test_scan_ids))
+                    .all()
+                ]
+                if fids:
+                    db.query(cls.FindingCVELink).filter(cls.FindingCVELink.finding_id.in_(fids)).delete(
+                        synchronize_session=False
+                    )
+                db.query(cls.VulnerabilityFindings).filter(
+                    cls.VulnerabilityFindings.scan_id.in_(test_scan_ids)
+                ).delete(synchronize_session=False)
+                db.query(cls.Assets).filter(cls.Assets.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(cls.AIReports).filter(cls.AIReports.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+                db.query(cls.ScanSessions).filter(cls.ScanSessions.scan_id.in_(test_scan_ids)).delete(
+                    synchronize_session=False
+                )
+
+            tgt = (
+                db.query(cls.Targets)
+                .filter(cls.Targets.domain_name == "secret-target.internal.test")
+                .first()
+            )
+            if tgt is not None:
+                remaining_sessions = (
+                    db.query(cls.ScanSessions).filter(cls.ScanSessions.target_id == tgt.id).count()
+                )
+                if remaining_sessions == 0:
+                    db.delete(tgt)
+
+            db.query(cls.User).filter(
+                (cls.User.username.like("isae_owner_%"))
+                | (cls.User.username.like("isae_other_%"))
+                | (cls.User.username.like("isae_admin_%"))
+                | (cls.User.email.like("isae_%@example.test"))
+            ).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
 
     def _create_user_and_scan(self, suffix: str) -> Dict[str, Any]:
+        import uuid as _uuid
+        suffix = f"{suffix}_{_uuid.uuid4().hex[:6]}"
         db = self.SessionLocal()
         try:
             owner = self.User(
                 username=f"isae_owner_{suffix}",
                 email=f"isae_owner_{suffix}@example.test",
                 hashed_password=self.get_password_hash("StrongPass!123"),
-                role="analyst",
+                role="user",
                 is_active=True,
             )
             other = self.User(
                 username=f"isae_other_{suffix}",
                 email=f"isae_other_{suffix}@example.test",
                 hashed_password=self.get_password_hash("StrongPass!123"),
-                role="analyst",
+                role="user",
                 is_active=True,
             )
             admin = self.User(
@@ -347,22 +428,23 @@ class TestISAERuntimeActivation(unittest.TestCase):
             db.add(asset)
             db.commit()
 
-            self.ingest_vulnerabilities(
-                db,
-                scan_id,
-                [
-                    {
-                        "id": "CVE-2024-0204",
-                        "title": "Admin Onboarding Auth Bypass Exposure",
-                        "severity": "CRITICAL",
-                        "source": "nuclei",
-                        "url": "https://secret-target.internal.test/admin",
-                        "cve_id": "CVE-2024-0204",
-                        "cwe_id": "CWE-425",
-                        "evidence": "Internal host 10.22.33.44 leaked api_key=sk-liveSecretToken9999999999",
-                    }
-                ],
-            )
+            with patch.dict(os.environ, {"AUTO_CVE_ENRICHMENT": "false"}):
+                self.ingest_vulnerabilities(
+                    db,
+                    scan_id,
+                    [
+                        {
+                            "id": "CVE-2024-0204",
+                            "title": "Admin Onboarding Auth Bypass Exposure",
+                            "severity": "CRITICAL",
+                            "source": "nuclei",
+                            "url": "https://secret-target.internal.test/admin",
+                            "cve_id": "CVE-2024-0204",
+                            "cwe_id": "CWE-425",
+                            "evidence": "Internal host 10.22.33.44 leaked api_key=sk-liveSecretToken9999999999",
+                        }
+                    ],
+                )
 
             def _snap(u) -> Dict[str, Any]:
                 return {"id": int(u.id), "username": str(u.username), "role": str(u.role), "email": str(u.email)}
@@ -411,6 +493,13 @@ class TestISAERuntimeActivation(unittest.TestCase):
                 self.assertEqual(snapshot.analysis_input.scan_id, scan_id)
                 self.assertGreaterEqual(len(snapshot.analysis_input.findings), 1)
                 self.assertIsInstance(pseudo.mapping, PseudonymizationMap)
+                for eref in snapshot.analysis_input.enrichment_references:
+                    self.assertNotIn("@", eref.cvss_source or "")
+                    self.assertNotIn("@", eref.enrichment_source or "")
+                    for ca in eref.cvss_assessments:
+                        self.assertNotIn("@", ca.source)
+                for f_item in snapshot.analysis_input.findings:
+                    self.assertNotIn("@", f_item.severity_source or "")
 
             # 2. Fail-closed privacy gate MUST deny unverified default config with exact reason codes & 0 transport calls
             spy = _SpyGeminiTransport()
@@ -606,83 +695,98 @@ class TestISAERuntimeActivation(unittest.TestCase):
         admin = env["admin"]
         scan_id = env["scan_id"]
 
+        sess_cache: Dict[int, Dict[str, str]] = {}
+
         def _hdr(u) -> Dict[str, str]:
-            tok = self.create_access_token(
-                {"sub": u["username"], "user_id": u["id"], "role": u["role"], "email": u["email"]}
+            uid = int(u["id"])
+            if uid not in sess_cache:
+                sess = self.create_session(
+                    user_id=uid,
+                    username=u["username"],
+                    role=u["role"],
+                    auth_version=1,
+                )
+                sess_cache[uid] = {
+                    "Cookie": f"{self.SESSION_COOKIE_NAME}={sess['session_id']}; {self.CSRF_COOKIE_NAME}={sess['csrf_token']}",
+                    self.CSRF_HEADER_NAME: sess["csrf_token"],
+                }
+            return dict(sess_cache[uid])
+
+        try:
+            # 1. Deleted settings routes MUST return 404 (no manual UI settings endpoints remain)
+            self.assertEqual(self.client.get("/api/v2/isae/settings", headers=_hdr(owner)).status_code, 404)
+            self.assertEqual(
+                self.client.put("/api/v2/isae/settings", headers=_hdr(admin), json_body={"default_model_id": "x"}).status_code,
+                404,
             )
-            return {"Authorization": f"Bearer {tok}"}
+            self.assertEqual(
+                self.client.put("/api/v2/isae/settings/preferences", headers=_hdr(owner), json_body={"default_language": "en"}).status_code,
+                404,
+            )
 
-        # 1. Deleted settings routes MUST return 404 (no manual UI settings endpoints remain)
-        self.assertEqual(self.client.get("/api/v2/isae/settings", headers=_hdr(owner)).status_code, 404)
-        self.assertEqual(
-            self.client.put("/api/v2/isae/settings", headers=_hdr(admin), json_body={"default_model_id": "x"}).status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.put("/api/v2/isae/settings/preferences", headers=_hdr(owner), json_body={"default_language": "en"}).status_code,
-            404,
-        )
+            # 2. Manual parameters passed to POST /analyses MUST be rejected (HTTP 422 extra="forbid")
+            r_extra = self.client.post(
+                f"/api/v2/isae/scans/{scan_id}/analyses",
+                headers=_hdr(owner),
+                json_body={"model_id": "gemini-3.8-flash", "temperature": 0.1},
+            )
+            self.assertEqual(r_extra.status_code, 422)
 
-        # 2. Manual parameters passed to POST /analyses MUST be rejected (HTTP 422 extra="forbid")
-        r_extra = self.client.post(
-            f"/api/v2/isae/scans/{scan_id}/analyses",
-            headers=_hdr(owner),
-            json_body={"model_id": "gemini-3.8-flash", "temperature": 0.1},
-        )
-        self.assertEqual(r_extra.status_code, 422)
+            # 3. Strict per-user scan ownership isolation (IAM.4.8: HTTP 404 anti-enumeration for other user & admin)
+            self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/analyses", headers=_hdr(other)).status_code, 404)
+            self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/analyses", headers=_hdr(admin)).status_code, 404)
+            self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/reports", headers=_hdr(other)).status_code, 404)
 
-        # 3. Strict per-user scan ownership isolation (even Admin cannot read another user's private scan ISAE data)
-        self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/analyses", headers=_hdr(other)).status_code, 403)
-        self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/analyses", headers=_hdr(admin)).status_code, 403)
-        self.assertEqual(self.client.get(f"/api/v2/isae/scans/{scan_id}/reports", headers=_hdr(other)).status_code, 403)
+            # 4. Simplified report request without validated analysis MUST return HTTP 409 (ZERO silent fallback to Non-AI)
+            r_no_ai = self.client.post(
+                f"/api/v2/isae/scans/{scan_id}/reports",
+                headers=_hdr(owner),
+                json_body={
+                    "audience": "executive",
+                    "language": "ar",
+                    "report_format": "html",
+                },
+            )
+            self.assertEqual(r_no_ai.status_code, 409, r_no_ai.text)
+            self.assertIn("NO_ELIGIBLE_VALIDATED_ANALYSIS", r_no_ai.text)
 
-        # 4. Simplified report request without validated analysis MUST return HTTP 409 (ZERO silent fallback to Non-AI)
-        r_no_ai = self.client.post(
-            f"/api/v2/isae/scans/{scan_id}/reports",
-            headers=_hdr(owner),
-            json_body={
-                "audience": "executive",
-                "language": "ar",
-                "report_format": "html",
-            },
-        )
-        self.assertEqual(r_no_ai.status_code, 409, r_no_ai.text)
-        self.assertIn("NO_ELIGIBLE_VALIDATED_ANALYSIS", r_no_ai.text)
+            # 5. Explicit backend-only deterministic report still requires explicit_non_ai_request=true,
+            #    and verifies download security headers (CSP, attachment, nosniff, ?token= rejected 400, cross-owner 404)
+            r_rep = self.client.post(
+                f"/api/v2/isae/scans/{scan_id}/reports",
+                headers=_hdr(owner),
+                json_body={
+                    "report_origin": "deterministic_rule_engine",
+                    "audience": "executive",
+                    "report_format": "html",
+                    "language": "en",
+                    "explicit_non_ai_request": True,
+                },
+            )
+            self.assertEqual(r_rep.status_code, 201, r_rep.text)
+            rep_id = r_rep.json()["report_id"]
 
-        # 5. Explicit backend-only deterministic report still requires explicit_non_ai_request=true,
-        #    and verifies download security headers (CSP, attachment, nosniff, ?token= rejected 400, cross-owner 403)
-        r_rep = self.client.post(
-            f"/api/v2/isae/scans/{scan_id}/reports",
-            headers=_hdr(owner),
-            json_body={
-                "report_origin": "deterministic_rule_engine",
-                "audience": "executive",
-                "report_format": "html",
-                "language": "en",
-                "explicit_non_ai_request": True,
-            },
-        )
-        self.assertEqual(r_rep.status_code, 201, r_rep.text)
-        rep_id = r_rep.json()["report_id"]
+            r_dl = self.client.get(f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download", headers=_hdr(owner))
+            self.assertEqual(r_dl.status_code, 200)
+            self.assertEqual(r_dl.headers.get("x-content-type-options"), "nosniff")
+            self.assertIn("attachment;", r_dl.headers.get("content-disposition", ""))
+            self.assertIn("content-security-policy", r_dl.headers)
+            if os.environ.get("GEMINI_API_KEY"):
+                self.assertNotIn(os.environ["GEMINI_API_KEY"], r_dl.text)
 
-        r_dl = self.client.get(f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download", headers=_hdr(owner))
-        self.assertEqual(r_dl.status_code, 200)
-        self.assertEqual(r_dl.headers.get("x-content-type-options"), "nosniff")
-        self.assertIn("attachment;", r_dl.headers.get("content-disposition", ""))
-        self.assertIn("content-security-policy", r_dl.headers)
-        if os.environ.get("GEMINI_API_KEY"):
-            self.assertNotIn(os.environ["GEMINI_API_KEY"], r_dl.text)
+            r_qtok = self.client.get(
+                f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download?token=leaked_secret",
+                headers=_hdr(owner),
+            )
+            self.assertEqual(r_qtok.status_code, 400)
 
-        r_qtok = self.client.get(
-            f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download?token=leaked_secret",
-            headers=_hdr(owner),
-        )
-        self.assertEqual(r_qtok.status_code, 400)
-
-        self.assertEqual(
-            self.client.get(f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download", headers=_hdr(other)).status_code,
-            403,
-        )
+            self.assertEqual(
+                self.client.get(f"/api/v2/isae/scans/{scan_id}/reports/{rep_id}/download", headers=_hdr(other)).status_code,
+                404,
+            )
+        finally:
+            for uid in list(sess_cache.keys()):
+                self.revoke_all_user_sessions(uid, reason="isae_rt_t02_done")
 
     def test_03_free_tier_real_scan_allowed_without_lab_list_while_unacked_and_secrets_blocked(self) -> None:
         # 1. Create a real scan target (NOT in any lab allowlist) containing raw domain, raw IP, and raw API key

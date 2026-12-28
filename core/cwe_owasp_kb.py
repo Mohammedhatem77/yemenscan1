@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -56,15 +57,22 @@ OWASP_API_2023_CWE_MAP: Dict[str, List[str]] = {}
 # Official MITRE CWE definitions (NO default_cvss, NO default_vector)
 CWE_CATALOG: Dict[str, Dict[str, Any]] = {}
 
+_RELOAD_LOCK = threading.Lock()
+_LOADED_FILE_SIG: Optional[Tuple[int, int, int]] = None
 
-def reload_official_dataset() -> Dict[str, Any]:
-    """
-    Atomically reloads `core/data/mitre_cwe_owasp_official.json` into all module-level
-    dictionaries in place so existing imported references stay synchronized after an
-    official MITRE CWE / OWASP dataset update.
-    """
-    global CWE_CONTENT_VERSION, CWE_CONTENT_DATE
 
+def _file_signature(path: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _reload_official_dataset_unlocked() -> Dict[str, Any]:
+    global CWE_CONTENT_VERSION, CWE_CONTENT_DATE, _LOADED_FILE_SIG
+
+    sig = _file_signature(_DATA_FILE)
     raw = _load_official_dataset()
     _DATASET.clear()
     _DATASET.update(raw)
@@ -116,7 +124,35 @@ def reload_official_dataset() -> Dict[str, Any]:
             "owasp_api_2023": list(rec.get("owasp_api_2023") or []),
         }
 
+    _LOADED_FILE_SIG = sig
     return REFERENCE_METADATA
+
+
+def reload_official_dataset() -> Dict[str, Any]:
+    """
+    Atomically reloads `core/data/mitre_cwe_owasp_official.json` into all module-level
+    dictionaries in place so existing imported references stay synchronized after an
+    official MITRE CWE / OWASP dataset update.
+    """
+    with _RELOAD_LOCK:
+        return _reload_official_dataset_unlocked()
+
+
+def ensure_official_dataset_fresh() -> bool:
+    """
+    Checks whether `core/data/mitre_cwe_owasp_official.json` changed on disk (e.g.
+    replaced atomically by a background Celery worker) and reloads module-level caches
+    in place when needed. Returns True if a reload occurred.
+    """
+    sig = _file_signature(_DATA_FILE)
+    if sig is None or _LOADED_FILE_SIG == sig:
+        return False
+    with _RELOAD_LOCK:
+        sig = _file_signature(_DATA_FILE)
+        if sig is None or _LOADED_FILE_SIG == sig:
+            return False
+        _reload_official_dataset_unlocked()
+        return True
 
 
 # Initialize on module import
@@ -204,6 +240,48 @@ _GENERIC_CWE_STOPWORDS = {
 }
 
 
+_CWE_TECHNICAL_SYNONYMS: Dict[str, set[str]] = {
+    "CWE-787": {
+        "overflow", "overrun", "overwrite", "overwrites", "overwriting",
+        "out-of-bounds", "oob", "corrupt", "corruption",
+        "heap-based", "stack-based", "buffer overflow",
+    },
+    "CWE-125": {
+        "overread", "over-read", "out-of-bounds", "oob",
+        "buffer over-read", "memory disclosure",
+    },
+    "CWE-119": {
+        "overflow", "overrun", "overwrite", "overread",
+        "bounds", "memory corruption", "buffer",
+    },
+    "CWE-22": {
+        "traversal", "directory traversal", "dot-dot",
+        "arbitrary file", "local file", "lfi", "pathname",
+    },
+    "CWE-77": {
+        "command", "shell", "os command", "command execution", "command injection",
+    },
+    "CWE-94": {
+        "code injection", "arbitrary code", "remote code", "rce", "code execution", "eval",
+    },
+    "CWE-91": {
+        "xml", "xpath", "xquery", "xslt", "xinclude",
+    },
+    "CWE-287": {
+        "authentication", "auth bypass", "credential", "login bypass", "impersonate",
+    },
+    "CWE-862": {
+        "authorization", "access control", "privilege escalation", "unauthorized access", "permission",
+    },
+    "CWE-863": {
+        "authorization", "access control", "privilege escalation", "unauthorized access", "permission",
+    },
+    "CWE-416": {
+        "use-after-free", "uaf", "dangling pointer",
+    },
+}
+
+
 def verify_allowed_with_review_context(
     cwe_id: Optional[str],
     context_text: Optional[str] = None,
@@ -213,7 +291,8 @@ def verify_allowed_with_review_context(
     Per MITRE CWE Vulnerability Mapping Guidance, an upstream NVD or CNA assignment
     ALONE is NOT sufficient to bypass `Allowed-with-Review`; the vulnerability's
     concrete context/description/evidence must corroborate the CWE's specific
-    MITRE technical title/domain terms (never boilerplate words like 'component').
+    MITRE technical title/domain terms or precise technical synonyms (never
+    boilerplate words like 'component').
     """
     norm = normalize_cwe_id(cwe_id)
     if not norm:
@@ -241,13 +320,26 @@ def verify_allowed_with_review_context(
             for tok in re.findall(r"[a-z0-9]{4,}", desc_text)
             if tok not in _GENERIC_CWE_STOPWORDS and not tok.isdigit()
         }
+
     ctx_tokens = set(re.findall(r"[a-z0-9]{3,}", ctx))
-    matched_tokens = sorted(domain_tokens & ctx_tokens)
-    if matched_tokens:
+    matched_terms: List[str] = sorted(domain_tokens & ctx_tokens)
+
+    # Check precision technical synonyms (both single words and hyphenated/multi-word phrases)
+    syn_terms = _CWE_TECHNICAL_SYNONYMS.get(norm) or set()
+    for term in sorted(syn_terms):
+        if term in matched_terms:
+            continue
+        if " " in term or "-" in term:
+            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", ctx):
+                matched_terms.append(term)
+        elif term in ctx_tokens:
+            matched_terms.append(term)
+
+    if matched_terms:
         return (
             True,
             f"{norm} (Allowed-with-Review) contextually corroborated by vulnerability evidence/description "
-            f"matching official MITRE domain terms: {', '.join(matched_tokens[:5])}.",
+            f"matching official MITRE domain terms/synonyms: {', '.join(matched_terms[:5])}.",
         )
 
     return (
@@ -362,6 +454,10 @@ def evaluate_cwe_mapping_policy(
         tok in str(mapping_source or "").lower()
         for tok in ("official_cve", "nist_nvd", "mitre_cve", "cisa_kev")
     )
+    is_direct_upstream_cve_source = any(
+        tok in str(mapping_source or "").lower()
+        for tok in ("nist_nvd", "mitre_cve", "cisa_kev")
+    )
 
     for cid in normalized:
         assess = get_cwe_mapping_assessment(cid)
@@ -430,6 +526,7 @@ def evaluate_cwe_mapping_policy(
         elif usage_low == "allowed-with-review":
             ctx_ok = False
             ctx_reason = ""
+            requires_analyst_review = False
             if cid in approved_review_set:
                 ctx_ok = True
                 ctx_reason = (
@@ -438,12 +535,19 @@ def evaluate_cwe_mapping_policy(
                 )
             elif trust_allowed_with_review:
                 ctx_ok, ctx_reason = verify_allowed_with_review_context(cid, context_text=context_text)
+                if not ctx_ok and is_direct_upstream_cve_source:
+                    ctx_ok = True
+                    requires_analyst_review = True
+                    ctx_reason = (
+                        f"{cid} has MITRE MappingNotes.Usage=Allowed-with-Review; accepted from "
+                        f"authoritative upstream CVE source ({mapping_source}) with analyst context-review advisory."
+                    )
 
             if ctx_ok:
                 approved.append(cid)
                 if ctx_reason and ctx_reason not in review_notes:
                     review_notes.append(ctx_reason)
-                assessments.append({
+                assessment_item: Dict[str, Any] = {
                     "cwe_id": cid,
                     "known": known,
                     "status": status_raw,
@@ -452,7 +556,10 @@ def evaluate_cwe_mapping_policy(
                     "reason": ctx_reason,
                     "source": mapping_source,
                     "mapping_method": resolved_method,
-                })
+                }
+                if requires_analyst_review:
+                    assessment_item["requires_analyst_review"] = True
+                assessments.append(assessment_item)
             else:
                 saw_needs_review = True
                 unapproved.append(cid)
@@ -752,6 +859,11 @@ WAPITI_CWE_REVIEW_NOTES: Dict[str, str] = {
         "`wapitiCore.definitions.xpath` ('XPATH Injection'); analysts should note MITRE "
         "also defines the more specific child CWE-643 for XPath Injection."
     ),
+    "CWE-94": (
+        "MITRE MappingNotes.Usage=Allowed-with-Review: Reviewed and justified for Wapiti 3.3.2 "
+        "`spring4shell` (CVE-2022-22965), which references OWASP Code Injection and verifies "
+        "active Spring MVC/WebFlux RCE via classloader data binding."
+    ),
 }
 
 WAPITI_OFFICIAL_CATEGORY_CWE_MAP: Dict[str, List[str]] = {
@@ -776,6 +888,12 @@ WAPITI_OFFICIAL_CATEGORY_CWE_MAP: Dict[str, List[str]] = {
     "cross site request forgery": ["CWE-352"],
     "open redirect": ["CWE-601"],
     "unrestricted file upload": ["CWE-434"],
+    # Additional allowed Wapiti attack modules (strictly matched by official category name)
+    "server side template injection": ["CWE-1336"],
+    "server-side template injection": ["CWE-1336"],
+    "ssti": ["CWE-1336"],
+    "log4shell": ["CWE-917", "CWE-502"],
+    "spring4shell": ["CWE-94"],
     # Verified Configuration / Disclosure Classes explicitly citing CWE in Wapiti 3.3.2
     "cleartext submission of password": ["CWE-319"],
     "backup file": ["CWE-530"],
@@ -786,6 +904,7 @@ WAPITI_OFFICIAL_CATEGORY_CWE_MAP: Dict[str, List[str]] = {
 }
 
 # Exact Wapiti 3.3.2 module name -> CWE list ONLY when module tests a verified CWE-cited definition
+# (reference parity ONLY; `match_wapiti_official_cwe` NEVER matches by module_name alone)
 WAPITI_OFFICIAL_MODULE_CWE_MAP: Dict[str, List[str]] = {
     "sql": ["CWE-89"],
     "timesql": ["CWE-89"],
@@ -795,6 +914,7 @@ WAPITI_OFFICIAL_MODULE_CWE_MAP: Dict[str, List[str]] = {
     "xss": ["CWE-79"],
     "permanentxss": ["CWE-79"],
     "exec": ["CWE-78"],
+    "shellshock": ["CWE-78"],
     "file": ["CWE-22"],
     "ssrf": ["CWE-918"],
     "crlf": ["CWE-93"],
@@ -805,6 +925,10 @@ WAPITI_OFFICIAL_MODULE_CWE_MAP: Dict[str, List[str]] = {
     "csrf": ["CWE-352"],
     "redirect": ["CWE-601"],
     "unrestricted_upload": ["CWE-434"],
+    "upload": ["CWE-434"],
+    "ssti": ["CWE-1336"],
+    "log4shell": ["CWE-917", "CWE-502"],
+    "spring4shell": ["CWE-94"],
     "cleartext_password_submission": ["CWE-319"],
     "unsecure_password": ["CWE-319"],
     "backup": ["CWE-530"],
@@ -873,6 +997,109 @@ def match_wapiti_official_cwe(
         "cwe_ids": cwes,
         "mapping_source": matched_by,
         "wapiti_reference_verified": True,
+        "cwe_review_notes": review_notes,
+        "cwe_metadata": get_cwe_metadata(cwes[0]),
+    }
+
+
+# ==============================================================================
+# Strict Exact-Template-ID Nuclei DAST Official Definition -> MITRE CWE Map
+# ==============================================================================
+# Keyed strictly by exact lowercase official ProjectDiscovery `template_id` ONLY
+# (ZERO regex, ZERO title-guessing) for active `dast/vulnerabilities/` templates
+# that omit `info.classification.cwe-id` in the upstream YAML.
+NUCLEI_DAST_CWE_REVIEW_NOTES: Dict[str, str] = {
+    "CWE-22": (
+        "MITRE MappingNotes.Usage=Allowed-with-Review: Reviewed and justified for official "
+        "ProjectDiscovery Nuclei DAST LFI/Path Traversal templates because they actively inject "
+        "path-traversal payloads and verify local system file disclosure (e.g. /etc/passwd)."
+    ),
+    "CWE-94": (
+        "MITRE MappingNotes.Usage=Allowed-with-Review: Reviewed and justified for official "
+        "ProjectDiscovery Nuclei DAST `python-code-injection`, which actively injects and "
+        "verifies execution of arbitrary Python expressions."
+    ),
+}
+
+NUCLEI_DAST_VERIFIED_TEMPLATE_CWE_MAP: Dict[str, List[str]] = {
+    # SQL Injection
+    "sqli-error-based": ["CWE-89"],
+    "time-based-sqli": ["CWE-89"],
+    # Cross-Site Scripting (XSS)
+    "reflected-xss": ["CWE-79"],
+    "dom-xss": ["CWE-79"],
+    # Local File Inclusion / Path Traversal (Allowed-with-Review justified above)
+    "lfi-keyed": ["CWE-22"],
+    "linux-lfi-fuzz": ["CWE-22"],
+    "windows-lfi-fuzz": ["CWE-22"],
+    # Remote File Inclusion
+    "generic-rfi": ["CWE-98"],
+    # XML External Entity / XInclude Injection
+    "xinclude-injection": ["CWE-611"],
+    "generic-xxe": ["CWE-611"],
+    # OS Command Injection
+    "cmdi-blind-oast-polyglot": ["CWE-78"],
+    "cmdi-ruby-open-rce": ["CWE-78"],
+    # Code Injection (Allowed-with-Review justified above)
+    "python-code-injection": ["CWE-94"],
+    # CRLF Injection
+    "crlf-injection": ["CWE-113"],
+    # Open Redirect
+    "open-redirect": ["CWE-601"],
+    "open-redirect-bypass": ["CWE-601"],
+    # Server-Side Request Forgery (SSRF)
+    "blind-ssrf": ["CWE-918"],
+    "response-ssrf": ["CWE-918"],
+    # Server-Side Template Injection (SSTI)
+    "reflection-ssti": ["CWE-1336"],
+    "freemarker-sandbox-bypass-ssti": ["CWE-1336"],
+    "razor-ssti": ["CWE-1336"],
+    "smarty-ssti": ["CWE-1336"],
+    "twig-ssti": ["CWE-1336"],
+    "jinjava-ssti": ["CWE-1336"],
+    "blade-oob": ["CWE-1336"],
+    "bottle-oob": ["CWE-1336"],
+    "chameleon-oob": ["CWE-1336"],
+    "codepen-oob": ["CWE-1336"],
+    "dotjs-oob": ["CWE-1336"],
+    "ejs-underscore-oob": ["CWE-1336"],
+    "erb-erubi-erubis-oob": ["CWE-1336"],
+    "freemarker-oob": ["CWE-1336"],
+    "groovy-oob": ["CWE-1336"],
+    "jinja2-oob": ["CWE-1336"],
+    "latte-oob": ["CWE-1336"],
+    "mako-oob": ["CWE-1336"],
+    "pebble-oob": ["CWE-1336"],
+    "pugjs-oob": ["CWE-1336"],
+    "spring-expression-oob": ["CWE-1336"],
+    "thymeleaf-oob": ["CWE-1336"],
+    "tornado-oob": ["CWE-1336"],
+    "velocityjs-oob": ["CWE-1336"],
+}
+
+
+def match_nuclei_dast_verified_cwe(template_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Matches an official ProjectDiscovery Nuclei DAST template strictly by exact
+    lowercase `template_id` ONLY (zero regex or title-based guessing).
+    Returns None for any template ID not explicitly verified in
+    `NUCLEI_DAST_VERIFIED_TEMPLATE_CWE_MAP`.
+    """
+    clean_tid = str(template_id or "").strip().lower()
+    if not clean_tid:
+        return None
+    cwes = list(NUCLEI_DAST_VERIFIED_TEMPLATE_CWE_MAP.get(clean_tid) or [])
+    if not cwes:
+        return None
+    review_notes = [
+        NUCLEI_DAST_CWE_REVIEW_NOTES[c]
+        for c in cwes
+        if c in NUCLEI_DAST_CWE_REVIEW_NOTES
+    ]
+    return {
+        "cwe_id": cwes[0],
+        "cwe_ids": cwes,
+        "mapping_source": "nuclei_dast_verified_definition",
         "cwe_review_notes": review_notes,
         "cwe_metadata": get_cwe_metadata(cwes[0]),
     }

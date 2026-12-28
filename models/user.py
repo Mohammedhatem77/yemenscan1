@@ -23,13 +23,11 @@ from database import Base
 class UserRole(str, enum.Enum):
     """
     Role-Based Access Control (RBAC) Roles.
-    - admin: Complete system access (manage users, view/edit all targets and scans).
-    - analyst: Standard operator (can scan, view and manage their own targets and scans).
-    - viewer: Read-only access to authorized scan reports and dashboard metrics.
+    - admin: Complete system administration access (manage users and global system/reference operations).
+    - user: Standard user (can scan, view and manage their own targets, scans, analyses, and reports).
     """
     admin = "admin"
-    analyst = "analyst"
-    viewer = "viewer"
+    user = "user"
 
 
 class User(Base):
@@ -39,13 +37,16 @@ class User(Base):
     """
     __tablename__ = "users"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String(100), unique=True, index=True, nullable=False)
     email = Column(String(255), unique=True, index=True, nullable=False)
+    full_name = Column(String(255), nullable=True)
     hashed_password = Column(String(255), nullable=False)
-    role = Column(String(50), nullable=False, default=UserRole.analyst.value)
+    role = Column(String(50), nullable=False, default=UserRole.user.value)
     is_active = Column(Boolean, default=True, nullable=False)
+    auth_version = Column(Integer, default=1, server_default="1", nullable=False)
     created_at = Column(DateTime(timezone=True), default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=func.now(), onupdate=func.now(), nullable=False)
 
     # Ownership Isolation Relationships
     targets = relationship(
@@ -70,7 +71,9 @@ class User(Base):
             "id": self.id,
             "username": self.username,
             "email": self.email,
+            "full_name": self.full_name,
             "role": self.role,
             "is_active": self.is_active,
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

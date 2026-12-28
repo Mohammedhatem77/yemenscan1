@@ -23,13 +23,19 @@ import socket
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.runner import ScanCancelledException, is_scan_cancelled, run_docker_tool
+from core.session import get_session_execution_context
 from core.standalone_tools.common import (
     NAABU_DOCKER_IMAGE,
     resolve_standalone_work_dir,
     update_standalone_status,
 )
 from core.target_prioritizer import prioritize_ports
-from core.target_validator import is_authorized_local_target, is_safe_ip_address
+from core.target_validator import (
+    TargetValidationError,
+    is_authorized_local_target,
+    is_safe_ip_address,
+    parse_and_normalize_target,
+)
 
 logger = logging.getLogger("yemenscan.standalone.naabu")
 
@@ -631,6 +637,21 @@ def run_standalone_naabu(
     port_flags, mode_label, ports_spec = validate_and_normalize_ports(ports)
     port_volume = _estimate_ports_volume(mode_label, ports_spec)
 
+    explicit_port: Optional[int] = None
+    try:
+        parsed_t = parse_and_normalize_target(target)
+        if parsed_t.explicit_port is not None and 1 <= int(parsed_t.explicit_port) <= 65535:
+            explicit_port = int(parsed_t.explicit_port)
+    except TargetValidationError:
+        explicit_port = None
+
+    if explicit_port is not None and mode_label not in ("top-100", "top-1000"):
+        port_tokens = [tok.strip() for tok in ports_spec.split(",") if tok.strip()]
+        explicit_s = str(explicit_port)
+        if explicit_s not in port_tokens:
+            ports_spec = ",".join([explicit_s] + port_tokens)
+            port_flags = ["-p", ports_spec]
+
     run_id, work_dir = resolve_standalone_work_dir(
         "naabu",
         session_dir=session_dir,
@@ -667,6 +688,13 @@ def run_standalone_naabu(
             "diagnosis_status": "stopped",
             "summary": "تم إيقاف فحص Naabu بناءً على طلب المستخدم.",
         }
+
+    network_mode: Optional[str] = None
+    if session_dir or os.path.exists(os.path.join(work_dir, "status.json")):
+        try:
+            network_mode = get_session_execution_context(work_dir).get("network_mode")
+        except TargetValidationError:
+            network_mode = None
 
     update_standalone_status(
         scan_id,
@@ -736,15 +764,19 @@ def run_standalone_naabu(
     if allow_local:
         args.extend(["-r", _resolve_local_nameserver()])
 
+    docker_kwargs: Dict[str, Any] = {
+        "image": NAABU_DOCKER_IMAGE,
+        "args": args,
+        "volume_dir": work_dir,
+        "timeout": calc_timeout,
+        "scan_id": scan_id,
+    }
+    if network_mode is not None:
+        docker_kwargs["network_mode"] = network_mode
+
     cancelled_mid_run = False
     try:
-        ok, output = run_docker_tool(
-            image=NAABU_DOCKER_IMAGE,
-            args=args,
-            volume_dir=work_dir,
-            timeout=calc_timeout,
-            scan_id=scan_id,
-        )
+        ok, output = run_docker_tool(**docker_kwargs)
     except ScanCancelledException:
         cancelled_mid_run = True
         ok, output = False, ""

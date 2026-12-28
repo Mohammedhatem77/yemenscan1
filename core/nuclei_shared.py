@@ -30,6 +30,37 @@ NUCLEI_VERSIONS_DIR = os.path.join(NUCLEI_STORAGE_DIR, "versions")
 NUCLEI_STAGING_DIR = os.path.join(NUCLEI_STORAGE_DIR, "staging")
 NUCLEI_OFFICIAL_REPO_URL = "https://github.com/projectdiscovery/nuclei-templates.git"
 
+
+def resolve_writable_nuclei_cache_dir() -> str:
+    """
+    Returns a writable directory OUTSIDE immutable template snapshots for
+    tamper-evident verification & readiness caches.
+    Supports read-only `./storage:ro` mounts (e.g. docker-compose.lab-dev.yml)
+    by falling back cleanly to `scans/.nuclei_cache`.
+    """
+    env_dir = (os.getenv("YEMENSCAN_NUCLEI_CACHE_DIR") or "").strip()
+    candidates = [env_dir] if env_dir else []
+    candidates.extend([
+        os.path.join(NUCLEI_STORAGE_DIR, ".cache"),
+        os.path.join(BASE_DIR, "scans", ".nuclei_cache"),
+    ])
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, f".write_probe_{os.getpid()}")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            return cand
+        except OSError:
+            continue
+    return os.path.join(BASE_DIR, "scans", ".nuclei_cache")
+
+
+NUCLEI_CACHE_DIR = resolve_writable_nuclei_cache_dir()
+
 # Pinned Container Image and Versioning Identifiers
 NUCLEI_DOCKER_IMAGE = "projectdiscovery/nuclei:v3.11.1@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb"
 NUCLEI_ENGINE_VERSION = "v3.11.1"
@@ -73,62 +104,19 @@ NUCLEI_SAFE_FLAGS: List[str] = [
 
 def normalize_target_origin(url_str: str) -> Optional[str]:
     """
-    Normalizes an HTTP/HTTPS URL into its canonical base origin (scheme://hostname[:port]).
-    - Strips whitespace.
-    - Lowers scheme and hostname.
-    - Strips trailing dots from hostname.
-    - Omits default ports (80 for http, 443 for https).
-    - Omits paths, query parameters, fragments, userinfo.
-    Returns None if invalid.
+    Normalizes an HTTP/HTTPS URL into its canonical base origin (scheme://url_host[:port])
+    delegating to the unified parser (preserving IPv6 brackets and explicit non-default ports).
     """
-    if not url_str or not isinstance(url_str, str):
-        return None
-    raw = url_str.strip()
-    if "://" in raw:
-        proto = raw.split("://", 1)[0].lower()
-        if proto not in ("http", "https"):
-            return None
-    else:
-        try:
-            ipaddress.ip_address(raw)
-            raw = f"http://[{raw}]" if ":" in raw else f"http://{raw}"
-        except ValueError:
-            raw = f"http://{raw}"
-    try:
-        parsed = urlparse(raw)
-        scheme = (parsed.scheme or "http").lower()
-        if scheme not in ("http", "https"):
-            return None
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        if not hostname:
-            return None
-        fmt_host = f"[{hostname}]" if ":" in hostname else hostname
-        port = parsed.port
-        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) or port is None:
-            return f"{scheme}://{fmt_host}"
-        if port is not None:
-            return f"{scheme}://{fmt_host}:{port}"
-        return f"{scheme}://{fmt_host}"
-    except Exception:
-        return None
+    from core.target_validator import normalize_origin_value
+    return normalize_origin_value(url_str, default_scheme="http")
 
 
 def normalize_matched_url(matched_url: str) -> str:
     """
     Normalizes a matched URL for deduplication while preserving path/query if present.
     """
-    if not matched_url:
-        return ""
-    try:
-        parsed = urlparse(matched_url.strip())
-        origin = normalize_target_origin(matched_url)
-        if not origin:
-            return matched_url.strip()
-        path = parsed.path.rstrip("/")
-        query = f"?{parsed.query}" if parsed.query else ""
-        return f"{origin}{path}{query}"
-    except Exception:
-        return matched_url.strip()
+    from core.target_validator import normalize_matched_url_value
+    return normalize_matched_url_value(matched_url)
 
 
 def parse_nuclei_json_output(

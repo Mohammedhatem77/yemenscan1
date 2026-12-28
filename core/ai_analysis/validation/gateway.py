@@ -88,7 +88,11 @@ from core.ai_analysis.validation.gates import (
 )
 from core.ai_analysis.validation.publication import PublicationEligibilityEvaluator
 from core.ai_analysis.validation.relational_index import RelationalAttributionIndex
-from core.ai_analysis.validation.repair import BoundedRepairController, RepairExecutorCallback
+from core.ai_analysis.validation.repair import (
+    BoundedRepairController,
+    RepairExecutorCallback,
+    find_unanalyzed_finding_subjects,
+)
 from core.ai_analysis.validation.review import HumanReviewController
 from core.ai_analysis.validation.validation_context import ValidationContext, ValidationContextBuilder
 
@@ -212,6 +216,19 @@ class ValidationGateway:
             for bid, b_items in items_by_batch.items():
                 b_claim_ids = {it.claim_id for it in b_items}
                 b_issues = [iss for iss in all_issues if iss.claim_id in b_claim_ids or (iss.field_path and bid in iss.field_path)]
+                omitted_subjects = find_unanalyzed_finding_subjects(ctx=ctx, batch_id=bid, items=b_items)
+                if omitted_subjects:
+                    b_issues.append(
+                        ValidationIssue(
+                            gate_id="VG-09",
+                            violation_code="MISSING_ANALYTICAL_OBLIGATION",
+                            severity="blocking_reject",
+                            claim_id=None,
+                            field_path=f"batches.{bid}.claims",
+                            detail=f"Batch {bid} returned no analysis for {len(omitted_subjects)} required finding subject(s).",
+                            repairable=True,
+                        )
+                    )
                 has_reject = any(iss.severity == "blocking_reject" for iss in b_issues)
                 if not has_reject:
                     rebuilt_items.extend(b_items)

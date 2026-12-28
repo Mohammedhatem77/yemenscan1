@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { ScanMode, ToolId } from '../types/yemscan';
 import { validateMultiTargetInput, validateTargetInput } from '../utils/security';
+import { fetchTargetPolicy, TargetPolicyInfo } from '../services/yemscanApi';
 import { NucleiTemplateSelection } from '../components/modals/NucleiTemplateSelection';
 
 interface NewScanPageProps {
@@ -180,6 +181,21 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const topBannerRef = useRef<HTMLDivElement | null>(null);
+  const [targetPolicy, setTargetPolicy] = useState<TargetPolicyInfo>({
+    environment: 'production',
+    local_lab_enabled: false,
+    registered_lab_targets: [],
+  });
+
+  useEffect(() => {
+    let active = true;
+    void fetchTargetPolicy().then((policy) => {
+      if (active) setTargetPolicy(policy);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialMode) setMode(initialMode);
@@ -197,7 +213,10 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
     }, 30);
   };
 
-  const validation = validateTargetInput(targetInput);
+  const validation = validateTargetInput(targetInput, undefined, undefined, {
+    localLabEnabled: targetPolicy.local_lab_enabled,
+    registeredLabTargets: targetPolicy.registered_lab_targets,
+  });
   const multiValidation = validateMultiTargetInput(targetInput);
 
   const handleModeSwitch = (nextMode: ScanMode) => {
@@ -216,7 +235,11 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
     if (!validation.valid || !validation.normalizedHost) {
       setErrorMsg(
         validation.errorCode === 'SSRF_BLOCKED'
-          ? 'Scope Rejected: Loopback, link-local, and internal reserved ranges are blocked.'
+          ? targetPolicy.local_lab_enabled
+            ? 'Scope Rejected: Loopback, link-local, and unregistered internal targets are blocked.'
+            : 'Scope Rejected: Loopback, link-local, and internal reserved ranges are blocked.'
+          : targetPolicy.local_lab_enabled && targetPolicy.registered_lab_targets.length > 0
+          ? 'Invalid Target: Enter a valid public external domain (e.g., example.ye) or a registered local lab target.'
           : 'Invalid Target: Please enter a valid public external domain (e.g., example.ye).'
       );
       return;
@@ -228,7 +251,11 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      await onStartSequential(validation.normalizedHost);
+      const submitTarget =
+        validation.isLabTarget && validation.normalizedTarget
+          ? validation.normalizedTarget
+          : validation.normalizedHost;
+      await onStartSequential(submitTarget);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Scheduling Failed');
     } finally {
@@ -286,7 +313,16 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
     try {
       let normalizedValue: string;
       if (selectedTool === 'httpx') {
-        normalizedValue = multiValidation.targets.join('\n');
+        normalizedValue =
+          validation.isLabTarget && validation.normalizedTarget
+            ? validation.normalizedTarget
+            : multiValidation.targets.join('\n');
+      } else if (validation.isLabTarget && validation.normalizedTarget) {
+        if (selectedTool === 'naabu') {
+          normalizedValue = validation.normalizedTarget.replace(/^https?:\/\//i, '').split('/')[0];
+        } else {
+          normalizedValue = validation.normalizedTarget;
+        }
       } else if (selectedTool === 'kiterunner' || selectedTool === 'wapiti') {
         normalizedValue = /^https?:\/\//i.test(targetInput.trim())
           ? targetInput.trim()
@@ -389,18 +425,55 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
                   setTargetInput(e.target.value);
                   setErrorMsg(null);
                 }}
-                placeholder="example.ye (or https://example.ye)"
+                placeholder={
+                  targetPolicy.local_lab_enabled && targetPolicy.registered_lab_targets.length > 0
+                    ? `example.ye (or ${targetPolicy.registered_lab_targets[0].display_target})`
+                    : 'example.ye (or https://example.ye)'
+                }
                 className="tabular-tech w-full px-3 py-2 text-xs border border-[#E2E8F0] rounded-[4px] focus:outline-none focus:border-[#2563EB]"
               />
+              {targetPolicy.local_lab_enabled && targetPolicy.registered_lab_targets.length > 0 && (
+                <div className="mt-2 p-2.5 rounded-[4px] bg-blue-50/70 border border-blue-200 text-xs flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#0F1E36]">Local Lab Mode:</span>
+                  {targetPolicy.registered_lab_targets.map((lt) => (
+                    <button
+                      key={lt.id}
+                      type="button"
+                      onClick={() => {
+                        setTargetInput(lt.display_target);
+                        setErrorMsg(null);
+                      }}
+                      className="tabular-tech px-2 py-0.5 rounded-[4px] bg-white border border-blue-300 text-[#2563EB] hover:bg-blue-100 font-medium"
+                      title={lt.description || lt.id}
+                    >
+                      {lt.display_target}
+                    </button>
+                  ))}
+                </div>
+              )}
               {targetInput.trim() && validation.valid && validation.normalizedHost && (
                 <div className="mt-2 p-2.5 rounded-[4px] bg-slate-50 border border-[#E2E8F0] text-xs flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    Normalized Domain:{' '}
-                    <strong className="tabular-tech text-[#2563EB]">{validation.normalizedHost}</strong>
-                  </span>
-                  <span className="text-slate-600">
-                    Scope Summary: Root domain + authorized subdomains only (third-party assets excluded)
-                  </span>
+                  {validation.isLabTarget && validation.normalizedTarget ? (
+                    <>
+                      <span>
+                        Authorized Local Lab Target:{' '}
+                        <strong className="tabular-tech text-[#2563EB]">{validation.normalizedTarget}</strong>
+                      </span>
+                      <span className="text-slate-600">
+                        Isolated Docker lab scope ({validation.matchedLabId}) — infrastructure remains strictly blocked
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span>
+                        Normalized Domain:{' '}
+                        <strong className="tabular-tech text-[#2563EB]">{validation.normalizedHost}</strong>
+                      </span>
+                      <span className="text-slate-600">
+                        Scope Summary: Root domain + authorized subdomains only (third-party assets excluded)
+                      </span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -422,7 +495,8 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
                 'HTTPX',
                 'Scope Classification',
                 'Kiterunner',
-                'Input Preparation',
+                'Wapiti DAST',
+                'Unified Input Inventory',
               ].map((step) => (
                 <React.Fragment key={step}>
                   <span className="px-2.5 py-1.5 rounded-[4px] bg-slate-100 border border-[#E2E8F0] text-[#0F1E36]">
@@ -432,7 +506,7 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
                 </React.Fragment>
               ))}
               <span className="px-2.5 py-1.5 rounded-[4px] bg-blue-50 border border-blue-200 text-[#0F1E36]">
-                Nuclei &amp; Wapiti (Independent Inputs)
+                Nuclei
               </span>
               <span className="text-slate-400">→</span>
               <span className="px-2.5 py-1.5 rounded-[4px] bg-green-50 border border-green-200 text-[#16A34A]">

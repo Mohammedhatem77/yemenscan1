@@ -314,7 +314,7 @@ class TestLegacyAiRemovalRuntime(unittest.TestCase):
                     username="verify_isae_user",
                     email="verify_isae_user@example.test",
                     hashed_password=get_password_hash("StrongPass!123"),
-                    role="analyst",
+                    role="user",
                     is_active=True,
                 )
                 db.add(u)
@@ -362,14 +362,14 @@ class TestLegacyAiRemovalRuntime(unittest.TestCase):
                 username="rt_owner",
                 email="rt_owner@example.test",
                 hashed_password=get_password_hash("StrongPass!123"),
-                role="analyst",
+                role="user",
                 is_active=True,
             )
             other = self.User(
                 username="rt_other",
                 email="rt_other@example.test",
                 hashed_password=get_password_hash("StrongPass!123"),
-                role="analyst",
+                role="user",
                 is_active=True,
             )
             admin = self.User(

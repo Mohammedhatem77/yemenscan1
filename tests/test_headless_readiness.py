@@ -148,6 +148,7 @@ def test_03_builders_enforce_sandbox_no_socket_and_scope_dns():
     cfg = HeadlessEnvironmentConfig()
     chr_args = build_chromium_launch_args(cfg, authorized_scopes=["*.example.com", "https://api.test.local:8443"])
     assert "--no-sandbox" not in chr_args
+    assert "--disable-crash-reporter" in chr_args
     assert "--disable-dev-shm-usage" not in chr_args
     assert "--remote-debugging-address=127.0.0.1" in chr_args
     rules_arg = [a for a in chr_args if a.startswith("--host-resolver-rules=")][0]
@@ -168,6 +169,7 @@ def test_03_builders_enforce_sandbox_no_socket_and_scope_dns():
     assert "no-new-privileges:true" in joined
     assert "--read-only" in joined
     assert "--shm-size 1g" in joined
+    assert "--ulimit core=0" in joined
     assert "--privileged" not in joined
     assert "seccomp=unconfined" not in joined
 
