@@ -249,7 +249,17 @@ async def csrf_and_origin_protection_middleware(request, call_next):
                             content={"detail": "CSRF token missing or invalid."},
                         )
 
-    return await call_next(request)
+    response = await call_next(request)
+    refresh_session = getattr(request.state, "refresh_session_cookies", None)
+    if (
+        isinstance(refresh_session, dict)
+        and 200 <= response.status_code < 400
+    ):
+        from core.session_store import response_has_session_cookie_header, set_session_cookies
+
+        if not response_has_session_cookie_header(response):
+            set_session_cookies(response, refresh_session, request=request)
+    return response
 
 
 app.add_middleware(
