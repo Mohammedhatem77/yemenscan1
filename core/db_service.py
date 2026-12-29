@@ -1365,39 +1365,210 @@ def persist_standalone_results_to_db(
 
     assets_saved = 0
     findings_saved = 0
+    extra_stats: Dict[str, Any] = {
+        "tool": tool_lower,
+        "mode": "standalone",
+    }
+
+    def _replace_findings_for_scan(findings_list: List[Dict[str, Any]]) -> int:
+        existing_findings = (
+            db.query(VulnerabilityFindings)
+            .filter(VulnerabilityFindings.scan_id == scan_id)
+            .all()
+        )
+        if existing_findings:
+            for ef in existing_findings:
+                db.delete(ef)
+            db.flush()
+        capped = [f for f in findings_list if isinstance(f, dict)][:500]
+        if not capped:
+            return 0
+        return len(ingest_vulnerabilities(db, scan_id, capped))
 
     if tool_lower == "subfinder":
-        subdomains = results.get("subdomains") or []
-        assets_saved = len(save_discovered_assets(db, scan_id, subdomains, []))
+        sub_details = results.get("subdomain_details")
+        if isinstance(sub_details, list) and sub_details:
+            sub_assets = []
+            for entry in sub_details[:500]:
+                if not isinstance(entry, dict):
+                    continue
+                host = str(entry.get("host") or "").strip()
+                if not host:
+                    continue
+                ips = [str(x) for x in (entry.get("resolved_ips") or []) if x]
+                srcs = [str(x) for x in (entry.get("sources") or []) if x]
+                sub_assets.append({
+                    "url": host if "://" in host else f"https://{host}",
+                    "title": f"{entry.get('category_label') or 'Subdomain'} (DNS: {entry.get('dns_status') or 'unknown'})",
+                    "tech": srcs[:8],
+                    "provider": ", ".join(ips[:4]) if ips else "Passive DNS",
+                    "hosting_type": "subdomain",
+                    "scope_badge": str(entry.get("category_label") or "Subdomain"),
+                })
+            assets_saved = len(save_discovered_assets(db, scan_id, sub_assets, []))
+        else:
+            subdomains = results.get("subdomains") or []
+            assets_saved = len(save_discovered_assets(db, scan_id, subdomains, []))
+        if isinstance(results.get("subdomains_count"), int):
+            extra_stats["subdomains_count"] = results["subdomains_count"]
+        if results.get("diagnosis_status"):
+            extra_stats["diagnosis_status"] = results.get("diagnosis_status")
     elif tool_lower == "naabu":
-        open_ports = results.get("open_ports") or []
-        assets_saved = len(save_discovered_assets(db, scan_id, open_ports, []))
+        port_details = results.get("port_details")
+        if isinstance(port_details, list) and port_details:
+            port_assets = []
+            for entry in port_details[:100]:
+                if not isinstance(entry, dict):
+                    continue
+                host = str(entry.get("host") or "").strip()
+                port_val = entry.get("port")
+                if not host or port_val is None:
+                    continue
+                svc = str(entry.get("service") or "TCP")
+                risk = str(entry.get("risk_level") or "low")
+                ip_val = str(entry.get("ip") or "").strip()
+                port_assets.append({
+                    "url": f"{host}:{port_val}",
+                    "port": str(port_val),
+                    "title": f"{svc} ({risk.upper()})",
+                    "tech": [t for t in [svc, f"risk:{risk}", ip_val or None] if t],
+                    "provider": ip_val or "Open Port",
+                    "hosting_type": "open_port",
+                    "scope_badge": str(entry.get("exposure_note") or f"{svc} ({risk})"),
+                })
+            assets_saved = len(save_discovered_assets(db, scan_id, port_assets, []))
+        else:
+            open_ports = results.get("open_ports") or []
+            assets_saved = len(save_discovered_assets(db, scan_id, open_ports[:100], []))
+        if isinstance(results.get("open_ports_count"), int):
+            extra_stats["open_ports_count"] = results["open_ports_count"]
+        if results.get("ports_mode"):
+            extra_stats["ports_mode"] = results.get("ports_mode")
     elif tool_lower == "httpx":
         web_targets = results.get("web_targets") or results.get("active_urls") or []
-        assets_saved = len(save_discovered_assets(db, scan_id, web_targets, []))
+        assets_saved = len(save_discovered_assets(db, scan_id, web_targets[:500], []))
+        if isinstance(results.get("total_active_urls"), int):
+            extra_stats["live_urls_count"] = results["total_active_urls"]
     elif tool_lower == "kiterunner":
         api_endpoints = results.get("api_endpoints") or []
-        assets_saved = len(save_discovered_assets(db, scan_id, [], api_endpoints))
+        assets_saved = len(save_discovered_assets(db, scan_id, [], api_endpoints[:500]))
+        if isinstance(results.get("total_api_endpoints"), int):
+            extra_stats["api_endpoints_count"] = results["total_api_endpoints"]
     elif tool_lower in ("nuclei", "wapiti"):
+        audited_url = str(results.get("target_url") or results.get("target") or "").strip()
+        if audited_url:
+            up_ver = str(results.get("upstream_version") or "").strip()
+            diag_st = str(results.get("diagnosis_status") or f"standalone_{tool_lower}")
+            audit_asset = [{
+                "url": audited_url if "://" in audited_url else f"https://{audited_url}",
+                "title": (
+                    f"Nuclei Audit: {up_ver or 'catalog'} ({diag_st})"
+                    if tool_lower == "nuclei"
+                    else f"Wapiti DAST Audit ({results.get('profile') or 'safe'} / {diag_st})"
+                ),
+                "webserver": "ProjectDiscovery Nuclei" if tool_lower == "nuclei" else "Wapiti DAST",
+                "tech": [t for t in [tool_lower.capitalize(), up_ver or None, diag_st] if t],
+                "provider": "Vulnerability Scanner",
+                "hosting_type": "nuclei_audit" if tool_lower == "nuclei" else "wapiti_dast_audit",
+                "scope_badge": str(results.get("summary") or diag_st)[:240],
+            }]
+            assets_saved = len(save_discovered_assets(db, scan_id, audit_asset, []))
         findings = results.get("findings") or []
         if isinstance(findings, list):
-            existing_findings = (
-                db.query(VulnerabilityFindings)
-                .filter(VulnerabilityFindings.scan_id == scan_id)
-                .all()
-            )
-            if existing_findings:
-                for ef in existing_findings:
-                    db.delete(ef)
-                db.flush()
-            if findings:
-                findings_saved = len(ingest_vulnerabilities(db, scan_id, findings))
+            findings_saved = _replace_findings_for_scan(findings)
+        for k in (
+            "repository_version_id",
+            "upstream_version",
+            "policy_version",
+            "template_lifecycle",
+            "severity_counts",
+            "diagnosis_status",
+            "profile",
+            "crawled_pages",
+            "execution_duration_seconds",
+        ):
+            if results.get(k) is not None:
+                extra_stats[k] = results.get(k)
     elif tool_lower == "origin":
-        pass
+        dom = str(results.get("domain") or results.get("target") or "").strip()
+        is_behind_waf = bool(results.get("is_behind_waf", False))
+        waf_prov = str(results.get("waf_provider") or ("WAF/CDN" if is_behind_waf else "Direct Hosting"))
+        verified_origins = [v for v in (results.get("verified_origins") or []) if isinstance(v, dict)]
+        current_ips = [str(ip).strip() for ip in (results.get("current_ips") or []) if str(ip).strip()]
+        origin_assets: List[Dict[str, Any]] = []
+        seen_origin_ips: set = set()
+        for item in verified_origins:
+            ip_val = str(item.get("origin_ip") or "").strip()
+            if not ip_val or ip_val in seen_origin_ips:
+                continue
+            seen_origin_ips.add(ip_val)
+            srcs = [str(s) for s in (item.get("leak_sources") or []) if s]
+            origin_assets.append({
+                "url": f"http://{ip_val}",
+                "title": f"Verified Origin ({item.get('confidence') or 'HIGH'})",
+                "tech": srcs if srcs else [waf_prov],
+                "provider": waf_prov,
+                "hosting_type": "verified_origin",
+                "scope_badge": str(item.get("evidence") or "Verified Origin")[:240],
+            })
+        for ip_val in current_ips:
+            if ip_val in seen_origin_ips:
+                continue
+            seen_origin_ips.add(ip_val)
+            origin_assets.append({
+                "url": f"https://{dom}" if dom else f"http://{ip_val}",
+                "title": f"WAF/CDN Edge ({ip_val})" if is_behind_waf else f"Direct Server ({ip_val})",
+                "tech": [waf_prov],
+                "provider": waf_prov,
+                "is_third_party": is_behind_waf,
+                "hosting_type": "waf_edge" if is_behind_waf else "direct_origin",
+                "scope_badge": f"Protected by {waf_prov} ({ip_val})" if is_behind_waf else f"Direct Server IP ({ip_val})",
+            })
+        if origin_assets:
+            assets_saved = len(save_discovered_assets(db, scan_id, origin_assets, []))
+        if bool(results.get("waf_bypassed", False)) and verified_origins:
+            bypass_findings: List[Dict[str, Any]] = []
+            for item in verified_origins:
+                ip_val = str(item.get("origin_ip") or "").strip()
+                if not ip_val:
+                    continue
+                srcs = [str(s) for s in (item.get("leak_sources") or []) if s]
+                src_note = f" (Leak sources: {', '.join(srcs)})" if srcs else ""
+                bypass_findings.append({
+                    "title": f"Origin Server IP Exposure / WAF Bypass ({waf_prov})",
+                    "severity": "High",
+                    "tool": "Origin Recon",
+                    "source": "Origin Recon",
+                    "category": "Security Misconfiguration",
+                    "cwe_id": "CWE-200",
+                    "owasp_category": "A05:2021 - Security Misconfiguration",
+                    "affected_url": f"https://{dom}" if dom else f"http://{ip_val}",
+                    "url": f"https://{dom}" if dom else f"http://{ip_val}",
+                    "description": (
+                        f"The origin server IP ({ip_val}) for {dom or 'target'} is directly reachable "
+                        f"from the internet, allowing attackers to bypass {waf_prov} WAF protections{src_note}."
+                    ),
+                    "evidence": f"{item.get('evidence', '')}{src_note}",
+                    "remediation": (
+                        f"Restrict direct HTTP/HTTPS ingress on origin server {ip_val} at the host/cloud "
+                        f"firewall level so only {waf_prov} IP ranges (or Authenticated Origin Pulls / mTLS) "
+                        "are permitted, and rotate the exposed origin IP."
+                    ),
+                })
+            if bypass_findings:
+                findings_saved = _replace_findings_for_scan(bypass_findings)
+        extra_stats.update({
+            "is_behind_waf": is_behind_waf,
+            "waf_provider": waf_prov,
+            "waf_bypassed": bool(results.get("waf_bypassed", False)),
+            "diagnosis_status": results.get("diagnosis_status"),
+        })
     else:
         raise ValueError(f"Unsupported standalone tool for DB persistence: {tool_lower!r}")
 
     complete_scan_session(db, scan_id, status=final_status)
+    if extra_stats:
+        complete_scan_session(db, scan_id, status=final_status, stats_summary=extra_stats)
     return {
         "scan_id": session_row.scan_id,
         "owner_id": int(session_row.owner_id),

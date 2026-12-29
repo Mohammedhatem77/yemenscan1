@@ -461,9 +461,22 @@ export function validateTargetInput(
     }
   }
 
-  const cleaned = sanitizedRaw
-    .replace(/^https?:\/\//i, '')
-    .split('/')[0]
+  const authority = sanitizedRaw.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].split('#')[0].trim();
+  if (authority.includes('@')) {
+    const afterAt = authority.split('@').pop() || '';
+    const afterHost = afterAt.replace(/^\[|\]$/g, '').split(':')[0].trim().toLowerCase();
+    if (
+      isBlockedHostname(afterHost) ||
+      (IPV4_REGEX.test(afterHost) && isBlockedIpv4(afterHost)) ||
+      afterHost === '::1' ||
+      afterHost === '::'
+    ) {
+      return { valid: false, errorCode: 'SSRF_BLOCKED' };
+    }
+    return { valid: false, errorCode: 'INVALID_FORMAT' };
+  }
+
+  const cleaned = authority
     .split(':')[0]
     .trim()
     .toLowerCase();
@@ -510,4 +523,48 @@ export function validateTargetInput(
   }
 
   return { valid: true, normalizedHost: cleaned, normalizedTarget: cleaned, isLabTarget: false };
+}
+
+export interface MultiTargetValidationResult {
+  valid: boolean;
+  targets: string[];
+  invalidItems: string[];
+  errorCode?: 'EMPTY' | 'INVALID_FORMAT' | 'SSRF_BLOCKED';
+}
+
+export function parseMultiTargetLines(rawInput: string): string[] {
+  if (!rawInput) return [];
+  const tokens = rawInput
+    .split(/[\r\n,;،]+/)
+    .map((s) => sanitizeText(s).trim())
+    .filter(Boolean);
+  return Array.from(new Set(tokens));
+}
+
+export function validateMultiTargetInput(rawInput: string): MultiTargetValidationResult {
+  const items = parseMultiTargetLines(rawInput);
+  if (items.length === 0) {
+    return { valid: false, targets: [], invalidItems: [], errorCode: 'EMPTY' };
+  }
+  const invalidItems: string[] = [];
+  let sawSsrf = false;
+  const normalizedTargets: string[] = [];
+  for (const item of items) {
+    const res = validateTargetInput(item);
+    if (!res.valid) {
+      invalidItems.push(item);
+      if (res.errorCode === 'SSRF_BLOCKED') sawSsrf = true;
+    } else {
+      normalizedTargets.push(item);
+    }
+  }
+  if (invalidItems.length > 0) {
+    return {
+      valid: false,
+      targets: normalizedTargets,
+      invalidItems,
+      errorCode: sawSsrf ? 'SSRF_BLOCKED' : 'INVALID_FORMAT',
+    };
+  }
+  return { valid: true, targets: normalizedTargets, invalidItems: [] };
 }

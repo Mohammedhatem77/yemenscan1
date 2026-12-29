@@ -20,7 +20,7 @@ export type PageId =
 
 export type ScanMode = 'sequential' | 'independent';
 
-export type ToolId = 'subfinder' | 'naabu' | 'httpx' | 'kiterunner' | 'nuclei' | 'wapiti';
+export type ToolId = 'origin' | 'subfinder' | 'naabu' | 'httpx' | 'kiterunner' | 'nuclei' | 'wapiti';
 
 export type ScanJobStatus =
   | 'Created'
@@ -92,7 +92,27 @@ export interface ScanJobItem {
   isPartial?: boolean;
   nucleiVersion?: string;
   reason?: string;
+  logs?: string[];
+  standaloneResults?: Record<string, unknown>;
   stages: ScanStageItem[];
+}
+
+export interface ToolReadinessItem {
+  id: ToolId;
+  name: string;
+  type: string;
+  dockerImage?: string;
+  imagePresent: boolean;
+  ready: boolean;
+}
+
+export interface ToolsStatusSummary {
+  apiHealthy: boolean;
+  dbHealthy: boolean;
+  dockerAvailable: boolean;
+  readyCount: number;
+  totalCount: number;
+  tools: Record<ToolId, ToolReadinessItem>;
 }
 
 export interface AssetItem {
@@ -163,7 +183,14 @@ export interface FindingItem {
   enrichmentStatus?: string;
   findingCategory?: string;
   templateId?: string;
+  matcherName?: string;
+  extractedResults?: string[];
+  curlCommand?: string;
+  parameter?: string;
+  httpMethod?: string;
   wapitiLevel?: number;
+  wapitiModule?: string;
+  wapitiWstg?: string[];
   stage?: string;
   evidenceRef?: string;
   remediation?: string;
@@ -255,7 +282,7 @@ export interface NucleiTemplateItem {
   templateId: string;
   name: string;
   severity: SeverityLevel;
-  protocols: Array<'http' | 'ssl/tls' | 'headless' | 'dns' | 'network'>;
+  protocols: Array<'http' | 'ssl' | 'ssl/tls' | 'headless' | 'dns' | 'network' | 'javascript'>;
   tags: string[];
   cveIds: string[];
   securityStatus: 'Safe' | 'Review' | 'Blocked';
@@ -265,6 +292,73 @@ export interface NucleiTemplateItem {
   description: string;
   references: string[];
   requirements: string[];
+  requiresHeadless?: boolean;
+  requiresInteractsh?: boolean;
+  requiresAuthentication?: boolean;
+  requiresVariables?: boolean;
+}
+
+export interface NucleiTargetEvalTemplateItem {
+  template_id: string;
+  policy_eligible: boolean;
+  engine_validation_status: string;
+  engine_validation_reason?: string | null;
+  target_compatible: boolean;
+  in_scope: boolean;
+  execution_ready: boolean;
+  overall_ready: boolean;
+  blocking_reasons: string[];
+  required_execution: Record<string, unknown>;
+}
+
+export interface NucleiPreviewResponseDto {
+  target: string | null;
+  repository_version_id: string;
+  repository_version: string;
+  policy_version?: string | null;
+  repository_status: string;
+  is_staging: boolean;
+  is_usable_for_scan: boolean;
+  scan_mode: string;
+  total_selected: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  by_severity: Record<string, number>;
+  by_protocol: Record<string, number>;
+  execution_requirements_summary: {
+    requires_headless_count: number;
+    requires_interactsh_count: number;
+    requires_authentication_count: number;
+    requires_variables_count: number;
+  };
+  incompatible_templates: Array<Record<string, unknown>>;
+  warnings: string[];
+  target_evaluation?: {
+    repository_version_id: string;
+    target: string;
+    target_type: string;
+    server_capabilities: {
+      headless_available: boolean;
+      interactsh_available: boolean;
+      auth_credentials_provided: boolean;
+      dast_inputs_available: boolean;
+      authorized_scopes_configured: boolean;
+    };
+    summary: {
+      total_evaluated: number;
+      ready_count: number;
+      compatible_but_not_ready_count: number;
+      incompatible_target_count: number;
+      ineligible_count: number;
+      out_of_scope_count: number;
+      readiness_breakdown?: Record<string, number>;
+    };
+    page: number;
+    page_size: number;
+    total_pages: number;
+    templates: NucleiTargetEvalTemplateItem[];
+  } | null;
 }
 
 export interface AdminUserRecord {

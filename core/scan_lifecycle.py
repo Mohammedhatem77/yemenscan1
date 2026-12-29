@@ -3514,6 +3514,18 @@ def cleanup_orphan_ephemeral_containers(
                     )
                     if not is_dead:
                         continue  # Active attempt not provably dead; fail closed
+                elif not active_att and not attempt_id and not os.path.isfile(ExecutionManifestStore.path_for(session_dir)):
+                    # Defense-in-depth fail-closed guard for untracked standalone/direct scans
+                    # whose status.json was updated recently and still reports `running`.
+                    cur_st = str((status_dict or {}).get("status") or "").strip().lower()
+                    if cur_st == "running" and os.path.isfile(st_path):
+                        try:
+                            age_sec = max(0.0, time.time() - os.path.getmtime(st_path))
+                            untracked_grace = max(300.0, DEFAULT_LEASE_TTL * 3.0)
+                            if age_sec < untracked_grace:
+                                continue
+                        except OSError:
+                            pass
 
         try:
             rm_res = subprocess.run(

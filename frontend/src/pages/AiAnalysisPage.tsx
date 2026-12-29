@@ -33,6 +33,7 @@ import {
   ValidationStatusBadge,
 } from '../components/isae/IsaeStatusBadges';
 import { AnalysisResultsWorkspace } from '../components/isae/AnalysisResultsWorkspace';
+import { useLanguage } from '../i18n';
 
 interface AiAnalysisPageProps {
   scans: ScanJobItem[];
@@ -40,6 +41,7 @@ interface AiAnalysisPageProps {
   authUser?: AuthUser | null;
   assets?: AssetItem[];
   findings?: FindingItem[];
+  initialScanId?: string;
   onNavigateToReports?: (scanId?: string) => void;
 }
 
@@ -59,10 +61,16 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
   authUser,
   assets = [],
   findings = [],
+  initialScanId,
   onNavigateToReports,
 }) => {
+  const { tr } = useLanguage();
   const [section, setSection] = useState<WorkspaceSection>('analysis');
-  const [selectedScanId, setSelectedScanId] = useState<string>(scans[0]?.scanId || '');
+  const [selectedScanId, setSelectedScanId] = useState<string>(initialScanId || scans[0]?.scanId || '');
+
+  useEffect(() => {
+    if (initialScanId) setSelectedScanId(initialScanId);
+  }, [initialScanId]);
 
   const [liveRuns, setLiveRuns] = useState<ISAEAnalysisListItem[]>([]);
   const [activeResult, setActiveResult] = useState<ISAEAnalysisResultResponse | null>(null);
@@ -191,35 +199,49 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
   };
 
   const role = String(authUser?.role || '').toLowerCase();
-  const canStart = role === 'admin' || role === 'user';
+  const canStart = role === 'admin' || role === 'analyst' || role === 'user';
 
   return (
     <div className="space-y-4">
       {/* Header Bar */}
-      <div className="enterprise-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-lg font-bold text-[#0F1E36]">Security Analysis</h1>
+      <div className="bento-card px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold text-white tracking-tight">
+            {tr('Security Analysis', 'التحليل الأمني الذكي (ISAE)')}
+          </h1>
+          <p className="text-xs text-slate-400">
+            {tr(
+              'Assistive validated security interpretation bound to authoritative scan observations',
+              'تفسير أمني استشاري موثّق ومرتبط بالنتائج المرجعية للفحص'
+            )}
+          </p>
+        </div>
 
-        <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-[6px] border border-[#E2E8F0]">
+        <div className="flex items-center gap-1.5 bg-[#090D16] p-1 rounded-lg border border-[#1E293B]">
           <button
             type="button"
             onClick={() => setSection('analysis')}
-            className={`px-3 py-1.5 rounded-[4px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-              section === 'analysis' ? 'bg-[#0F1E36] text-white' : 'text-slate-600 hover:text-slate-900'
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+              section === 'analysis'
+                ? 'bg-[#152238] text-white border border-[#3B82F6]/45'
+                : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Cpu className="w-3.5 h-3.5" />
-            <span>Security Analysis</span>
+            <Cpu className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span>{tr('Security Analysis', 'التحليل الأمني')}</span>
           </button>
           <button
             type="button"
             disabled={!activeResult}
             onClick={() => activeResult && setSection('results')}
-            className={`px-3 py-1.5 rounded-[4px] text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
-              section === 'results' ? 'bg-[#0F1E36] text-white' : 'text-slate-600 hover:text-slate-900'
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
+              section === 'results'
+                ? 'bg-[#152238] text-white border border-[#3B82F6]/45'
+                : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Activity className="w-3.5 h-3.5" />
-            <span>Analysis Results</span>
+            <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span>{tr('Analysis Results', 'نتائج التحليل')}</span>
           </button>
         </div>
       </div>
@@ -228,35 +250,35 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
       {section === 'analysis' && (
         <div className="space-y-4">
           {actionError && (
-            <div className="bg-red-50 border border-red-200 rounded-[6px] px-4 py-2.5 flex items-center gap-2 text-xs text-red-900">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <div className="bg-[#EF4444]/10 border border-[#EF4444]/35 rounded-xl px-4 py-2.5 flex items-center gap-2 text-xs text-[#FCA5A5]">
+              <AlertTriangle className="w-4 h-4 text-[#F87171] shrink-0" />
               <span className="font-semibold">{actionError.code}:</span>
               <span>{actionError.message}</span>
             </div>
           )}
 
           {/* Select Scan + Start Analysis + Scan Overview */}
-          <div className="enterprise-card p-4 space-y-4">
+          <div className="bento-card p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">Select Scan</h2>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">Select Scan</h2>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => loadRuns(effectiveScanId)}
                   disabled={!effectiveScanId || loadingRuns}
-                  className="px-2.5 py-1.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-xs text-slate-700 inline-flex items-center gap-1.5 disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-lg border border-[#1E293B] bg-[#0D1321] hover:bg-[#162033] text-xs text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingRuns ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
+                  <RefreshCw className={`w-3.5 h-3.5 text-[#06B6D4] ${loadingRuns ? 'animate-spin' : ''}`} />
+                  <span>{tr('Refresh', 'تحديث')}</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleStartAnalysis}
                   disabled={!canStart || !effectiveScanId || submitting || hasActiveRun}
-                  className="px-4 py-1.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+                  className="px-4 py-1.5 rounded-lg bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-50 shadow-[0_0_16px_rgba(59,130,246,0.28)] transition-all"
                 >
                   {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                  <span>Start Analysis</span>
+                  <span>{tr('Start Analysis', 'بدء التحليل')}</span>
                 </button>
               </div>
             </div>
@@ -268,7 +290,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                 setActiveResult(null);
               }}
               aria-label="Select Scan"
-              className="w-full px-3 py-2 text-xs bg-white border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#2563EB]"
+              className="w-full px-3 py-2 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-100 focus:outline-none focus:border-[#3B82F6]"
             >
               {scans.length === 0 ? (
                 <option value="">No scans available</option>
@@ -282,29 +304,29 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
             </select>
 
             <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Scan Overview</h3>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">Scan Overview</h3>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div className="bg-slate-50 border border-[#E2E8F0] rounded-[6px] p-3">
-                  <div className="text-[11px] text-slate-500">Target</div>
-                  <div className="text-xs font-semibold text-[#0F1E36] mt-0.5 truncate">
+                <div className="bg-[#0D1321] border border-[#1E293B] rounded-xl p-3">
+                  <div className="text-[11px] text-slate-400">Target</div>
+                  <div className="text-xs font-semibold text-[#38BDF8] tabular-tech mt-0.5 truncate">
                     {selectedScan?.target || '—'}
                   </div>
                 </div>
-                <div className="bg-slate-50 border border-[#E2E8F0] rounded-[6px] p-3">
-                  <div className="text-[11px] text-slate-500">Assets</div>
-                  <div className="text-base font-bold text-[#0F1E36] tabular-tech mt-0.5">
+                <div className="bg-[#0D1321] border border-[#1E293B] rounded-xl p-3">
+                  <div className="text-[11px] text-slate-400">Assets</div>
+                  <div className="text-base font-bold text-white tabular-tech mt-0.5">
                     {selectedScan?.assetsCount ?? selectedScanAssets.length}
                   </div>
                 </div>
-                <div className="bg-slate-50 border border-[#E2E8F0] rounded-[6px] p-3">
-                  <div className="text-[11px] text-slate-500">Findings</div>
-                  <div className="text-base font-bold text-[#0F1E36] tabular-tech mt-0.5">
+                <div className="bg-[#0D1321] border border-[#1E293B] rounded-xl p-3">
+                  <div className="text-[11px] text-slate-400">Findings</div>
+                  <div className="text-base font-bold text-white tabular-tech mt-0.5">
                     {selectedScan?.findingsCount ?? selectedScanFindings.length}
                   </div>
                 </div>
-                <div className="bg-slate-50 border border-[#E2E8F0] rounded-[6px] p-3">
-                  <div className="text-[11px] text-slate-500">Enriched Refs</div>
-                  <div className="text-base font-bold text-[#2563EB] tabular-tech mt-0.5">
+                <div className="bg-[#0D1321] border border-[#1E293B] rounded-xl p-3">
+                  <div className="text-[11px] text-slate-400">Enriched Refs</div>
+                  <div className="text-base font-bold text-[#38BDF8] tabular-tech mt-0.5">
                     {enrichedFindingsCount}
                   </div>
                 </div>
@@ -314,10 +336,10 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
 
           {/* Analysis Status */}
           {latestRun && (
-            <div className="enterprise-card p-4 space-y-3">
+            <div className="bento-card p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">Analysis Status</h2>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">Analysis Status</h2>
                   <ExecutionStatusBadge status={latestRun.status} />
                   <ValidationStatusBadge status={latestRun.validation_status} />
                   <CoverageStatusBadge status={latestRun.coverage_status} />
@@ -329,7 +351,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                       type="button"
                       onClick={() => handleCancelRun(latestRun.analysis_id)}
                       disabled={cancellingId === latestRun.analysis_id}
-                      className="px-2.5 py-1 rounded-[4px] border border-red-300 text-red-700 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-md border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] hover:bg-[#EF4444]/20 text-xs font-medium inline-flex items-center gap-1 transition-colors"
                     >
                       <Ban className="w-3.5 h-3.5" />
                       <span>Cancel</span>
@@ -340,12 +362,12 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                       type="button"
                       onClick={() => handleOpenResult(latestRun.analysis_id)}
                       disabled={loadingResultId === latestRun.analysis_id}
-                      className="px-3 py-1 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-[#0F1E36] text-xs font-medium inline-flex items-center gap-1.5"
+                      className="px-3 py-1 rounded-md border border-[#1E293B] bg-[#0D1321] hover:bg-[#162033] text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
                     >
                       {loadingResultId === latestRun.analysis_id ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Eye className="w-3.5 h-3.5" />
+                        <Eye className="w-3.5 h-3.5 text-[#38BDF8]" />
                       )}
                       <span>Analysis Results</span>
                     </button>
@@ -354,7 +376,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                     <button
                       type="button"
                       onClick={() => onNavigateToReports(latestRun.scan_id)}
-                      className="px-3 py-1 rounded-[4px] bg-[#0F1E36] hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                      className="px-3 py-1 rounded-md bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       <FileBarChart2 className="w-3.5 h-3.5" />
                       <span>Reports</span>
@@ -364,14 +386,14 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
               </div>
 
               {(latestRun.error_message || (latestRun.blocking_reason_codes && latestRun.blocking_reason_codes.length > 0)) && (
-                <div className="bg-amber-50 border border-amber-200 rounded-[4px] px-3 py-2 text-xs text-amber-950 space-y-1">
+                <div className="bg-[#EAB308]/10 border border-[#EAB308]/35 rounded-lg px-3 py-2 text-xs text-[#FACC15] space-y-1">
                   {latestRun.error_message && <div className="font-medium">{latestRun.error_message}</div>}
                   {latestRun.blocking_reason_codes && latestRun.blocking_reason_codes.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
                       {latestRun.blocking_reason_codes.map((code) => (
                         <span
                           key={code}
-                          className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 font-mono text-[10px] text-amber-900"
+                          className="px-1.5 py-0.5 rounded bg-[#090D16] border border-[#EAB308]/35 font-mono text-[10px] text-[#FACC15]"
                         >
                           {code}
                         </span>
@@ -384,16 +406,16 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
           )}
 
           {/* Analysis History Table */}
-          <div className="enterprise-card overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#E2E8F0] flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">Analysis History</h2>
-              <span className="text-[11px] text-slate-500 tabular-tech">{liveRuns.length} runs</span>
+          <div className="bento-card overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#1E293B] flex items-center justify-between">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Analysis History</h2>
+              <span className="text-[11px] text-slate-400 tabular-tech">{liveRuns.length} runs</span>
             </div>
 
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-semibold text-slate-600">
+                  <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
                     <th className="py-2.5 px-4">Analysis ID</th>
                     <th className="py-2.5 px-4">Status</th>
                     <th className="py-2.5 px-4">Validation</th>
@@ -402,10 +424,10 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                     <th className="py-2.5 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                   {liveRuns.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-slate-500">
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
                         {loadingRuns ? 'Loading analysis history...' : 'No analysis runs recorded for this scan yet.'}
                       </td>
                     </tr>
@@ -414,11 +436,11 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                       const isActive = ACTIVE_RUN_STATUSES.has(String(run.status).toLowerCase());
                       const hasResult = run.status === 'completed' || run.status === 'rejected';
                       return (
-                        <tr key={run.analysis_id} className="hover:bg-slate-50/70">
-                          <td className="py-2.5 px-4 font-mono text-[11px] text-[#0F1E36]">
+                        <tr key={run.analysis_id} className="hover:bg-[#162033]/75 transition-colors">
+                          <td className="py-2.5 px-4 font-mono text-[11px] text-slate-100">
                             <div>{run.analysis_id.slice(0, 14)}...</div>
                             {run.error_message && (
-                              <div className="text-[10px] text-red-700 font-sans truncate max-w-xs mt-0.5">
+                              <div className="text-[10px] text-[#F87171] font-sans truncate max-w-xs mt-0.5">
                                 {run.error_message}
                               </div>
                             )}
@@ -432,7 +454,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                           <td className="py-2.5 px-4">
                             <CoverageStatusBadge status={run.coverage_status} />
                           </td>
-                          <td className="py-2.5 px-4 tabular-tech text-slate-500 text-[11px]">
+                          <td className="py-2.5 px-4 tabular-tech text-slate-400 text-[11px]">
                             {run.created_at ? new Date(run.created_at).toLocaleString() : '—'}
                           </td>
                           <td className="py-2.5 px-4 text-right">
@@ -442,7 +464,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                                   type="button"
                                   onClick={() => handleCancelRun(run.analysis_id)}
                                   disabled={cancellingId === run.analysis_id}
-                                  className="px-2.5 py-1 rounded-[4px] border border-red-300 text-red-700 hover:bg-red-50 text-[11px] font-medium inline-flex items-center gap-1"
+                                  className="px-2.5 py-1 rounded-md border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] hover:bg-[#EF4444]/20 text-[11px] font-medium inline-flex items-center gap-1 transition-colors"
                                 >
                                   <Ban className="w-3 h-3" />
                                   <span>Cancel</span>
@@ -453,12 +475,12 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                                   type="button"
                                   onClick={() => handleOpenResult(run.analysis_id)}
                                   disabled={loadingResultId === run.analysis_id}
-                                  className="px-2.5 py-1 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-[#0F1E36] text-[11px] font-medium inline-flex items-center gap-1"
+                                  className="px-2.5 py-1 rounded-md border border-[#1E293B] bg-[#0D1321] hover:border-[#3B82F6]/50 text-slate-200 hover:text-white text-[11px] font-semibold inline-flex items-center gap-1 transition-colors"
                                 >
                                   {loadingResultId === run.analysis_id ? (
                                     <Loader2 className="w-3 h-3 animate-spin" />
                                   ) : (
-                                    <Eye className="w-3 h-3" />
+                                    <Eye className="w-3 h-3 text-[#38BDF8]" />
                                   )}
                                   <span>View</span>
                                 </button>
@@ -467,7 +489,7 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => onNavigateToReports(run.scan_id)}
-                                  className="px-2.5 py-1 rounded-[4px] bg-[#0F1E36] text-white hover:bg-slate-800 text-[11px] font-medium inline-flex items-center gap-1"
+                                  className="px-2.5 py-1 rounded-md bg-[#3B82F6] text-white hover:bg-[#2563EB] text-[11px] font-semibold inline-flex items-center gap-1 transition-colors"
                                 >
                                   <FileBarChart2 className="w-3 h-3" />
                                   <span>Report</span>

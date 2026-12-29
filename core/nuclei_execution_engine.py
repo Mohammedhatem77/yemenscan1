@@ -743,7 +743,7 @@ def probe_docker_egress_controller_live(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=8.0,
+            timeout=15.0,
         )
     except Exception as exc:
         if is_lifecycle_abort_exception(exc):
@@ -963,12 +963,25 @@ except OSError:
     pass
 print('OK:positive_and_negative_egress_controls_verified')
 """
+    probe_timeout = 90.0
+    _raw_pt = (os.getenv("YEMENSCAN_EGRESS_PROBE_TIMEOUT_SEC") or "").strip()
+    if _raw_pt:
+        try:
+            _parsed_pt = float(_raw_pt)
+            if _parsed_pt >= 15.0:
+                probe_timeout = min(_parsed_pt, 300.0)
+        except ValueError:
+            pass
+
+    probe_name = f"ys_egress_probe_{uuid.uuid4().hex[:8]}"
     try:
         proc = subprocess.run(
             [
                 docker_cmd,
                 "run",
                 "--rm",
+                "--name",
+                probe_name,
                 "--init",
                 "--network",
                 ctrl.network_name,
@@ -991,9 +1004,20 @@ print('OK:positive_and_negative_egress_controls_verified')
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=25.0,
+            timeout=probe_timeout,
         )
     except Exception as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            try:
+                subprocess.run(
+                    [docker_cmd, "rm", "-f", probe_name],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
         if is_lifecycle_abort_exception(exc):
             raise
         return False, f"egress_probe_container_error:{exc}"

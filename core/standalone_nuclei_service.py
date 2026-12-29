@@ -8,11 +8,13 @@ strictly respecting team ownership boundaries and staging restrictions.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -61,6 +63,8 @@ install_operational_log_sanitizer(logger)
 _SELECTIONS_DIR = os.path.join(SCANS_DIR, "_nuclei_selections")
 _SELECTION_LOCK = threading.Lock()
 _SELECTION_TTL_SECONDS = 86400
+_SELECTION_PRUNE_INTERVAL_SECONDS = 600
+_LAST_SELECTION_PRUNE_TS = 0.0
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,254}$")
 
 
@@ -318,6 +322,50 @@ def _selection_file_path(selection_id: str) -> str:
     return os.path.join(_SELECTIONS_DIR, f"{safe_sid}.json")
 
 
+def _is_selection_record_expired(record: Dict[str, Any], fpath: Optional[str] = None) -> bool:
+    """Enforces `_SELECTION_TTL_SECONDS` consistently for disk-backed selection records."""
+    now_ts = time.time()
+    updated_raw = record.get("updated_at")
+    if isinstance(updated_raw, str) and updated_raw.strip():
+        try:
+            dt = datetime.fromisoformat(updated_raw.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (now_ts - dt.timestamp()) > _SELECTION_TTL_SECONDS
+        except Exception:
+            pass
+    if fpath and os.path.isfile(fpath):
+        try:
+            return (now_ts - os.path.getmtime(fpath)) > _SELECTION_TTL_SECONDS
+        except OSError:
+            pass
+    return False
+
+
+def _prune_expired_selection_files() -> None:
+    """Opportunistically cleans up expired selection JSON files on disk (rate-limited)."""
+    global _LAST_SELECTION_PRUNE_TS
+    now_m = time.monotonic()
+    if (now_m - _LAST_SELECTION_PRUNE_TS) < _SELECTION_PRUNE_INTERVAL_SECONDS:
+        return
+    _LAST_SELECTION_PRUNE_TS = now_m
+    if not os.path.isdir(_SELECTIONS_DIR):
+        return
+    now_ts = time.time()
+    try:
+        for fname in os.listdir(_SELECTIONS_DIR):
+            if not fname.endswith(".json"):
+                continue
+            fp = os.path.join(_SELECTIONS_DIR, fname)
+            try:
+                if (now_ts - os.path.getmtime(fp)) > _SELECTION_TTL_SECONDS:
+                    os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _load_selection_record(selection_id: str) -> Optional[Dict[str, Any]]:
     r_client = _get_redis_client()
     if r_client is not None:
@@ -333,7 +381,14 @@ def _load_selection_record(selection_id: str) -> Optional[Dict[str, Any]]:
         if os.path.exists(fpath):
             try:
                 with open(fpath, "r", encoding="utf-8") as fh:
-                    return json.load(fh)
+                    rec = json.load(fh)
+                if not isinstance(rec, dict) or _is_selection_record_expired(rec, fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                    return None
+                return rec
             except Exception:
                 return None
     return None
@@ -361,6 +416,7 @@ def _save_selection_record(record: Dict[str, Any]) -> None:
             prefix=f".{selection_id}.",
             suffix=".tmp",
         )
+        _prune_expired_selection_files()
 
 
 def get_owned_selection(
@@ -656,7 +712,7 @@ def build_paginated_preview(
             version_id=version_id,
             target=target,
             template_ids=template_ids,
-            page=1,
+            page=p,
             page_size=ps,
         )
 
@@ -693,12 +749,19 @@ def build_paginated_preview(
 # ---------------------------------------------------------------------------
 
 def _extract_domain_for_db(clean_target: str) -> str:
-    dom = clean_target.strip().lower()
-    if "://" in dom:
-        from urllib.parse import urlparse
-        dom = urlparse(dom).netloc or dom
-    dom = dom.split("/")[0].split(":")[0].rstrip(".")
-    return dom or "standalone-target"
+    """Safely extracts hostname/IP for DB target storage (supports URL, domain, IPv4, IPv6)."""
+    dom = str(clean_target or "").strip().lower()
+    if not dom:
+        return "standalone-target"
+    try:
+        ipaddress.ip_address(dom)
+        return dom
+    except ValueError:
+        pass
+    from urllib.parse import urlparse
+    parsed = urlparse(dom if "://" in dom else f"http://{dom}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return host or "standalone-target"
 
 
 def enqueue_independent_nuclei_task(
@@ -773,40 +836,26 @@ def start_independent_nuclei_scan(
             },
         )
 
-    # 4. Re-evaluate Target Compatibility & Server Readiness immediately before dispatch
-    eval_res = evaluate_target_and_readiness_detailed(
-        db=db,
-        version_id=v_info.version_id,
-        target=clean_target,
+    # 4. Re-evaluate Target Compatibility & Server Readiness ONCE directly before dispatch
+    # (avoids duplicate full-catalog evaluation when > MAX_PAGE_SIZE templates are selected)
+    caps = resolve_server_environment_capabilities()
+    full_eval: TargetReadinessEvaluation = svc.evaluate_target_and_readiness(
+        repository_version_id=v_info.version_id,
         template_ids=val.eligible_ids,
-        page=1,
-        page_size=min(len(val.eligible_ids) or 1, MAX_PAGE_SIZE),
+        target=clean_target,
+        scan_mode=ScanMode.INDEPENDENT,
+        environment_caps=caps,
     )
-    ready_ids = [
-        t["template_id"]
-        for t in eval_res["templates"]
-        if t.get("overall_ready")
-    ]
-    # Note: if > MAX_PAGE_SIZE templates exist, evaluate full ready IDs cleanly
-    if eval_res["summary"]["total_evaluated"] > len(eval_res["templates"]):
-        full_eval = svc.evaluate_target_and_readiness(
-            repository_version_id=v_info.version_id,
-            template_ids=val.eligible_ids,
-            target=clean_target,
-            scan_mode=ScanMode.INDEPENDENT,
-            environment_caps=resolve_server_environment_capabilities(),
-        )
-        ready_ids = [t.template_id for t in full_eval.templates if t.overall_ready]
-        summary = {
-            "total_evaluated": full_eval.total_evaluated,
-            "ready_count": full_eval.ready_count,
-            "compatible_but_not_ready_count": full_eval.compatible_but_not_ready_count,
-            "incompatible_target_count": full_eval.incompatible_target_count,
-            "ineligible_count": full_eval.ineligible_count,
-            "out_of_scope_count": full_eval.out_of_scope_count,
-        }
-    else:
-        summary = eval_res["summary"]
+    ready_ids = [t.template_id for t in full_eval.templates if t.overall_ready]
+    summary = {
+        "total_evaluated": full_eval.total_evaluated,
+        "ready_count": full_eval.ready_count,
+        "compatible_but_not_ready_count": full_eval.compatible_but_not_ready_count,
+        "incompatible_target_count": full_eval.incompatible_target_count,
+        "ineligible_count": full_eval.ineligible_count,
+        "out_of_scope_count": full_eval.out_of_scope_count,
+        "readiness_breakdown": dict(full_eval.readiness_breakdown),
+    }
 
     if not ready_ids:
         raise StandaloneNucleiApiError(
@@ -853,14 +902,17 @@ def start_independent_nuclei_scan(
     from core.nuclei_standalone import verify_and_stage_template_bundle
     from models.template_catalog import NucleiTemplate
 
-    db_rows = (
-        db.query(NucleiTemplate)
-        .filter(
-            NucleiTemplate.repository_version_id == v_info.version_id,
-            NucleiTemplate.template_id.in_(ready_ids),
+    db_rows = []
+    for idx in range(0, len(ready_ids), 500):
+        chunk = ready_ids[idx : idx + 500]
+        db_rows.extend(
+            db.query(NucleiTemplate)
+            .filter(
+                NucleiTemplate.repository_version_id == v_info.version_id,
+                NucleiTemplate.template_id.in_(chunk),
+            )
+            .all()
         )
-        .all()
-    )
     template_hashes: Dict[str, Dict[str, Any]] = {
         r.template_id: {
             "relative_path": r.relative_path,
@@ -948,10 +1000,22 @@ def start_independent_nuclei_scan(
         "error_message": None,
     }
 
-    with open(os.path.join(session_dir, "nuclei_frozen_selection.json"), "w", encoding="utf-8") as mf:
-        json.dump(frozen_manifest, mf, ensure_ascii=False, indent=2)
-    with open(os.path.join(session_dir, "status.json"), "w", encoding="utf-8") as sf:
-        json.dump(status_payload, sf, ensure_ascii=False, indent=2)
+    atomic_write_json(
+        os.path.join(session_dir, "nuclei_frozen_selection.json"),
+        frozen_manifest,
+        indent=2,
+        ensure_ascii=False,
+        prefix=".frozen.",
+        suffix=".tmp",
+    )
+    atomic_write_json(
+        os.path.join(session_dir, "status.json"),
+        status_payload,
+        indent=2,
+        ensure_ascii=False,
+        prefix=".status.",
+        suffix=".tmp",
+    )
 
     create_target_and_session(
         db,
@@ -1142,7 +1206,23 @@ def get_owned_nuclei_scan_results(db: Session, scan_id: str, current_user: User)
                 st.get("error_message") or "فشل تشغيل أداة Nuclei.",
                 {"template_lifecycle": lifecycle, "repository_version_id": repo_ver},
             )
-        results = {"tool": "nuclei", "status": st.get("status", "completed"), "findings": []}
+        recovered_findings: List[Dict[str, Any]] = []
+        raw_jsonl_path = os.path.join(get_session_dir(scan_id), "nuclei_raw.jsonl")
+        if os.path.isfile(raw_jsonl_path) and os.path.getsize(raw_jsonl_path) > 0:
+            try:
+                from core.nuclei_shared import parse_nuclei_json_output
+                recovered_findings, _ = parse_nuclei_json_output(raw_jsonl_path)
+            except Exception:
+                recovered_findings = []
+        results = {
+            "tool": "nuclei",
+            "status": st.get("status", "completed"),
+            "target": st.get("target") or (frozen.get("target") if frozen else None),
+            "upstream_version": frozen.get("upstream_version") if frozen else None,
+            "policy_version": frozen.get("policy_version") if frozen else None,
+            "total_findings": len(recovered_findings),
+            "findings": recovered_findings,
+        }
 
     eff_status = str(results.get("status") or st.get("status") or "completed").lower()
     if eff_status == "failed" and not (results.get("findings") or []):
@@ -1161,12 +1241,78 @@ def get_owned_nuclei_scan_results(db: Session, scan_id: str, current_user: User)
     enriched.setdefault("is_completed", True)
     if st.get("error_message") and not enriched.get("error_message"):
         enriched["error_message"] = st.get("error_message")
+
+    # Overlay authoritative PostgreSQL NVD/EPSS/CISA KEV/OWASP enrichment onto returned findings when available
+    raw_findings = enriched.get("findings")
+    if isinstance(raw_findings, list) and raw_findings:
+        try:
+            from models import VulnerabilityFindings
+            db_findings = (
+                db.query(VulnerabilityFindings)
+                .filter(VulnerabilityFindings.scan_id == scan_id)
+                .all()
+            )
+            cat_by_key: Dict[Tuple[str, str], Any] = {}
+            cat_by_cve: Dict[str, Any] = {}
+            for row in db_findings:
+                cat = getattr(row, "catalog_entry", None)
+                if not cat:
+                    continue
+                r_raw = row.raw_output if isinstance(row.raw_output, dict) else {}
+                tid = str(r_raw.get("template_id") or r_raw.get("id") or "").strip()
+                url_k = str(row.affected_url or "").strip().rstrip("/")
+                if tid:
+                    cat_by_key[(tid, url_k)] = cat
+                if getattr(cat, "cve_id", None):
+                    cat_by_cve[str(cat.cve_id).strip().upper()] = cat
+
+            if cat_by_key or cat_by_cve:
+                merged_findings: List[Dict[str, Any]] = []
+                for item in raw_findings:
+                    if not isinstance(item, dict):
+                        merged_findings.append(item)
+                        continue
+                    f_copy = dict(item)
+                    tid = str(f_copy.get("template_id") or f_copy.get("id") or "").strip()
+                    url_k = str(f_copy.get("affected_url") or f_copy.get("url") or f_copy.get("matched_at") or "").strip().rstrip("/")
+                    cve_k = str(f_copy.get("cve_id") or "").strip().upper()
+                    cat = cat_by_key.get((tid, url_k)) or (cat_by_cve.get(cve_k) if cve_k else None)
+                    if cat is not None:
+                        enr_st = str(getattr(cat, "enrichment_status", "") or "").upper()
+                        f_copy["enrichment_status"] = enr_st or f_copy.get("enrichment_status")
+                        if getattr(cat, "owasp_category", None):
+                            f_copy["owasp_category"] = cat.owasp_category
+                        if enr_st in ("VERIFIED", "STALE", "REJECTED"):
+                            if getattr(cat, "cvss_score", None) is not None:
+                                f_copy["cvss_score"] = cat.cvss_score
+                                f_copy["cvss_vector"] = getattr(cat, "cvss_vector", None)
+                                f_copy["cvss_version"] = getattr(cat, "cvss_version", None)
+                                f_copy["cvss_source"] = getattr(cat, "cvss_source", None)
+                                f_copy["cvss_status"] = getattr(cat, "cvss_status", None) or enr_st
+                                f_copy["cvss_is_stale"] = (enr_st == "STALE")
+                            if getattr(cat, "epss_score", None) is not None:
+                                f_copy["epss_score"] = cat.epss_score
+                                f_copy["epss_percentile"] = getattr(cat, "epss_percentile", None)
+                            if getattr(cat, "is_cisa_kev", None) is not None:
+                                f_copy["is_cisa_kev"] = cat.is_cisa_kev
+                                f_copy["kev_status"] = getattr(cat, "kev_status", None)
+                    merged_findings.append(f_copy)
+                enriched["findings"] = merged_findings
+        except Exception as overlay_err:
+            logger.debug("Skipped live DB enrichment overlay for %s: %s", scan_id, overlay_err)
+
     return enriched
 
 
 def stop_owned_nuclei_scan(db: Session, scan_id: str, current_user: User) -> Dict[str, Any]:
     _resolve_owned_nuclei_session(db, scan_id, current_user)
     mark_scan_cancelled(scan_id)
+    # Revoke pending Celery task cleanly without abruptly SIGKILLing active cleanup
+    try:
+        from core.celery_app import celery_app
+        celery_app.control.revoke(f"standalone_{scan_id}", terminate=False)
+    except Exception:
+        pass
     update_status(
         scan_id,
         status="stopped",

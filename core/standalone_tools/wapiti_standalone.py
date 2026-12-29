@@ -20,12 +20,15 @@ Includes:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -55,6 +58,7 @@ from core.standalone_tools.common import (
     resolve_standalone_work_dir,
     update_standalone_status,
 )
+from core.target_validator import is_safe_host_or_ip
 
 logger = logging.getLogger("yemenscan.standalone.wapiti")
 
@@ -66,6 +70,8 @@ WAPITI_EXPECTED_IMAGE_ID = "sha256:611a8feb8521736d9b91a5776db861323b89ae4019096
 WAPITI_KNOWN_VALID_IMAGE_IDS = frozenset({
     WAPITI_EXPECTED_IMAGE_ID,
     "sha256:47b67f24f34eed3f93fffea8d6ae56f3fec5b2d4044451bc2e1e910694097d84",
+    "sha256:a51dd4e7b4cff6c7bea840170ac32b4f5a8182e49d2b4770b0baf56b64ff5054",
+    "sha256:c36c0b4cd13ca062d0a6b86c143c8878868169f3dfd73b81fccf70bb509acca6",
 })
 
 VALID_STANDALONE_WAPITI_PROFILES = frozenset({"safe", "dast_light", "deep"})
@@ -91,7 +97,7 @@ _DEEP_DEFAULT_MODULES: Tuple[str, ...] = _DAST_LIGHT_DEFAULT_MODULES + (
     "xss",
     "permanentxss",
     "sql",
-    "blindsql",
+    "timesql",
     "file",
     "ssrf",
     "crlf",
@@ -149,15 +155,14 @@ STANDALONE_WAPITI_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Strict allowlist of supported official Wapiti 3.3.2 module identifiers
+# Strict allowlist synced 1:1 with the 38 official Wapiti 3.3.2 modules
+# (`wapitiCore.attack.modules.core.all_modules`)
 ALLOWED_WAPITI_MODULES = frozenset({
     "backup",
-    "blindsql",
     "brute_login_form",
     "buster",
     "cms",
     "cookieflags",
-    "cors",
     "crlf",
     "csp",
     "csrf",
@@ -172,15 +177,16 @@ ALLOWED_WAPITI_MODULES = frozenset({
     "ldap",
     "log4shell",
     "methods",
+    "network_device",
     "nikto",
     "permanentxss",
+    "printer",
     "redirect",
     "shellshock",
     "spring4shell",
     "sql",
     "ssl",
     "ssrf",
-    "ssti",
     "stacktrace_disclosure",
     "takeover",
     "timesql",
@@ -293,7 +299,7 @@ def validate_and_normalize_wapiti_modules(
     if not isinstance(modules, str):
         raise ValueError("صيغة موديولات Wapiti غير صالحة: يجب أن تكون نصاً مفصولاً بفواصل.")
 
-    raw = modules.strip()
+    raw = modules.strip().replace("،", ",")
     if not raw:
         default_mods = list(STANDALONE_WAPITI_PROFILES[prof_clean]["modules"])
         return prof_clean, default_mods, ",".join(default_mods)
@@ -332,19 +338,40 @@ def validate_and_normalize_wapiti_modules(
 def normalize_wapiti_target(raw_url: str) -> Tuple[str, str]:
     """
     Validates and normalizes a standalone Wapiti target URL.
+    Rejects userinfo (@), backslashes, whitespace, control characters, flag prefixes,
+    oversized URLs, non-HTTP(S) schemes, and out-of-range ports.
     Returns `(scan_url, target_origin)`.
     """
-    clean = str(raw_url or "").strip()
-    if not clean or "://" not in clean:
+    if not raw_url or not isinstance(raw_url, str):
+        raise ValueError("يرجى إدخال رابط ويب صالح يبدأ بـ http:// أو https://")
+    clean = raw_url.strip(" ")
+    if not clean:
+        raise ValueError("يرجى إدخال رابط ويب صالح يبدأ بـ http:// أو https://")
+    if len(clean) > 2048:
+        raise ValueError("رابط Wapiti طويل جداً (الحد الأقصى 2048 حرفاً).")
+    if clean.startswith("-") or any(
+        ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in clean
+    ):
+        raise ValueError(
+            "رابط Wapiti غير صالح أمنياً: لا يُسمح بالمسافات أو فواصل الأسطر أو المحارف الخاصة (\\) أو البدء بـ '-'."
+        )
+    if "://" not in clean:
         raise ValueError("يرجى إدخال رابط ويب صالح يبدأ بـ http:// أو https://")
     parsed = urlsplit(clean)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise ValueError("رابط Wapiti يجب أن يبدأ بـ http:// أو https://")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError(
+            "رابط Wapiti مرفوض أمنياً: لا يُسمح ببيانات المصادقة (@) داخل الرابط لمنع تجاوز حارس SSRF."
+        )
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise ValueError("تعذر استخراج اسم المضيف من رابط Wapiti.")
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f"رقم المنفذ غير صالح في رابط Wapiti: {clean}")
     if port is not None and not (1 <= port <= 65535):
         raise ValueError("رقم المنفذ في رابط Wapiti خارج المجال الصحيح.")
 
@@ -358,6 +385,67 @@ def normalize_wapiti_target(raw_url: str) -> Tuple[str, str]:
     query = f"?{parsed.query}" if parsed.query else ""
     scan_url = f"{origin}{path}{query}" if path != "/" or query else origin
     return scan_url, origin
+
+
+def _resolve_host_dns_bounded(host: str, timeout: float = 2.0) -> Tuple[bool, List[str]]:
+    """
+    Fast bounded DNS check (IPv4/IPv6) for honest diagnostic clarity when Wapiti
+    crawls 0 pages or fails to connect (distinguishes NXDOMAIN from clean target).
+    Never raises.
+    """
+    clean_h = str(host or "").strip().strip("[]").rstrip(".")
+    if not clean_h:
+        return False, []
+    try:
+        ip_obj = ipaddress.ip_address(clean_h)
+        return True, [str(ip_obj)]
+    except ValueError:
+        pass
+
+    def _lookup() -> List[str]:
+        infos = socket.getaddrinfo(clean_h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        ips: List[str] = []
+        for entry in infos:
+            ip_s = str(entry[4][0]).strip()
+            if ip_s and ip_s not in ips:
+                ips.append(ip_s)
+        return ips
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_lookup)
+    try:
+        ips = future.result(timeout=timeout)
+        return bool(ips), ips
+    except Exception:
+        return False, []
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _compute_severity_counts(findings: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {
+        "critical": 0,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "informational": 0,
+        "unknown": 0,
+    }
+    for f in findings or []:
+        sev = str(f.get("severity") or "UNKNOWN").strip().upper()
+        if sev == "CRITICAL":
+            counts["critical"] += 1
+        elif sev == "HIGH":
+            counts["high"] += 1
+        elif sev == "MEDIUM":
+            counts["medium"] += 1
+        elif sev == "LOW":
+            counts["low"] += 1
+        elif sev in ("INFO", "INFORMATIONAL"):
+            counts["informational"] += 1
+        else:
+            counts["unknown"] += 1
+    return counts
 
 
 def _extract_wapiti_structured_subkey(vuln_category: str, occ: Dict[str, Any]) -> str:
@@ -478,6 +566,14 @@ def _merge_wapiti_finding_pair(existing: Dict[str, Any], incoming: Dict[str, Any
             p_re["body_excerpt"] = s_re["body_excerpt"]
         primary["response_evidence"] = p_re
 
+    p_se = dict(primary.get("source_evidence") or {})
+    s_se = dict(secondary.get("source_evidence") or {})
+    if s_se:
+        for se_key in ("curl_command", "http_request", "info", "module"):
+            if not p_se.get(se_key) and s_se.get(se_key):
+                p_se[se_key] = s_se[se_key]
+        primary["source_evidence"] = p_se
+
     return primary
 
 
@@ -511,6 +607,24 @@ def deduplicate_wapiti_findings(findings_list: List[Dict[str, Any]]) -> List[Dic
 def _classify_wapiti_category(vuln_category: str) -> Tuple[str, str, str]:
     """Maps a Wapiti category name to `(coverage_family, display_title, remediation)`."""
     cat_low = vuln_category.lower()
+    if "log4shell" in cat_low or "log4j" in cat_low:
+        return (
+            "log4shell_rce",
+            "Log4Shell Remote Code Execution (CVE-2021-44228)",
+            "Upgrade Apache Log4j immediately to 2.17.1+ and disable JNDI message lookups.",
+        )
+    if "spring4shell" in cat_low:
+        return (
+            "spring4shell_rce",
+            "Spring4Shell Remote Code Execution (CVE-2022-22965)",
+            "Upgrade Spring Framework to patched versions (5.3.18+ / 5.2.20+) and restrict classLoader binding.",
+        )
+    if "shellshock" in cat_low:
+        return (
+            "shellshock_rce",
+            "ShellShock Bash Remote Code Execution",
+            "Patch GNU Bash immediately and disable legacy CGI script execution.",
+        )
     if "sql" in cat_low:
         return (
             "sql_injection",
@@ -522,6 +636,18 @@ def _classify_wapiti_category(vuln_category: str) -> Tuple[str, str, str]:
             "cross_site_scripting",
             "Cross-Site Scripting (XSS)",
             "Sanitize and contextually encode all user inputs before reflecting them in the DOM; implement a strong Content Security Policy.",
+        )
+    if "upload" in cat_low:
+        return (
+            "unrestricted_file_upload",
+            "Unrestricted File Upload",
+            "Validate file extensions and MIME/magic bytes against a strict allowlist, rename uploaded files, and store outside the webroot.",
+        )
+    if "backup" in cat_low:
+        return (
+            "backup_file_discovery",
+            "Exposed Backup File",
+            "Remove temporary and backup files from publicly accessible web directories.",
         )
     if "file" in cat_low or "traversal" in cat_low:
         return (
@@ -564,12 +690,6 @@ def _classify_wapiti_category(vuln_category: str) -> Tuple[str, str, str]:
             "template_injection",
             "Server-Side Template Injection (SSTI)",
             "Never pass untrusted user input directly into template expressions; run template engines sandboxed.",
-        )
-    if "backup" in cat_low:
-        return (
-            "backup_file_discovery",
-            "Exposed Backup File",
-            "Remove temporary and backup files from publicly accessible web directories.",
         )
     if "htaccess" in cat_low:
         return (
@@ -659,17 +779,101 @@ def _classify_wapiti_category(vuln_category: str) -> Tuple[str, str, str]:
             "Runtime Information and Banner Disclosure",
             "Mask or remove verbose Server, X-Powered-By, and runtime diagnostic banners.",
         )
-    if "header" in cat_low or "hsts" in cat_low or "x-content" in cat_low or "x-frame" in cat_low:
+    if "takeover" in cat_low:
+        return (
+            "subdomain_takeover",
+            "Subdomain Takeover",
+            "Remove dangling DNS CNAME/A records pointing to unclaimed third-party cloud resources.",
+        )
+    if "ssl" in cat_low or "tls" in cat_low or "certificate" in cat_low or "cipher" in cat_low:
+        return (
+            "tls_ssl_misconfiguration",
+            "TLS / SSL Configuration Weakness",
+            "Disable legacy SSL/TLS protocols (TLS < 1.2) and weak ciphers, and maintain valid trusted certificates.",
+        )
+    if "http method" in cat_low or "dangerous method" in cat_low or "allowed method" in cat_low:
+        return (
+            "http_methods",
+            "Potentially Dangerous HTTP Methods Enabled",
+            "Disable unnecessary HTTP methods (PUT, DELETE, TRACE, CONNECT) at the web server and reverse proxy.",
+        )
+    if "brute" in cat_low or "weak cred" in cat_low or "weak password" in cat_low:
+        return (
+            "weak_authentication",
+            "Weak Credentials / Brute-Forceable Authentication",
+            "Enforce strong password policies, account lockout / rate limiting, and multi-factor authentication (MFA).",
+        )
+    if "cms" in cat_low or "wordpress" in cat_low or "drupal" in cat_low or "joomla" in cat_low:
+        return (
+            "cms_vulnerability",
+            vuln_category,
+            "Keep the CMS core, plugins, and themes updated and restrict public access to admin/enumeration endpoints.",
+        )
+    if "buster" in cat_low or "nikto" in cat_low or "sensitive" in cat_low or "directory" in cat_low:
+        return (
+            "sensitive_resource_exposure",
+            vuln_category,
+            "Remove or restrict public access to exposed administrative, diagnostic, or sensitive files and directories.",
+        )
+    if "clickjacking" in cat_low:
+        return (
+            "web_headers",
+            vuln_category,
+            "Configure X-Frame-Options (DENY or SAMEORIGIN) or Content-Security-Policy frame-ancestors to prevent clickjacking.",
+        )
+    if "header" in cat_low or "hsts" in cat_low or "x-content" in cat_low or "x-frame" in cat_low or "mime" in cat_low:
         return (
             "web_headers",
             vuln_category,
             "Configure recommended HTTP security response headers.",
         )
     return (
-        "web_headers",
+        "dast_general",
         vuln_category,
-        "Review server configuration and security headers.",
+        "Review the affected endpoint, enforce strict input validation, and apply least-privilege security controls.",
     )
+
+
+def _resolve_wapiti_occ_url(target_origin: str, path: Any) -> str:
+    """Builds an affected URL safely whether Wapiti emits a relative path or an absolute URL."""
+    path_str = str(path or "").strip()
+    if not path_str:
+        return target_origin
+    if path_str.lower().startswith(("http://", "https://")):
+        return path_str
+    return f"{target_origin.rstrip('/')}/{path_str.lstrip('/')}"
+
+
+def _parse_wapiti_auxiliary_section(
+    section_dict: Any,
+    target_origin: str,
+    *,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """Parses Wapiti 3.3.2 `anomalies` or `additionals` sections into compact structured records."""
+    items: List[Dict[str, Any]] = []
+    if not isinstance(section_dict, dict):
+        return items
+    for cat_name, entries in section_dict.items():
+        if not isinstance(entries, list):
+            continue
+        for occ in entries:
+            if not isinstance(occ, dict):
+                continue
+            path_val = str(occ.get("path") or "").strip()
+            items.append({
+                "category": str(cat_name or "").strip(),
+                "method": str(occ.get("method") or "GET").strip().upper(),
+                "path": path_val or "/",
+                "url": _resolve_wapiti_occ_url(target_origin, path_val),
+                "parameter": str(occ.get("parameter") or "").strip(),
+                "info": str(occ.get("info") or "").strip(),
+                "module": str(occ.get("module") or "").strip() or None,
+                "level": occ.get("level"),
+            })
+            if len(items) >= limit:
+                return items
+    return items
 
 
 def parse_wapiti_json_output(
@@ -677,25 +881,52 @@ def parse_wapiti_json_output(
     target_origin: str,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Parses an official Wapiti JSON report into normalized standalone findings
-    aligned with UI rendering and official CWE/OWASP reference enrichment.
+    Parses an official Wapiti JSON report (`vulnerabilities`, `infos`, `anomalies`,
+    and `additionals`) into normalized standalone findings aligned with UI rendering
+    and official CWE/OWASP reference enrichment.
     """
+    empty_counts: Dict[str, Any] = {
+        "raw_count": 0,
+        "finding_count": 0,
+        "duplicate_count": 0,
+        "crawled_pages": None,
+        "anomalies": [],
+        "anomalies_count": 0,
+        "additionals": [],
+        "additionals_count": 0,
+        "infos": {},
+    }
     if not os.path.exists(raw_path):
-        return [], {"raw_count": 0, "finding_count": 0}
+        return [], empty_counts
 
     try:
         with open(raw_path, "r", encoding="utf-8", errors="replace") as rf:
             data = json.load(rf)
     except Exception:
-        return [], {"raw_count": 0, "finding_count": 0}
+        return [], empty_counts
 
     if not isinstance(data, dict):
-        return [], {"raw_count": 0, "finding_count": 0}
+        return [], empty_counts
 
-    vulns_dict = data.get("vulnerabilities") or {}
+    vulns_dict = (
+        data.get("vulnerabilities")
+        if isinstance(data.get("vulnerabilities"), dict)
+        else {}
+    )
     classifications_dict = (
         data.get("classifications") if isinstance(data.get("classifications"), dict) else {}
     )
+    infos_dict = data.get("infos") if isinstance(data.get("infos"), dict) else {}
+    raw_crawled = infos_dict.get("crawled_pages_nbr")
+    crawled_pages: Optional[int] = None
+    if raw_crawled is not None and not isinstance(raw_crawled, bool):
+        try:
+            crawled_pages = max(0, int(raw_crawled))
+        except (ValueError, TypeError):
+            crawled_pages = None
+
+    anomalies_list = _parse_wapiti_auxiliary_section(data.get("anomalies"), target_origin, limit=100)
+    additionals_list = _parse_wapiti_auxiliary_section(data.get("additionals"), target_origin, limit=100)
 
     findings: List[Dict[str, Any]] = []
     raw_items_count = 0
@@ -765,9 +996,7 @@ def parse_wapiti_json_output(
                 f"{target_origin}:{cov_family}:{path}:{param}:{vuln_category}:{wapiti_subkey}"
             )
             finding_id = hashlib.sha256(finding_seed.encode("utf-8")).hexdigest()[:16]
-            target_url = (
-                f"{target_origin.rstrip('/')}/{path.lstrip('/')}" if path else target_origin
-            )
+            target_url = _resolve_wapiti_occ_url(target_origin, path)
 
             occ_refs = occ.get("references") or cat_refs
             wapiti_cwe_match = match_wapiti_official_cwe(
@@ -882,7 +1111,22 @@ def parse_wapiti_json_output(
             })
 
     deduped = deduplicate_wapiti_findings(findings)
-    return deduped, {"raw_count": raw_items_count, "finding_count": len(deduped)}
+    return deduped, {
+        "raw_count": raw_items_count,
+        "finding_count": len(deduped),
+        "duplicate_count": max(0, raw_items_count - len(deduped)),
+        "crawled_pages": crawled_pages,
+        "anomalies": anomalies_list,
+        "anomalies_count": len(anomalies_list),
+        "additionals": additionals_list,
+        "additionals_count": len(additionals_list),
+        "infos": {
+            "crawled_pages_nbr": crawled_pages,
+            "scope": infos_dict.get("scope"),
+            "version": infos_dict.get("version"),
+            "date": infos_dict.get("date"),
+        } if infos_dict else {},
+    }
 
 
 def run_standalone_wapiti(
@@ -895,18 +1139,27 @@ def run_standalone_wapiti(
 ) -> Dict[str, Any]:
     """
     Runs Wapiti DAST independently against a single target URL inside Docker
-    with validated profile/modules, isolated `running_wapiti` progress updates,
+    with defense-in-depth SSRF checks, validated profile/modules, honest
+    cancellation/partial/DNS diagnostics, isolated `running_wapiti` progress updates,
     and full CWE/OWASP-aligned finding parsing.
     """
     safe_target = redact_target_string(target_url)
     scan_url, target_origin = normalize_wapiti_target(target_url)
+    target_host = (urlsplit(scan_url).hostname or "").strip().lower().rstrip(".")
     wapiti_scan_url = scan_url
+    is_lab_target = False
     try:
         parsed_t = parse_and_normalize_target(target_url)
         exec_seed, _ = parsed_t.execution_url()
-        wapiti_scan_url = exec_seed or parsed_t.origin or target_origin
+        wapiti_scan_url = exec_seed or parsed_t.origin or scan_url
+        from core.target_validator import is_authorized_local_target
+        is_lab_target = is_authorized_local_target(parsed_t.normalized_host or target_host)
     except TargetValidationError:
-        wapiti_scan_url = target_origin
+        wapiti_scan_url = scan_url
+    if not is_lab_target:
+        is_safe, unsafe_reason = is_safe_host_or_ip(target_host)
+        if not is_safe:
+            raise ValueError(f"الرابط المستهدف غير مسموح به أمنياً: {unsafe_reason}")
 
     clean_profile, enabled_modules, modules_csv = validate_and_normalize_wapiti_modules(
         modules=modules,
@@ -937,14 +1190,104 @@ def run_standalone_wapiti(
     )
 
     if scan_id and is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
-
-    verify_wapiti_image_identity()
+        logger.info("[Standalone Wapiti] Scan %s cancelled before start.", scan_id)
+        update_standalone_status(
+            scan_id,
+            "wapiti",
+            status="stopped",
+            progress=100,
+            is_completed=True,
+            tool_status={"wapiti": "stopped"},
+            log_message="تم إيقاف فحص Wapiti DAST المستقل قبل التنفيذ بناءً على طلب المستخدم.",
+        )
+        return {
+            "tool": "wapiti",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": scan_url,
+            "profile": clean_profile,
+            "crawl_policy": prof_cfg["crawl_policy"],
+            "form_submission_enabled": not prof_cfg["no_form_submission"],
+            "modules_executed": enabled_modules,
+            "total_findings": 0,
+            "findings": [],
+            "severity_counts": _compute_severity_counts([]),
+            "raw_count": 0,
+            "duplicate_count": 0,
+            "crawled_pages": 0,
+            "anomalies": [],
+            "anomalies_count": 0,
+            "additionals": [],
+            "additionals_count": 0,
+            "execution_duration_seconds": 0.0,
+            "diagnosis_status": "stopped",
+            "summary": "تم إيقاف فحص Wapiti DAST قبل التنفيذ بناءً على طلب المستخدم.",
+        }
 
     raw_output_path = os.path.join(work_dir, "wapiti_raw.json")
     findings_file = os.path.join(work_dir, "wapiti_findings.json")
     meta_file = os.path.join(work_dir, "wapiti_metadata.json")
     sess_sub_dir = os.path.join(work_dir, ".wapiti_sess")
+
+    try:
+        verify_wapiti_image_identity()
+    except WapitiImageIdentityError as img_err:
+        err_msg = str(img_err)
+        logger.warning("[Standalone Wapiti] Image identity check failed: %s", err_msg)
+        update_standalone_status(
+            scan_id,
+            "wapiti",
+            status="failed",
+            progress=85,
+            has_error=True,
+            error=err_msg,
+            log_message=f"فشل التحقق من هوية صورة Wapiti: {err_msg}",
+            tool_status={"wapiti": "failed"},
+        )
+        try:
+            with open(meta_file, "w", encoding="utf-8") as mf:
+                json.dump(
+                    {
+                        "engine": "wapiti",
+                        "tool": "wapiti",
+                        "mode": "standalone",
+                        "docker_image": WAPITI_DOCKER_IMAGE,
+                        "profile": clean_profile,
+                        "target_url": scan_url,
+                        "status": "failed",
+                        "error": err_msg,
+                    },
+                    mf,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except Exception:
+            pass
+        return {
+            "tool": "wapiti",
+            "status": "failed",
+            "scan_id": run_id,
+            "target_url": scan_url,
+            "profile": clean_profile,
+            "crawl_policy": prof_cfg["crawl_policy"],
+            "form_submission_enabled": not prof_cfg["no_form_submission"],
+            "modules_executed": enabled_modules,
+            "total_findings": 0,
+            "findings": [],
+            "severity_counts": _compute_severity_counts([]),
+            "raw_count": 0,
+            "duplicate_count": 0,
+            "crawled_pages": 0,
+            "anomalies": [],
+            "anomalies_count": 0,
+            "additionals": [],
+            "additionals_count": 0,
+            "execution_duration_seconds": 0.0,
+            "diagnosis_status": "failed",
+            "summary": f"فشل التحقق من هوية حاوية Wapiti: {err_msg}",
+            "error": err_msg,
+            "error_message": err_msg,
+        }
 
     for stale in (raw_output_path, findings_file, meta_file):
         if os.path.exists(stale):
@@ -983,36 +1326,178 @@ def run_standalone_wapiti(
     args.extend(["--verify-ssl", "1" if verify_ssl else "0"])
 
     start_time = time.time()
+    cancelled_mid_run = False
     docker_kwargs: Dict[str, Any] = {
         "image": WAPITI_DOCKER_IMAGE,
         "args": args,
         "volume_dir": work_dir,
         "timeout": prof_cfg["container_timeout"],
         "scan_id": scan_id,
+        "retries": 0,
     }
     if network_mode is not None:
         docker_kwargs["network_mode"] = network_mode
-    success, output = run_docker_tool(**docker_kwargs)
+    try:
+        success, output = run_docker_tool(**docker_kwargs)
+    except ScanCancelledException:
+        cancelled_mid_run = True
+        success, output = False, ""
     duration = round(time.time() - start_time, 2)
 
     # Always clean up ephemeral Wapiti SQLite session folder
     if os.path.exists(sess_sub_dir):
         shutil.rmtree(sess_sub_dir, ignore_errors=True)
 
-    if scan_id and is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
-
     findings: List[Dict[str, Any]] = []
-    raw_count = 0
+    counts: Dict[str, Any] = {
+        "raw_count": 0,
+        "finding_count": 0,
+        "duplicate_count": 0,
+        "crawled_pages": None,
+        "anomalies": [],
+        "anomalies_count": 0,
+        "additionals": [],
+        "additionals_count": 0,
+        "infos": {},
+    }
     if os.path.exists(raw_output_path):
         findings, counts = parse_wapiti_json_output(raw_output_path, target_origin)
-        raw_count = counts.get("raw_count", 0)
+
+    raw_count = int(counts.get("raw_count") or 0)
+    duplicate_count = int(counts.get("duplicate_count") or 0)
+    crawled_pages = counts.get("crawled_pages")
+    anomalies_list = counts.get("anomalies") or []
+    additionals_list = counts.get("additionals") or []
+    sev_counts = _compute_severity_counts(findings)
+
+    if cancelled_mid_run or (scan_id and is_scan_cancelled(scan_id)):
+        logger.info("[Standalone Wapiti] Scan %s cancelled during execution.", scan_id)
+        try:
+            with open(findings_file, "w", encoding="utf-8") as ff:
+                json.dump(findings, ff, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        update_standalone_status(
+            scan_id,
+            "wapiti",
+            status="stopped",
+            progress=100,
+            is_completed=True,
+            tool_status={"wapiti": "stopped"},
+            log_message="تم إيقاف فحص Wapiti DAST المستقل أثناء التنفيذ بناءً على طلب المستخدم.",
+        )
+        return {
+            "tool": "wapiti",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": scan_url,
+            "profile": clean_profile,
+            "crawl_policy": prof_cfg["crawl_policy"],
+            "form_submission_enabled": not prof_cfg["no_form_submission"],
+            "modules_executed": enabled_modules,
+            "total_findings": len(findings),
+            "findings": findings,
+            "severity_counts": sev_counts,
+            "raw_count": raw_count,
+            "duplicate_count": duplicate_count,
+            "crawled_pages": crawled_pages,
+            "anomalies": anomalies_list,
+            "anomalies_count": len(anomalies_list),
+            "additionals": additionals_list,
+            "additionals_count": len(additionals_list),
+            "execution_duration_seconds": duration,
+            "diagnosis_status": "stopped",
+            "summary": f"تم إيقاف فحص Wapiti DAST أثناء التنفيذ بعد {duration} ثانية.",
+        }
+
+    out_low = (output or "").lower()
+    ssl_error_detected = any(
+        tok in out_low
+        for tok in ("certificate_verify_failed", "sslerror", "ssl: ", "tls handshake", "self-signed certificate")
+    )
 
     if not success:
         err_msg = (output or "Wapiti DAST execution failed.").strip()
+        if ssl_error_detected:
+            err_msg = f"فشل التحقق من شهادة TLS/SSL للهدف ({err_msg})"
         logger.warning("[Standalone Wapiti] Execution failed for %s: %s", safe_target, err_msg)
         with open(findings_file, "w", encoding="utf-8") as ff:
             json.dump(findings, ff, ensure_ascii=False, indent=2)
+
+        # Preserve genuine findings already written to wapiti_raw.json as honest 'partial'
+        if findings:
+            partial_meta = {
+                "engine": "wapiti",
+                "tool": "wapiti",
+                "mode": "standalone",
+                "version": WAPITI_ENGINE_VERSION,
+                "build_variant": WAPITI_BUILD_VARIANT,
+                "patches": WAPITI_PATCHES,
+                "docker_image": WAPITI_DOCKER_IMAGE,
+                "profile": clean_profile,
+                "crawl_policy": prof_cfg["crawl_policy"],
+                "form_submission_enabled": not prof_cfg["no_form_submission"],
+                "modules_executed": enabled_modules,
+                "verify_ssl": 1 if verify_ssl else 0,
+                "target_url": scan_url,
+                "target_origin": target_origin,
+                "status": "partial",
+                "raw_count": raw_count,
+                "duplicate_count": duplicate_count,
+                "finding_count": len(findings),
+                "severity_counts": sev_counts,
+                "crawled_pages": crawled_pages,
+                "anomalies_count": len(anomalies_list),
+                "additionals_count": len(additionals_list),
+                "execution_duration_seconds": duration,
+                "error": err_msg,
+            }
+            try:
+                with open(meta_file, "w", encoding="utf-8") as mf:
+                    json.dump(partial_meta, mf, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
+            summary_partial = (
+                f"اكتمل فحص Wapiti DAST ({clean_profile}) بشكل جزئي بعد {duration} ثانية مع حفظ "
+                f"{len(findings)} نتيجة مكتشفة قبل توقف التنفيذ: {err_msg}"
+            )
+            update_standalone_status(
+                scan_id,
+                "wapiti",
+                status="partial",
+                progress=85,
+                has_error=True,
+                error=err_msg,
+                log_message=summary_partial,
+                tool_status={"wapiti": "partial"},
+                stats_update={"vulnerabilities_count": len(findings)},
+            )
+            return {
+                "tool": "wapiti",
+                "status": "partial",
+                "scan_id": run_id,
+                "target_url": scan_url,
+                "profile": clean_profile,
+                "crawl_policy": prof_cfg["crawl_policy"],
+                "form_submission_enabled": not prof_cfg["no_form_submission"],
+                "modules_executed": enabled_modules,
+                "total_findings": len(findings),
+                "findings": findings,
+                "severity_counts": sev_counts,
+                "raw_count": raw_count,
+                "duplicate_count": duplicate_count,
+                "crawled_pages": crawled_pages,
+                "anomalies": anomalies_list,
+                "anomalies_count": len(anomalies_list),
+                "additionals": additionals_list,
+                "additionals_count": len(additionals_list),
+                "execution_duration_seconds": duration,
+                "diagnosis_status": "partial",
+                "summary": summary_partial,
+                "error": err_msg,
+                "error_message": err_msg,
+            }
 
         fail_meta = {
             "engine": "wapiti",
@@ -1031,8 +1516,13 @@ def run_standalone_wapiti(
             "target_origin": target_origin,
             "status": "failed",
             "raw_count": raw_count,
-            "finding_count": len(findings),
+            "duplicate_count": duplicate_count,
+            "finding_count": 0,
+            "crawled_pages": crawled_pages,
+            "anomalies_count": len(anomalies_list),
+            "additionals_count": len(additionals_list),
             "execution_duration_seconds": duration,
+            "ssl_error_detected": ssl_error_detected,
             "error": err_msg,
         }
         try:
@@ -1044,7 +1534,10 @@ def run_standalone_wapiti(
         update_standalone_status(
             scan_id,
             "wapiti",
+            status="failed",
             progress=85,
+            has_error=True,
+            error=err_msg,
             log_message=f"فشل تشغيل Wapiti DAST المستقل: {err_msg}",
             tool_status={"wapiti": "failed"},
         )
@@ -1054,12 +1547,67 @@ def run_standalone_wapiti(
             "scan_id": run_id,
             "target_url": safe_target,
             "profile": clean_profile,
+            "crawl_policy": prof_cfg["crawl_policy"],
+            "form_submission_enabled": not prof_cfg["no_form_submission"],
             "modules_executed": enabled_modules,
-            "total_findings": len(findings),
-            "findings": findings,
+            "total_findings": 0,
+            "findings": [],
+            "severity_counts": sev_counts,
+            "raw_count": raw_count,
+            "duplicate_count": duplicate_count,
+            "crawled_pages": crawled_pages,
+            "anomalies": anomalies_list,
+            "anomalies_count": len(anomalies_list),
+            "additionals": additionals_list,
+            "additionals_count": len(additionals_list),
+            "execution_duration_seconds": duration,
+            "ssl_error_detected": ssl_error_detected,
+            "diagnosis_status": "failed",
+            "summary": f"فشل تنفيذ فحص Wapiti DAST: {err_msg}",
             "error": err_msg,
             "error_message": err_msg,
         }
+
+    # Honest zero-finding diagnostics (DNS check when 0 pages crawled or empty JSON)
+    dns_resolved: Optional[bool] = True
+    resolved_ips: List[str] = []
+    if findings:
+        diagnosis_status = "findings_found"
+        hi_crit = sev_counts["critical"] + sev_counts["high"]
+        hi_part = f" (منها {hi_crit} حرجة/عالية)" if hi_crit > 0 else ""
+        pages_part = f" عبر زحف {crawled_pages} صفحة" if isinstance(crawled_pages, int) else ""
+        summary_text = (
+            f"اكتمل فحص Wapiti DAST ({clean_profile}) للهدف {scan_url}{pages_part} خلال {duration} ثانية: "
+            f"تم رصد {len(findings)} نتيجة{hi_part} باستخدام {len(enabled_modules)} موديولاً."
+        )
+    else:
+        if crawled_pages == 0 or (crawled_pages is None and not os.path.exists(raw_output_path)):
+            dns_resolved, resolved_ips = _resolve_host_dns_bounded(target_host, timeout=2.0)
+            if not dns_resolved:
+                diagnosis_status = "dns_unresolved"
+                summary_text = (
+                    f"تعذر حل اسم النطاق '{target_host}' عبر DNS (NXDOMAIN أو غير قابل للوصول)؛ "
+                    "لم يتمكن Wapiti من زحف أي صفحة."
+                )
+            elif ssl_error_detected:
+                diagnosis_status = "crawl_failed_zero_pages"
+                summary_text = (
+                    f"تعذر على Wapiti زحف أي صفحة من {scan_url} (0 صفحات مزحوفة) بسبب خطأ في شهادة TLS/SSL "
+                    "أو رفض الاتصال المشفّر."
+                )
+            else:
+                diagnosis_status = "crawl_failed_zero_pages"
+                summary_text = (
+                    f"انتهى فحص Wapiti للهدف {scan_url} بزحف 0 صفحة — قد يكون الموقع غير قابل للوصول، "
+                    "أو محجوباً عبر WAF/Anti-Bot، أو يعيد خطأ اتصال؛ نتيجة 0 ثغرة لا تؤكد سلامة الموقع."
+                )
+        else:
+            diagnosis_status = "no_findings_crawled"
+            pages_part = f" ({crawled_pages} صفحة مزحوفة)" if isinstance(crawled_pages, int) else ""
+            summary_text = (
+                f"اكتمل فحص Wapiti DAST ({clean_profile}) للهدف {scan_url}{pages_part} خلال {duration} ثانية "
+                f"باستخدام {len(enabled_modules)} موديولاً ولم تُرصد أي ثغرات ضمن النطاق المفحوص."
+            )
 
     with open(findings_file, "w", encoding="utf-8") as ff:
         json.dump(findings, ff, ensure_ascii=False, indent=2)
@@ -1085,8 +1633,17 @@ def run_standalone_wapiti(
         "target_url": safe_target,
         "target_origin": target_origin,
         "status": "completed",
+        "diagnosis_status": diagnosis_status,
         "raw_count": raw_count,
+        "duplicate_count": duplicate_count,
         "finding_count": len(findings),
+        "severity_counts": sev_counts,
+        "crawled_pages": crawled_pages,
+        "anomalies_count": len(anomalies_list),
+        "additionals_count": len(additionals_list),
+        "dns_resolved": dns_resolved,
+        "resolved_ips": resolved_ips,
+        "ssl_error_detected": ssl_error_detected,
         "execution_duration_seconds": duration,
     }
     try:
@@ -1100,7 +1657,7 @@ def run_standalone_wapiti(
         "wapiti",
         status="running",
         progress=85,
-        log_message=f"اكتمل Wapiti DAST المستقل: تم رصد {len(findings)} نتيجة.",
+        log_message=summary_text,
         tool_status={"wapiti": "success" if findings else "empty"},
         stats_update={"vulnerabilities_count": len(findings)},
     )
@@ -1111,7 +1668,23 @@ def run_standalone_wapiti(
         "scan_id": run_id,
         "target_url": safe_target,
         "profile": clean_profile,
+        "crawl_policy": prof_cfg["crawl_policy"],
+        "form_submission_enabled": not prof_cfg["no_form_submission"],
         "modules_executed": enabled_modules,
         "total_findings": len(findings),
         "findings": findings,
+        "severity_counts": sev_counts,
+        "raw_count": raw_count,
+        "duplicate_count": duplicate_count,
+        "crawled_pages": crawled_pages,
+        "anomalies": anomalies_list,
+        "anomalies_count": len(anomalies_list),
+        "additionals": additionals_list,
+        "additionals_count": len(additionals_list),
+        "dns_resolved": dns_resolved,
+        "resolved_ips": resolved_ips,
+        "ssl_error_detected": ssl_error_detected,
+        "execution_duration_seconds": duration,
+        "diagnosis_status": diagnosis_status,
+        "summary": summary_text,
     }

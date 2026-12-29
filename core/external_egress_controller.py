@@ -841,6 +841,18 @@ def _assert_no_infra_containers(net_info: Dict[str, Any], net_name: str) -> None
             raise RuntimeError(f"Infrastructure container {cname!r} attached to external egress network {net_name!r}")
 
 
+def _resolve_egress_timeout(env_var: str, default: float, min_val: float = 5.0, max_val: float = 300.0) -> float:
+    raw = (os.getenv(env_var) or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= min_val:
+                return min(val, max_val)
+        except ValueError:
+            pass
+    return default
+
+
 def ensure_external_egress_networks(
     egress_network: str = DEFAULT_EXT_EGRESS_NETWORK,
     uplink_network: str = DEFAULT_EXT_UPLINK_NETWORK,
@@ -855,7 +867,7 @@ def ensure_external_egress_networks(
     if eg_info is None:
         res = subprocess.run(
             [docker_cmd, "network", "create", "--driver", "bridge", "--internal", egress_network],
-            capture_output=True, text=True, timeout=10.0,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0,
         )
         if res.returncode != 0:
             raise RuntimeError(f"Failed creating internal egress network {egress_network}: {res.stderr.strip()}")
@@ -868,7 +880,7 @@ def ensure_external_egress_networks(
     if up_info is None:
         res = subprocess.run(
             [docker_cmd, "network", "create", "--driver", "bridge", uplink_network],
-            capture_output=True, text=True, timeout=10.0,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0,
         )
         if res.returncode != 0:
             raise RuntimeError(f"Failed creating external uplink network {uplink_network}: {res.stderr.strip()}")
@@ -941,21 +953,34 @@ def start_external_egress_controller(
         ])
     run_cmd.extend([ctrl_img, "python3", "-m", "core.external_egress_controller"])
 
-    res = subprocess.run(run_cmd, capture_output=True, text=True, timeout=15.0)
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed starting external egress controller container: {res.stderr.strip()}")
-
+    run_timeout = _resolve_egress_timeout("YEMENSCAN_EGRESS_START_TIMEOUT_SEC", 90.0)
     try:
+        res = subprocess.run(
+            run_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=run_timeout,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed starting external egress controller container: {res.stderr.strip()}")
+
         conn_res = subprocess.run(
             [docker_cmd, "network", "connect", up_net, ctrl_name],
-            capture_output=True, text=True, timeout=10.0,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
         )
         if conn_res.returncode != 0:
             raise RuntimeError(f"Failed connecting controller to uplink network {up_net}: {conn_res.stderr.strip()}")
 
         insp = subprocess.run(
             [docker_cmd, "inspect", ctrl_name],
-            capture_output=True, text=True, timeout=8.0,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
         )
         if insp.returncode != 0:
             raise RuntimeError(f"Failed inspecting external egress controller {ctrl_name}")
@@ -965,27 +990,45 @@ def start_external_egress_controller(
             raise RuntimeError(f"Controller {ctrl_name} did not obtain an IP on {eg_net}")
 
         ready = False
-        for _ in range(30):
+        for _ in range(40):
             check_active_lifecycle(scan_job_id)
             report_lifecycle_waiting_resource(
                 scan_job_id,
                 resource_kind="external_egress_controller_ready",
             )
-            chk = subprocess.run(
-                [docker_cmd, "exec", ctrl_name, "python3", "-c", f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{DEFAULT_CONTROL_PORT}/health', timeout=1)"],
-                capture_output=True, text=True, timeout=5.0,
-            )
-            if chk.returncode == 0:
+            try:
+                chk = subprocess.run(
+                    [docker_cmd, "exec", ctrl_name, "python3", "-c", f"import urllib.request; urllib.request.urlopen('http://127.0.0.1:{DEFAULT_CONTROL_PORT}/health', timeout=1)"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+            except subprocess.TimeoutExpired:
+                chk = None
+            if chk is not None and chk.returncode == 0:
                 ready = True
                 break
             import time
             time.sleep(0.25)
         if not ready:
-            logs = subprocess.run([docker_cmd, "logs", ctrl_name], capture_output=True, text=True, timeout=5.0)
+            logs = subprocess.run(
+                [docker_cmd, "logs", ctrl_name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
             raise RuntimeError(f"Controller {ctrl_name} failed health readiness: {(logs.stderr or logs.stdout)[-240:]}")
     except Exception:
         try:
-            subprocess.run([docker_cmd, "rm", "-f", ctrl_name], capture_output=True, text=True, timeout=8.0)
+            subprocess.run(
+                [docker_cmd, "rm", "-f", ctrl_name],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
         except Exception:
             pass
         raise

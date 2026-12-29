@@ -10,6 +10,7 @@ JSON output parsers, and execution provenance definitions shared between:
 Maintains strict provenance, classification truth, and zero duplicate logic.
 """
 
+import ipaddress
 import os
 import json
 from urllib.parse import urlparse
