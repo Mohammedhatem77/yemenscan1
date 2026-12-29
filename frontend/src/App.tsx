@@ -13,11 +13,12 @@ import {
   ScanJobItem,
   ScanStageItem,
   ToolId,
+  ToolsStatusSummary,
 } from './types/yemscan';
 import {
   BackendScanStatusData,
   clearAuthSession,
-  deleteBackendScan,
+  extractStandaloneEntities,
   fetchAllBackendScans,
   fetchBackendAdminUsers,
   fetchBackendAssets,
@@ -28,6 +29,7 @@ import {
   fetchCurrentUser,
   fetchStandaloneToolResults,
   fetchStandaloneToolStatus,
+  fetchToolsReadiness,
   logoutAllSessionsWithBackend,
   logoutWithBackend,
   mapBackendScanStatus,
@@ -44,6 +46,7 @@ import {
 } from './services/yemscanApi';
 import { Sidebar } from './components/layout/Sidebar';
 import { Topbar } from './components/layout/Topbar';
+import { useLanguage } from './i18n';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -322,8 +325,11 @@ const PAGE_TITLES: Record<PageId, { title: string; crumbs: string[] }> = {
 };
 
 export function App() {
+  const { tr } = useLanguage();
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState<boolean>(false);
+  const [toolsStatus, setToolsStatus] = useState<ToolsStatusSummary | null>(null);
   const [authScreen, setAuthScreen] = useState<AuthScreen>('login');
   const [activePage, setActivePage] = useState<PageId>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -386,6 +392,36 @@ export function App() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    const onExpired = () => {
+      clearAuthSession();
+      setSessionExpiredNotice(true);
+      setAuthScreen('login');
+      setAuthUser(null);
+    };
+    window.addEventListener('yemscan:session-expired', onExpired);
+    return () => window.removeEventListener('yemscan:session-expired', onExpired);
+  }, []);
+
+  // Poll real readiness of the 6 scanner engines (/api/tools/status)
+  useEffect(() => {
+    if (!authUser) return;
+    let active = true;
+    const syncTools = () => {
+      fetchToolsReadiness()
+        .then((st) => {
+          if (active) setToolsStatus(st);
+        })
+        .catch(() => {});
+    };
+    syncTools();
+    const t = window.setInterval(syncTools, 25000);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+    };
+  }, [authUser]);
 
   // Poll active running scans from backend
   useEffect(() => {
@@ -478,17 +514,20 @@ export function App() {
               typeof tData.error_message === 'string' && tData.error_message.trim()
                 ? tData.error_message.trim()
                 : undefined;
+            const liveLogs = Array.isArray(tData.logs) ? tData.logs.map(String) : undefined;
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
                   ? {
                       ...item,
                       status: nextStatus,
+                      logs: liveLogs || item.logs,
+                      reason: reason || item.reason,
                       progressPercentage:
                         nextStatus === 'Completed'
                           ? 100
                           : Number(tData.progress_percentage ?? item.progressPercentage ?? 50),
-                      reason,
+                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                       stages: buildIndependentStage(
                         rs.tool!,
                         nextStatus,
@@ -497,10 +536,9 @@ export function App() {
                           ? reason || 'Tool execution failed'
                           : nextStatus === 'Cancelled'
                           ? 'Cancelled by user'
-                          : 'Executing in background worker...',
+                          : String(tData.current_stage || 'Executing in background worker...'),
                         reason
                       ),
-                      finishedAt: isTerminal ? new Date().toISOString().slice(0, 16).replace('T', ' ') : undefined,
                     }
                   : item
               )
@@ -508,27 +546,36 @@ export function App() {
             if (isDoneOk) {
               const resData = await fetchStandaloneToolResults(rs.scanId);
               const mapped = mapStandaloneResultsToData(rs.scanId, rs.tool, rs.target, resData);
-              if (mapped.assets.length > 0) {
-                setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...mapped.assets]);
+              const extracted = extractStandaloneEntities(rs.scanId, rs.target, rs.tool, resData);
+              const mergedAssets = mapped.assets.length > 0 ? mapped.assets : extracted.assets;
+              const mergedFindings = mapped.findings.length > 0 ? mapped.findings : extracted.findings;
+              const nextACount = mapped.assetsCount || mergedAssets.length;
+              const nextFCount =
+                mapped.findingsCount ||
+                mergedFindings.length ||
+                (Array.isArray(resData.findings) ? resData.findings.length : Number(resData.total_findings ?? 0));
+              if (mergedAssets.length > 0) {
+                setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...mergedAssets]);
               }
-              if (mapped.findings.length > 0) {
-                setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...mapped.findings]);
+              if (mergedFindings.length > 0) {
+                setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...mergedFindings]);
               }
-              const totalOutputs = mapped.assetsCount + mapped.findingsCount;
+              const totalOutputs = nextACount + nextFCount;
               setScans((prev) =>
                 prev.map((item) =>
                   item.scanId === rs.scanId
                     ? {
                         ...item,
-                        assetsCount: mapped.assetsCount,
-                        findingsCount: mapped.findingsCount,
+                        assetsCount: nextACount,
+                        findingsCount: nextFCount,
+                        standaloneResults: resData,
                         stages: buildIndependentStage(
                           rs.tool!,
                           nextStatus,
                           totalOutputs,
-                          mapped.findingsCount > 0
-                            ? `Detected ${mapped.findingsCount} finding(s)`
-                            : `Discovered ${mapped.assetsCount} asset(s)`,
+                          nextFCount > 0
+                            ? `Detected ${nextFCount} finding(s)`
+                            : `Discovered ${nextACount} asset(s)`,
                           reason
                         ),
                       }
@@ -572,6 +619,7 @@ export function App() {
                 ? {
                     ...item,
                     status: nextStatus,
+                    logs: Array.isArray(data.logs) ? data.logs.map(String) : item.logs,
                     progressPercentage: nextStatus === 'Completed' ? 100 : data.progress_percentage,
                     assetsCount: statsAssetsCount,
                     findingsCount: data.stats?.vulnerabilities_count ?? item.findingsCount,
@@ -763,8 +811,10 @@ export function App() {
         typeof tData.error_message === 'string' && tData.error_message.trim()
           ? tData.error_message.trim()
           : undefined;
+      const liveLogs = Array.isArray(tData.logs) ? tData.logs.map(String) : undefined;
       let nextAssetsCount = targetScan.assetsCount;
       let nextFindingsCount = targetScan.findingsCount;
+      let resPayload: Record<string, unknown> | undefined;
       let summary =
         nextStatus === 'Failed'
           ? reason || 'Tool execution failed'
@@ -773,16 +823,26 @@ export function App() {
           : 'Executing in background worker...';
 
       if (nextStatus === 'Completed' || nextStatus === 'Partially Completed') {
-        const resData = await fetchStandaloneToolResults(targetScan.scanId);
-        const mapped = mapStandaloneResultsToData(targetScan.scanId, targetScan.tool, targetScan.target, resData);
-        nextAssetsCount = mapped.assetsCount;
-        nextFindingsCount = mapped.findingsCount;
+        resPayload = await fetchStandaloneToolResults(targetScan.scanId);
+        const mapped = mapStandaloneResultsToData(targetScan.scanId, targetScan.tool, targetScan.target, resPayload);
+        const extracted = extractStandaloneEntities(targetScan.scanId, targetScan.target, targetScan.tool, resPayload);
+        const mergedAssets = mapped.assets.length > 0 ? mapped.assets : extracted.assets;
+        const mergedFindings = mapped.findings.length > 0 ? mapped.findings : extracted.findings;
+        nextAssetsCount = mapped.assetsCount || mergedAssets.length;
+        nextFindingsCount =
+          mapped.findingsCount ||
+          mergedFindings.length ||
+          (Array.isArray(resPayload.findings) ? resPayload.findings.length : Number(resPayload.total_findings ?? 0));
         summary =
-          mapped.findingsCount > 0
-            ? `Detected ${mapped.findingsCount} finding(s)`
-            : `Discovered ${mapped.assetsCount} asset(s)`;
-        setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...mapped.assets]);
-        setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...mapped.findings]);
+          nextFindingsCount > 0
+            ? `Detected ${nextFindingsCount} finding(s)`
+            : `Discovered ${nextAssetsCount} asset(s)`;
+        if (mergedAssets.length > 0) {
+          setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...mergedAssets]);
+        }
+        if (mergedFindings.length > 0) {
+          setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...mergedFindings]);
+        }
         setArtifacts((prev) => [
           {
             id: `art-${targetScan.scanId}`,
@@ -790,12 +850,12 @@ export function App() {
             artifactType: 'Raw Output',
             toolStage: targetScan.tool || 'tool',
             fileFormat: 'JSON',
-            size: `${(JSON.stringify(resData).length / 1024).toFixed(1)} KB`,
+            size: `${(JSON.stringify(resPayload).length / 1024).toFixed(1)} KB`,
             createdAt: targetScan.createdAt || new Date().toISOString().slice(0, 16).replace('T', ' '),
             attempt: 1,
             contentHash: 'sha256:verified',
             protectionStatus: 'Server-Side (Encryption Pending)',
-            previewText: JSON.stringify(resData, null, 2),
+            previewText: JSON.stringify(resPayload, null, 2),
           },
           ...prev.filter((a) => a.scanId !== targetScan.scanId),
         ]);
@@ -807,6 +867,8 @@ export function App() {
             ? {
                 ...s,
                 status: nextStatus,
+                logs: liveLogs || s.logs,
+                standaloneResults: resPayload || s.standaloneResults,
                 progressPercentage:
                   nextStatus === 'Completed' ? 100 : Number(tData.progress_percentage ?? s.progressPercentage),
                 assetsCount: nextAssetsCount,
@@ -845,6 +907,7 @@ export function App() {
           ? {
               ...s,
               status: nextStatus,
+              logs: Array.isArray(statusData.logs) ? statusData.logs.map(String) : s.logs,
               progressPercentage: nextStatus === 'Completed' ? 100 : statusData.progress_percentage,
               assetsCount: realAssets.length || statsAssetsCount || s.assetsCount,
               findingsCount: realFindings.length || statusData.stats?.vulnerabilities_count || s.findingsCount,
@@ -1043,14 +1106,22 @@ export function App() {
     }
     return (
       <LoginPage
-        onLoginSuccess={handleLoginSuccess}
+        onLoginSuccess={(u) => {
+          setSessionExpiredNotice(false);
+          handleLoginSuccess(u);
+        }}
         onGoToRegister={() => setAuthScreen('register')}
+        sessionExpiredNotice={sessionExpiredNotice}
       />
     );
   }
 
   const pageMeta = PAGE_TITLES[activePage];
   const activeScanDetail = scans.find((s) => s.scanId === selectedScanId) || scans[0] || null;
+  const activeRunningCount = scans.filter((s) =>
+    ['Created', 'Scheduled', 'Running', 'Cancellation Requested'].includes(s.status)
+  ).length;
+  const criticalCount = findings.filter((f) => f.severity === 'critical').length;
 
   const handleNavigate = (p: PageId) => {
     if (p.startsWith('admin') && authUser.role !== 'admin') {
@@ -1064,39 +1135,48 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#F4F7FA] text-[#0F172A]">
-      <Sidebar
+    <div className="h-screen flex flex-col bg-[#060A12] text-[#F1F5F9] overflow-hidden">
+      {/* Full-Width Top Header Bar (Matching Reference Shell) */}
+      <Topbar
         activePage={activePage}
+        pageTitle={pageMeta.title}
+        breadcrumbs={pageMeta.crumbs}
+        user={authUser}
+        onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
         onNavigate={handleNavigate}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-        role={authUser.role}
+        onLogout={() => {
+          void logoutWithBackend().finally(() => {
+            setAdminUsers([]);
+            setScans([]);
+            setAssets([]);
+            setFindings([]);
+            setAuthUser(null);
+          });
+        }}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col">
-        <Topbar
-          pageTitle={pageMeta.title}
-          breadcrumbs={pageMeta.crumbs}
-          user={authUser}
-          onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
-          onNavigate={setActivePage}
-          onLogout={() => {
-            void logoutWithBackend().finally(() => {
-              setAdminUsers([]);
-              setScans([]);
-              setAssets([]);
-              setFindings([]);
-              setAuthUser(null);
-            });
-          }}
+      {/* Middle Workspace: Left Sidebar + Main Content */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <Sidebar
+          activePage={activePage}
+          onNavigate={handleNavigate}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          role={authUser.role}
+          apiHealthy={toolsStatus ? toolsStatus.apiHealthy : true}
+          toolsStatus={toolsStatus}
+          runningScansCount={activeRunningCount}
+          findingsCount={findings.length}
         />
 
-        <main className="flex-1 p-4 lg:p-6 overflow-y-auto">
+        <main className="flex-1 p-3.5 lg:p-4 overflow-y-auto bg-[#060A12]">
           {activePage === 'dashboard' && (
             <DashboardPage
               scans={scans}
               assets={assets}
               findings={findings}
+              toolsStatus={toolsStatus}
+              hasCompletedReports={reports.some((r) => r.status === 'Completed')}
               onNavigate={setActivePage}
               onOpenScanDetails={openScanDetails}
             />
@@ -1115,17 +1195,6 @@ export function App() {
               scans={scans}
               onViewDetails={openScanDetails}
               onCancelScan={handleCancelScanById}
-              onDeleteScan={async (id) => {
-                try {
-                  await deleteBackendScan(id);
-                  setScans((prev) => prev.filter((s) => s.scanId !== id));
-                  setAssets((prev) => prev.filter((a) => a.scanId !== id));
-                  setFindings((prev) => prev.filter((f) => f.scanId !== id));
-                  showToast(`Scan ${id} deleted.`);
-                } catch (err) {
-                  showToast(err instanceof Error ? err.message : 'Delete failed.');
-                }
-              }}
               onResumeScan={handleResumeScanById}
               onRefresh={() => {
                 void loadWorkspaceData().then(() => showToast('Scans list refreshed.'));
@@ -1280,9 +1349,57 @@ export function App() {
         </main>
       </div>
 
+      {/* Bottom Live Telemetry & Advisory Feed Bar (Matching Reference Footer Ticker) */}
+      <footer className="h-[34px] bg-[#070B13] border-t border-[#182235] px-4 flex items-center justify-between gap-4 text-[11px] shrink-0 select-none">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span className="font-semibold text-slate-200 tracking-tight">
+            {tr('YemScan Security Feed', 'شريط رصد YemScan')}
+          </span>
+          <span className="px-1.5 py-0.2 rounded bg-[#EF4444] text-white font-tech text-[10px] font-bold leading-tight">
+            {criticalCount > 0 ? criticalCount : scans.length}
+          </span>
+        </div>
+
+        <div className="flex-1 min-w-0 flex items-center gap-4 text-slate-400 truncate">
+          <span className="truncate">
+            {scans[0]
+              ? tr(
+                  `Latest Assessment: ${scans[0].target} (${scans[0].status} · ${scans[0].findingsCount} findings)`,
+                  `آخر فحص: ${scans[0].target} (${scans[0].findingsCount} نتيجة مكتشفة)`
+                )
+              : tr(
+                  'Pipeline Ready: Subfinder → Naabu → HTTPX → Kiterunner → Nuclei & Wapiti',
+                  'خط الفحص جاهز: Subfinder ← Naabu ← HTTPX ← Kiterunner ← Nuclei و Wapiti'
+                )}
+          </span>
+          <span className="text-slate-600 hidden md:inline">|</span>
+          <span className="hidden md:inline truncate">
+            {tr(
+              'Scope & SSRF Protection: Active (Loopback & Internal RFC1918 Blocked)',
+              'حماية النطاق ومنع SSRF: مفعّلة (حظر الشبكات الداخلية والمحلية)'
+            )}
+          </span>
+          <span className="text-slate-600 hidden xl:inline">|</span>
+          <span className="hidden xl:inline truncate">
+            {tr(
+              'Enrichment Authorities: NVD CVSS · MITRE CWE · OWASP Top 10 · CISA KEV · EPSS',
+              'مصادر الإثراء المرجعي: NVD CVSS · MITRE CWE · OWASP · CISA KEV · EPSS'
+            )}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setActivePage('findings')}
+          className="text-[#3B82F6] hover:text-[#60A5FA] font-medium shrink-0 transition-colors"
+        >
+          {tr('View all →', '← عرض الكل')}
+        </button>
+      </footer>
+
       {toastMsg && (
-        <div className="fixed bottom-4 right-4 z-50 bg-[#0F1E36] text-white px-4 py-2.5 rounded-[6px] border border-[#24406E] flex items-center gap-2 text-xs font-medium">
-          <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
+        <div className="fixed bottom-11 right-4 z-50 bg-[#111827] text-white px-4 py-2.5 rounded-xl border border-[#3B82F6]/45 shadow-2xl flex items-center gap-2 text-xs font-medium">
+          <CheckCircle2 className="w-4 h-4 text-[#10B981] shrink-0" />
           <span>{toastMsg}</span>
         </div>
       )}

@@ -40,15 +40,15 @@ import {
 const statusBadgeClass = (st: string) => {
   const norm = st.toLowerCase();
   if (norm === 'healthy' || norm === 'active' || norm === 'ready' || norm === 'success') {
-    return 'text-[#16A34A] bg-green-50 border-green-200';
+    return 'text-[#34D399] bg-[#10B981]/15 border-[#10B981]/35';
   }
   if (norm === 'warning' || norm === 'degraded' || norm === 'staging' || norm === 'denied') {
-    return 'text-amber-700 bg-amber-50 border-amber-200';
+    return 'text-[#FACC15] bg-[#EAB308]/15 border-[#EAB308]/35';
   }
   if (norm === 'unavailable' || norm === 'critical' || norm === 'failed') {
-    return 'text-[#DC2626] bg-red-50 border-red-200';
+    return 'text-[#F87171] bg-[#EF4444]/15 border-[#EF4444]/35';
   }
-  return 'text-slate-600 bg-slate-100 border-slate-300';
+  return 'text-slate-300 bg-slate-800/80 border-slate-700';
 };
 
 /* -------------------------------------------------------------------------- */
@@ -85,11 +85,11 @@ export const AdminOverviewPage: React.FC<{
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <Server className="w-5 h-5 text-[#2563EB]" />
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <Server className="w-5 h-5 text-[#38BDF8]" />
             <span>System Overview</span>
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             Live platform operational telemetry only (strictly excludes other users&apos; targets, scan findings, and secrets)
           </p>
         </div>
@@ -98,36 +98,36 @@ export const AdminOverviewPage: React.FC<{
             type="button"
             disabled={loading}
             onClick={() => void refreshOverview()}
-            className="px-3 py-1.5 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
+            className="px-3 py-1.5 font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 disabled:opacity-50 flex items-center gap-1"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
             <span>{loading ? 'Refreshing...' : 'Refresh Telemetry'}</span>
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminUsers')}
-            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+            className="px-2.5 py-1.5 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75"
           >
             User Management
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminRepo')}
-            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+            className="px-2.5 py-1.5 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75"
           >
             Template Repository
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminLogs')}
-            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+            className="px-2.5 py-1.5 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75"
           >
             Audit Logs
           </button>
           <button
             type="button"
             onClick={() => onNavigate('adminSettings')}
-            className="px-2.5 py-1.5 border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50"
+            className="px-2.5 py-1.5 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75"
           >
             Security Enrichment &amp; Settings
           </button>
@@ -135,20 +135,20 @@ export const AdminOverviewPage: React.FC<{
       </div>
 
       {errorMsg && (
-        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+        <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/35 text-[#F87171] text-xs flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      <div className="flex items-center gap-2 border-b border-[#E2E8F0] pb-2">
+      <div className="flex items-center gap-2 border-b border-[#1E293B] pb-2">
         {(['overview', 'services', 'resources'] as const).map((t) => (
           <button
             key={t}
             type="button"
             onClick={() => setTab(t)}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] capitalize ${
-              tab === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg capitalize ${
+              tab === t ? 'bg-[#152238] text-white border border-[#3B82F6]/45' : 'bg-[#090D16] text-slate-200 border border-[#1E293B] text-slate-200'
             }`}
           >
             {t}
@@ -229,14 +229,14 @@ export const AdminOverviewPage: React.FC<{
               sub: 'PostgreSQL append-only trail',
             },
           ].map((item) => (
-            <div key={item.label} className="enterprise-card p-3.5">
-              <div className="text-slate-500">{item.label}</div>
+            <div key={item.label} className="bento-card p-3.5">
+              <div className="text-slate-400">{item.label}</div>
               <div className="mt-1.5">
-                <span className={`px-2 py-0.5 font-bold rounded-[4px] border ${statusBadgeClass(item.val)}`}>
+                <span className={`px-2 py-0.5 font-bold rounded-lg border ${statusBadgeClass(item.val)}`}>
                   {item.val}
                 </span>
               </div>
-              {item.sub && <div className="text-[11px] text-slate-500 mt-1.5 tabular-tech">{item.sub}</div>}
+              {item.sub && <div className="text-[11px] text-slate-400 mt-1.5 tabular-tech">{item.sub}</div>}
             </div>
           ))}
         </div>
@@ -244,17 +244,17 @@ export const AdminOverviewPage: React.FC<{
 
       {tab === 'services' && (
         <div className="space-y-4">
-          <div className="enterprise-card overflow-hidden">
+          <div className="bento-card overflow-hidden">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                   <th className="py-2.5 px-3">Service</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Last Check</th>
                   <th className="py-2.5 px-3">Operational Detail</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+              <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                 {[
                   {
                     name: 'FastAPI Backend',
@@ -302,14 +302,14 @@ export const AdminOverviewPage: React.FC<{
                   },
                 ].map((svc) => (
                   <tr key={svc.name}>
-                    <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{svc.name}</td>
+                    <td className="py-2.5 px-3 font-semibold text-white">{svc.name}</td>
                     <td className="py-2.5 px-3">
-                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(svc.status)}`}>
+                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border ${statusBadgeClass(svc.status)}`}>
                         {svc.status}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{lastCheck}</td>
-                    <td className="py-2.5 px-3 text-slate-600">{svc.msg}</td>
+                    <td className="py-2.5 px-3 tabular-tech text-slate-400">{lastCheck}</td>
+                    <td className="py-2.5 px-3 text-slate-300">{svc.msg}</td>
                   </tr>
                 ))}
               </tbody>
@@ -317,26 +317,26 @@ export const AdminOverviewPage: React.FC<{
           </div>
 
           {data && data.tools.tools.length > 0 && (
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-3 py-2 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+            <div className="bento-card overflow-hidden">
+              <div className="px-3 py-2 bg-[#0D1321] border-b border-[#1E293B] text-xs font-bold text-white">
                 Security Scanning Tools Readiness ({data.tools.ready_count}/{data.tools.total_count} Ready)
               </div>
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="bg-slate-50/70 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                  <tr className="bg-[#0D1321]/80 border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                     <th className="py-2 px-3">Tool</th>
                     <th className="py-2 px-3">Container Image</th>
                     <th className="py-2 px-3">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                   {data.tools.tools.map((t) => (
                     <tr key={t.id}>
-                      <td className="py-2 px-3 font-semibold text-[#0F1E36]">{t.name}</td>
-                      <td className="py-2 px-3 tabular-tech text-slate-600">{t.image || 'N/A'}</td>
+                      <td className="py-2 px-3 font-semibold text-white">{t.name}</td>
+                      <td className="py-2 px-3 tabular-tech text-slate-300">{t.image || 'N/A'}</td>
                       <td className="py-2 px-3">
                         <span
-                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border ${statusBadgeClass(
                             t.ready ? 'Ready' : 'Unavailable'
                           )}`}
                         >
@@ -353,36 +353,36 @@ export const AdminOverviewPage: React.FC<{
       )}
 
       {tab === 'resources' && (
-        <div className="enterprise-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Celery Queue Depth</div>
+        <div className="bento-card p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="p-3 border border-[#1E293B] rounded-xl">
+            <div className="text-slate-400">Celery Queue Depth</div>
             <div className="tabular-tech text-lg font-bold mt-1">
               {data?.celery.queue_depth != null ? data.celery.queue_depth : 'Unavailable'}
             </div>
           </div>
-          <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Disk Storage Utilization</div>
+          <div className="p-3 border border-[#1E293B] rounded-xl">
+            <div className="text-slate-400">Disk Storage Utilization</div>
             <div className="tabular-tech text-lg font-bold mt-1">
               {data?.storage.used_percent != null ? `${data.storage.used_percent}%` : 'Unavailable'}
             </div>
             {data?.storage.total_gb != null && (
-              <div className="text-[11px] text-slate-500 tabular-tech mt-0.5">
+              <div className="text-[11px] text-slate-400 tabular-tech mt-0.5">
                 {data.storage.used_gb} GB / {data.storage.total_gb} GB ({data.storage.free_gb} GB free)
               </div>
             )}
           </div>
-          <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Configured Concurrency Bound</div>
+          <div className="p-3 border border-[#1E293B] rounded-xl">
+            <div className="text-slate-400">Configured Concurrency Bound</div>
             <div className="tabular-tech text-lg font-bold mt-1">
               {data != null ? data.celery.configured_concurrency_bound : '—'}
             </div>
           </div>
-          <div className="p-3 border border-[#E2E8F0] rounded-[6px]">
-            <div className="text-slate-500">Redis Memory Usage</div>
+          <div className="p-3 border border-[#1E293B] rounded-xl">
+            <div className="text-slate-400">Redis Memory Usage</div>
             <div className="tabular-tech text-lg font-bold mt-1">
               {data?.redis.used_memory_human || '—'}
             </div>
-            <div className="text-[11px] text-slate-500 tabular-tech mt-0.5">
+            <div className="text-[11px] text-slate-400 tabular-tech mt-0.5">
               Active Sessions: {data?.redis.active_sessions_count ?? 0}
             </div>
           </div>
@@ -499,11 +499,11 @@ export const AdminUsersPage: React.FC<{
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <Users className="w-5 h-5 text-[#2563EB]" />
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <Users className="w-5 h-5 text-[#38BDF8]" />
             <span>User Management</span>
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             Live PostgreSQL account directory (strictly no access to user scan targets, findings, or reports)
           </p>
         </div>
@@ -511,29 +511,29 @@ export const AdminUsersPage: React.FC<{
           type="button"
           disabled={refreshing}
           onClick={() => void handleRefresh()}
-          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
+          className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 disabled:opacity-50 flex items-center gap-1"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${refreshing ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${refreshing ? 'animate-spin' : ''}`} />
           <span>Refresh</span>
         </button>
       </div>
 
       {errorMsg && (
-        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+        <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/35 text-[#F87171] text-xs flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2">
         <div className="flex items-center gap-1.5">
           {(['all', 'Active', 'Disabled'] as const).map((t) => (
             <button
               key={t}
               type="button"
               onClick={() => setTab(t)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-                tab === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg ${
+                tab === t ? 'bg-[#152238] text-white border border-[#3B82F6]/45' : 'bg-[#090D16] text-slate-200 border border-[#1E293B] text-slate-200'
               }`}
             >
               {t === 'all' ? `All Users (${users.length})` : t}
@@ -546,12 +546,12 @@ export const AdminUsersPage: React.FC<{
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search name, username, or email..."
-            className="px-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+            className="px-3 py-1.5 text-xs border border-[#1E293B] rounded-lg"
           />
           <select
             value={roleFilter}
             onChange={(e) => setRoleFilter(e.target.value as 'all' | UserRole)}
-            className="px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+            className="px-2.5 py-1.5 text-xs border border-[#1E293B] rounded-lg bg-[#090D16] text-slate-200"
           >
             <option value="all">Role: All</option>
             <option value="user">User</option>
@@ -560,11 +560,11 @@ export const AdminUsersPage: React.FC<{
         </div>
       </div>
 
-      <div className="enterprise-card overflow-hidden">
+      <div className="bento-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+              <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                 <th className="py-2.5 px-3">User ID</th>
                 <th className="py-2.5 px-3">Full Name</th>
                 <th className="py-2.5 px-3">Username</th>
@@ -574,40 +574,40 @@ export const AdminUsersPage: React.FC<{
                 <th className="py-2.5 px-3 text-center">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-xs">
+            <tbody className="divide-y divide-[#1E293B]/75 text-xs">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-500">
+                  <td colSpan={7} className="py-8 text-center text-slate-400">
                     No matching user accounts found.
                   </td>
                 </tr>
               ) : (
                 filtered.map((u) => (
-                  <tr key={u.userId} className="hover:bg-slate-50">
+                  <tr key={u.userId} className="hover:bg-[#162033]/75">
                     <td className="py-2.5 px-3 tabular-tech">{u.userId}</td>
-                    <td className="py-2.5 px-3 font-semibold text-[#0F1E36]">{u.fullName}</td>
+                    <td className="py-2.5 px-3 font-semibold text-white">{u.fullName}</td>
                     <td className="py-2.5 px-3 tabular-tech">@{u.username}</td>
                     <td className="py-2.5 px-3">
                       {u.role === 'admin' ? 'System Administrator' : 'User'}
                     </td>
                     <td className="py-2.5 px-3">
                       <span
-                        className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${
+                        className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border ${
                           u.status === 'Active'
-                            ? 'bg-green-50 text-[#16A34A] border-green-200'
-                            : 'bg-slate-100 text-slate-500 border-slate-300'
+                            ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35'
+                            : 'bg-slate-800/80 text-slate-400 border-slate-700'
                         }`}
                       >
                         {u.status}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{u.updatedAt}</td>
+                    <td className="py-2.5 px-3 tabular-tech text-slate-400">{u.updatedAt}</td>
                     <td className="py-2.5 px-3 text-center">
                       <div className="flex items-center justify-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => void handleOpenDetails(u)}
-                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
+                          className="px-2 py-1 text-[11px] border border-[#1E293B] rounded-lg hover:bg-[#162033]"
                         >
                           View Details
                         </button>
@@ -615,7 +615,7 @@ export const AdminUsersPage: React.FC<{
                           type="button"
                           disabled={busyUserId === u.userId || u.userId === currentUserId}
                           onClick={() => void handleSafeRoleChange(u, u.role === 'admin' ? 'user' : 'admin')}
-                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                          className="px-2 py-1 text-[11px] border border-[#1E293B] rounded-lg hover:bg-[#162033] disabled:opacity-50"
                         >
                           Change Role
                         </button>
@@ -623,7 +623,7 @@ export const AdminUsersPage: React.FC<{
                           type="button"
                           disabled={busyUserId === u.userId || u.userId === currentUserId}
                           onClick={() => void handleSafeToggleStatus(u)}
-                          className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                          className="px-2 py-1 text-[11px] border border-[#1E293B] rounded-lg hover:bg-[#162033] disabled:opacity-50"
                         >
                           {u.status === 'Active' ? 'Disable' : 'Enable'}
                         </button>
@@ -638,12 +638,12 @@ export const AdminUsersPage: React.FC<{
       </div>
 
       {selectedUser && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
-              <span className="font-bold text-sm text-[#0F1E36]">Account Details</span>
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-xl p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-2">
+              <span className="font-bold text-sm text-white">Account Details</span>
               <button type="button" onClick={() => setSelectedUser(null)}>
-                <X className="w-4 h-4 text-slate-500" />
+                <X className="w-4 h-4 text-slate-400" />
               </button>
             </div>
             <div className="space-y-1.5">
@@ -861,10 +861,10 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
 
   const badgeClass = (st: string) => {
     const up = st.toUpperCase();
-    if (up === 'VERIFIED') return 'bg-green-50 text-[#16A34A] border-green-200';
-    if (up === 'STALE' || up === 'PENDING' || up === 'PARTIAL') return 'bg-amber-50 text-amber-700 border-amber-200';
-    if (up === 'ERROR' || up === 'CONFLICT') return 'bg-red-50 text-[#DC2626] border-red-200';
-    return 'bg-slate-100 text-slate-600 border-slate-300';
+    if (up === 'VERIFIED') return 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35';
+    if (up === 'STALE' || up === 'PENDING' || up === 'PARTIAL') return 'bg-[#EAB308]/15 text-[#FACC15] border-[#EAB308]/35';
+    if (up === 'ERROR' || up === 'CONFLICT') return 'bg-[#EF4444]/15 text-[#F87171] border-[#EF4444]/35';
+    return 'bg-slate-800/80 text-slate-300 border-slate-700';
   };
 
   const fmtTs = (ts?: string | null) =>
@@ -878,14 +878,14 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
     : ENRICHMENT_SOURCE_ORDER;
 
   return (
-    <div className="enterprise-card p-4 space-y-4 text-xs">
-      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+    <div className="bento-card p-4 space-y-4 text-xs">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#1E293B] pb-3">
         <div>
-          <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#2563EB]" />
+          <div className="font-bold text-sm text-white flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#38BDF8]" />
             <span>Reference Security Enrichment Administration (Admin Only)</span>
           </div>
-          <p className="text-slate-500 mt-0.5">
+          <p className="text-slate-400 mt-0.5">
             {enrichment?.policy || 'Official Reference Data First — Zero Fabricated Scores, Zero Custom Risk Formulas'}
           </p>
         </div>
@@ -893,21 +893,21 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
           type="button"
           onClick={() => void loadStatus()}
           disabled={loading || activeAction !== null}
-          className="px-2.5 py-1.5 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1 disabled:opacity-50"
+          className="px-2.5 py-1.5 font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 flex items-center gap-1 disabled:opacity-50"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
           <span>Refresh Status</span>
         </button>
       </div>
 
       {actionResult && (
         <div
-          className={`p-3 rounded-[6px] border flex items-center gap-2 ${
+          className={`p-3 rounded-xl border flex items-center gap-2 ${
             actionResult.kind === 'success'
-              ? 'bg-green-50 border-green-200 text-[#16A34A]'
+              ? 'bg-[#10B981]/15 border-[#10B981]/35 text-[#34D399]'
               : actionResult.kind === 'info'
-              ? 'bg-blue-50 border-blue-200 text-[#2563EB]'
-              : 'bg-red-50 border-red-200 text-[#DC2626]'
+              ? 'bg-[#152238] border-[#3B82F6]/35 text-[#38BDF8]'
+              : 'bg-[#EF4444]/15 border-[#EF4444]/35 text-[#F87171]'
           }`}
         >
           {actionResult.kind === 'success' ? (
@@ -923,49 +923,49 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
 
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-          <div className="text-slate-500">NVD API Key / Rate Tier</div>
-          <div className={`font-bold mt-1 ${enrichment?.nvd_api_key_configured ? 'text-[#16A34A]' : 'text-amber-700'}`}>
+        <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+          <div className="text-slate-400">NVD API Key / Rate Tier</div>
+          <div className={`font-bold mt-1 ${enrichment?.nvd_api_key_configured ? 'text-[#34D399]' : 'text-[#FACC15]'}`}>
             {enrichment ? (enrichment.nvd_api_key_configured ? 'Configured' : 'Public Mode (No Key)') : 'Loading...'}
           </div>
-          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+          <div className="tabular-tech text-[11px] text-slate-300 mt-0.5">
             {enrichment?.nvd_rate_tier || '—'}
           </div>
         </div>
-        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-          <div className="text-slate-500">CISA KEV Mirror</div>
-          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+        <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+          <div className="text-slate-400">CISA KEV Mirror</div>
+          <div className="tabular-tech font-bold text-white mt-1">
             {enrichment ? `${enrichment.cisa_kev_entries_count} Active` : 'Loading...'}
           </div>
-          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+          <div className="tabular-tech text-[11px] text-slate-300 mt-0.5">
             Withdrawn: {enrichment?.cisa_kev_withdrawn_count ?? 0} • v{enrichment?.cisa_kev_catalog_version || '—'}
           </div>
         </div>
-        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-          <div className="text-slate-500">MITRE CWE Reference</div>
-          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+        <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+          <div className="text-slate-400">MITRE CWE Reference</div>
+          <div className="tabular-tech font-bold text-white mt-1">
             {enrichment ? `v${enrichment.cwe_reference_version} (${enrichment.cwe_definitions_count})` : 'Loading...'}
           </div>
-          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+          <div className="tabular-tech text-[11px] text-slate-300 mt-0.5">
             Release: {enrichment?.cwe_reference_date || '—'}
           </div>
         </div>
-        <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-          <div className="text-slate-500">Vulnerability Catalog</div>
-          <div className="tabular-tech font-bold text-[#0F1E36] mt-1">
+        <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+          <div className="text-slate-400">Vulnerability Catalog</div>
+          <div className="tabular-tech font-bold text-white mt-1">
             {enrichment ? `${enrichment.vulnerability_catalog.total} Operational` : 'Loading...'}
           </div>
-          <div className="tabular-tech text-[11px] text-slate-600 mt-0.5">
+          <div className="tabular-tech text-[11px] text-slate-300 mt-0.5">
             KEV: {enrichment?.vulnerability_catalog.kev_true ?? 0} True / {enrichment?.vulnerability_catalog.kev_false ?? 0} False / {enrichment?.vulnerability_catalog.kev_unknown_or_na ?? 0} N/A
           </div>
         </div>
       </div>
 
       {/* Reference Sources Table */}
-      <div className="overflow-x-auto border border-[#E2E8F0] rounded-[6px]">
+      <div className="overflow-x-auto border border-[#1E293B] rounded-xl">
         <table className="w-full text-left border-collapse">
           <thead>
-            <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+            <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
               <th className="py-2 px-3">Reference Source</th>
               <th className="py-2 px-3">Status</th>
               <th className="py-2 px-3">Version</th>
@@ -974,26 +974,26 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
               <th className="py-2 px-3">Last Error</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#E2E8F0]">
+          <tbody className="divide-y divide-[#1E293B]/75">
             {sourceKeys.map((key) => {
               const src = enrichment?.sources[key];
               const st = src?.status || 'PENDING';
               return (
-                <tr key={key} className="hover:bg-slate-50">
-                  <td className="py-2 px-3 font-semibold text-[#0F1E36]">
+                <tr key={key} className="hover:bg-[#162033]/75">
+                  <td className="py-2 px-3 font-semibold text-white">
                     {ENRICHMENT_SOURCE_LABELS[key] || key}
                   </td>
                   <td className="py-2 px-3">
-                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-[4px] border ${badgeClass(st)}`}>
+                    <span className={`px-2 py-0.5 text-[10px] font-bold rounded-lg border ${badgeClass(st)}`}>
                       {st}
                     </span>
                   </td>
-                  <td className="py-2 px-3 tabular-tech text-slate-700">{src?.source_version || '—'}</td>
-                  <td className="py-2 px-3 tabular-tech text-slate-700">
+                  <td className="py-2 px-3 tabular-tech text-slate-200">{src?.source_version || '—'}</td>
+                  <td className="py-2 px-3 tabular-tech text-slate-200">
                     {src?.record_count !== undefined && src?.record_count !== null ? src.record_count : '—'}
                   </td>
-                  <td className="py-2 px-3 tabular-tech text-slate-500">{fmtTs(src?.last_successful_sync)}</td>
-                  <td className="py-2 px-3 text-[#DC2626] max-w-[200px] truncate" title={src?.last_error || ''}>
+                  <td className="py-2 px-3 tabular-tech text-slate-400">{fmtTs(src?.last_successful_sync)}</td>
+                  <td className="py-2 px-3 text-[#F87171] max-w-[200px] truncate" title={src?.last_error || ''}>
                     {src?.last_error || '—'}
                   </td>
                 </tr>
@@ -1006,14 +1006,14 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
       {/* Catalog Status Breakdown */}
       {enrichment && (
         <div className="space-y-1.5">
-          <div className="font-semibold text-slate-700">Catalog Verification Status Breakdown</div>
+          <div className="font-semibold text-slate-200">Catalog Verification Status Breakdown</div>
           <div className="flex flex-wrap gap-1.5">
             {Object.entries(enrichment.vulnerability_catalog.by_status)
               .filter(([, count]) => count > 0)
               .map(([st, count]) => (
                 <span
                   key={st}
-                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border tabular-tech ${badgeClass(st)}`}
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border tabular-tech ${badgeClass(st)}`}
                 >
                   {st}: {count}
                 </span>
@@ -1023,12 +1023,12 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
       )}
 
       {/* Admin Sync Controls */}
-      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E2E8F0]">
+      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#1E293B]">
         <button
           type="button"
           disabled={activeAction !== null}
           onClick={() => void runAction('kev', 'CISA KEV Sync', () => syncCisaKev(false))}
-          className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-[4px] hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="px-3 py-1.5 font-semibold text-white bg-[#2563EB] rounded-lg hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${activeAction === 'kev' ? 'animate-spin' : ''}`} />
           <span>{activeAction === 'kev' ? 'Syncing KEV...' : 'Sync CISA KEV'}</span>
@@ -1037,7 +1037,7 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
           type="button"
           disabled={activeAction !== null}
           onClick={() => void runAction('epss', 'FIRST EPSS Sync', () => syncFirstEpss(false))}
-          className="px-3 py-1.5 font-semibold text-white bg-[#0F1E36] rounded-[4px] hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="px-3 py-1.5 font-semibold text-white bg-[#152238] rounded-lg hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${activeAction === 'epss' ? 'animate-spin' : ''}`} />
           <span>{activeAction === 'epss' ? 'Syncing EPSS...' : 'Sync FIRST EPSS'}</span>
@@ -1046,16 +1046,16 @@ const AdminEnrichmentManagementSection: React.FC<{ userRole?: UserRole }> = ({ u
           type="button"
           disabled={activeAction !== null}
           onClick={() => void runAction('cwe_check', 'MITRE CWE Version Check', () => checkMitreCweVersion())}
-          className="px-3 py-1.5 font-semibold border border-[#E2E8F0] bg-white text-[#0F1E36] rounded-[4px] hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="px-3 py-1.5 font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 text-white rounded-lg hover:bg-[#162033]/75 disabled:opacity-50 inline-flex items-center gap-1.5"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${activeAction === 'cwe_check' ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${activeAction === 'cwe_check' ? 'animate-spin' : ''}`} />
           <span>{activeAction === 'cwe_check' ? 'Checking...' : 'Check MITRE CWE Version'}</span>
         </button>
         <button
           type="button"
           disabled={activeAction !== null}
           onClick={() => void runAction('cwe_sync', 'CWE/OWASP Atomic Update', () => syncCweOwaspDataset(true))}
-          className="px-3 py-1.5 font-semibold border border-[#2563EB] bg-blue-50 text-[#2563EB] rounded-[4px] hover:bg-blue-100 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="px-3 py-1.5 font-semibold border border-[#2563EB] bg-[#152238] text-[#38BDF8] rounded-lg hover:bg-[#1E293B] disabled:opacity-50 inline-flex items-center gap-1.5"
         >
           <Database className={`w-3.5 h-3.5 ${activeAction === 'cwe_sync' ? 'animate-spin' : ''}`} />
           <span>{activeAction === 'cwe_sync' ? 'Updating CWE/OWASP...' : 'Update CWE/OWASP Dataset (Atomic)'}</span>
@@ -1118,11 +1118,11 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <Sliders className="w-5 h-5 text-[#2563EB]" />
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <Sliders className="w-5 h-5 text-[#38BDF8]" />
             <span>System Settings</span>
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             Server-approved bounded IAM and execution settings persisted in PostgreSQL (safety guards and secrets are read-only)
           </p>
         </div>
@@ -1130,40 +1130,40 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
           type="button"
           disabled={loading}
           onClick={() => void loadSettings()}
-          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50 flex items-center gap-1"
+          className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 disabled:opacity-50 flex items-center gap-1"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
           <span>Reload</span>
         </button>
       </div>
 
       <form onSubmit={(e) => void handleSave(e)} className="space-y-4">
         {savedNotice && (
-          <div className="p-3 rounded-[6px] bg-green-50 border border-green-200 text-[#16A34A] text-xs flex items-center gap-2">
+          <div className="p-3 rounded-xl bg-[#10B981]/15 border border-[#10B981]/35 text-[#34D399] text-xs flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>{savedNotice}</span>
           </div>
         )}
         {errorMsg && (
-          <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+          <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/35 text-[#F87171] text-xs flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
         )}
 
-        <div className="enterprise-card p-4 space-y-3 text-xs">
-          <div className="font-bold text-sm text-[#0F1E36]">Identity &amp; Session Policy (Managed)</div>
+        <div className="bento-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-white">Identity &amp; Session Policy (Managed)</div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            <label className="flex items-center justify-between p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] cursor-pointer">
+            <label className="flex items-center justify-between p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl cursor-pointer">
               <div>
-                <div className="font-semibold text-[#0F1E36]">
+                <div className="font-semibold text-white">
                   Allow Self-Registration (
-                  <code className="tabular-tech text-[11px] px-1.5 py-0.5 bg-white border border-[#E2E8F0] rounded-[4px] text-slate-700">
+                  <code className="tabular-tech text-[11px] px-1.5 py-0.5 bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-lg text-slate-200">
                     POST /api/auth/register
                   </code>
                   )
                 </div>
-                <div className="text-slate-500 mt-0.5">
+                <div className="text-slate-400 mt-0.5">
                   New accounts are always assigned standard &apos;user&apos; role; disable to restrict onboarding.
                 </div>
               </div>
@@ -1174,12 +1174,12 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 className="w-4 h-4 shrink-0 ml-3"
               />
             </label>
-            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px] flex items-center justify-between gap-3">
+            <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl flex items-center justify-between gap-3">
               <div>
-                <label htmlFor="session-idle-ttl-input" className="block font-semibold text-[#0F1E36]">
+                <label htmlFor="session-idle-ttl-input" className="block font-semibold text-white">
                   Session Idle Timeout in Minutes
                 </label>
-                <div className="text-slate-500 mt-0.5">
+                <div className="text-slate-400 mt-0.5">
                   Min: 15, max: 480; absolute lifetime: 8 hours
                 </div>
               </div>
@@ -1194,17 +1194,17 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, session_idle_ttl_minutes: Number(e.target.value) || 15 }))
                 }
-                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-24 text-center shrink-0"
+                className="tabular-tech px-3 py-1.5 bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-lg w-24 text-center shrink-0"
               />
             </div>
           </div>
         </div>
 
-        <div className="enterprise-card p-4 space-y-3 text-xs">
-          <div className="font-bold text-sm text-[#0F1E36]">Execution Policy Bounds (Managed)</div>
+        <div className="bento-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-white">Execution Policy Bounds (Managed)</div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block font-semibold text-[#0F1E36] mb-1">Worker Concurrency (1–4)</label>
+              <label className="block font-semibold text-white mb-1">Worker Concurrency (1–4)</label>
               <input
                 type="number"
                 min={1}
@@ -1215,11 +1215,11 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, worker_queue_concurrency: Number(e.target.value) || 1 }))
                 }
-                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+                className="tabular-tech px-3 py-1.5 bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-lg w-full"
               />
             </div>
             <div>
-              <label className="block font-semibold text-[#0F1E36] mb-1">Nuclei Rate Limit req/s (1–50)</label>
+              <label className="block font-semibold text-white mb-1">Nuclei Rate Limit req/s (1–50)</label>
               <input
                 type="number"
                 min={1}
@@ -1230,11 +1230,11 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, nuclei_rate_limit: Number(e.target.value) || 1 }))
                 }
-                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+                className="tabular-tech px-3 py-1.5 bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-lg w-full"
               />
             </div>
             <div>
-              <label className="block font-semibold text-[#0F1E36] mb-1">Nuclei Concurrency (1–15)</label>
+              <label className="block font-semibold text-white mb-1">Nuclei Concurrency (1–15)</label>
               <input
                 type="number"
                 min={1}
@@ -1245,41 +1245,41 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, nuclei_concurrency: Number(e.target.value) || 1 }))
                 }
-                className="tabular-tech px-3 py-1.5 bg-white border border-[#E2E8F0] rounded-[4px] w-full"
+                className="tabular-tech px-3 py-1.5 bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-lg w-full"
               />
             </div>
           </div>
         </div>
 
-        <div className="enterprise-card p-4 space-y-3 text-xs">
-          <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-[#16A34A]" />
+        <div className="bento-card p-4 space-y-3 text-xs">
+          <div className="font-bold text-sm text-white flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-[#34D399]" />
             <span>Read-Only Security Invariants</span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-slate-600">
-            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-              <div className="text-slate-500">Scope &amp; SSRF Guard</div>
-              <div className="font-semibold text-[#16A34A] mt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-slate-300">
+            <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+              <div className="text-slate-400">Scope &amp; SSRF Guard</div>
+              <div className="font-semibold text-[#34D399] mt-1">
                 {serverData?.read_only_invariants.ssrf_scope_guard || 'Enforced (Read-Only)'}
               </div>
             </div>
-            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-              <div className="text-slate-500">AI Provider (Key Hidden)</div>
-              <div className="font-semibold text-[#0F1E36] mt-1">
+            <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+              <div className="text-slate-400">AI Provider (Key Hidden)</div>
+              <div className="font-semibold text-white mt-1">
                 {serverData?.read_only_invariants.ai_provider_configured
                   ? `Configured (${serverData.read_only_invariants.ai_provider_name})`
                   : 'Not Configured in Server Environment'}
               </div>
             </div>
-            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-              <div className="text-slate-500">Audit Log Protection</div>
-              <div className="font-semibold text-[#16A34A] mt-1">
+            <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+              <div className="text-slate-400">Audit Log Protection</div>
+              <div className="font-semibold text-[#34D399] mt-1">
                 {serverData?.read_only_invariants.audit_log_immutability || 'Enforced (PostgreSQL Append-Only Triggers)'}
               </div>
             </div>
-            <div className="p-3 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
-              <div className="text-slate-500">Artifact Encryption</div>
-              <div className="font-semibold text-amber-700 mt-1">
+            <div className="p-3 bg-[#0D1321] border border-[#1E293B] rounded-xl">
+              <div className="text-slate-400">Artifact Encryption</div>
+              <div className="font-semibold text-[#FACC15] mt-1">
                 {serverData?.read_only_invariants.artifact_encryption_status || 'Pending (ADR-007 Not Yet Active)'}
               </div>
             </div>
@@ -1291,7 +1291,7 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
             <button
               type="submit"
               disabled={saving || loading}
-              className="px-4 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
+              className="px-4 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg disabled:opacity-50"
             >
               {saving ? 'Saving...' : 'Save Settings'}
             </button>
@@ -1303,13 +1303,13 @@ export const AdminSettingsPage: React.FC<{ userRole?: UserRole }> = ({ userRole 
                 setSavedNotice(null);
                 setErrorMsg(null);
               }}
-              className="px-4 py-2 font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 disabled:opacity-50"
+              className="px-4 py-2 font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 disabled:opacity-50"
             >
               Reset Unsaved Changes
             </button>
           </div>
           {serverData?.updated_at && (
-            <div className="text-slate-500 tabular-tech">
+            <div className="text-slate-400 tabular-tech">
               Last updated: {serverData.updated_at.replace('T', ' ').slice(0, 19)} UTC
             </div>
           )}
@@ -1365,11 +1365,11 @@ export const AdminLogsPage: React.FC = () => {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <FileText className="w-5 h-5 text-[#2563EB]" />
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <FileText className="w-5 h-5 text-[#38BDF8]" />
             <span>Security &amp; Operational Audit Logs</span>
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             Immutable PostgreSQL audit trail ({total} record(s); secrets, sessions, and user scan targets are redacted/excluded)
           </p>
         </div>
@@ -1377,21 +1377,21 @@ export const AdminLogsPage: React.FC = () => {
           type="button"
           disabled={loading}
           onClick={() => void loadLogs()}
-          className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+          className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 flex items-center gap-1"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
           <span>Refresh</span>
         </button>
       </div>
 
       {errorMsg && (
-        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+        <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/35 text-[#F87171] text-xs flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {(['all', 'Security Events', 'Administrative Actions', 'Operational Events'] as const).map((t) => (
             <button
@@ -1401,8 +1401,8 @@ export const AdminLogsPage: React.FC = () => {
                 setCategory(t);
                 setPage(1);
               }}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-                category === t ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg ${
+                category === t ? 'bg-[#152238] text-white border border-[#3B82F6]/45' : 'bg-[#090D16] text-slate-200 border border-[#1E293B] text-slate-200'
               }`}
             >
               {t === 'all' ? 'All Categories' : t}
@@ -1416,7 +1416,7 @@ export const AdminLogsPage: React.FC = () => {
               setOutcome(e.target.value as 'all' | AdminLogRecord['outcome']);
               setPage(1);
             }}
-            className="px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+            className="px-2.5 py-1.5 text-xs border border-[#1E293B] rounded-lg bg-[#090D16] text-slate-200"
           >
             <option value="all">Outcome: All</option>
             <option value="Success">Success</option>
@@ -1431,16 +1431,16 @@ export const AdminLogsPage: React.FC = () => {
               setPage(1);
             }}
             placeholder="Search event, actor, or summary..."
-            className="px-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+            className="px-3 py-1.5 text-xs border border-[#1E293B] rounded-lg"
           />
         </div>
       </div>
 
-      <div className="enterprise-card overflow-hidden">
+      <div className="bento-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+              <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                 <th className="py-2.5 px-3">Event ID</th>
                 <th className="py-2.5 px-3">Timestamp (UTC)</th>
                 <th className="py-2.5 px-3">Event Type</th>
@@ -1451,44 +1451,44 @@ export const AdminLogsPage: React.FC = () => {
                 <th className="py-2.5 px-3 text-center">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-xs">
+            <tbody className="divide-y divide-[#1E293B]/75 text-xs">
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                  <td colSpan={8} className="py-8 text-center text-slate-400">
                     {loading ? 'Loading audit events...' : 'No audit events match the active filters.'}
                   </td>
                 </tr>
               ) : (
                 logs.map((ev) => (
-                  <tr key={ev.eventId} className="hover:bg-slate-50">
+                  <tr key={ev.eventId} className="hover:bg-[#162033]/75">
                     <td className="py-2.5 px-3 tabular-tech font-semibold">{ev.eventId}</td>
-                    <td className="py-2.5 px-3 tabular-tech text-slate-500">{ev.timestamp}</td>
+                    <td className="py-2.5 px-3 tabular-tech text-slate-400">{ev.timestamp}</td>
                     <td className="py-2.5 px-3 font-medium tabular-tech">{ev.eventType}</td>
                     <td className="py-2.5 px-3 tabular-tech">{ev.actor}</td>
                     <td className="py-2.5 px-3">{ev.component}</td>
                     <td className="py-2.5 px-3">
-                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border ${statusBadgeClass(ev.outcome)}`}>
+                      <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border ${statusBadgeClass(ev.outcome)}`}>
                         {ev.outcome}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-slate-600">{ev.summary}</td>
+                    <td className="py-2.5 px-3 text-slate-300">{ev.summary}</td>
                     <td className="py-2.5 px-3 text-center">
                       <div className="flex items-center justify-center gap-1">
                         <button
                           type="button"
                           onClick={() => setSelectedEvent(ev)}
-                          className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
+                          className="p-1.5 border border-[#1E293B] rounded-lg hover:bg-[#162033]"
                           title="Inspect Audit Event"
                         >
-                          <Eye className="w-3.5 h-3.5 text-[#2563EB]" />
+                          <Eye className="w-3.5 h-3.5 text-[#38BDF8]" />
                         </button>
                         <button
                           type="button"
                           onClick={() => navigator.clipboard?.writeText(ev.eventId)}
-                          className="p-1.5 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
+                          className="p-1.5 border border-[#1E293B] rounded-lg hover:bg-[#162033]"
                           title="Copy Event ID"
                         >
-                          <Copy className="w-3.5 h-3.5 text-slate-600" />
+                          <Copy className="w-3.5 h-3.5 text-slate-300" />
                         </button>
                       </div>
                     </td>
@@ -1498,7 +1498,7 @@ export const AdminLogsPage: React.FC = () => {
             </tbody>
           </table>
         </div>
-        <div className="px-3 py-2 bg-slate-50 border-t border-[#E2E8F0] flex items-center justify-between text-xs text-slate-600">
+        <div className="px-3 py-2 bg-[#0D1321] border-t border-[#1E293B] flex items-center justify-between text-xs text-slate-300">
           <span>
             Page {page} of {totalPages} ({total} total)
           </span>
@@ -1507,7 +1507,7 @@ export const AdminLogsPage: React.FC = () => {
               type="button"
               disabled={page <= 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="px-2.5 py-1 border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
+              className="px-2.5 py-1 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg disabled:opacity-50"
             >
               Previous
             </button>
@@ -1515,7 +1515,7 @@ export const AdminLogsPage: React.FC = () => {
               type="button"
               disabled={page >= totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="px-2.5 py-1 border border-[#E2E8F0] bg-white rounded-[4px] disabled:opacity-50"
+              className="px-2.5 py-1 border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg disabled:opacity-50"
             >
               Next
             </button>
@@ -1524,12 +1524,12 @@ export const AdminLogsPage: React.FC = () => {
       </div>
 
       {selectedEvent && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg bg-white border border-[#E2E8F0] rounded-[8px] p-5 space-y-3 text-xs">
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
-              <span className="tabular-tech font-bold text-sm text-[#0F1E36]">{selectedEvent.eventId}</span>
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-[#090D16] text-slate-200 border border-[#1E293B] rounded-xl p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-2">
+              <span className="tabular-tech font-bold text-sm text-white">{selectedEvent.eventId}</span>
               <button type="button" onClick={() => setSelectedEvent(null)}>
-                <X className="w-4 h-4 text-slate-500" />
+                <X className="w-4 h-4 text-slate-400" />
               </button>
             </div>
             <div className="space-y-1.5">
@@ -1549,7 +1549,7 @@ export const AdminLogsPage: React.FC = () => {
               {selectedEvent.details && Object.keys(selectedEvent.details).length > 0 && (
                 <div>
                   <strong>Structured Audit Details (Sanitized):</strong>
-                  <pre className="mt-1 p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px] overflow-x-auto tabular-tech text-[11px]">
+                  <pre className="mt-1 p-2.5 bg-[#0D1321] border border-[#1E293B] rounded-lg overflow-x-auto tabular-tech text-[11px]">
                     {JSON.stringify(selectedEvent.details, null, 2)}
                   </pre>
                 </div>
@@ -1646,11 +1646,11 @@ export const AdminTemplateRepoPage: React.FC = () => {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-[#0F1E36] flex items-center gap-2">
-            <Database className="w-5 h-5 text-[#2563EB]" />
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <Database className="w-5 h-5 text-[#38BDF8]" />
             <span>Template Repository</span>
           </h1>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-400">
             Live Nuclei template repository versioning, SHA-256 integrity verification, atomic publication, and indexed catalog preview
           </p>
         </div>
@@ -1659,13 +1659,13 @@ export const AdminTemplateRepoPage: React.FC = () => {
             type="button"
             disabled={loading}
             onClick={() => void loadRepoData()}
-            className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] bg-white rounded-[4px] hover:bg-slate-50 flex items-center gap-1"
+            className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] bg-[#090D16] text-slate-200 rounded-lg hover:bg-[#162033]/75 flex items-center gap-1"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-[#2563EB] ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38BDF8] ${loading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
           <span
-            className={`px-2.5 py-1 text-xs font-bold rounded-[4px] border ${statusBadgeClass(
+            className={`px-2.5 py-1 text-xs font-bold rounded-lg border ${statusBadgeClass(
               summary?.status || 'Unknown'
             )}`}
           >
@@ -1675,19 +1675,19 @@ export const AdminTemplateRepoPage: React.FC = () => {
       </div>
 
       {noticeMsg && (
-        <div className="p-3 rounded-[6px] bg-green-50 border border-green-200 text-[#16A34A] text-xs flex items-center gap-2">
+        <div className="p-3 rounded-xl bg-[#10B981]/15 border border-[#10B981]/35 text-[#34D399] text-xs flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{noticeMsg}</span>
         </div>
       )}
       {errorMsg && (
-        <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs flex items-center gap-2">
+        <div className="p-3 rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/35 text-[#F87171] text-xs flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 shrink-0" />
           <span>{errorMsg}</span>
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] pb-2">
         {(
           [
             { id: 'overview', label: 'Overview' },
@@ -1700,8 +1700,8 @@ export const AdminTemplateRepoPage: React.FC = () => {
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] ${
-              tab === t.id ? 'bg-[#0F1E36] text-white' : 'bg-white border border-[#E2E8F0] text-slate-700'
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg ${
+              tab === t.id ? 'bg-[#152238] text-white border border-[#3B82F6]/45' : 'bg-[#090D16] text-slate-200 border border-[#1E293B] text-slate-200'
             }`}
           >
             {t.label}
@@ -1711,25 +1711,25 @@ export const AdminTemplateRepoPage: React.FC = () => {
 
       {tab === 'overview' && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-          <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Total Indexed</div>
+          <div className="bento-card p-3.5">
+            <div className="text-slate-400">Total Indexed</div>
             <div className="tabular-tech text-xl font-bold mt-1">{summary?.total_indexed ?? 0}</div>
           </div>
-          <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Independent Eligible</div>
-            <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-1">
+          <div className="bento-card p-3.5">
+            <div className="text-slate-400">Independent Eligible</div>
+            <div className="tabular-tech text-xl font-bold text-[#34D399] mt-1">
               {summary?.independent_eligible ?? 0}
             </div>
           </div>
-          <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Ineligible</div>
-            <div className="tabular-tech text-xl font-bold text-[#DC2626] mt-1">
+          <div className="bento-card p-3.5">
+            <div className="text-slate-400">Ineligible</div>
+            <div className="tabular-tech text-xl font-bold text-[#F87171] mt-1">
               {summary?.ineligible ?? 0}
             </div>
           </div>
-          <div className="enterprise-card p-3.5">
-            <div className="text-slate-500">Engine Validated</div>
-            <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-1">
+          <div className="bento-card p-3.5">
+            <div className="text-slate-400">Engine Validated</div>
+            <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-1">
               {summary?.validated ?? 0}
             </div>
           </div>
@@ -1737,11 +1737,11 @@ export const AdminTemplateRepoPage: React.FC = () => {
       )}
 
       {tab === 'versions' && (
-        <div className="enterprise-card overflow-hidden">
+        <div className="bento-card overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+                <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                   <th className="py-2.5 px-3">Version</th>
                   <th className="py-2.5 px-3">Upstream Commit</th>
                   <th className="py-2.5 px-3">Policy Version</th>
@@ -1750,25 +1750,25 @@ export const AdminTemplateRepoPage: React.FC = () => {
                   <th className="py-2.5 px-3 text-center">Governance Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+              <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                 {versions.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                    <td colSpan={6} className="py-8 text-center text-slate-400">
                       No template repository versions registered in PostgreSQL yet.
                     </td>
                   </tr>
                 ) : (
                   versions.map((v) => (
-                    <tr key={v.version_id} className="hover:bg-slate-50">
+                    <tr key={v.version_id} className="hover:bg-[#162033]/75">
                       <td className="py-2.5 px-3 tabular-tech font-bold">{v.upstream_version}</td>
                       <td className="py-2.5 px-3 tabular-tech">{(v.upstream_commit || '').slice(0, 12)}</td>
                       <td className="py-2.5 px-3 tabular-tech">{v.policy_version || 'Unclassified'}</td>
                       <td className="py-2.5 px-3">
-                        <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-[4px] border capitalize ${statusBadgeClass(v.status)}`}>
+                        <span className={`px-2 py-0.5 text-[11px] font-semibold rounded-lg border capitalize ${statusBadgeClass(v.status)}`}>
                           {v.status}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 tabular-tech text-slate-500">
+                      <td className="py-2.5 px-3 tabular-tech text-slate-400">
                         {v.integrity_hash ? `${v.integrity_hash.slice(0, 22)}...` : 'N/A'}
                       </td>
                       <td className="py-2.5 px-3 text-center">
@@ -1777,7 +1777,7 @@ export const AdminTemplateRepoPage: React.FC = () => {
                             type="button"
                             disabled={actionBusy !== null}
                             onClick={() => void handleVerifyVersion(v.version_id)}
-                            className="px-2 py-1 text-[11px] border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100 disabled:opacity-50"
+                            className="px-2 py-1 text-[11px] border border-[#1E293B] rounded-lg hover:bg-[#162033] disabled:opacity-50"
                           >
                             {actionBusy === `verify:${v.version_id}` ? 'Verifying...' : 'Verify SHA-256'}
                           </button>
@@ -1786,7 +1786,7 @@ export const AdminTemplateRepoPage: React.FC = () => {
                               type="button"
                               disabled={actionBusy !== null}
                               onClick={() => void handlePublishVersion(v.version_id)}
-                              className="px-2 py-1 text-[11px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] disabled:opacity-50"
+                              className="px-2 py-1 text-[11px] font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg disabled:opacity-50"
                             >
                               {actionBusy === `publish:${v.version_id}` ? 'Publishing...' : 'Publish Active'}
                             </button>
@@ -1803,28 +1803,28 @@ export const AdminTemplateRepoPage: React.FC = () => {
       )}
 
       {tab === 'updates' && (
-        <div className="enterprise-card p-4 space-y-3 text-xs">
+        <div className="bento-card p-4 space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-              <div className="text-slate-500">Last Sync Status</div>
-              <div className="font-bold text-[#0F1E36] capitalize mt-0.5">
+            <div className="p-2.5 bg-[#0D1321] border border-[#1E293B] rounded-lg">
+              <div className="text-slate-400">Last Sync Status</div>
+              <div className="font-bold text-white capitalize mt-0.5">
                 {String(repo?.update_status?.status || summary?.update_status || 'idle')}
               </div>
             </div>
-            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-              <div className="text-slate-500">Last Validation</div>
-              <div className="font-bold text-[#0F1E36] capitalize mt-0.5">
+            <div className="p-2.5 bg-[#0D1321] border border-[#1E293B] rounded-lg">
+              <div className="text-slate-400">Last Validation</div>
+              <div className="font-bold text-white capitalize mt-0.5">
                 {String(repo?.update_status?.last_validation || 'unknown')}
               </div>
             </div>
-            <div className="p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[4px]">
-              <div className="text-slate-500">Last Updated (UTC)</div>
-              <div className="tabular-tech text-[#0F1E36] mt-0.5">
+            <div className="p-2.5 bg-[#0D1321] border border-[#1E293B] rounded-lg">
+              <div className="text-slate-400">Last Updated (UTC)</div>
+              <div className="tabular-tech text-white mt-0.5">
                 {summary?.last_updated_at ? summary.last_updated_at.slice(0, 19).replace('T', ' ') : 'N/A'}
               </div>
             </div>
           </div>
-          <p className="text-slate-600">
+          <p className="text-slate-300">
             Trigger approved sandbox synchronization and Nuclei validation via{' '}
             <code>POST /api/admin/nuclei/repository/update</code>. All governance actions are recorded in the immutable audit trail.
           </p>
@@ -1833,7 +1833,7 @@ export const AdminTemplateRepoPage: React.FC = () => {
               type="button"
               disabled={actionBusy !== null}
               onClick={() => void handleSyncTemplates()}
-              className="px-3.5 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[4px]"
+              className="px-3.5 py-2 font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg"
             >
               {actionBusy === 'sync' ? 'Syncing Templates...' : 'Sync & Validate Templates'}
             </button>
@@ -1842,10 +1842,10 @@ export const AdminTemplateRepoPage: React.FC = () => {
       )}
 
       {tab === 'catalog' && (
-        <div className="enterprise-card overflow-hidden">
+        <div className="bento-card overflow-hidden">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
+              <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-bold text-slate-300">
                 <th className="py-2.5 px-3">Template ID</th>
                 <th className="py-2.5 px-3">Name</th>
                 <th className="py-2.5 px-3">Severity</th>
@@ -1854,10 +1854,10 @@ export const AdminTemplateRepoPage: React.FC = () => {
                 <th className="py-2.5 px-3">Engine Validation</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-xs">
+            <tbody className="divide-y divide-[#1E293B]/75 text-xs">
               {catalogItems.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                  <td colSpan={6} className="py-8 text-center text-slate-400">
                     No indexed templates found in PostgreSQL for the selected repository version.
                   </td>
                 </tr>

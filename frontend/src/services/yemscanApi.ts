@@ -9,6 +9,8 @@ import {
   SeverityLevel,
   ToolId,
   UserRole,
+  ToolReadinessItem,
+  ToolsStatusSummary,
 } from '../types/yemscan';
 
 const CSRF_COOKIE_NAME = 'yemscan_csrf';
@@ -90,6 +92,16 @@ async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promi
   if (headerCsrf) {
     setCsrfToken(headerCsrf);
   }
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+  if (
+    res.status === 401 &&
+    typeof window !== 'undefined' &&
+    !urlStr.includes('/api/auth/login') &&
+    !urlStr.includes('/api/auth/register') &&
+    !urlStr.includes('/api/auth/me')
+  ) {
+    window.dispatchEvent(new CustomEvent('yemscan:session-expired'));
+  }
   return res;
 }
 
@@ -136,14 +148,23 @@ export async function loginWithBackend(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username_or_email: usernameOrEmail, password }),
   });
-  const payload = await res.json().catch(() => ({}));
+  const rawText = await res.text().catch(() => '');
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+  } catch {
+    payload = {};
+  }
   if (!res.ok) {
     const retryAfter = res.headers.get('Retry-After');
+    const isProxyOffline = res.status >= 500 && !payload.detail;
     const detail =
       typeof payload.detail === 'string'
         ? payload.detail
         : res.status === 429
         ? `Too many login attempts.${retryAfter ? ` Try again in ${retryAfter}s.` : ''}`
+        : isProxyOffline
+        ? 'Failed to fetch'
         : res.status === 401
         ? 'Invalid credentials'
         : res.status === 403
@@ -151,7 +172,7 @@ export async function loginWithBackend(
         : `Service error (HTTP ${res.status})`;
     throw new Error(detail);
   }
-  const data = payload as LoginResponseDto;
+  const data = payload as unknown as LoginResponseDto;
   if (data.csrf_token) {
     setCsrfToken(data.csrf_token);
   }
@@ -194,17 +215,26 @@ export async function registerWithBackend(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const payload = await res.json().catch(() => ({}));
+  const rawText = await res.text().catch(() => '');
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+  } catch {
+    payload = {};
+  }
   if (!res.ok) {
+    if (res.status >= 500 && !payload.detail) {
+      throw new Error('Failed to fetch');
+    }
     let msg = `Registration failed (HTTP ${res.status})`;
     if (typeof payload.detail === 'string') {
       msg = payload.detail;
-    } else if (Array.isArray(payload.detail) && payload.detail[0]?.msg) {
-      msg = String(payload.detail[0].msg);
+    } else if (Array.isArray(payload.detail) && (payload.detail[0] as Record<string, unknown>)?.msg) {
+      msg = String((payload.detail[0] as Record<string, unknown>).msg);
     }
     throw new Error(msg);
   }
-  return payload as BackendUserDto;
+  return payload as unknown as BackendUserDto;
 }
 
 export async function fetchCurrentUser(): Promise<BackendUserDto> {
@@ -1224,6 +1254,236 @@ export async function resumeBackendScan(scanId: string): Promise<void> {
     const payload = await res.json().catch(() => ({}));
     throw new Error(typeof payload.detail === 'string' ? payload.detail : payload.detail?.message || `HTTP ${res.status}`);
   }
+}
+
+export async function fetchToolsReadiness(): Promise<ToolsStatusSummary> {
+  const [healthRes, toolsRes] = await Promise.all([
+    apiFetch('/api/health').catch(() => null),
+    apiFetch('/api/tools/status').catch(() => null),
+  ]);
+  if (toolsRes && toolsRes.status === 401) {
+    throw new Error('SESSION_EXPIRED');
+  }
+  const toolsData = (toolsRes && toolsRes.ok ? await toolsRes.json().catch(() => ({})) : {}) as Record<
+    string,
+    unknown
+  >;
+  const healthData = (healthRes && healthRes.ok ? await healthRes.json().catch(() => ({})) : {}) as Record<
+    string,
+    unknown
+  >;
+
+  const apiHealthy = Boolean((healthRes && healthRes.ok) || (toolsRes && toolsRes.ok));
+  const dockerAvailable = Boolean(toolsData.docker_available);
+  const dbHealthy = Boolean(
+    healthData.database === 'connected' ||
+      healthData.database === 'ok' ||
+      healthData.status === 'healthy' ||
+      (healthRes && healthRes.ok)
+  );
+
+  const rawTools = (toolsData.tools || {}) as Record<string, Record<string, unknown>>;
+  const defaults: Array<{ id: ToolId; name: string; type: string }> = [
+    { id: 'subfinder', name: 'Subfinder Recon', type: 'Subdomain Enumeration' },
+    { id: 'naabu', name: 'Naabu Port Scan', type: 'Port Discovery' },
+    { id: 'httpx', name: 'HTTPX Web Probe', type: 'Web & Tech Probing' },
+    { id: 'kiterunner', name: 'Kiterunner API', type: 'API Route Discovery' },
+    { id: 'nuclei', name: 'Nuclei Templates', type: 'Template Vulnerability Scan' },
+    { id: 'wapiti', name: 'Wapiti DAST', type: 'Dynamic Security Testing' },
+  ];
+
+  const mapped = {} as Record<ToolId, ToolReadinessItem>;
+  let readyCount = 0;
+
+  for (const def of defaults) {
+    const t = rawTools[def.id] || {};
+    const ready = apiHealthy ? Boolean(t.ready ?? dockerAvailable) : false;
+    if (ready) readyCount += 1;
+    mapped[def.id] = {
+      id: def.id,
+      name: String(t.name || def.name),
+      type: String(t.type || def.type),
+      dockerImage: t.docker_image ? String(t.docker_image) : undefined,
+      imagePresent: Boolean(t.image_present ?? ready),
+      ready,
+    };
+  }
+
+  return {
+    apiHealthy,
+    dbHealthy,
+    dockerAvailable,
+    readyCount: Number(toolsData.ready_tools_count ?? readyCount),
+    totalCount: Number(toolsData.tools_count ?? 6),
+    tools: mapped,
+  };
+}
+
+export async function exportRawScanJson(
+  scanId: string,
+  fallbackData?: Record<string, unknown>
+): Promise<void> {
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/export/json`, {
+    method: 'GET',
+  }).catch(() => null);
+
+  let blob: Blob;
+  if (res && res.ok) {
+    blob = await res.blob();
+  } else if (fallbackData) {
+    blob = new Blob([JSON.stringify(fallbackData, null, 2)], { type: 'application/json' });
+  } else {
+    const payload = res ? await res.json().catch(() => ({})) : {};
+    throw new Error(
+      typeof payload.detail === 'string'
+        ? payload.detail
+        : `JSON export unavailable (${res ? `HTTP ${res.status}` : 'Network error'})`
+    );
+  }
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `YemScan_ScanData_${scanId}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function extractStandaloneEntities(
+  scanId: string,
+  target: string,
+  tool: ToolId,
+  resData: Record<string, unknown>
+): { assets: AssetItem[]; findings: FindingItem[] } {
+  const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const assets: AssetItem[] = [];
+  const findings: FindingItem[] = [];
+  const seen = new Set<string>();
+
+  const subdomains =
+    (Array.isArray(resData.subdomains) && resData.subdomains) ||
+    (Array.isArray(resData.domains) && resData.domains) ||
+    [];
+  subdomains.forEach((sub, idx) => {
+    const val = typeof sub === 'string' ? sub : String((sub as Record<string, unknown>)?.host || sub || '');
+    if (!val || seen.has(`dom:${val}`)) return;
+    seen.add(`dom:${val}`);
+    assets.push({
+      id: `ast-${scanId}-sub-${idx}`,
+      scanId,
+      target,
+      type: 'domain',
+      value: val,
+      scopeStatus: 'in_scope_full',
+      scopeReason: 'Discovered by standalone Subfinder',
+      discoveredStage: 'Subfinder',
+      discoveredAt: now,
+    });
+  });
+
+  const ports =
+    (Array.isArray(resData.open_ports) && resData.open_ports) ||
+    (Array.isArray(resData.ports) && resData.ports) ||
+    [];
+  ports.forEach((prt, idx) => {
+    const rec = typeof prt === 'object' && prt !== null ? (prt as Record<string, unknown>) : null;
+    const val = rec ? `${rec.host || target}:${rec.port ?? ''}` : String(prt);
+    if (!val || seen.has(`prt:${val}`)) return;
+    seen.add(`prt:${val}`);
+    assets.push({
+      id: `ast-${scanId}-prt-${idx}`,
+      scanId,
+      target,
+      type: 'host_port',
+      value: val,
+      port: rec && typeof rec.port === 'number' ? rec.port : undefined,
+      scopeStatus: 'in_scope_full',
+      scopeReason: 'Open port discovered by standalone Naabu',
+      discoveredStage: 'Naabu',
+      discoveredAt: now,
+    });
+  });
+
+  const webList =
+    (Array.isArray(resData.live_hosts) && resData.live_hosts) ||
+    (Array.isArray(resData.active_urls) && resData.active_urls) ||
+    (tool === 'httpx' && Array.isArray(resData.results) ? resData.results : []);
+  webList.forEach((item, idx) => {
+    const rec = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : { url: String(item) };
+    const val = String(rec.url || rec.input || rec.host || '');
+    if (!val || seen.has(`web:${val}`)) return;
+    seen.add(`web:${val}`);
+    assets.push({
+      id: `ast-${scanId}-web-${idx}`,
+      scanId,
+      target,
+      type: 'web_service',
+      value: val,
+      statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
+      title: rec.title ? String(rec.title) : undefined,
+      technologies: Array.isArray(rec.tech)
+        ? rec.tech.map(String)
+        : Array.isArray(rec.technologies)
+        ? rec.technologies.map(String)
+        : undefined,
+      scopeStatus: rec.is_third_party ? 'third_party_passive' : 'in_scope_full',
+      scopeReason: 'Probed by standalone HTTPX',
+      discoveredStage: 'HTTPX',
+      discoveredAt: now,
+    });
+  });
+
+  const apiList =
+    (Array.isArray(resData.api_endpoints) && resData.api_endpoints) ||
+    (Array.isArray(resData.endpoints) && resData.endpoints) ||
+    (tool === 'kiterunner' && Array.isArray(resData.results) ? resData.results : []);
+  apiList.forEach((ep, idx) => {
+    const rec = typeof ep === 'object' && ep !== null ? (ep as Record<string, unknown>) : { url: String(ep) };
+    const val = String(rec.url || rec.path || rec.endpoint || '');
+    if (!val || seen.has(`api:${val}`)) return;
+    seen.add(`api:${val}`);
+    assets.push({
+      id: `ast-${scanId}-api-${idx}`,
+      scanId,
+      target,
+      type: 'api_endpoint',
+      value: val,
+      statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
+      method: rec.method ? String(rec.method) : undefined,
+      scopeStatus: 'in_scope_full',
+      scopeReason: 'Discovered by standalone Kiterunner',
+      discoveredStage: 'Kiterunner',
+      discoveredAt: now,
+    });
+  });
+
+  const rawFindings =
+    (Array.isArray(resData.findings) && resData.findings) ||
+    (Array.isArray(resData.vulnerabilities) && resData.vulnerabilities) ||
+    [];
+  rawFindings.forEach((f, idx) => {
+    const rec = typeof f === 'object' && f !== null ? (f as Record<string, unknown>) : { title: String(f) };
+    findings.push({
+      id: String(rec.id || `st-fnd-${scanId}-${idx}`),
+      scanId,
+      title: String(rec.title || rec.name || rec.category || `${tool.toUpperCase()} Detection`),
+      description: String(rec.description || rec.info || 'Detected during standalone security scan'),
+      severity: normalizeSeverity(rec.severity || rec.level),
+      asset: String(rec.url || rec.matched_at || rec.path || target),
+      sources: [tool.toUpperCase()],
+      detectionStatus: 'Observed',
+      cveId: rec.cve_id ? String(rec.cve_id) : undefined,
+      cweId: rec.cwe_id ? String(rec.cwe_id) : undefined,
+      remediation: rec.remediation || rec.solution ? String(rec.remediation || rec.solution) : undefined,
+      remediationSource: 'Reference',
+      evidenceRef: rec.parameter || rec.curl_command || rec.matched_at
+        ? String(rec.curl_command || rec.matched_at || rec.parameter)
+        : undefined,
+      detectedAt: now,
+    });
+  });
+
+  return { assets, findings };
 }
 
 export async function fetchBackendHealth(): Promise<{
