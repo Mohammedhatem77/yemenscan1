@@ -1063,12 +1063,65 @@ def celery_run_standalone_tool(
         raise self.retry(countdown=5, max_retries=None)
 
     session_dir = get_session_dir(scan_id)
+    os.makedirs(session_dir, exist_ok=True)
     opts = resolved_opts or {}
+
+    from core.runner import clear_active_execution_context, set_active_execution_context
+    from core.scan_lifecycle import (
+        ExecutionManifestStore,
+        LeaseHeartbeatManager,
+        acquire_owned_attempt,
+        default_worker_owner,
+    )
+
+    standalone_task_id = str(
+        getattr(getattr(self, "request", None), "id", None)
+        or f"standalone-{uuid.uuid4().hex[:8]}"
+    )
+    lease_acquired, standalone_identity, standalone_lease, lease_holder = acquire_owned_attempt(
+        scan_id=scan_id,
+        session_dir=session_dir,
+        task_id=standalone_task_id,
+        owner=default_worker_owner(),
+        domain=str(clean_target),
+        db_session_factory=SessionLocal,
+    )
+    if not lease_acquired or standalone_identity is None or standalone_lease is None:
+        logger.warning(
+            "[Celery Worker] Skipping duplicate standalone %s for %s: active lease held by %s",
+            tool_clean,
+            scan_id,
+            lease_holder,
+        )
+        return {
+            "status": "skipped",
+            "final_status": "skipped",
+            "reason": "already_running_active_lease",
+            "scan_id": scan_id,
+            "tool": tool_clean,
+        }
+
+    standalone_stall_timeout = max(
+        1800.0,
+        float(os.getenv("YEMENSCAN_STANDALONE_STALL_TIMEOUT_SECONDS", "1800")),
+    )
+    hb_standalone = LeaseHeartbeatManager(
+        lease=standalone_lease,
+        stall_timeout_seconds=standalone_stall_timeout,
+        no_progress_timeout_seconds=standalone_stall_timeout,
+        silent_process_grace_seconds=max(standalone_stall_timeout, 2100.0),
+        check_cancelled_fn=is_scan_cancelled,
+        on_abort=lambda _: cleanup_scan_containers(
+            scan_id, attempt_id=standalone_identity.attempt_id
+        ),
+    )
+
     logger.info(
-        "[Celery Worker] Starting standalone tool %s for scan %s (%s)",
+        "[Celery Worker] Starting standalone tool %s for scan %s (%s, attempt=%s)",
         tool_clean,
         scan_id,
         redact_target_ref(clean_target),
+        standalone_identity.attempt_id,
     )
 
     update_status(
@@ -1080,212 +1133,240 @@ def celery_run_standalone_tool(
         log_message=f"بدء تشغيل أداة {tool_clean} المستقلة في عامل Celery..."
     )
 
+    set_active_execution_context(scan_id, standalone_identity.attempt_id, lease_manager=hb_standalone)
     try:
-        if tool_clean == "subfinder":
-            from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
-            res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
-        elif tool_clean == "naabu":
-            from core.standalone_tools.naabu_standalone import run_standalone_naabu
-            ports = opts.get("ports")
-            res = run_standalone_naabu(target=str(clean_target), ports=ports, session_dir=session_dir, scan_id=scan_id)
-        elif tool_clean == "httpx":
-            from core.standalone_tools.httpx_standalone import run_standalone_httpx
-            targets = clean_target if isinstance(clean_target, list) else [str(clean_target)]
-            res = run_standalone_httpx(targets=targets, session_dir=session_dir, scan_id=scan_id)
-        elif tool_clean == "kiterunner":
-            from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
-            res = run_standalone_kiterunner(target_url=str(clean_target), session_dir=session_dir, scan_id=scan_id)
-        elif tool_clean == "nuclei":
-            from core.standalone_tools import run_standalone_nuclei_task
-            if opts.get("profile") == "independent_catalog":
-                res = run_standalone_nuclei_task(
-                    target_url=str(clean_target),
-                    session_dir=session_dir,
-                    scan_id=scan_id,
-                    options=opts,
-                )
-            else:
-                res = run_standalone_nuclei_task(
-                    target_url=str(clean_target),
-                    severity=opts.get("severity"),
-                    category=opts.get("category"),
-                    tags=opts.get("tags"),
-                    session_dir=session_dir,
-                    scan_id=scan_id,
-                )
-        elif tool_clean == "wapiti":
-            from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
-            res = run_standalone_wapiti(
-                target_url=str(clean_target),
-                modules=opts.get("modules"),
-                profile=opts.get("profile", "safe"),
-                session_dir=session_dir,
-                scan_id=scan_id
-            )
-        elif tool_clean == "origin":
-            from core.standalone_tools.origin_standalone import run_standalone_origin_recon
-            res = run_standalone_origin_recon(
-                domain=str(clean_target),
-                session_dir=session_dir,
-                scan_id=scan_id,
-            )
-        else:
-            raise ValueError(f"Unhandled tool: {tool_clean}")
+        with hb_standalone:
+            try:
+                if tool_clean == "subfinder":
+                    from core.standalone_tools.subfinder_standalone import run_standalone_subfinder
+                    res = run_standalone_subfinder(domain=str(clean_target), session_dir=session_dir, scan_id=scan_id)
+                elif tool_clean == "naabu":
+                    from core.standalone_tools.naabu_standalone import run_standalone_naabu
+                    ports = opts.get("ports")
+                    res = run_standalone_naabu(target=str(clean_target), ports=ports, session_dir=session_dir, scan_id=scan_id)
+                elif tool_clean == "httpx":
+                    from core.standalone_tools.httpx_standalone import run_standalone_httpx
+                    targets = clean_target if isinstance(clean_target, list) else [str(clean_target)]
+                    res = run_standalone_httpx(targets=targets, session_dir=session_dir, scan_id=scan_id)
+                elif tool_clean == "kiterunner":
+                    from core.standalone_tools.kiterunner_standalone import run_standalone_kiterunner
+                    res = run_standalone_kiterunner(target_url=str(clean_target), session_dir=session_dir, scan_id=scan_id)
+                elif tool_clean == "nuclei":
+                    from core.standalone_tools import run_standalone_nuclei_task
+                    if opts.get("profile") == "independent_catalog":
+                        res = run_standalone_nuclei_task(
+                            target_url=str(clean_target),
+                            session_dir=session_dir,
+                            scan_id=scan_id,
+                            options=opts,
+                        )
+                    else:
+                        res = run_standalone_nuclei_task(
+                            target_url=str(clean_target),
+                            severity=opts.get("severity"),
+                            category=opts.get("category"),
+                            tags=opts.get("tags"),
+                            session_dir=session_dir,
+                            scan_id=scan_id,
+                        )
+                elif tool_clean == "wapiti":
+                    from core.standalone_tools.wapiti_standalone import run_standalone_wapiti
+                    res = run_standalone_wapiti(
+                        target_url=str(clean_target),
+                        modules=opts.get("modules"),
+                        profile=opts.get("profile", "safe"),
+                        session_dir=session_dir,
+                        scan_id=scan_id
+                    )
+                elif tool_clean == "origin":
+                    from core.standalone_tools.origin_standalone import run_standalone_origin_recon
+                    res = run_standalone_origin_recon(
+                        domain=str(clean_target),
+                        session_dir=session_dir,
+                        scan_id=scan_id,
+                    )
+                else:
+                    raise ValueError(f"Unhandled tool: {tool_clean}")
 
-        # Persist results atomically in session directory
-        results_file = os.path.join(session_dir, "results.json")
-        try:
-            atomic_write_json(
-                results_file,
-                res,
-                indent=2,
-                ensure_ascii=False,
-                prefix=".results.",
-                suffix=".tmp",
-            )
-        except Exception as fe:
-            logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
+                # Persist results atomically in session directory
+                results_file = os.path.join(session_dir, "results.json")
+                try:
+                    atomic_write_json(
+                        results_file,
+                        res,
+                        indent=2,
+                        ensure_ascii=False,
+                        prefix=".results.",
+                        suffix=".tmp",
+                    )
+                except Exception as fe:
+                    logger.warning("[Celery Worker] Could not write results.json for %s: %s", scan_id, fe)
 
-        # Resolve honest completion status preserving both catalog lifecycle states & unified target guard states
-        # Never overwrite a user-issued cross-container stop with completed/failed
-        raw_status = str(res.get("status") or "failed").strip().lower()
-        if is_scan_cancelled(scan_id) and raw_status != "stopped":
-            raw_status = "stopped"
-            if isinstance(res, dict):
-                res["status"] = "stopped"
-                res.setdefault("error_message", "تم إيقاف الفحص بواسطة المستخدم.")
-        if raw_status == "success":
-            final_status = "completed"
-            stage_status = "completed"
-            tool_stat = "success"
-            has_err = False
-            log_msg = f"اكتمل تنفيذ أداة {tool_clean} بنجاح."
-        elif raw_status == "partial":
-            final_status = "partial"
-            stage_status = "partial"
-            tool_stat = "partial"
-            has_err = True
-            log_msg = f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة."
-        elif raw_status == "stopped":
-            final_status = "stopped"
-            stage_status = "stopped"
-            tool_stat = "stopped"
-            has_err = False
-            log_msg = f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة."
-        elif raw_status in ("not_applicable", "skipped"):
-            final_status = "skipped"
-            stage_status = "skipped"
-            tool_stat = raw_status
-            has_err = False
-            log_msg = f"أداة {tool_clean} غير منطبقة على نوع الهدف وتم تخطيها ({res.get('reason') or raw_status})."
-        elif raw_status in ("unsupported", "blocked"):
-            final_status = raw_status
-            stage_status = raw_status
-            tool_stat = raw_status
-            has_err = True
-            log_msg = f"تعذر تشغيل أداة {tool_clean} ({raw_status}): {res.get('reason') or res.get('error_code') or raw_status}"
-        else:
-            final_status = "failed"
-            stage_status = "failed"
-            tool_stat = "failed"
-            has_err = True
-            log_msg = res.get("error_message") or res.get("reason") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل."
+                # Resolve honest completion status preserving both catalog lifecycle states & unified target guard states
+                # Never overwrite a user-issued cross-container stop with completed/failed
+                raw_status = str(res.get("status") or "failed").strip().lower()
+                if is_scan_cancelled(scan_id) and raw_status != "stopped":
+                    raw_status = "stopped"
+                    if isinstance(res, dict):
+                        res["status"] = "stopped"
+                        res.setdefault("error_message", "تم إيقاف الفحص بواسطة المستخدم.")
+                if raw_status == "success":
+                    final_status = "completed"
+                    stage_status = "completed"
+                    tool_stat = "success"
+                    has_err = False
+                    log_msg = f"اكتمل تنفيذ أداة {tool_clean} بنجاح."
+                elif raw_status == "partial":
+                    final_status = "partial"
+                    stage_status = "partial"
+                    tool_stat = "partial"
+                    has_err = True
+                    log_msg = f"انتهى تنفيذ أداة {tool_clean} بشكل جزئي مع حفظ النتائج المتاحة."
+                elif raw_status == "stopped":
+                    final_status = "stopped"
+                    stage_status = "stopped"
+                    tool_stat = "stopped"
+                    has_err = False
+                    log_msg = f"تم إيقاف تنفيذ أداة {tool_clean} مع حفظ النتائج المتاحة."
+                elif raw_status in ("not_applicable", "skipped"):
+                    final_status = "skipped"
+                    stage_status = "skipped"
+                    tool_stat = raw_status
+                    has_err = False
+                    log_msg = f"أداة {tool_clean} غير منطبقة على نوع الهدف وتم تخطيها ({res.get('reason') or raw_status})."
+                elif raw_status in ("unsupported", "blocked"):
+                    final_status = raw_status
+                    stage_status = raw_status
+                    tool_stat = raw_status
+                    has_err = True
+                    log_msg = f"تعذر تشغيل أداة {tool_clean} ({raw_status}): {res.get('reason') or res.get('error_code') or raw_status}"
+                else:
+                    final_status = "failed"
+                    stage_status = "failed"
+                    tool_stat = "failed"
+                    has_err = True
+                    log_msg = res.get("error_message") or res.get("reason") or f"انتهى تنفيذ أداة {tool_clean} بحالة فشل."
 
-        # Save results and 7-state template_lifecycle atomically in status.json
-        status_file = os.path.join(session_dir, "status.json")
-        try:
-            if os.path.exists(status_file):
-                with open(status_file, "r", encoding="utf-8") as sf:
-                    s_dict = json.load(sf)
-                s_dict["results"] = res
-                if isinstance(res.get("template_lifecycle"), dict):
-                    s_dict["template_lifecycle"] = res["template_lifecycle"]
-                atomic_write_json(
-                    status_file,
-                    s_dict,
-                    indent=2,
-                    ensure_ascii=False,
-                    prefix=".status.",
-                    suffix=".tmp",
+                # Save results and 7-state template_lifecycle atomically in status.json
+                status_file = os.path.join(session_dir, "status.json")
+                try:
+                    if os.path.exists(status_file):
+                        with open(status_file, "r", encoding="utf-8") as sf:
+                            s_dict = json.load(sf)
+                        s_dict["results"] = res
+                        if isinstance(res.get("template_lifecycle"), dict):
+                            s_dict["template_lifecycle"] = res["template_lifecycle"]
+                        atomic_write_json(
+                            status_file,
+                            s_dict,
+                            indent=2,
+                            ensure_ascii=False,
+                            prefix=".status.",
+                            suffix=".tmp",
+                        )
+                except Exception:
+                    pass
+
+                # Persist standalone results atomically into PostgreSQL under the authoritative DB owner (IAM.2.6)
+                try:
+                    with SessionLocal() as db:
+                        persist_standalone_results_to_db(
+                            db,
+                            scan_id=scan_id,
+                            owner_id=owner_id,
+                            tool_name=tool_clean,
+                            results=res if isinstance(res, dict) else {},
+                            final_status=final_status,
+                        )
+                except Exception as db_err:
+                    logger.warning("[Celery Worker] DB persistence warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
+                update_status(
+                    scan_id,
+                    status=final_status,
+                    stage=stage_status,
+                    tool=tool_clean,
+                    progress=100,
+                    is_completed=True,
+                    has_error=has_err,
+                    error=(res.get("error_message") or res.get("reason")) if has_err else None,
+                    tool_status={tool_clean: tool_stat},
+                    log_message=log_msg,
                 )
-        except Exception:
-            pass
-
-        # Persist standalone results atomically into PostgreSQL under the authoritative DB owner (IAM.2.6)
-        try:
-            with SessionLocal() as db:
-                persist_standalone_results_to_db(
-                    db,
-                    scan_id=scan_id,
-                    owner_id=owner_id,
-                    tool_name=tool_clean,
-                    results=res if isinstance(res, dict) else {},
-                    final_status=final_status,
+                attempt_terminal = (
+                    "completed"
+                    if final_status in ("completed", "skipped")
+                    else ("cancelled" if final_status == "stopped" else final_status)
                 )
-        except Exception as db_err:
-            logger.warning("[Celery Worker] DB persistence warning for standalone %s %s: %s", tool_clean, scan_id, db_err)
-        update_status(
-            scan_id,
-            status=final_status,
-            stage=stage_status,
-            tool=tool_clean,
-            progress=100,
-            is_completed=True,
-            has_error=has_err,
-            error=(res.get("error_message") or res.get("reason")) if has_err else None,
-            tool_status={tool_clean: tool_stat},
-            log_message=log_msg,
-        )
-        # IAM.2.7: Return minimal non-sensitive status metadata to Celery result backend
-        # (full scan findings/assets remain safely stored in server-side session storage + PostgreSQL).
-        return {
-            "status": raw_status,
-            "final_status": final_status,
-            "scan_id": scan_id,
-            "tool": tool_clean,
-        }
-    except ScanCancelledException:
-        logger.info("[Celery Worker] Standalone tool %s for %s stopped by user.", tool_clean, scan_id)
-        update_status(
-            scan_id,
-            status="stopped",
-            stage="stopped",
-            tool=tool_clean,
-            progress=100,
-            is_completed=True,
-            has_error=False,
-            error=None,
-            tool_status={tool_clean: "stopped"},
-            log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} بواسطة المستخدم.",
-        )
-        try:
-            with SessionLocal() as db:
-                complete_scan_session(db, scan_id, status="stopped")
-        except Exception:
-            pass
-        return {
-            "tool": tool_clean,
-            "status": "stopped",
-            "scan_id": scan_id,
-            "target": str(clean_target),
-            "total_findings": 0,
-            "findings": [],
-            "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
-        }
-    except Exception as e:
-        logger.error("[Celery Worker] Error executing standalone tool %s for %s: %s", tool_clean, scan_id, e)
-        update_status(
-            scan_id,
-            status="failed",
-            stage="failed",
-            tool=tool_clean,
-            progress=100,
-            is_completed=True,
-            has_error=True,
-            error=str(e),
-            log_message=f"حدث استثناء أثناء تشغيل أداة {tool_clean}: {str(e)}"
-        )
-        raise e
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    standalone_identity.attempt_id,
+                    attempt_terminal,
+                    reason=(res.get("error_message") or res.get("reason")) if has_err else None,
+                )
+                # IAM.2.7: Return minimal non-sensitive status metadata to Celery result backend
+                # (full scan findings/assets remain safely stored in server-side session storage + PostgreSQL).
+                return {
+                    "status": raw_status,
+                    "final_status": final_status,
+                    "scan_id": scan_id,
+                    "tool": tool_clean,
+                }
+            except ScanCancelledException:
+                logger.info("[Celery Worker] Standalone tool %s for %s stopped by user.", tool_clean, scan_id)
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    standalone_identity.attempt_id,
+                    "cancelled",
+                    reason="user_cancelled",
+                )
+                update_status(
+                    scan_id,
+                    status="stopped",
+                    stage="stopped",
+                    tool=tool_clean,
+                    progress=100,
+                    is_completed=True,
+                    has_error=False,
+                    error=None,
+                    tool_status={tool_clean: "stopped"},
+                    log_message=f"🛑 تم إيقاف تنفيذ أداة {tool_clean} بواسطة المستخدم.",
+                )
+                try:
+                    with SessionLocal() as db:
+                        complete_scan_session(db, scan_id, status="stopped")
+                except Exception:
+                    pass
+                return {
+                    "tool": tool_clean,
+                    "status": "stopped",
+                    "scan_id": scan_id,
+                    "target": str(clean_target),
+                    "total_findings": 0,
+                    "findings": [],
+                    "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
+                }
+            except Exception as e:
+                logger.error("[Celery Worker] Error executing standalone tool %s for %s: %s", tool_clean, scan_id, e)
+                ExecutionManifestStore.mark_attempt_status(
+                    session_dir,
+                    standalone_identity.attempt_id,
+                    "failed",
+                    reason=str(e),
+                )
+                update_status(
+                    scan_id,
+                    status="failed",
+                    stage="failed",
+                    tool=tool_clean,
+                    progress=100,
+                    is_completed=True,
+                    has_error=True,
+                    error=str(e),
+                    log_message=f"حدث استثناء أثناء تشغيل أداة {tool_clean}: {str(e)}"
+                )
+                raise e
+    finally:
+        clear_active_execution_context(scan_id)
 
 
 # ---------------------------------------------------------------------------
