@@ -189,6 +189,7 @@ def classify_canonical_vs_redirect_targets(
         }
 
     records_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    redirect_graph: Dict[str, List[str]] = {}
     for rec in active_records:
         if not isinstance(rec, dict):
             continue
@@ -196,8 +197,26 @@ def classify_canonical_vs_redirect_targets(
         if not rec_u:
             continue
         k = _normalize_origin_key(rec_u)
+        dk = _dedup_host_scheme_origin(rec_u)
         if k:
             records_by_key.setdefault(k, []).append(rec)
+        # Collect candidate redirect edges from location, redirect_url, and final_url
+        dest_candidates: List[str] = []
+        for field in ("location", "redirect_url", "final_url"):
+            raw_d = str(rec.get(field) or "").strip()
+            if not raw_d:
+                continue
+            d_orig = _dedup_host_scheme_origin(raw_d)
+            if d_orig and d_orig not in dest_candidates:
+                dest_candidates.append(d_orig)
+        if dest_candidates:
+            for src_key in (k, dk):
+                if not src_key:
+                    continue
+                edges = redirect_graph.setdefault(src_key, [])
+                for d_orig in dest_candidates:
+                    if d_orig != src_key and d_orig not in edges:
+                        edges.append(d_orig)
 
     live_canonical: List[str] = []
     pure_redirects: List[Tuple[str, str]] = []
@@ -237,7 +256,7 @@ def classify_canonical_vs_redirect_targets(
                 or is_chain_http_to_https
                 or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
             )
-            dest_raw = str(rec.get("final_url") or rec.get("redirect_url") or rec.get("location") or "").strip()
+            dest_raw = str(rec.get("location") or rec.get("redirect_url") or rec.get("final_url") or "").strip()
             dest_orig = _dedup_host_scheme_origin(dest_raw) if dest_raw else ""
 
             if not is_redir:
@@ -254,6 +273,54 @@ def classify_canonical_vs_redirect_targets(
                 redirect_destinations[orig] = best_dest
 
     live_keys: Set[str] = {_dedup_host_scheme_origin(o) for o in live_canonical}
+
+    def _resolve_multihop_dest(start_orig: str, direct_dest: str, max_hops: int = 6) -> str:
+        """Follows redirect edges transitively (cycle-safe), preferring any reachable live origin."""
+        start_norm = _normalize_origin_key(start_orig)
+        start_dedup = _dedup_host_scheme_origin(start_orig)
+        visited: Set[str] = set()
+        if start_norm:
+            visited.add(start_norm)
+        if start_dedup:
+            visited.add(start_dedup)
+
+        queue: List[Tuple[str, int]] = []
+        if direct_dest:
+            queue.append((direct_dest, 1))
+            visited.add(direct_dest)
+        for src_k in (start_norm, start_dedup):
+            for nxt in redirect_graph.get(src_k, []):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, 1))
+
+        terminal_dest = direct_dest
+        reached_leaf = False
+        while queue:
+            curr, depth = queue.pop(0)
+            if curr in live_keys:
+                return curr
+            if depth >= max_hops:
+                continue
+            next_edges = redirect_graph.get(curr, [])
+            if not next_edges:
+                terminal_dest = curr
+                reached_leaf = True
+                continue
+            expanded = False
+            for nxt in next_edges:
+                if nxt in live_keys:
+                    return nxt
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, depth + 1))
+                    expanded = True
+            if not expanded:
+                terminal_dest = curr
+        if not reached_leaf and visited:
+            return min(visited)
+        return terminal_dest
+
     redundant_redirects: List[str] = []
     unfollowed_redirects: List[str] = []
     seen_redirect_dests: Set[str] = set()
@@ -265,11 +332,14 @@ def classify_canonical_vs_redirect_targets(
     )
 
     for redir_orig, dest_orig in pure_redirects_sorted:
-        if dest_orig and dest_orig in live_keys:
+        resolved_dest = _resolve_multihop_dest(redir_orig, dest_orig)
+        if resolved_dest:
+            redirect_destinations[redir_orig] = resolved_dest
+        if resolved_dest and resolved_dest in live_keys:
             redundant_redirects.append(redir_orig)
         else:
             # Avoid running duplicate tests across http://, https://, http://:443 -> same redirect destination
-            dedup_token = dest_orig or _dedup_host_scheme_origin(redir_orig)
+            dedup_token = resolved_dest or _dedup_host_scheme_origin(redir_orig)
             if dedup_token in seen_redirect_dests:
                 redundant_redirects.append(redir_orig)
             else:

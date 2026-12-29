@@ -174,11 +174,20 @@ function mapStatusToStages(
     ? scanFindings.filter((f) => f.sources.some((s) => s.toLowerCase().includes('wapiti'))).length
     : Number(stats.wapiti_preliminary_findings_count ?? 0);
 
+  const vulnCompleteSet = new Set(['success', 'empty', 'completed', 'skipped', 'not_applicable']);
+
   return SEQUENTIAL_STAGES_TEMPLATE.map((tpl) => {
     const tStat = (toolStatuses[tpl.key] || '').toLowerCase().trim();
     let status: ScanStageItem['status'] = 'Pending';
 
     if (doneSet.has(tStat)) status = 'Completed';
+    else if (
+      tpl.key === 'normalizer' &&
+      partialSet.has(tStat) &&
+      isPartialScan &&
+      vulnCompleteSet.has(nucleiStat) &&
+      vulnCompleteSet.has(wapitiStat)
+    ) status = 'Completed';
     else if (partialSet.has(tStat)) status = 'Partial';
     else if (naSet.has(tStat)) status = 'Not Applicable';
     else if (tStat === 'skipped') status = 'Skipped';
