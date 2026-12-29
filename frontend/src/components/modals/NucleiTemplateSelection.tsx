@@ -66,51 +66,6 @@ export const NUCLEI_CATALOG_ITEMS: NucleiTemplateItem[] = [
     requirements: ['HTTP target URL'],
   },
   {
-    templateId: 'ldap-injection-probe',
-    name: 'LDAP Injection Detection',
-    severity: 'high',
-    protocols: ['http'],
-    tags: ['ldap', 'injection'],
-    cveIds: [],
-    securityStatus: 'Safe',
-    sequentialEligible: true,
-    independentEligible: true,
-    engineValidationStatus: 'Validated',
-    description: 'Probes directory query parameters for unescaped LDAP filter injection.',
-    references: ['https://owasp.org/www-community/attacks/LDAP_Injection'],
-    requirements: ['HTTP target URL'],
-  },
-  {
-    templateId: 'headless-dom-xss',
-    name: 'Headless Browser DOM XSS Check',
-    severity: 'high',
-    protocols: ['headless'],
-    tags: ['browser', 'headless', 'xss', 'injection'],
-    cveIds: [],
-    securityStatus: 'Review',
-    sequentialEligible: false,
-    independentEligible: true,
-    engineValidationStatus: 'Requires Headless',
-    description: 'Executes headless Chromium runtime to inspect client-side DOM XSS sinks.',
-    references: ['https://owasp.org/www-community/attacks/DOM_Based_XSS'],
-    requirements: ['Headless browser runtime enabled'],
-  },
-  {
-    templateId: 'weak-tls-cipher',
-    name: 'Deprecated SSL/TLS Cipher Suites',
-    severity: 'medium',
-    protocols: ['ssl'],
-    tags: ['ssl', 'tls', 'misconfig'],
-    cveIds: [],
-    securityStatus: 'Safe',
-    sequentialEligible: true,
-    independentEligible: true,
-    engineValidationStatus: 'Validated',
-    description: 'Checks TLS handshakes for deprecated SSLv3/TLS 1.0 and weak ciphers.',
-    references: ['https://ssl-config.mozilla.org/'],
-    requirements: ['HTTPS / TLS host'],
-  },
-  {
     templateId: 'http-security-headers',
     name: 'Missing HTTP Security Headers',
     severity: 'low',
@@ -123,51 +78,6 @@ export const NUCLEI_CATALOG_ITEMS: NucleiTemplateItem[] = [
     engineValidationStatus: 'Validated',
     description: 'Audits presence of HSTS, CSP, X-Frame-Options, and X-Content-Type-Options.',
     references: ['https://owasp.org/www-project-secure-headers/'],
-    requirements: ['HTTP target URL'],
-  },
-  {
-    templateId: 'swagger-api-detect',
-    name: 'Swagger / OpenAPI Documentation Exposure',
-    severity: 'info',
-    protocols: ['http'],
-    tags: ['api', 'swagger', 'exposure'],
-    cveIds: [],
-    securityStatus: 'Safe',
-    sequentialEligible: true,
-    independentEligible: true,
-    engineValidationStatus: 'Validated',
-    description: 'Detects publicly exposed Swagger UI and OpenAPI schema endpoints.',
-    references: ['https://swagger.io/'],
-    requirements: ['HTTP target URL'],
-  },
-  {
-    templateId: 'oast-blind-ssrf',
-    name: 'Blind SSRF (OAST Callback)',
-    severity: 'high',
-    protocols: ['http'],
-    tags: ['ssrf', 'injection', 'oast'],
-    cveIds: [],
-    securityStatus: 'Review',
-    sequentialEligible: false,
-    independentEligible: true,
-    engineValidationStatus: 'OAST Deferred',
-    description: 'Out-of-band SSRF detection requiring external Interactsh OAST server.',
-    references: ['https://owasp.org/www-community/attacks/Server_Side_Request_Forgery'],
-    requirements: ['OAST / Interactsh service (deferred in offline mode)'],
-  },
-  {
-    templateId: 'nginx-merge-slashes',
-    name: 'Nginx merge_slashes Normalization Check',
-    severity: 'unknown',
-    protocols: ['http'],
-    tags: ['nginx', 'misconfig'],
-    cveIds: [],
-    securityStatus: 'Safe',
-    sequentialEligible: true,
-    independentEligible: true,
-    engineValidationStatus: 'Validated',
-    description: 'Checks Nginx path normalization behavior.',
-    references: [],
     requirements: ['HTTP target URL'],
   },
 ];
@@ -236,6 +146,7 @@ interface NucleiTemplateSelectionProps {
   repositoryStatus?: 'Active' | 'Staging';
   repositoryVersion?: string;
   onVersionResolved?: (versionId: string, upstreamVersion: string) => void;
+  onRepoStatusResolved?: (status: 'Active' | 'Staging') => void;
   onReadinessChange?: (state: NucleiReadinessState) => void;
   onStartScan?: () => void;
 }
@@ -247,6 +158,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
   repositoryStatus = 'Active',
   repositoryVersion = 'v10.5.1',
   onVersionResolved,
+  onRepoStatusResolved,
   onReadinessChange,
 }) => {
   const [step, setStep] = useState<'available' | 'selected' | 'preview'>('available');
@@ -271,6 +183,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
   const [queryLoading, setQueryLoading] = useState(false);
   const [selectAllLoading, setSelectAllLoading] = useState(false);
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [drawerTemplate, setDrawerTemplate] = useState<NucleiTemplateItem | null>(null);
 
   // Match Stats panel
@@ -339,12 +252,17 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
       .then((f) => {
         if (!active) return;
         if (f.version_id) setLiveVersionId(f.version_id);
-        if (f.upstream_version) setLiveRepoVersion(f.upstream_version);
+        if (f.upstream_version || f.version_id) {
+          setLiveRepoVersion(f.upstream_version || f.version_id);
+        }
         if (f.version_id && onVersionResolved) {
           onVersionResolved(f.version_id, f.upstream_version || repositoryVersion);
         }
         if (f.repository_status) {
-          setLiveRepoStatus(f.repository_status.toLowerCase() === 'staging' ? 'Staging' : 'Active');
+          const nextStatus =
+            f.repository_status.toLowerCase() === 'staging' ? 'Staging' : 'Active';
+          setLiveRepoStatus(nextStatus);
+          onRepoStatusResolved?.(nextStatus);
         }
         if (Array.isArray(f.top_tags) && f.top_tags.length > 0) {
           const parsed = f.top_tags
@@ -364,12 +282,13 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
         }
       })
       .catch(() => {
-        // Fallback to local catalog if backend catalog is not synced yet
+        if (!active) return;
+        setCatalogError('Catalog filters unavailable from backend API.');
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [onRepoStatusResolved]);
 
   // Reset to page 1 when filters, sort, or page size change
   useEffect(() => {
@@ -478,6 +397,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               setBackendTotalAvailable((prev) => prev ?? res.total_matching);
             }
           }
+          setCatalogError(null);
         })
         .catch(() => {
           // Keep local catalog fallback if query endpoint is unavailable
@@ -576,9 +496,9 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             (protocolFilter === 'ssl' && p.toLowerCase() === 'ssl/tls')
         );
       const mSev = severityFilter === 'all' || tpl.severity === severityFilter;
-      const mHeadless = !excludeHeadless || !tpl.requiresHeadless && tpl.engineValidationStatus !== 'Requires Headless';
-      const mOast = !excludeOast || !tpl.requiresInteractsh && tpl.engineValidationStatus !== 'OAST Deferred';
-      const mAuth = !excludeAuth || !tpl.requiresAuthentication && tpl.engineValidationStatus !== 'Auth Required';
+      const mHeadless = !excludeHeadless || (!tpl.requiresHeadless && tpl.engineValidationStatus !== 'Requires Headless');
+      const mOast = !excludeOast || (!tpl.requiresInteractsh && tpl.engineValidationStatus !== 'OAST Deferred');
+      const mAuth = !excludeAuth || (!tpl.requiresAuthentication && tpl.engineValidationStatus !== 'Auth Required');
       const mVars = !excludeVars || !tpl.requiresVariables;
       return mId && mName && mCve && mTag && mProto && mSev && mHeadless && mOast && mAuth && mVars;
     });
@@ -820,24 +740,25 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
   const previewVerifiedReadyCount = previewData?.target_evaluation?.summary.ready_count ?? 0;
 
   return (
-    <div className="enterprise-card p-4 space-y-4">
+    <div className="bento-card p-4 space-y-4">
       {/* Catalog Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1E293B]">
         <div>
-          <div className="text-sm font-bold text-[#0F1E36] flex items-center gap-2">
-            <Filter className="w-4 h-4 text-[#2563EB]" />
+          <div className="text-sm font-bold text-white flex items-center gap-2">
+            <Filter className="w-4 h-4 text-[#38BDF8]" />
             <span>Nuclei Template Selection — Guided 3-Step Workflow</span>
           </div>
-          <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2">
+          <div className="text-[11px] text-slate-400 mt-1 flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1">
-              <Database className="w-3 h-3 text-[#2563EB]" />
-              Repository: <strong className="tabular-tech text-[#0F1E36]">{liveRepoVersion}</strong>
+              <Database className="w-3.5 h-3.5 text-[#3B82F6]" />
+              Repository:{' '}
+              <strong className="tabular-tech text-slate-200">{liveRepoVersion}</strong>
             </span>
             <span
-              className={`px-1.5 py-0.5 rounded-[4px] text-[10px] font-bold border ${
+              className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
                 liveRepoStatus === 'Active'
-                  ? 'bg-green-50 text-[#16A34A] border-green-200'
-                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                  ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35'
+                  : 'bg-[#EAB308]/15 text-[#FACC15] border-[#EAB308]/35'
               }`}
             >
               {liveRepoStatus}
@@ -845,33 +766,35 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
         </div>
 
-        {/* 3 Metric Boxes: Selected / Matching / Available */}
+        {/* Dynamic Server Counts */}
         <div className="flex items-center gap-2 text-xs">
-          <div className="px-3 py-1.5 rounded-[4px] bg-blue-50 border border-blue-200 text-center">
-            <div className="text-[10px] text-slate-500">Selected</div>
-            <div className="tabular-tech font-bold text-[#2563EB]">{selectedIds.length}</div>
+          <div className="px-3 py-1.5 rounded-lg bg-[#152238] border border-[#3B82F6]/40 text-center">
+            <div className="text-[10px] text-slate-400">Selected</div>
+            <div className="tabular-tech font-bold text-[#38BDF8]">{selectedIds.length}</div>
           </div>
-          <div className="px-3 py-1.5 rounded-[4px] bg-slate-50 border border-[#E2E8F0] text-center">
-            <div className="text-[10px] text-slate-500">Matching</div>
-            <div className="tabular-tech font-bold text-[#0F1E36]">{matchingCount}</div>
+          <div className="px-3 py-1.5 rounded-lg bg-[#0D1321] border border-[#1E293B] text-center">
+            <div className="text-[10px] text-slate-400">Matching</div>
+            <div className="tabular-tech font-bold text-white">{matchingCount}</div>
           </div>
-          <div className="px-3 py-1.5 rounded-[4px] bg-green-50 border border-green-200 text-center">
-            <div className="text-[10px] text-slate-500">Available</div>
-            <div className="tabular-tech font-bold text-[#16A34A]">{availableCount}</div>
+          <div className="px-3 py-1.5 rounded-lg bg-[#10B981]/10 border border-[#10B981]/30 text-center">
+            <div className="text-[10px] text-slate-400">Available</div>
+            <div className="tabular-tech font-bold text-[#34D399]">{availableCount}</div>
           </div>
         </div>
       </div>
 
       {/* Staging Only Warning */}
       {liveRepoStatus === 'Staging' && (
-        <div className="p-2.5 rounded-[4px] bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>Staging Only: This repository version is for preview only. Execution is blocked until published.</span>
+        <div className="p-3 rounded-lg bg-[#EAB308]/10 border border-[#EAB308]/35 text-[#FDE68A] text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-[#EAB308] shrink-0" />
+          <span>
+            Staging Only: This repository version is available for catalog preview only. Start Scan is disabled until an Active version is published.
+          </span>
         </div>
       )}
 
-      {/* Guided 3-Step Stepper Bar */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+      {/* Guided 3-Step Stepper Bar (Dark Bento) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
         {(
           [
             {
@@ -910,28 +833,28 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               type="button"
               disabled={st.disabled}
               onClick={() => goToStep(st.id)}
-              className={`p-2.5 rounded-[6px] border text-left transition-colors flex items-center gap-2.5 disabled:opacity-45 disabled:cursor-not-allowed ${
+              className={`p-3 rounded-xl border text-left transition-all flex items-center gap-2.5 disabled:opacity-45 disabled:cursor-not-allowed ${
                 isCurrent
-                  ? 'bg-[#0F1E36] text-white border-[#2563EB]'
+                  ? 'bg-[#152238] text-white border-[#3B82F6]/65 shadow-[inset_0_0_18px_rgba(59,130,246,0.12)]'
                   : st.done
-                  ? 'bg-green-50/60 border-green-200 text-[#0F1E36] hover:bg-green-50'
-                  : 'bg-white border-[#E2E8F0] text-[#0F1E36] hover:bg-slate-50'
+                  ? 'bg-[#10B981]/10 border-[#10B981]/35 text-white hover:bg-[#10B981]/15'
+                  : 'bg-[#0D1321] border-[#1E293B] text-slate-300 hover:border-[#2A3A54]'
               }`}
             >
               <span
                 className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0 ${
                   isCurrent
-                    ? 'bg-[#2563EB] text-white'
+                    ? 'bg-[#3B82F6] text-white'
                     : st.done
-                    ? 'bg-[#16A34A] text-white'
-                    : 'bg-slate-200 text-slate-700'
+                    ? 'bg-[#10B981] text-white'
+                    : 'bg-[#1E293B] text-slate-300'
                 }`}
               >
                 {st.done ? '✓' : st.num}
               </span>
               <div className="min-w-0">
                 <div className="text-xs font-bold truncate">{st.title}</div>
-                <div className={`text-[10px] truncate ${isCurrent ? 'text-slate-300' : 'text-slate-500'}`}>
+                <div className={`text-[10px] truncate ${isCurrent ? 'text-slate-300' : 'text-slate-400'}`}>
                   {st.sub}
                 </div>
               </div>
@@ -943,11 +866,11 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
       {/* STEP 1: SELECT TEMPLATES */}
       {step === 'available' && (
         <div className="space-y-3">
-          {/* Structured 5-Row Filter Panel */}
-          <div className="p-3.5 rounded-[6px] bg-slate-50 border border-[#E2E8F0] space-y-3.5 text-xs">
-            {/* Row 1: Manual Search (3 Direct Lookup Inputs Side-by-Side) */}
-            <div className="space-y-2 pb-3 border-b border-[#E2E8F0]">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F1E36]">
+          {/* Structured 5-Row Filter Panel (Dark Bento) */}
+          <div className="p-3.5 rounded-xl bg-[#0D1321] border border-[#1E293B] space-y-3.5 text-xs">
+            {/* Row 1: Manual Search (3 Direct Lookup Inputs Side-by-Side with Grey Fill) */}
+            <div className="space-y-2 pb-3 border-b border-[#1E293B]">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                 <span>Manual Search (Direct Template Lookup)</span>
                 <InfoTip
                   title="Manual Search"
@@ -956,7 +879,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div className="space-y-1">
-                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                     <span>Template ID (Exact)</span>
                     <InfoTip
                       title="Template ID (Exact)"
@@ -968,11 +891,11 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                     value={idFilter}
                     onChange={(e) => setIdFilter(e.target.value)}
                     placeholder="e.g., http-missing-security-headers"
-                    className="tabular-tech w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+                    className="tabular-tech w-full px-2.5 py-1.5 text-xs bg-[#1E2636] border border-[#334155] rounded-lg text-white placeholder-slate-400 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                     <span>Template Name (Partial)</span>
                     <InfoTip
                       title="Template Name (Partial)"
@@ -986,12 +909,12 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                       value={nameFilter}
                       onChange={(e) => setNameFilter(e.target.value)}
                       placeholder="e.g., wordpress, sql injection..."
-                      className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#1E2636] border border-[#334155] rounded-lg text-white placeholder-slate-400 focus:outline-none focus:border-[#3B82F6]"
                     />
                   </div>
                 </div>
                 <div className="space-y-1">
-                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                     <span>CVE ID (Exact)</span>
                     <InfoTip
                       title="CVE ID (Exact)"
@@ -1004,16 +927,16 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                     value={cveFilter}
                     onChange={(e) => setCveFilter(e.target.value)}
                     placeholder="e.g., CVE-2021-41773"
-                    className="tabular-tech w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+                    className="tabular-tech w-full px-2.5 py-1.5 text-xs bg-[#1E2636] border border-[#334155] rounded-lg text-white placeholder-slate-400 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
               </div>
             </div>
 
             {/* Row 2: Catalog Tags & Protocol (2 Fields Side-by-Side) */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-3 border-b border-[#E2E8F0]">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-3 border-b border-[#1E293B]">
               <div className="space-y-1">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Catalog Tags</span>
                   <InfoTip
                     title="Catalog Tags (All 8,438 Tags)"
@@ -1028,14 +951,14 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                       setTagsModalPage(1);
                       setTagsModalOpen(true);
                     }}
-                    className={`flex-1 px-2.5 py-1.5 text-xs border rounded-[4px] bg-white hover:border-[#2563EB] flex items-center justify-between gap-1.5 text-left transition-colors ${
+                    className={`flex-1 px-2.5 py-1.5 text-xs border rounded-lg bg-[#090D16] hover:border-[#3B82F6] flex items-center justify-between gap-1.5 text-left transition-colors ${
                       tagFilter !== 'all'
-                        ? 'border-[#2563EB] text-[#2563EB] font-semibold'
-                        : 'border-[#E2E8F0] text-slate-700'
+                        ? 'border-[#3B82F6] text-[#38BDF8] font-semibold'
+                        : 'border-[#1E293B] text-slate-200'
                     }`}
                   >
                     <span className="inline-flex items-center gap-1.5 truncate">
-                      <Tag className="w-3 h-3 text-[#2563EB] shrink-0" />
+                      <Tag className="w-3 h-3 text-[#38BDF8] shrink-0" />
                       <span className="truncate">
                         {tagFilter !== 'all'
                           ? `Tag: ${tagFilter}`
@@ -1048,7 +971,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                     <button
                       type="button"
                       onClick={() => setTagFilter('all')}
-                      className="ml-1.5 px-2.5 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-red-50 hover:text-[#DC2626] text-slate-500 text-xs font-bold"
+                      className="ml-1.5 px-2.5 border border-[#1E293B] rounded-lg bg-[#090D16] hover:bg-[#EF4444]/20 hover:text-[#F87171] text-slate-400 text-xs font-bold"
                       title="Clear tag filter"
                     >
                       ×
@@ -1058,7 +981,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
 
               <div className="space-y-1">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Protocol</span>
                   <InfoTip
                     title="Template Protocol"
@@ -1069,7 +992,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 <select
                   value={protocolFilter}
                   onChange={(e) => setProtocolFilter(e.target.value)}
-                  className="w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
                 >
                   <option value="all">All Protocols ({liveProtocols.length})</option>
                   {liveProtocols.map((proto) => (
@@ -1082,9 +1005,9 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             </div>
 
             {/* Row 3: Severity, Sort Order & Rows Per Page (3 Fields Side-by-Side) */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pb-3 border-b border-[#E2E8F0]">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pb-3 border-b border-[#1E293B]">
               <div className="space-y-1">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Severity</span>
                   <InfoTip
                     title="Severity Filter"
@@ -1094,7 +1017,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 <select
                   value={severityFilter}
                   onChange={(e) => setSeverityFilter(e.target.value as 'all' | SeverityLevel)}
-                  className="w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
                 >
                   <option value="all">All Severities</option>
                   <option value="critical">Critical</option>
@@ -1107,7 +1030,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
 
               <div className="space-y-1">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Sort Order</span>
                   <InfoTip
                     title="Catalog Sort Order"
@@ -1117,7 +1040,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 <select
                   value={sortBy}
                   onChange={(e) => setSortBy(e.target.value as 'severity' | 'template_id' | 'name')}
-                  className="w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
                 >
                   <option value="severity">Sort: Severity</option>
                   <option value="template_id">Sort: Template ID</option>
@@ -1126,7 +1049,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
 
               <div className="space-y-1">
-                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Rows Per Page</span>
                   <InfoTip
                     title="Table Rows Per Page"
@@ -1137,7 +1060,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 <select
                   value={pageSize}
                   onChange={(e) => setPageSize(Number(e.target.value) as 25 | 50 | 100)}
-                  className="w-full px-2.5 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
                 >
                   <option value={25}>25 / page</option>
                   <option value={50}>50 / page</option>
@@ -1146,9 +1069,9 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
             </div>
 
-            {/* Row 4: Requirement Exclusions & Match Stats (Unified Section Heading) */}
-            <div className="space-y-2 pb-3 border-b border-[#E2E8F0]">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F1E36]">
+            {/* Row 4: Requirement Exclusions & Match Stats */}
+            <div className="space-y-2 pb-3 border-b border-[#1E293B]">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                 <span>Requirement Exclusions &amp; Match Statistics</span>
                 <InfoTip
                   title="Requirement Exclusions & Match Stats"
@@ -1156,49 +1079,49 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-[#E2E8F0] bg-white cursor-pointer select-none">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#090D16] text-slate-200 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={excludeHeadless}
                     onChange={(e) => setExcludeHeadless(e.target.checked)}
-                    className="accent-[#2563EB]"
+                    className="accent-[#3B82F6]"
                   />
                   <span>Exclude Headless</span>
                 </label>
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-[#E2E8F0] bg-white cursor-pointer select-none">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#090D16] text-slate-200 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={excludeOast}
                     onChange={(e) => setExcludeOast(e.target.checked)}
-                    className="accent-[#2563EB]"
+                    className="accent-[#3B82F6]"
                   />
                   <span>Exclude OAST / Interactsh</span>
                 </label>
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-[#E2E8F0] bg-white cursor-pointer select-none">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#090D16] text-slate-200 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={excludeAuth}
                     onChange={(e) => setExcludeAuth(e.target.checked)}
-                    className="accent-[#2563EB]"
+                    className="accent-[#3B82F6]"
                   />
                   <span>Exclude Auth</span>
                 </label>
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[4px] border border-[#E2E8F0] bg-white cursor-pointer select-none">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#1E293B] bg-[#090D16] text-slate-200 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={excludeVars}
                     onChange={(e) => setExcludeVars(e.target.checked)}
-                    className="accent-[#2563EB]"
+                    className="accent-[#3B82F6]"
                   />
                   <span>Exclude Variables</span>
                 </label>
                 <button
                   type="button"
                   onClick={() => setShowStats((v) => !v)}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] border flex items-center gap-1.5 transition-colors ${
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors ${
                     showStats
-                      ? 'bg-blue-50 text-[#2563EB] border-blue-300'
-                      : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-100'
+                      ? 'bg-[#152238] text-[#38BDF8] border-[#3B82F6]/50'
+                      : 'bg-[#090D16] text-slate-300 border-[#1E293B] hover:text-white'
                   }`}
                 >
                   <BarChart3 className="w-3.5 h-3.5" />
@@ -1207,40 +1130,41 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               </div>
 
               {showStats && (
-                <div className="pt-2 border-t border-[#E2E8F0] space-y-1.5 text-[11px]">
+                <div className="pt-2 border-t border-[#1E293B] space-y-1.5 text-[11px]">
                   {statsLoading ? (
-                    <div className="text-slate-500 inline-flex items-center gap-1">
-                      <Loader2 className="w-3 h-3 animate-spin" /> Loading matching statistics...
+                    <div className="text-slate-400 inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin text-[#38BDF8]" /> Loading matching statistics...
                     </div>
                   ) : statsData ? (
-                    <div className="flex flex-wrap items-center gap-3 text-slate-600">
+                    <div className="flex flex-wrap items-center gap-3 text-slate-300">
                       <span>
-                        <strong>Matching:</strong> <span className="tabular-tech">{statsData.total_matching}</span>
+                        <strong className="text-white">Matching:</strong>{' '}
+                        <span className="tabular-tech text-[#38BDF8]">{statsData.total_matching}</span>
                       </span>
                       <span className="inline-flex flex-wrap items-center gap-1">
-                        <strong>Severity:</strong>
+                        <strong className="text-white">Severity:</strong>
                         {Object.entries(statsData.by_severity).map(([k, v]) => (
-                          <span key={k} className="tabular-tech px-1.5 py-0.5 rounded bg-white border border-[#E2E8F0]">
+                          <span key={k} className="tabular-tech px-1.5 py-0.5 rounded bg-[#090D16] border border-[#1E293B]">
                             {k}: {v}
                           </span>
                         ))}
                       </span>
                       <span className="inline-flex flex-wrap items-center gap-1">
-                        <strong>Protocols:</strong>
+                        <strong className="text-white">Protocols:</strong>
                         {Object.entries(statsData.by_protocol).map(([k, v]) => (
-                          <span key={k} className="tabular-tech px-1.5 py-0.5 rounded bg-white border border-[#E2E8F0]">
+                          <span key={k} className="tabular-tech px-1.5 py-0.5 rounded bg-[#090D16] border border-[#1E293B]">
                             {formatProtocolLabel(k)}: {v}
                           </span>
                         ))}
                       </span>
                       <span>
-                        <strong>Requires:</strong> Headless ({statsData.requires_headless_count}) • OAST (
+                        <strong className="text-white">Requires:</strong> Headless ({statsData.requires_headless_count}) • OAST (
                         {statsData.requires_interactsh_count}) • Auth ({statsData.requires_authentication_count}) • Vars (
                         {statsData.requires_variables_count})
                       </span>
                     </div>
                   ) : (
-                    <div className="text-slate-500">Match statistics unavailable for current query.</div>
+                    <div className="text-slate-400">Match statistics unavailable for current query.</div>
                   )}
                 </div>
               )}
@@ -1248,8 +1172,8 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
 
             {/* Row 5: Quick Readiness Filter (Ready Now Only) & Clear Filters */}
             <div className="flex flex-wrap items-end justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
                   <span>Quick Readiness Filter</span>
                   <InfoTip
                     title="Ready Now Only (One-Click Shortcut)"
@@ -1260,10 +1184,10 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   <button
                     type="button"
                     onClick={handleToggleReadyNowShortcut}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-[4px] border flex items-center gap-1.5 transition-colors ${
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors ${
                       allReadyExcluded
-                        ? 'bg-emerald-50 text-[#16A34A] border-emerald-300'
-                        : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-100'
+                        ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/40'
+                        : 'bg-[#090D16] text-slate-200 border-[#1E293B] hover:text-white'
                     }`}
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -1286,7 +1210,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                       setExcludeVars(false);
                       setSelectionNotice(null);
                     }}
-                    className="px-3 py-1.5 text-xs font-medium border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-100 flex items-center gap-1.5"
+                    className="px-3 py-1.5 text-xs font-medium border border-[#1E293B] rounded-lg bg-[#090D16] text-slate-300 hover:text-white flex items-center gap-1.5"
                     title="Reset all search inputs, dropdown filters, and requirement exclusions"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
@@ -1298,12 +1222,12 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {/* Cumulative Selection Helper + Page / Bulk Selection Controls */}
-          <div className="p-2.5 rounded-[6px] bg-blue-50/70 border border-blue-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-start gap-1.5 text-[#0F1E36]">
-              <Info className="w-3.5 h-3.5 text-[#2563EB] shrink-0 mt-0.5" />
+          <div className="p-3 rounded-xl bg-[#152238]/75 border border-[#3B82F6]/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-start gap-1.5 text-slate-200">
+              <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0 mt-0.5" />
               <span>
-                <strong>Cumulative Selection:</strong> Filter templates, pick the current page or click{' '}
-                <strong>+ Add All Matching</strong>, then change filters to add more groups.
+                <strong className="text-white">Cumulative Selection:</strong> Filter templates, pick the current page or click{' '}
+                <strong className="text-white">+ Add All Matching</strong>, then change filters to add more groups.
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1311,7 +1235,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 type="button"
                 disabled={matchingTemplates.length === 0}
                 onClick={handleToggleCurrentPage}
-                className="px-2.5 py-1 text-xs font-semibold rounded-[4px] border border-[#E2E8F0] bg-white hover:bg-slate-50 text-[#0F1E36] disabled:opacity-40"
+                className="px-2.5 py-1 text-xs font-semibold rounded-md border border-[#1E293B] bg-[#0D1321] hover:text-white text-slate-200 disabled:opacity-40"
               >
                 {allPageSelected
                   ? `Deselect Page (${matchingTemplates.length})`
@@ -1321,7 +1245,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 type="button"
                 disabled={selectAllLoading || matchingCount === 0}
                 onClick={handleAddAllMatching}
-                className="px-2.5 py-1 text-xs font-semibold rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white disabled:opacity-50 inline-flex items-center gap-1"
+                className="px-2.5 py-1 text-xs font-semibold rounded-md bg-[#3B82F6] hover:bg-[#2563EB] text-white disabled:opacity-50 inline-flex items-center gap-1"
               >
                 {selectAllLoading ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
@@ -1338,9 +1262,9 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {selectionNotice && (
-            <div className="p-2 rounded-[4px] bg-emerald-50 border border-emerald-200 text-xs text-[#0F1E36] flex items-center justify-between">
+            <div className="p-2.5 rounded-lg bg-[#10B981]/10 border border-[#10B981]/35 text-xs text-[#34D399] flex items-center justify-between">
               <span>{selectionNotice}</span>
-              <button type="button" onClick={() => setSelectionNotice(null)} className="text-slate-500">
+              <button type="button" onClick={() => setSelectionNotice(null)} className="text-slate-400 hover:text-white">
                 ×
               </button>
             </div>
@@ -1348,16 +1272,16 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
 
           {/* Table Meta Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-slate-500">
+            <span className="text-slate-400">
               {queryLoading ? (
                 <span className="inline-flex items-center gap-1">
-                  <Loader2 className="w-3 h-3 animate-spin" /> Loading catalog page...
+                  <Loader2 className="w-3 h-3 animate-spin text-[#38BDF8]" /> Loading catalog page...
                 </span>
               ) : (
                 <span>
-                  Showing <strong className="tabular-tech text-[#0F1E36]">{matchingTemplates.length}</strong> row(s) — Page{' '}
-                  <strong className="tabular-tech text-[#0F1E36]">{page}</strong> of{' '}
-                  <strong className="tabular-tech text-[#0F1E36]">{totalPages}</strong> ({matchingCount.toLocaleString()} matching)
+                  Showing <strong className="tabular-tech text-white">{matchingTemplates.length}</strong> row(s) — Page{' '}
+                  <strong className="tabular-tech text-white">{page}</strong> of{' '}
+                  <strong className="tabular-tech text-white">{totalPages}</strong> ({matchingCount.toLocaleString()} matching)
                 </span>
               )}
             </span>
@@ -1369,7 +1293,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   invalidateReadiness();
                   setSelectionNotice('Cleared all selected templates.');
                 }}
-                className="text-[#DC2626] hover:underline font-semibold inline-flex items-center gap-1"
+                className="text-[#F87171] hover:text-red-300 font-semibold inline-flex items-center gap-1"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>Clear All Selected ({selectedIds.length})</span>
@@ -1378,72 +1302,87 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {/* Catalog Table with Master Page Select Checkbox */}
-          <div className="overflow-x-auto border border-[#E2E8F0] rounded-[6px]">
+          <div className="overflow-x-auto border border-[#1E293B] rounded-xl">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-bold text-slate-600">
-                  <th className="py-2 px-3 w-10 text-center">
+                <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
+                  <th className="py-2.5 px-3 w-10 text-center">
                     <input
                       ref={masterCheckboxRef}
                       type="checkbox"
                       checked={allPageSelected}
                       disabled={matchingTemplates.length === 0}
                       onChange={handleToggleCurrentPage}
-                      className="accent-[#2563EB] w-3.5 h-3.5 cursor-pointer"
+                      className="accent-[#3B82F6] w-3.5 h-3.5 cursor-pointer"
                       title="Select or deselect all templates visible on this page"
                     />
                   </th>
-                  <th className="py-2 px-3">Template ID</th>
-                  <th className="py-2 px-3">Name</th>
-                  <th className="py-2 px-3">Severity</th>
-                  <th className="py-2 px-3">Protocols</th>
-                  <th className="py-2 px-3">Tags</th>
-                  <th className="py-2 px-3">CVE IDs</th>
-                  <th className="py-2 px-3 text-center">Details</th>
+                  <th className="py-2.5 px-3">Template ID</th>
+                  <th className="py-2.5 px-3">Name</th>
+                  <th className="py-2.5 px-3">Severity</th>
+                  <th className="py-2.5 px-3">Protocols</th>
+                  <th className="py-2.5 px-3">Tags</th>
+                  <th className="py-2.5 px-3">CVE IDs</th>
+                  <th className="py-2.5 px-3 text-center">Details</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
-                {matchingTemplates.length === 0 ? (
+              <tbody className="divide-y divide-[#1E293B]/75 text-xs">
+                {queryLoading && matchingTemplates.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-6 text-center text-slate-500">
-                      No Matches: Adjust filters to view eligible templates.
+                    <td colSpan={8} className="py-8 text-center text-slate-400">
+                      <span className="inline-flex items-center gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-[#38BDF8]" />
+                        <span>Loading eligible templates from catalog...</span>
+                      </span>
+                    </td>
+                  </tr>
+                ) : catalogError && matchingTemplates.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-[#F87171]">
+                      {catalogError}
+                    </td>
+                  </tr>
+                ) : matchingTemplates.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-slate-400">
+                      No Matches: Adjust search filters to view eligible independent templates.
                     </td>
                   </tr>
                 ) : (
                   matchingTemplates.map((tpl) => (
-                    <tr key={tpl.templateId} className="hover:bg-slate-50">
-                      <td className="py-2 px-3 text-center">
+                    <tr key={tpl.templateId} className="hover:bg-[#162033]/75 transition-colors">
+                      <td className="py-2.5 px-3 text-center">
                         <input
                           type="checkbox"
                           checked={selectedIdSet.has(tpl.templateId)}
                           onChange={() => toggleId(tpl.templateId)}
-                          className="accent-[#2563EB] w-3.5 h-3.5 cursor-pointer"
+                          className="accent-[#3B82F6] w-3.5 h-3.5 cursor-pointer"
                         />
                       </td>
-                      <td className="py-2 px-3 tabular-tech font-semibold text-[#0F1E36]">
+                      <td className="py-2.5 px-3 tabular-tech font-semibold text-slate-100">
                         {tpl.templateId}
                       </td>
-                      <td className="py-2 px-3 font-medium">{tpl.name}</td>
-                      <td className="py-2 px-3">
+                      <td className="py-2.5 px-3 font-medium text-slate-200">{tpl.name}</td>
+                      <td className="py-2.5 px-3">
                         <SeverityBadge severity={tpl.severity} />
                       </td>
-                      <td className="py-2 px-3 tabular-tech uppercase text-[11px]">
+                      <td className="py-2.5 px-3 tabular-tech uppercase text-[11px] text-slate-300">
                         {tpl.protocols.join(', ')}
                       </td>
-                      <td className="py-2 px-3 tabular-tech text-[11px] text-slate-500">
-                        {tpl.tags.join(', ')}
+                      <td className="py-2.5 px-3 tabular-tech text-[11px] text-slate-400 max-w-[180px] truncate">
+                        {tpl.tags.join(', ') || '—'}
                       </td>
-                      <td className="py-2 px-3 tabular-tech text-[11px] text-[#2563EB] whitespace-nowrap">
+                      <td className="py-2.5 px-3 tabular-tech text-[11px] text-[#38BDF8] whitespace-nowrap">
                         {tpl.cveIds.length > 0 ? tpl.cveIds.join(', ') : '—'}
                       </td>
-                      <td className="py-2 px-3 text-center">
+                      <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
                           onClick={() => setDrawerTemplate(tpl)}
-                          className="p-1 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-100"
-                          title="Template Details"
+                          className="p-1.5 bg-[#0D1321] border border-[#1E293B] rounded-md hover:border-[#3B82F6]/50 text-[#38BDF8]"
+                          title="View Template Details"
                         >
-                          <Eye className="w-3.5 h-3.5 text-[#2563EB]" />
+                          <Eye className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>
@@ -1454,7 +1393,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {/* Pagination + Step 1 -> Step 2 Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1E293B] text-xs">
             <div className="flex items-center gap-2">
               {totalPages > 1 && (
                 <>
@@ -1462,19 +1401,19 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                     type="button"
                     disabled={page <= 1 || queryLoading}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                    className="px-2.5 py-1 rounded-md bg-[#0D1321] border border-[#1E293B] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     <span>Previous</span>
                   </button>
-                  <span className="tabular-tech text-slate-600">
+                  <span className="tabular-tech text-slate-400">
                     Page {page} / {totalPages}
                   </span>
                   <button
                     type="button"
                     disabled={page >= totalPages || queryLoading}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                    className="px-2.5 py-1 rounded-md bg-[#0D1321] border border-[#1E293B] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                   >
                     <span>Next</span>
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -1486,7 +1425,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               type="button"
               disabled={selectedIds.length === 0}
               onClick={() => goToStep('selected')}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed rounded-[4px] inline-flex items-center gap-1.5"
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg inline-flex items-center gap-1.5"
             >
               <span>Next: Review Selected ({selectedIds.length})</span>
               <ArrowRight className="w-3.5 h-3.5" />
@@ -1499,8 +1438,9 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
       {step === 'selected' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-[#0F1E36]">
-              Step 2 — Selected Templates ({selectedTemplates.length}) — Repository {liveRepoVersion}
+            <span className="font-semibold text-slate-200">
+              Step 2 — Selected Templates ({selectedTemplates.length}) — Repository{' '}
+              <span className="tabular-tech text-[#38BDF8]">{liveRepoVersion}</span>
             </span>
             <div className="flex items-center gap-2">
               <div className="relative">
@@ -1513,7 +1453,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                     setSelectedPage(1);
                   }}
                   placeholder="Filter selected IDs..."
-                  className="pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px]"
+                  className="pl-8 pr-2.5 py-1 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500"
                 />
               </div>
               <button
@@ -1523,7 +1463,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   invalidateReadiness();
                   setStep('available');
                 }}
-                className="px-2.5 py-1 text-[#DC2626] border border-red-200 bg-red-50 rounded-[4px] font-semibold flex items-center gap-1"
+                className="px-2.5 py-1 text-[#F87171] border border-[#EF4444]/35 bg-[#EF4444]/10 rounded-md font-semibold flex items-center gap-1 hover:bg-[#EF4444]/20"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>Clear Selection</span>
@@ -1532,26 +1472,26 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {visibleSelectedTemplates.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500 border border-[#E2E8F0] rounded-[6px]">
+            <div className="p-8 text-center text-xs text-slate-400 bg-[#0D1321] border border-[#1E293B] rounded-xl">
               {selectedTemplates.length === 0
                 ? 'Selection Empty: Return to Step 1 and select one or more templates.'
                 : 'No selected templates match your search filter.'}
             </div>
           ) : (
-            <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-[6px] max-h-96 overflow-y-auto">
+            <div className="divide-y divide-[#1E293B] border border-[#1E293B] bg-[#0D1321] rounded-xl max-h-96 overflow-y-auto">
               {visibleSelectedTemplates.map((tpl) => (
                 <div key={tpl.templateId} className="p-2.5 flex items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2.5 min-w-0">
                     {tpl.severity !== 'unknown' && <SeverityBadge severity={tpl.severity} />}
-                    <span className="tabular-tech font-semibold text-[#0F1E36]">{tpl.templateId}</span>
+                    <span className="tabular-tech font-semibold text-white">{tpl.templateId}</span>
                     {tpl.name !== tpl.templateId && (
-                      <span className="text-slate-600 truncate">{tpl.name}</span>
+                      <span className="text-slate-400 truncate">{tpl.name}</span>
                     )}
                   </div>
                   <button
                     type="button"
                     onClick={() => toggleId(tpl.templateId)}
-                    className="text-xs text-[#DC2626] hover:underline shrink-0"
+                    className="text-xs text-[#F87171] hover:text-red-300 shrink-0"
                   >
                     Remove
                   </button>
@@ -1566,19 +1506,19 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 type="button"
                 disabled={safeSelectedPage <= 1}
                 onClick={() => setSelectedPage((p) => Math.max(1, p - 1))}
-                className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white disabled:opacity-40 inline-flex items-center gap-1"
+                className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 disabled:opacity-40 inline-flex items-center gap-1"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
                 <span>Previous</span>
               </button>
-              <span className="tabular-tech text-slate-600">
+              <span className="tabular-tech text-slate-400">
                 Page {safeSelectedPage} / {selectedTotalPages} ({filteredSelectedTemplates.length} shown)
               </span>
               <button
                 type="button"
                 disabled={safeSelectedPage >= selectedTotalPages}
                 onClick={() => setSelectedPage((p) => Math.min(selectedTotalPages, p + 1))}
-                className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white disabled:opacity-40 inline-flex items-center gap-1"
+                className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 disabled:opacity-40 inline-flex items-center gap-1"
               >
                 <span>Next</span>
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -1586,11 +1526,11 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0]">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1E293B]">
             <button
               type="button"
               onClick={() => setStep('available')}
-              className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 inline-flex items-center gap-1.5"
+              className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] rounded-lg bg-[#0D1321] text-slate-300 hover:text-white inline-flex items-center gap-1.5"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to Add More Templates</span>
@@ -1599,7 +1539,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               type="button"
               disabled={selectedIds.length === 0}
               onClick={() => goToStep('preview')}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 rounded-[4px] inline-flex items-center gap-1.5"
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-45 rounded-lg inline-flex items-center gap-1.5"
             >
               <span>Next: Preview &amp; Readiness</span>
               <ArrowRight className="w-3.5 h-3.5" />
@@ -1612,14 +1552,14 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
       {step === 'preview' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs text-slate-600">
+            <p className="text-xs text-slate-400">
               Step 3 — Authoritative policy eligibility, target compatibility, and server runtime readiness check before launching.
             </p>
             <button
               type="button"
               disabled={selectedIds.length === 0 || previewLoading}
               onClick={() => handleRunRealPreview(1)}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[4px] inline-flex items-center gap-1.5"
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5"
             >
               {previewLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>
@@ -1633,22 +1573,22 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
           </div>
 
           {!targetInput.trim() && (
-            <div className="p-2.5 rounded-[4px] bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
+            <div className="p-2.5 rounded-lg bg-[#EAB308]/10 border border-[#EAB308]/35 text-xs text-[#FDE68A] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#EAB308] shrink-0" />
               <span>Enter a target URL/domain above and click Evaluate Readiness so the scan can be unlocked.</span>
             </div>
           )}
 
           {previewError && (
-            <div className="p-3 rounded-[6px] bg-red-50 border border-red-200 text-[#DC2626] text-xs font-medium flex items-center gap-2">
+            <div className="p-3 rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/35 text-[#F87171] text-xs font-medium flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 shrink-0" />
               <span dir="auto">{previewError}</span>
             </div>
           )}
 
           {previewLoading && !previewData && (
-            <div className="p-6 rounded-[6px] border border-[#E2E8F0] bg-slate-50 text-xs text-slate-600 flex items-center justify-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+            <div className="p-6 rounded-xl border border-[#1E293B] bg-[#0D1321] text-xs text-slate-300 flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-[#38BDF8]" />
               <span>Evaluating {selectedIds.length} selected template(s) against server policy and target...</span>
             </div>
           )}
@@ -1657,69 +1597,69 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             <div className="space-y-3">
               {previewData.target_evaluation ? (
                 <>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
-                    <div className="p-3 rounded-[6px] border border-[#E2E8F0] bg-slate-50">
-                      <div className="text-slate-500">Evaluated</div>
-                      <div className="tabular-tech text-lg font-bold text-[#0F1E36]">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+                    <div className="p-3 rounded-lg border border-[#1E293B] bg-[#0D1321]">
+                      <div className="text-slate-400">Evaluated</div>
+                      <div className="tabular-tech text-lg font-bold text-white mt-0.5">
                         {previewData.target_evaluation.summary.total_evaluated}
                       </div>
                     </div>
-                    <div className="p-3 rounded-[6px] border border-green-200 bg-green-50/40">
-                      <div className="text-slate-600">Ready Now</div>
-                      <div className="tabular-tech text-lg font-bold text-[#16A34A]">
+                    <div className="p-3 rounded-lg border border-[#10B981]/35 bg-[#10B981]/10">
+                      <div className="text-slate-300">Ready Now</div>
+                      <div className="tabular-tech text-lg font-bold text-[#34D399] mt-0.5">
                         {previewData.target_evaluation.summary.ready_count}
                       </div>
                     </div>
-                    <div className="p-3 rounded-[6px] border border-amber-200 bg-amber-50/40">
-                      <div className="text-slate-600">Not Ready (Env / Policy)</div>
-                      <div className="tabular-tech text-lg font-bold text-amber-700">
+                    <div className="p-3 rounded-lg border border-[#EAB308]/35 bg-[#EAB308]/10">
+                      <div className="text-slate-300">Not Ready (Env / Policy)</div>
+                      <div className="tabular-tech text-lg font-bold text-[#FACC15] mt-0.5">
                         {previewData.target_evaluation.summary.compatible_but_not_ready_count}
                       </div>
                     </div>
-                    <div className="p-3 rounded-[6px] border border-orange-200 bg-orange-50/40">
-                      <div className="text-slate-600">Incompatible Target</div>
-                      <div className="tabular-tech text-lg font-bold text-[#EA580C]">
+                    <div className="p-3 rounded-lg border border-[#F97316]/35 bg-[#F97316]/10">
+                      <div className="text-slate-300">Incompatible Target</div>
+                      <div className="tabular-tech text-lg font-bold text-[#FB923C] mt-0.5">
                         {previewData.target_evaluation.summary.incompatible_target_count}
                       </div>
                     </div>
-                    <div className="p-3 rounded-[6px] border border-red-200 bg-red-50/40">
-                      <div className="text-slate-600">Ineligible / Scope</div>
-                      <div className="tabular-tech text-lg font-bold text-[#DC2626]">
+                    <div className="p-3 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10">
+                      <div className="text-slate-300">Ineligible / Scope</div>
+                      <div className="tabular-tech text-lg font-bold text-[#F87171] mt-0.5">
                         {previewData.target_evaluation.summary.ineligible_count +
                           previewData.target_evaluation.summary.out_of_scope_count}
                       </div>
                     </div>
                   </div>
 
-                  <div className="p-2.5 rounded-[4px] bg-slate-50 border border-[#E2E8F0] text-[11px] text-slate-600 flex flex-wrap items-center gap-3">
+                  <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B] text-[11px] text-slate-400 flex flex-wrap items-center gap-3">
                     <span>
-                      Target: <strong className="tabular-tech text-[#0F1E36]">{previewData.target_evaluation.target}</strong>{' '}
+                      Target: <strong className="tabular-tech text-[#38BDF8]">{previewData.target_evaluation.target}</strong>{' '}
                       ({previewData.target_evaluation.target_type})
                     </span>
                     <span>
-                      Headless: <strong>{previewData.target_evaluation.server_capabilities.headless_available ? 'ON' : 'OFF'}</strong>
+                      Headless: <strong className="text-slate-200">{previewData.target_evaluation.server_capabilities.headless_available ? 'ON' : 'OFF'}</strong>
                     </span>
                     <span>
                       OAST/Interactsh:{' '}
-                      <strong>{previewData.target_evaluation.server_capabilities.interactsh_available ? 'ON' : 'OFF'}</strong>
+                      <strong className="text-slate-200">{previewData.target_evaluation.server_capabilities.interactsh_available ? 'ON' : 'OFF'}</strong>
                     </span>
                     <span>
                       Auth Creds:{' '}
-                      <strong>{previewData.target_evaluation.server_capabilities.auth_credentials_provided ? 'ON' : 'OFF'}</strong>
+                      <strong className="text-slate-200">{previewData.target_evaluation.server_capabilities.auth_credentials_provided ? 'ON' : 'OFF'}</strong>
                     </span>
                   </div>
 
                   {previewData.target_evaluation.templates.some((t) => !t.overall_ready) && (
-                    <div className="p-3 rounded-[6px] border border-amber-200 bg-amber-50/50 space-y-1.5 text-xs">
-                      <div className="font-bold text-amber-800 flex items-center gap-1.5">
+                    <div className="p-3 rounded-lg border border-[#EAB308]/35 bg-[#EAB308]/10 space-y-1.5 text-xs">
+                      <div className="font-bold text-[#FACC15] flex items-center gap-1.5">
                         <ShieldAlert className="w-4 h-4" />
                         <span>Not Ready / Blocked Templates (Transparent Breakdown):</span>
                       </div>
-                      <div className="max-h-48 overflow-y-auto divide-y divide-amber-200/60">
+                      <div className="max-h-48 overflow-y-auto divide-y divide-[#EAB308]/20">
                         {previewData.target_evaluation.templates
                           .filter((t) => !t.overall_ready)
                           .map((b) => (
-                            <div key={b.template_id} className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-amber-900">
+                            <div key={b.template_id} className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-amber-100">
                               <span className="tabular-tech font-semibold">{b.template_id}</span>
                               <span className="text-[11px]">
                                 {b.blocking_reasons.length > 0
@@ -1733,16 +1673,16 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   )}
 
                   {previewData.target_evaluation.summary.ready_count > 0 ? (
-                    <div className="p-3 rounded-[6px] border border-green-200 bg-green-50/40 text-xs flex items-center gap-2 text-[#16A34A] font-medium">
-                      <CheckCircle2 className="w-4 h-4" />
+                    <div className="p-3 rounded-lg border border-[#10B981]/35 bg-[#10B981]/10 text-xs flex items-center gap-2 text-[#34D399] font-medium">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>
                         {previewData.target_evaluation.summary.ready_count} template(s) are 100% ready for immediate execution against{' '}
                         {previewData.target_evaluation.target}. Confirm authorization below to launch.
                       </span>
                     </div>
                   ) : (
-                    <div className="p-3 rounded-[6px] border border-red-200 bg-red-50 text-xs flex items-center gap-2 text-[#DC2626] font-medium">
-                      <ShieldAlert className="w-4 h-4" />
+                    <div className="p-3 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/10 text-xs flex items-center gap-2 text-[#F87171] font-medium">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
                       <span>
                         0 templates are ready for execution against {previewData.target_evaluation.target}. Return to Step 1 and select compatible Ready templates.
                       </span>
@@ -1751,25 +1691,25 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 </>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                  <div className="p-3 rounded-[6px] border border-[#E2E8F0] bg-slate-50">
-                    <div className="text-slate-500">Total Selected</div>
-                    <div className="tabular-tech text-lg font-bold">{previewData.total_selected}</div>
+                  <div className="p-3 rounded-lg border border-[#1E293B] bg-[#0D1321]">
+                    <div className="text-slate-400">Total Selected</div>
+                    <div className="tabular-tech text-lg font-bold text-white">{previewData.total_selected}</div>
                   </div>
-                  <div className="p-3 rounded-[6px] border border-amber-200 bg-amber-50/40">
-                    <div className="text-slate-600">Requires Headless</div>
-                    <div className="tabular-tech text-lg font-bold text-amber-700">
+                  <div className="p-3 rounded-lg border border-[#EAB308]/35 bg-[#EAB308]/10">
+                    <div className="text-slate-300">Requires Headless</div>
+                    <div className="tabular-tech text-lg font-bold text-[#FACC15]">
                       {previewData.execution_requirements_summary.requires_headless_count}
                     </div>
                   </div>
-                  <div className="p-3 rounded-[6px] border border-amber-200 bg-amber-50/40">
-                    <div className="text-slate-600">Requires Interactsh</div>
-                    <div className="tabular-tech text-lg font-bold text-amber-700">
+                  <div className="p-3 rounded-lg border border-[#EAB308]/35 bg-[#EAB308]/10">
+                    <div className="text-slate-300">Requires Interactsh</div>
+                    <div className="tabular-tech text-lg font-bold text-[#FACC15]">
                       {previewData.execution_requirements_summary.requires_interactsh_count}
                     </div>
                   </div>
-                  <div className="p-3 rounded-[6px] border border-amber-200 bg-amber-50/40">
-                    <div className="text-slate-600">Requires Auth / Vars</div>
-                    <div className="tabular-tech text-lg font-bold text-amber-700">
+                  <div className="p-3 rounded-lg border border-[#EAB308]/35 bg-[#EAB308]/10">
+                    <div className="text-slate-300">Requires Auth / Vars</div>
+                    <div className="tabular-tech text-lg font-bold text-[#FACC15]">
                       {previewData.execution_requirements_summary.requires_authentication_count +
                         previewData.execution_requirements_summary.requires_variables_count}
                     </div>
@@ -1778,10 +1718,10 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
               )}
 
               {previewData.warnings.length > 0 && (
-                <div className="p-2.5 rounded-[4px] bg-amber-50 border border-amber-200 text-amber-800 text-xs space-y-1">
+                <div className="p-2.5 rounded-lg bg-[#EAB308]/10 border border-[#EAB308]/35 text-[#FDE68A] text-xs space-y-1">
                   {previewData.warnings.map((w, idx) => (
                     <div key={idx} className="flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#EAB308]" />
                       <span dir="auto">{w}</span>
                     </div>
                   ))}
@@ -1792,24 +1732,24 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 const effTotalPages = previewData.target_evaluation?.total_pages ?? previewData.total_pages ?? 1;
                 if (effTotalPages <= 1) return null;
                 return (
-                  <div className="flex items-center justify-between pt-1 text-xs border-t border-[#E2E8F0]">
+                  <div className="flex items-center justify-between pt-1 text-xs border-t border-[#1E293B]">
                     <button
                       type="button"
                       disabled={previewPage <= 1 || previewLoading}
                       onClick={() => handleRunRealPreview(Math.max(1, previewPage - 1))}
-                      className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                      className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                     >
                       <ChevronLeft className="w-3.5 h-3.5" />
                       <span>Previous Page</span>
                     </button>
-                    <span className="tabular-tech text-slate-600">
+                    <span className="tabular-tech text-slate-400">
                       Preview Page {previewPage} / {effTotalPages}
                     </span>
                     <button
                       type="button"
                       disabled={previewPage >= effTotalPages || previewLoading}
                       onClick={() => handleRunRealPreview(Math.min(effTotalPages, previewPage + 1))}
-                      className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                      className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                     >
                       <span>Next Page</span>
                       <ChevronRight className="w-3.5 h-3.5" />
@@ -1820,11 +1760,11 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0]">
+          <div className="flex items-center justify-between pt-2 border-t border-[#1E293B]">
             <button
               type="button"
               onClick={() => setStep('selected')}
-              className="px-3 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 inline-flex items-center gap-1.5"
+              className="px-3 py-1.5 text-xs font-semibold border border-[#1E293B] rounded-lg bg-[#0D1321] text-slate-300 hover:text-white inline-flex items-center gap-1.5"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to Review Selected</span>
@@ -1832,7 +1772,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
             <button
               type="button"
               onClick={() => setStep('available')}
-              className="px-3 py-1.5 text-xs font-medium text-[#2563EB] hover:underline"
+              className="px-3 py-1.5 text-xs font-medium text-[#38BDF8] hover:text-white"
             >
               + Add More Templates (Step 1)
             </button>
@@ -1840,29 +1780,29 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
         </div>
       )}
 
-      {/* Unified Tag Picker Modal (Quick Popular Tags + Full Search Across All 8,438 Tags) */}
+      {/* Unified Tag Picker Modal (Dark Bento) */}
       {tagsModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setTagsModalOpen(false)}
         >
           <div
-            className="w-full max-w-2xl bg-white rounded-[8px] border border-[#E2E8F0] p-5 space-y-3 text-xs shadow-xl"
+            className="w-full max-w-2xl bg-[#111827] rounded-xl border border-[#1E293B] p-5 space-y-3 text-xs shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2.5">
-              <div className="font-bold text-sm text-[#0F1E36] flex items-center gap-2">
-                <Tag className="w-4 h-4 text-[#2563EB]" />
+            <div className="flex items-center justify-between border-b border-[#1E293B] pb-2.5">
+              <div className="font-bold text-sm text-white flex items-center gap-2">
+                <Tag className="w-4 h-4 text-[#38BDF8]" />
                 <span>Select Tag — All Nuclei Catalog Tags ({(tagsModalTotal || totalTagsCount).toLocaleString()})</span>
               </div>
-              <button type="button" onClick={() => setTagsModalOpen(false)}>
-                <X className="w-4 h-4 text-slate-500" />
+              <button type="button" onClick={() => setTagsModalOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             {/* Popular Tags Quick Chips */}
             <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold text-slate-500">Popular Tags (Quick Pick):</div>
+              <div className="text-[11px] font-semibold text-slate-400">Popular Tags (Quick Pick):</div>
               <div className="flex flex-wrap gap-1.5">
                 {topQuickTags.map((tg) => (
                   <button
@@ -1872,10 +1812,10 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                       setTagFilter(tg);
                       setTagsModalOpen(false);
                     }}
-                    className={`tabular-tech px-2 py-0.5 rounded-[4px] border text-[11px] font-semibold transition-colors ${
+                    className={`tabular-tech px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
                       tagFilter === tg
-                        ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                        : 'bg-blue-50/70 text-[#2563EB] border-blue-200 hover:bg-blue-100'
+                        ? 'bg-[#3B82F6] text-white border-[#3B82F6]'
+                        : 'bg-[#152238] text-[#38BDF8] border-[#3B82F6]/35 hover:border-[#38BDF8]'
                     }`}
                   >
                     {tg}
@@ -1895,18 +1835,18 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   setTagsModalPage(1);
                 }}
                 placeholder="Search any tag across the entire catalog (e.g., wordpress, apache, cve-2024, sqli, xss, panel)..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs border border-[#E2E8F0] rounded-[4px]"
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
               />
             </div>
 
-            <div className="min-h-[160px] max-h-60 overflow-y-auto p-2.5 bg-slate-50 border border-[#E2E8F0] rounded-[6px]">
+            <div className="min-h-[160px] max-h-60 overflow-y-auto p-2.5 bg-[#090D16] border border-[#1E293B] rounded-lg">
               {tagsModalLoading ? (
-                <div className="py-10 text-center text-slate-500 inline-flex items-center justify-center w-full gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <div className="py-10 text-center text-slate-400 inline-flex items-center justify-center w-full gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#38BDF8]" />
                   <span>Searching catalog tags...</span>
                 </div>
               ) : tagsModalItems.length === 0 ? (
-                <div className="py-10 text-center text-slate-500">No tags match your search.</div>
+                <div className="py-10 text-center text-slate-400">No tags match your search.</div>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
                   {tagsModalItems.map((tg) => (
@@ -1917,10 +1857,10 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                         setTagFilter(tg);
                         setTagsModalOpen(false);
                       }}
-                      className={`tabular-tech px-2 py-1 rounded-[4px] border text-[11px] font-medium transition-colors ${
+                      className={`tabular-tech px-2 py-1 rounded border text-[11px] font-medium transition-colors ${
                         tagFilter === tg
-                          ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                          : 'bg-white text-slate-700 border-[#E2E8F0] hover:border-[#2563EB] hover:text-[#2563EB]'
+                          ? 'bg-[#3B82F6] text-white border-[#3B82F6]'
+                          : 'bg-[#111827] text-slate-200 border-[#1E293B] hover:border-[#3B82F6] hover:text-[#38BDF8]'
                       }`}
                     >
                       {tg}
@@ -1936,19 +1876,19 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   type="button"
                   disabled={tagsModalPage <= 1 || tagsModalLoading}
                   onClick={() => setTagsModalPage((p) => Math.max(1, p - 1))}
-                  className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                  className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   <span>Previous</span>
                 </button>
-                <span className="tabular-tech text-slate-600">
+                <span className="tabular-tech text-slate-400">
                   Page {tagsModalPage} / {tagsModalTotalPages}
                 </span>
                 <button
                   type="button"
                   disabled={tagsModalPage >= tagsModalTotalPages || tagsModalLoading}
                   onClick={() => setTagsModalPage((p) => Math.min(tagsModalTotalPages, p + 1))}
-                  className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 disabled:opacity-40 inline-flex items-center gap-1"
+                  className="px-2.5 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] text-slate-300 hover:text-white disabled:opacity-40 inline-flex items-center gap-1"
                 >
                   <span>Next</span>
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -1960,7 +1900,7 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                   setTagFilter('all');
                   setTagsModalOpen(false);
                 }}
-                className="px-3 py-1 border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 font-semibold text-slate-700"
+                className="px-3 py-1 border border-[#1E293B] rounded-md bg-[#0D1321] hover:text-white font-semibold text-slate-300"
               >
                 Reset to All Tags
               </button>
@@ -1969,44 +1909,61 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
         </div>
       )}
 
-      {/* Template Details Drawer (Read-Only) */}
+      {/* Read-Only Template Details Drawer (Spec p.11: No YAML editing or direct run from catalog) */}
       {drawerTemplate && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex justify-end">
-          <div className="w-full max-w-md bg-white h-full border-l border-[#E2E8F0] p-5 flex flex-col justify-between overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex justify-end">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Template ${drawerTemplate.templateId}`}
+            className="w-full max-w-md bg-[#0D1321] h-full border-l border-[#1E293B] p-5 flex flex-col justify-between overflow-y-auto shadow-2xl"
+          >
             <div className="space-y-4 text-xs">
-              <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
-                <span className="tabular-tech text-sm font-bold text-[#0F1E36]">
+              <div className="flex items-center justify-between border-b border-[#1E293B] pb-3">
+                <span className="tabular-tech text-sm font-bold text-[#38BDF8]">
                   {drawerTemplate.templateId}
                 </span>
-                <button type="button" onClick={() => setDrawerTemplate(null)}>
-                  <X className="w-4 h-4 text-slate-500" />
+                <button
+                  type="button"
+                  onClick={() => setDrawerTemplate(null)}
+                  className="p-1 text-slate-400 hover:text-white rounded"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
+
               <div>
-                <div className="font-bold text-sm text-[#0F1E36]">{drawerTemplate.name}</div>
-                <p className="text-slate-600 mt-1">{drawerTemplate.description}</p>
+                <div className="font-bold text-sm text-white">{drawerTemplate.name}</div>
+                <p className="text-slate-300 mt-1.5 leading-relaxed">
+                  {drawerTemplate.description || 'No description provided in catalog metadata.'}
+                </p>
               </div>
-              <div className="flex items-center gap-2">
+
+              <div className="flex flex-wrap items-center gap-2">
                 <SeverityBadge severity={drawerTemplate.severity} />
-                <span className="px-2 py-0.5 border border-[#E2E8F0] rounded-[4px] bg-slate-50 font-semibold">
+                <span className="px-2 py-0.5 border border-[#1E293B] rounded-md bg-[#111827] text-slate-200 font-semibold">
                   {drawerTemplate.securityStatus}
                 </span>
-                <span className="px-2 py-0.5 border border-[#E2E8F0] rounded-[4px] bg-slate-50">
+                <span className="px-2 py-0.5 border border-[#1E293B] rounded-md bg-[#111827] text-slate-300">
                   {drawerTemplate.engineValidationStatus}
                 </span>
               </div>
-              <div>
-                <div className="font-bold text-[#0F1E36] mb-1">Requirements</div>
-                <ul className="list-disc pl-4 space-y-1 text-slate-600">
-                  {drawerTemplate.requirements.map((r) => (
-                    <li key={r}>{r}</li>
-                  ))}
-                </ul>
-              </div>
+
+              {drawerTemplate.requirements.length > 0 && (
+                <div className="p-3 rounded-lg bg-[#111827] border border-[#1E293B]">
+                  <div className="font-bold text-white mb-1.5">Execution Requirements</div>
+                  <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                    {drawerTemplate.requirements.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {drawerTemplate.references.length > 0 && (
-                <div>
-                  <div className="font-bold text-[#0F1E36] mb-1">References</div>
-                  <ul className="space-y-1 text-[#2563EB] break-all">
+                <div className="p-3 rounded-lg bg-[#111827] border border-[#1E293B]">
+                  <div className="font-bold text-white mb-1.5">Official References</div>
+                  <ul className="space-y-1 text-[#38BDF8] break-all font-mono text-[11px]">
                     {drawerTemplate.references.map((ref) => (
                       <li key={ref}>{ref}</li>
                     ))}
@@ -2014,10 +1971,11 @@ export const NucleiTemplateSelection: React.FC<NucleiTemplateSelectionProps> = (
                 </div>
               )}
             </div>
+
             <button
               type="button"
               onClick={() => setDrawerTemplate(null)}
-              className="w-full py-2 text-xs font-semibold bg-[#0F1E36] text-white rounded-[4px]"
+              className="w-full py-2 text-xs font-semibold bg-[#111827] hover:bg-[#162033] border border-[#1E293B] text-white rounded-lg"
             >
               Close
             </button>

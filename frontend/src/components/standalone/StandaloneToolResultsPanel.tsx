@@ -62,19 +62,19 @@ function normalizeSev(raw: unknown): SeverityLevel {
 
 function riskBadgeCls(level: string): string {
   const l = level.toLowerCase();
-  if (l === 'critical') return 'bg-red-100 text-[#DC2626] border-red-200';
-  if (l === 'high') return 'bg-orange-100 text-[#EA580C] border-orange-200';
-  if (l === 'medium') return 'bg-amber-100 text-amber-800 border-amber-200';
-  if (l === 'low') return 'bg-green-50 text-[#16A34A] border-green-200';
-  return 'bg-slate-100 text-slate-600 border-slate-200';
+  if (l === 'critical') return 'bg-[#EF4444]/20 text-[#F87171] border-[#EF4444]/35';
+  if (l === 'high') return 'bg-[#F97316]/20 text-[#FB923C] border-[#F97316]/35';
+  if (l === 'medium') return 'bg-[#EAB308]/20 text-[#FDE68A] border-[#EAB308]/35';
+  if (l === 'low') return 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35';
+  return 'bg-[#161F33] text-slate-300 border-[#1E293B]';
 }
 
 function secGradeCls(grade: string): string {
   const g = grade.toUpperCase();
-  if (g === 'A' || g === 'A+') return 'bg-green-50 text-[#16A34A] border-green-200';
-  if (g === 'B') return 'bg-blue-50 text-[#2563EB] border-blue-200';
-  if (g === 'C') return 'bg-amber-50 text-amber-700 border-amber-200';
-  return 'bg-red-50 text-[#DC2626] border-red-200';
+  if (g === 'A' || g === 'A+') return 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35';
+  if (g === 'B') return 'bg-[#152238] text-[#38BDF8] border-[#3B82F6]/35';
+  if (g === 'C') return 'bg-[#EAB308]/10 text-[#FACC15] border-[#EAB308]/35';
+  return 'bg-[#EF4444]/10 text-[#F87171] border-[#EF4444]/35';
 }
 
 function buildCurlFallback(url: string, method = 'GET'): string {
@@ -257,8 +257,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
 
   if (!raw || Object.keys(raw).length === 0) {
     return (
-      <div className="enterprise-card p-4 text-xs text-slate-600 flex items-center gap-2">
-        <Info className="w-4 h-4 text-[#2563EB] shrink-0" />
+      <div className="bento-card p-4 text-xs text-slate-300 flex items-center gap-2">
+        <Info className="w-4 h-4 text-[#38BDF8] shrink-0" />
         <span>
           {['Created', 'Scheduled', 'Running'].includes(scan.status)
             ? `Standalone ${tool} scan is executing in background worker. Rich diagnostics and tool outputs will render automatically on completion.`
@@ -276,29 +276,29 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
   return (
     <div className="space-y-4">
       {/* Shared Standalone Diagnostics & Actions Header */}
-      <div className="enterprise-card p-4 space-y-3">
+      <div className="bento-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide rounded-[4px] bg-[#0F1E36] text-white tabular-tech">
+            <span className="px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide rounded-[4px] bg-[#152238] text-white tabular-tech">
               {tool}
             </span>
             {diagnosisStatus && (
-              <span className="px-2.5 py-1 text-[11px] font-semibold rounded-[4px] bg-blue-50 text-[#2563EB] border border-blue-200 tabular-tech">
+              <span className="px-2.5 py-1 text-[11px] font-semibold rounded-[4px] bg-[#152238] text-[#38BDF8] border border-[#3B82F6]/35 tabular-tech">
                 {diagnosisStatus}
               </span>
             )}
             {Boolean(raw.wildcard_detected) && (
-              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-amber-50 text-amber-800 border border-amber-200">
+              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-[#EAB308]/10 text-[#FDE68A] border border-[#EAB308]/35">
                 Wildcard DNS Detected
               </span>
             )}
             {Boolean(raw.port_spoofing_suspected) && (
-              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-red-50 text-[#DC2626] border border-red-200">
+              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-[#EF4444]/10 text-[#F87171] border border-[#EF4444]/35">
                 Port Spoofing / Firewall Tarpit Suspected
               </span>
             )}
             {Boolean(raw.dns_unresolved) && (
-              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-amber-50 text-amber-800 border border-amber-200">
+              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-[4px] bg-[#EAB308]/10 text-[#FDE68A] border border-[#EAB308]/35">
                 DNS Unresolved
               </span>
             )}
@@ -308,12 +308,12 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             <button
               type="button"
               onClick={() => copyText('plain', plainText)}
-              className="px-2.5 py-1.5 text-xs font-semibold border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-50 inline-flex items-center gap-1"
+              className="px-2.5 py-1.5 text-xs font-semibold border border-[#1E293B] rounded-[4px] bg-[#0D1321] hover:bg-[#162033]/75 inline-flex items-center gap-1"
             >
               {copiedKey === 'plain' ? (
-                <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                <Check className="w-3.5 h-3.5 text-[#34D399]" />
               ) : (
-                <Copy className="w-3.5 h-3.5 text-slate-600" />
+                <Copy className="w-3.5 h-3.5 text-slate-300" />
               )}
               <span>{copiedKey === 'plain' ? 'Copied' : 'Copy Plain Text'}</span>
             </button>
@@ -323,7 +323,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                 type="button"
                 disabled={refreshingEnrich}
                 onClick={handleRefreshEnrichment}
-                className="px-2.5 py-1.5 text-xs font-semibold border border-blue-200 bg-blue-50 text-[#2563EB] hover:bg-blue-100 disabled:opacity-60 rounded-[4px] inline-flex items-center gap-1"
+                className="px-2.5 py-1.5 text-xs font-semibold border border-[#3B82F6]/35 bg-[#152238] text-[#38BDF8] hover:bg-[#3B82F6]/25 disabled:opacity-60 rounded-[4px] inline-flex items-center gap-1"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshingEnrich ? 'animate-spin' : ''}`} />
                 <span>{refreshingEnrich ? 'Refreshing...' : 'Refresh Enrichment'}</span>
@@ -343,14 +343,14 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         </div>
 
         {errorMsg && (
-          <div className="p-2.5 rounded-[4px] bg-red-50 border border-red-200 text-[#DC2626] text-xs font-medium flex items-start gap-2">
+          <div className="p-2.5 rounded-[4px] bg-[#EF4444]/10 border border-[#EF4444]/35 text-[#F87171] text-xs font-medium flex items-start gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
             <span dir="auto">{errorMsg}</span>
           </div>
         )}
 
         {summaryText && summaryText !== errorMsg && (
-          <div dir="auto" className="p-2.5 rounded-[4px] bg-slate-50 border border-[#E2E8F0] text-xs text-slate-700">
+          <div dir="auto" className="p-2.5 rounded-[4px] bg-[#090D16] border border-[#1E293B] text-xs text-slate-200">
             {summaryText}
           </div>
         )}
@@ -359,8 +359,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
           <div
             className={`p-2.5 rounded-[4px] border text-xs flex items-center gap-2 font-medium ${
               saveDbMsg.ok
-                ? 'bg-green-50 border-green-200 text-[#16A34A]'
-                : 'bg-red-50 border-red-200 text-[#DC2626]'
+                ? 'bg-[#10B981]/10 border-[#10B981]/35 text-[#34D399]'
+                : 'bg-[#EF4444]/10 border-[#EF4444]/35 text-[#F87171]'
             }`}
           >
             {saveDbMsg.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <ShieldAlert className="w-4 h-4 shrink-0" />}
@@ -369,13 +369,13 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         )}
 
         {enrichMsg && (
-          <div dir="auto" className="p-2.5 rounded-[4px] bg-blue-50 border border-blue-200 text-xs text-[#0F1E36] font-medium">
+          <div dir="auto" className="p-2.5 rounded-[4px] bg-[#152238] border border-[#3B82F6]/35 text-xs text-white font-medium">
             {enrichMsg}
           </div>
         )}
 
         {warnings.length > 0 && (
-          <div className="p-2.5 rounded-[4px] bg-amber-50 border border-amber-200 text-amber-800 text-xs space-y-1">
+          <div className="p-2.5 rounded-[4px] bg-[#EAB308]/10 border border-[#EAB308]/35 text-[#FDE68A] text-xs space-y-1">
             {warnings.map((w, i) => (
               <div key={i} className="flex items-start gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -399,63 +399,63 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">WAF / CDN Protection</div>
-                <div className="text-sm font-bold text-[#0F1E36] mt-1 flex items-center gap-1.5">
-                  <Shield className="w-4 h-4 text-[#2563EB]" />
+              <div className="bento-card p-3">
+                <div className="text-slate-400">WAF / CDN Protection</div>
+                <div className="text-sm font-bold text-white mt-1 flex items-center gap-1.5">
+                  <Shield className="w-4 h-4 text-[#38BDF8]" />
                   <span>{isBehindWaf ? wafProvider : 'Direct Hosting'}</span>
                 </div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">WAF Bypass Exposure</div>
-                <div className={`text-sm font-bold mt-1 ${wafBypassed ? 'text-[#DC2626]' : 'text-[#16A34A]'}`}>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">WAF Bypass Exposure</div>
+                <div className={`text-sm font-bold mt-1 ${wafBypassed ? 'text-[#F87171]' : 'text-[#34D399]'}`}>
                   {wafBypassed ? 'EXPOSED ORIGIN' : 'Not Bypassed'}
                 </div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Verified Origins</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{verifiedOrigins.length}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Verified Origins</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{verifiedOrigins.length}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Candidate IPs</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Candidate IPs</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">
                   {asNum(raw.candidate_ips_found, candidateEntries.length)}
                 </div>
               </div>
             </div>
 
             {asStr(raw.waf_detection_evidence) && (
-              <div className="enterprise-card p-3 text-xs text-slate-600 flex flex-wrap items-baseline gap-1.5">
-                <strong className="text-[#0F1E36]">WAF Detection Evidence:</strong>
+              <div className="bento-card p-3 text-xs text-slate-300 flex flex-wrap items-baseline gap-1.5">
+                <strong className="text-white">WAF Detection Evidence:</strong>
                 <span dir="auto">{asStr(raw.waf_detection_evidence)}</span>
               </div>
             )}
 
             {currentIps.length > 0 && (
-              <div className="enterprise-card p-3.5 text-xs space-y-2">
+              <div className="bento-card p-3.5 text-xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <strong className="text-[#0F1E36]">
+                  <strong className="text-white">
                     {isBehindWaf ? 'Current Edge / Resolved IPs:' : 'Direct Server Resolved IPs:'}
                   </strong>
                   {!isBehindWaf && (
-                    <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-green-50 text-[#16A34A] border border-green-200">
+                    <span className="px-2 py-0.5 text-[10px] font-semibold rounded bg-[#10B981]/10 text-[#34D399] border border-[#10B981]/35">
                       Direct Hosting — Direct Chaining Enabled
                     </span>
                   )}
                 </div>
                 {isBehindWaf ? (
-                  <div className="tabular-tech text-[#2563EB]">{currentIps.join(', ')}</div>
+                  <div className="tabular-tech text-[#38BDF8]">{currentIps.join(', ')}</div>
                 ) : (
-                  <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-[6px]">
+                  <div className="divide-y divide-[#1E293B]/75 border border-[#1E293B] rounded-[6px]">
                     {currentIps.map((ip, idx) => (
                       <div key={idx} className="p-2.5 flex flex-wrap items-center justify-between gap-2">
-                        <span className="tabular-tech font-bold text-[#2563EB]">{ip}</span>
+                        <span className="tabular-tech font-bold text-[#38BDF8]">{ip}</span>
                         {onChainToTool && ip && (
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => onChainToTool('naabu', ip)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#1E293B] rounded-[4px] hover:bg-[#162033]/75 inline-flex items-center gap-1"
                             >
                               <span>Naabu</span>
                               <ArrowRight className="w-3 h-3" />
@@ -463,7 +463,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <button
                               type="button"
                               onClick={() => onChainToTool('httpx', `http://${ip}`)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#1E293B] rounded-[4px] hover:bg-[#162033]/75 inline-flex items-center gap-1"
                             >
                               <span>HTTPX</span>
                               <ArrowRight className="w-3 h-3" />
@@ -471,7 +471,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <button
                               type="button"
                               onClick={() => onChainToTool('nuclei', `http://${ip}`)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded-[4px] hover:bg-red-100 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] rounded-[4px] hover:bg-[#EF4444]/25 inline-flex items-center gap-1"
                             >
                               <span>Nuclei</span>
                               <ArrowRight className="w-3 h-3" />
@@ -486,11 +486,11 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             )}
 
             {verifiedOrigins.length > 0 && (
-              <div className="enterprise-card overflow-hidden">
-                <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+              <div className="bento-card overflow-hidden">
+                <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                   Verified Origin Servers ({verifiedOrigins.length})
                 </div>
-                <div className="divide-y divide-[#E2E8F0]">
+                <div className="divide-y divide-[#1E293B]/75">
                   {verifiedOrigins.map((item, idx) => {
                     const ip = asStr(item.origin_ip);
                     const sources = asArray<string>(item.leak_sources);
@@ -498,15 +498,15 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <div key={idx} className="p-3.5 text-xs flex flex-wrap items-center justify-between gap-3">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
-                            <span className="tabular-tech text-sm font-bold text-[#DC2626]">{ip}</span>
-                            <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-red-50 text-[#DC2626] border border-red-200">
+                            <span className="tabular-tech text-sm font-bold text-[#F87171]">{ip}</span>
+                            <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-[#EF4444]/10 text-[#F87171] border border-[#EF4444]/35">
                               {asStr(item.confidence, 'HIGH')}
                             </span>
                           </div>
-                          {asStr(item.evidence) && <div className="text-slate-600">{asStr(item.evidence)}</div>}
+                          {asStr(item.evidence) && <div className="text-slate-300">{asStr(item.evidence)}</div>}
                           {sources.length > 0 && (
-                            <div className="text-[11px] text-slate-500">
-                              Leak Sources: <span className="tabular-tech text-[#0F1E36]">{sources.join(', ')}</span>
+                            <div className="text-[11px] text-slate-400">
+                              Leak Sources: <span className="tabular-tech text-white">{sources.join(', ')}</span>
                             </div>
                           )}
                         </div>
@@ -515,7 +515,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <button
                               type="button"
                               onClick={() => onChainToTool('naabu', ip)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#1E293B] rounded-[4px] hover:bg-[#162033]/75 inline-flex items-center gap-1"
                             >
                               <span>Naabu</span>
                               <ArrowRight className="w-3 h-3" />
@@ -523,7 +523,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <button
                               type="button"
                               onClick={() => onChainToTool('httpx', `http://${ip}`)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-[#E2E8F0] rounded-[4px] hover:bg-slate-50 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#1E293B] rounded-[4px] hover:bg-[#162033]/75 inline-flex items-center gap-1"
                             >
                               <span>HTTPX</span>
                               <ArrowRight className="w-3 h-3" />
@@ -531,7 +531,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <button
                               type="button"
                               onClick={() => onChainToTool('nuclei', `http://${ip}`)}
-                              className="px-2 py-1 text-[11px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded-[4px] hover:bg-red-100 inline-flex items-center gap-1"
+                              className="px-2 py-1 text-[11px] font-semibold border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] rounded-[4px] hover:bg-[#EF4444]/25 inline-flex items-center gap-1"
                             >
                               <span>Nuclei</span>
                               <ArrowRight className="w-3 h-3" />
@@ -546,23 +546,23 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             )}
 
             {candidateEntries.length > 0 && (
-              <div className="enterprise-card overflow-hidden">
-                <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+              <div className="bento-card overflow-hidden">
+                <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                   Candidate IPs &amp; Passive Leak Attribution ({candidateEntries.length})
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                      <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                         <th className="py-2 px-3">Candidate IP</th>
                         <th className="py-2 px-3">Discovery / Leak Sources</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#E2E8F0]">
+                    <tbody className="divide-y divide-[#1E293B]/75">
                       {candidateEntries.map(([ip, srcs]) => (
-                        <tr key={ip} className="hover:bg-slate-50">
-                          <td className="py-2 px-3 tabular-tech font-semibold text-[#0F1E36]">{ip}</td>
-                          <td className="py-2 px-3 tabular-tech text-slate-600">
+                        <tr key={ip} className="hover:bg-[#162033]/75">
+                          <td className="py-2 px-3 tabular-tech font-semibold text-white">{ip}</td>
+                          <td className="py-2 px-3 tabular-tech text-slate-300">
                             {asArray<string>(srcs).join(', ') || '—'}
                           </td>
                         </tr>
@@ -602,32 +602,32 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Valid Subdomains</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{asNum(raw.subdomains_count, rows.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Valid Subdomains</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{asNum(raw.subdomains_count, rows.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Live DNS</div>
-                <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">{asNum(raw.live_count, liveHosts.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Live DNS</div>
+                <div className="tabular-tech text-xl font-bold text-[#34D399] mt-0.5">{asNum(raw.live_count, liveHosts.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Unresolved</div>
-                <div className="tabular-tech text-xl font-bold text-slate-600 mt-0.5">{asNum(raw.unresolved_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Unresolved</div>
+                <div className="tabular-tech text-xl font-bold text-slate-300 mt-0.5">{asNum(raw.unresolved_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">High Priority</div>
-                <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">{asNum(raw.high_priority_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">High Priority</div>
+                <div className="tabular-tech text-xl font-bold text-[#FB923C] mt-0.5">{asNum(raw.high_priority_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Passive Sources</div>
-                <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Passive Sources</div>
+                <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-0.5">
                   {Object.keys(asRecord(raw.sources_summary)).length}
                 </div>
               </div>
             </div>
 
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                 <div className="relative flex-1 min-w-[200px] max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                   <input
@@ -635,14 +635,14 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter subdomains..."
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 {onChainToTool && liveHosts.length > 0 && (
                   <button
                     type="button"
                     onClick={() => onChainToTool('httpx', liveHosts.slice(0, 50).join('\n'))}
-                    className="px-2.5 py-1 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] inline-flex items-center gap-1"
+                    className="px-2.5 py-1 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] rounded-[4px] inline-flex items-center gap-1"
                   >
                     <span>Send Live ({Math.min(liveHosts.length, 50)}) to HTTPX</span>
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -652,7 +652,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Subdomain</th>
                       <th className="py-2 px-3">Category / Priority</th>
                       <th className="py-2 px-3">DNS &amp; IPs</th>
@@ -660,10 +660,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">Chain Tool</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {pageRows.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500">No subdomains discovered.</td>
+                        <td colSpan={5} className="py-6 text-center text-slate-400">No subdomains discovered.</td>
                       </tr>
                     ) : (
                       pageRows.map((row, idx) => {
@@ -673,10 +673,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         const isInternal = Boolean(row.is_internal_ip);
                         const dnsSt = asStr(row.dns_status, 'unknown');
                         return (
-                          <tr key={`${startIdx + idx}-${host}`} className="hover:bg-slate-50">
-                            <td className="py-2 px-3 tabular-tech font-semibold text-[#0F1E36]">{host}</td>
+                          <tr key={`${startIdx + idx}-${host}`} className="hover:bg-[#162033]/75">
+                            <td className="py-2 px-3 tabular-tech font-semibold text-white">{host}</td>
                             <td className="py-2 px-3">
-                              <span className="px-2 py-0.5 text-[10px] font-semibold rounded border bg-slate-50 border-[#E2E8F0]">
+                              <span className="px-2 py-0.5 text-[10px] font-semibold rounded border bg-[#090D16] border-[#1E293B]">
                                 {asStr(row.category_label || row.category, 'Web')}
                               </span>{' '}
                               <span className={`px-2 py-0.5 text-[10px] font-semibold rounded border ${riskBadgeCls(asStr(row.priority, 'low'))}`}>
@@ -684,38 +684,38 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                               </span>
                             </td>
                             <td className="py-2 px-3 tabular-tech">
-                              <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${dnsSt === 'live' ? 'bg-green-50 text-[#16A34A] border-green-200' : 'bg-slate-100 text-slate-600 border-slate-200'}`}>
+                              <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${dnsSt === 'live' ? 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35' : 'bg-[#161F33] text-slate-300 border-[#1E293B]'}`}>
                                 {dnsSt}
                               </span>{' '}
                               {isInternal && (
-                                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 text-[#DC2626] border border-red-200">
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-[#EF4444]/20 text-[#F87171] border border-[#EF4444]/35">
                                   Internal DNS Leak
                                 </span>
                               )}{' '}
-                              <span className="text-slate-600">{ips.join(', ')}</span>
+                              <span className="text-slate-300">{ips.join(', ')}</span>
                             </td>
-                            <td className="py-2 px-3 tabular-tech text-[11px] text-slate-500">{srcs.slice(0, 4).join(', ') || '—'}</td>
+                            <td className="py-2 px-3 tabular-tech text-[11px] text-slate-400">{srcs.slice(0, 4).join(', ') || '—'}</td>
                             <td className="py-2 px-3 text-center">
                               {onChainToTool && (
                                 <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('naabu', host)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                   >
                                     Naabu
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('httpx', `https://${host}`)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                   >
                                     HTTPX
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('origin', host)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                   >
                                     Origin
                                   </button>
@@ -730,10 +730,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                 </table>
               </div>
               {totalFiltered > 0 && (
-                <div className="px-4 py-2.5 bg-slate-50 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="tabular-tech text-slate-600">
-                    Showing <strong className="text-[#0F1E36]">{startIdx + 1}–{endIdx}</strong> of{' '}
-                    <strong className="text-[#0F1E36]">{totalFiltered}</strong>
+                <div className="px-4 py-2.5 bg-[#090D16] border-t border-[#1E293B] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="tabular-tech text-slate-300">
+                    Showing <strong className="text-white">{startIdx + 1}–{endIdx}</strong> of{' '}
+                    <strong className="text-white">{totalFiltered}</strong>
                     {q && totalFiltered !== rows.length ? ` (filtered from ${rows.length})` : ''}
                   </span>
                   {totalPages > 1 && (
@@ -742,19 +742,19 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         type="button"
                         disabled={safePage <= 1}
                         onClick={() => setSubfinderPage((p) => Math.max(1, p - 1))}
-                        className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-100 disabled:opacity-40 inline-flex items-center gap-1 font-semibold"
+                        className="px-2.5 py-1 border border-[#1E293B] rounded-[4px] bg-[#0D1321] hover:bg-[#162033] disabled:opacity-40 inline-flex items-center gap-1 font-semibold"
                       >
                         <ChevronLeft className="w-3.5 h-3.5" />
                         <span>Previous</span>
                       </button>
-                      <span className="tabular-tech text-slate-600">
-                        Page <strong className="text-[#0F1E36]">{safePage}</strong> / {totalPages}
+                      <span className="tabular-tech text-slate-300">
+                        Page <strong className="text-white">{safePage}</strong> / {totalPages}
                       </span>
                       <button
                         type="button"
                         disabled={safePage >= totalPages}
                         onClick={() => setSubfinderPage((p) => Math.min(totalPages, p + 1))}
-                        className="px-2.5 py-1 border border-[#E2E8F0] rounded-[4px] bg-white hover:bg-slate-100 disabled:opacity-40 inline-flex items-center gap-1 font-semibold"
+                        className="px-2.5 py-1 border border-[#1E293B] rounded-[4px] bg-[#0D1321] hover:bg-[#162033] disabled:opacity-40 inline-flex items-center gap-1 font-semibold"
                       >
                         <span>Next</span>
                         <ChevronRight className="w-3.5 h-3.5" />
@@ -813,45 +813,45 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Open Ports</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{asNum(raw.open_ports_count, rows.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Open Ports</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{asNum(raw.open_ports_count, rows.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Web Ports</div>
-                <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">{asNum(raw.web_ports_count, webUrls.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Web Ports</div>
+                <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-0.5">{asNum(raw.web_ports_count, webUrls.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">High-Risk Exposed</div>
-                <div className="tabular-tech text-xl font-bold text-[#DC2626] mt-0.5">{asNum(raw.high_risk_ports_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">High-Risk Exposed</div>
+                <div className="tabular-tech text-xl font-bold text-[#F87171] mt-0.5">{asNum(raw.high_risk_ports_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Scan Mode</div>
-                <div className="tabular-tech text-sm font-bold text-[#0F1E36] mt-1">{asStr(raw.ports_mode, 'curated-34')}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Scan Mode</div>
+                <div className="tabular-tech text-sm font-bold text-white mt-1">{asStr(raw.ports_mode, 'curated-34')}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Resolved IPs</div>
-                <div className="tabular-tech text-xs font-semibold text-slate-700 mt-1 break-all">
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Resolved IPs</div>
+                <div className="tabular-tech text-xs font-semibold text-slate-200 mt-1 break-all">
                   {asArray<string>(raw.resolved_ips).join(', ') || '—'}
                 </div>
               </div>
             </div>
 
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#0F1E36]">Discovered Open Ports ({rows.length})</span>
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-white">Discovered Open Ports ({rows.length})</span>
                 {onChainToTool && webUrls.length > 0 && (
                   <button
                     type="button"
                     onClick={() => onChainToTool('httpx', webUrls.join('\n'))}
-                    className="px-2.5 py-1 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] inline-flex items-center gap-1"
+                    className="px-2.5 py-1 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] rounded-[4px] inline-flex items-center gap-1"
                   >
                     <span>Probe Web URLs ({webUrls.length}) in HTTPX</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
-              <div className="px-4 py-2 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-[#0D1321] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                 <div className="relative flex-1 min-w-[200px] max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                   <input
@@ -859,7 +859,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter by port, service, IP, or note..."
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -876,8 +876,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       onClick={() => setNaabuFilter(f.id)}
                       className={`px-2.5 py-1 text-xs font-semibold rounded-[4px] border transition-colors ${
                         naabuFilter === f.id
-                          ? 'bg-[#0F1E36] text-white border-[#0F1E36]'
-                          : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-50'
+                          ? 'bg-[#152238] text-white border-[#3B82F6]/50'
+                          : 'bg-[#0D1321] text-slate-200 border-[#1E293B] hover:bg-[#162033]/75'
                       }`}
                     >
                       {f.label}
@@ -888,7 +888,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Host : Port</th>
                       <th className="py-2 px-3">Service</th>
                       <th className="py-2 px-3">Risk Level</th>
@@ -897,10 +897,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">Chain</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {filteredRows.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                        <td colSpan={6} className="py-6 text-center text-slate-400">
                           {rows.length === 0 ? 'No open ports detected.' : 'No ports match the current filter.'}
                         </td>
                       </tr>
@@ -909,8 +909,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         const webUrl = asStr(p.web_url);
                         const risk = asStr(p.risk_level, 'low');
                         return (
-                          <tr key={idx} className="hover:bg-slate-50">
-                            <td className="py-2 px-3 tabular-tech font-semibold text-[#0F1E36]">
+                          <tr key={idx} className="hover:bg-[#162033]/75">
+                            <td className="py-2 px-3 tabular-tech font-semibold text-white">
                               {asStr(p.host)}:{asStr(p.port)}/{asStr(p.protocol, 'tcp')}
                             </td>
                             <td className="py-2 px-3 font-medium">{asStr(p.service)}</td>
@@ -919,14 +919,14 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 {risk}
                               </span>
                             </td>
-                            <td className="py-2 px-3 tabular-tech text-slate-600">{asStr(p.ip, '—')}</td>
-                            <td className="py-2 px-3 text-slate-600">{asStr(p.exposure_note, '—')}</td>
+                            <td className="py-2 px-3 tabular-tech text-slate-300">{asStr(p.ip, '—')}</td>
+                            <td className="py-2 px-3 text-slate-300">{asStr(p.exposure_note, '—')}</td>
                             <td className="py-2 px-3 text-center">
                               {onChainToTool && webUrl ? (
                                 <button
                                   type="button"
                                   onClick={() => onChainToTool('httpx', webUrl)}
-                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                 >
                                   HTTPX →
                                 </button>
@@ -995,42 +995,42 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         });
 
         const statusBadgeCls = (sc: number) => {
-          if (sc >= 200 && sc < 300) return 'bg-green-50 text-[#16A34A] border-green-200';
-          if (sc >= 300 && sc < 400) return 'bg-amber-50 text-amber-700 border-amber-200';
-          if (sc >= 400) return 'bg-red-50 text-[#DC2626] border-red-200';
-          return 'bg-slate-100 text-slate-600 border-slate-200';
+          if (sc >= 200 && sc < 300) return 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35';
+          if (sc >= 300 && sc < 400) return 'bg-[#EAB308]/10 text-[#FACC15] border-[#EAB308]/35';
+          if (sc >= 400) return 'bg-[#EF4444]/10 text-[#F87171] border-[#EF4444]/35';
+          return 'bg-[#161F33] text-slate-300 border-[#1E293B]';
         };
 
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Input Targets</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{asNum(raw.input_targets_count, rows.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Input Targets</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{asNum(raw.input_targets_count, rows.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Live Web URLs</div>
-                <div className="tabular-tech text-xl font-bold text-[#16A34A] mt-0.5">{asNum(raw.total_active_urls, rows.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Live Web URLs</div>
+                <div className="tabular-tech text-xl font-bold text-[#34D399] mt-0.5">{asNum(raw.total_active_urls, rows.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">CDN Detected</div>
-                <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">{asNum(raw.cdn_detected_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">CDN Detected</div>
+                <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-0.5">{asNum(raw.cdn_detected_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Missing Sec Headers</div>
-                <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">{asNum(raw.missing_security_headers_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Missing Sec Headers</div>
+                <div className="tabular-tech text-xl font-bold text-[#FB923C] mt-0.5">{asNum(raw.missing_security_headers_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Protocol Mismatch</div>
-                <div className="tabular-tech text-xl font-bold text-amber-700 mt-0.5">{asNum(raw.protocol_mismatch_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Protocol Mismatch</div>
+                <div className="tabular-tech text-xl font-bold text-[#FACC15] mt-0.5">{asNum(raw.protocol_mismatch_count, 0)}</div>
               </div>
             </div>
 
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                 Live Web Services, OWASP Security Headers &amp; TLS ({rows.length})
               </div>
-              <div className="px-4 py-2 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-[#0D1321] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                 <div className="relative flex-1 min-w-[200px] max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                   <input
@@ -1038,7 +1038,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter by URL, title, tech, server, or IP..."
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1058,8 +1058,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       onClick={() => setHttpxFilter(f.id)}
                       className={`px-2.5 py-1 text-xs font-semibold rounded-[4px] border transition-colors ${
                         httpxFilter === f.id
-                          ? 'bg-[#0F1E36] text-white border-[#0F1E36]'
-                          : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-50'
+                          ? 'bg-[#152238] text-white border-[#3B82F6]/50'
+                          : 'bg-[#0D1321] text-slate-200 border-[#1E293B] hover:bg-[#162033]/75'
                       }`}
                     >
                       {f.label}
@@ -1070,7 +1070,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Live URL</th>
                       <th className="py-2 px-3">Status / Title</th>
                       <th className="py-2 px-3">Tech &amp; Server</th>
@@ -1079,10 +1079,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">Chain Tool</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {filteredRows.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                        <td colSpan={6} className="py-6 text-center text-slate-400">
                           {rows.length === 0 ? 'No live web services responded.' : 'No live web services match the current filter.'}
                         </td>
                       </tr>
@@ -1102,16 +1102,16 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         const tlsIssuer = asStr(tls.issuer_org);
                         const tlsWarnings = asArray<string>(tls.warnings);
                         return (
-                          <tr key={idx} className="hover:bg-slate-50">
+                          <tr key={idx} className="hover:bg-[#162033]/75">
                             <td className="py-2 px-3 break-all">
-                              <div className="tabular-tech font-semibold text-[#2563EB]">{url}</div>
+                              <div className="tabular-tech font-semibold text-[#38BDF8]">{url}</div>
                               {redirectDest && (
-                                <div className="tabular-tech text-[11px] text-amber-600 mt-0.5">
+                                <div className="tabular-tech text-[11px] text-[#FACC15] mt-0.5">
                                   ↪ {redirectDest}
                                 </div>
                               )}
                               {contentLen !== null && (
-                                <div className="tabular-tech text-[10px] text-slate-500 mt-0.5">
+                                <div className="tabular-tech text-[10px] text-slate-400 mt-0.5">
                                   {contentLen.toLocaleString()} B
                                 </div>
                               )}
@@ -1122,20 +1122,20 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                   {sc > 0 ? sc : '—'}
                                 </span>
                                 {chainCodes.length > 1 && (
-                                  <span className="tabular-tech text-[10px] text-slate-500">
+                                  <span className="tabular-tech text-[10px] text-slate-400">
                                     {chainCodes.join(' → ')}
                                   </span>
                                 )}
                               </div>
                               {asStr(w.title) && (
-                                <div dir="auto" className="text-[11px] text-slate-600 truncate max-w-[220px] mt-0.5">
+                                <div dir="auto" className="text-[11px] text-slate-300 truncate max-w-[220px] mt-0.5">
                                   {asStr(w.title)}
                                 </div>
                               )}
                             </td>
                             <td className="py-2 px-3 text-[11px]">
-                              {asStr(w.webserver) && <div className="font-semibold text-[#0F1E36]">{asStr(w.webserver)}</div>}
-                              <div className="text-slate-500">{tech.slice(0, 5).join(', ') || '—'}</div>
+                              {asStr(w.webserver) && <div className="font-semibold text-white">{asStr(w.webserver)}</div>}
+                              <div className="text-slate-400">{tech.slice(0, 5).join(', ') || '—'}</div>
                             </td>
                             <td className="py-2 px-3">
                               {sec.evaluated && asStr(sec.grade) ? (
@@ -1144,15 +1144,15 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                     Grade {asStr(sec.grade)} ({asNum(sec.score, 0)}%)
                                   </span>
                                   {missingHdrs.length > 0 ? (
-                                    <div className="text-[10px] text-slate-500" title={missingHdrs.join(', ')}>
+                                    <div className="text-[10px] text-slate-400" title={missingHdrs.join(', ')}>
                                       Missing: {missingHdrs.slice(0, 3).join(', ')}
                                       {missingHdrs.length > 3 ? ` +${missingHdrs.length - 3}` : ''}
                                     </div>
                                   ) : (
-                                    <div className="text-[10px] text-[#16A34A]">All core headers present</div>
+                                    <div className="text-[10px] text-[#34D399]">All core headers present</div>
                                   )}
                                   {isRedirectResp && (
-                                    <div className="text-[10px] text-amber-600">
+                                    <div className="text-[10px] text-[#FACC15]">
                                       ↪ 3xx redirect — probe final target for full grade
                                     </div>
                                   )}
@@ -1164,7 +1164,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                             <td className="py-2 px-3 tabular-tech text-[11px]">
                               {asStr(tls.tls_version) && (
                                 <div
-                                  className="font-semibold text-[#0F1E36]"
+                                  className="font-semibold text-white"
                                   title={asStr(tls.cipher) ? `Cipher: ${asStr(tls.cipher)}` : undefined}
                                 >
                                   {asStr(tls.tls_version)}
@@ -1172,11 +1172,11 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 </div>
                               )}
                               {tlsWarnings.length > 0 && (
-                                <div dir="auto" className="text-[10px] text-[#DC2626]">
+                                <div dir="auto" className="text-[10px] text-[#F87171]">
                                   {tlsWarnings.join(' • ')}
                                 </div>
                               )}
-                              <div className="text-slate-500">
+                              <div className="text-slate-400">
                                 {asStr(w.host_ip, '—')}
                                 {asStr(w.cdn_name) ? ` (${asStr(w.cdn_name)})` : ''}
                               </div>
@@ -1187,21 +1187,21 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('kiterunner', url)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                   >
                                     KR
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('wapiti', url)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                   >
                                     Wapiti
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => onChainToTool('nuclei', url)}
-                                    className="px-2 py-0.5 text-[10px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded hover:bg-red-100"
+                                    className="px-2 py-0.5 text-[10px] font-semibold border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] rounded hover:bg-[#EF4444]/25"
                                   >
                                     Nuclei
                                   </button>
@@ -1279,65 +1279,65 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         });
 
         const krStatusCls = (sc: number) => {
-          if (sc >= 200 && sc < 300) return 'bg-green-50 text-[#16A34A] border-green-200';
-          if (sc === 401 || sc === 403) return 'bg-orange-50 text-[#EA580C] border-orange-200';
-          if (sc >= 300 && sc < 400) return 'bg-amber-50 text-amber-700 border-amber-200';
-          if (sc >= 400) return 'bg-red-50 text-[#DC2626] border-red-200';
-          return 'bg-slate-100 text-slate-600 border-slate-200';
+          if (sc >= 200 && sc < 300) return 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35';
+          if (sc === 401 || sc === 403) return 'bg-[#F97316]/10 text-[#FB923C] border-[#F97316]/35';
+          if (sc >= 300 && sc < 400) return 'bg-[#EAB308]/10 text-[#FACC15] border-[#EAB308]/35';
+          if (sc >= 400) return 'bg-[#EF4444]/10 text-[#F87171] border-[#EF4444]/35';
+          return 'bg-[#161F33] text-slate-300 border-[#1E293B]';
         };
 
         const krMethodCls = (m: string) => {
           if (m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE') {
-            return 'bg-amber-50 text-amber-700 border border-amber-200';
+            return 'bg-[#EAB308]/10 text-[#FACC15] border border-[#EAB308]/35';
           }
-          return 'bg-[#0F1E36] text-sky-300 border border-[#0F1E36]';
+          return 'bg-[#152238] text-sky-300 border border-[#3B82F6]/50';
         };
 
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">API Endpoints</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{asNum(raw.total_api_endpoints, eps.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">API Endpoints</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{asNum(raw.total_api_endpoints, eps.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Sensitive</div>
-                <div className="tabular-tech text-xl font-bold text-[#DC2626] mt-0.5">{asNum(raw.sensitive_endpoints_count, cntSensitive)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Sensitive</div>
+                <div className="tabular-tech text-xl font-bold text-[#F87171] mt-0.5">{asNum(raw.sensitive_endpoints_count, cntSensitive)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Swagger / Docs</div>
-                <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">{asNum(raw.swagger_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Swagger / Docs</div>
+                <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-0.5">{asNum(raw.swagger_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Auth Routes</div>
-                <div className="tabular-tech text-xl font-bold text-[#EA580C] mt-0.5">{asNum(raw.auth_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Auth Routes</div>
+                <div className="tabular-tech text-xl font-bold text-[#FB923C] mt-0.5">{asNum(raw.auth_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Actuator</div>
-                <div className="tabular-tech text-xl font-bold text-amber-700 mt-0.5">{asNum(raw.actuator_count, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Actuator</div>
+                <div className="tabular-tech text-xl font-bold text-[#FACC15] mt-0.5">{asNum(raw.actuator_count, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">WAF / 429 Filtered</div>
-                <div className="tabular-tech text-xl font-bold text-slate-600 mt-0.5">
+              <div className="bento-card p-3">
+                <div className="text-slate-400">WAF / 429 Filtered</div>
+                <div className="tabular-tech text-xl font-bold text-slate-300 mt-0.5">
                   {asNum(fStats.waf_block_filtered, 0) + asNum(fStats.rate_limit_filtered, 0)}
                 </div>
               </div>
             </div>
 
             {diagCat && (
-              <div className="enterprise-card p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="bento-card p-3 text-xs flex flex-wrap items-center justify-between gap-2">
                 <span className="flex flex-wrap items-center gap-1.5">
                   <span>
-                    Filter Diagnosis: <strong className="tabular-tech text-[#0F1E36]">{diagCat}</strong>
+                    Filter Diagnosis: <strong className="tabular-tech text-white">{diagCat}</strong>
                   </span>
-                  {asStr(raw.wordlist) && <span className="text-slate-500">• Wordlist: <span className="tabular-tech">{asStr(raw.wordlist)}</span></span>}
+                  {asStr(raw.wordlist) && <span className="text-slate-400">• Wordlist: <span className="tabular-tech">{asStr(raw.wordlist)}</span></span>}
                   {showOriginBadge && (
-                    <span className="text-slate-500">
-                      • Origin: <strong className="tabular-tech text-[#2563EB]">{resolvedOriginUrl}</strong>
+                    <span className="text-slate-400">
+                      • Origin: <strong className="tabular-tech text-[#38BDF8]">{resolvedOriginUrl}</strong>
                     </span>
                   )}
                 </span>
-                <span className="tabular-tech text-slate-500">
+                <span className="tabular-tech text-slate-400">
                   Raw Events: {asNum(raw.raw_event_count, 0)} • Duplicates: {asNum(raw.duplicate_count, 0)} • SPA/Wildcard: {spaFilteredCount}
                   {rootFilteredCount > 0 ? ` • Root(/): ${rootFilteredCount}` : ''}
                   {canaryFilteredCount > 0 ? ` • Canary: ${canaryFilteredCount}` : ''}
@@ -1346,11 +1346,11 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               </div>
             )}
 
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                 Discovered API Routes ({eps.length})
               </div>
-              <div className="px-4 py-2 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-[#0D1321] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                 <div className="relative flex-1 min-w-[200px] max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                   <input
@@ -1358,7 +1358,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter by path, method, category, or status..."
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1377,8 +1377,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       onClick={() => setKrFilter(f.id)}
                       className={`px-2.5 py-1 text-xs font-semibold rounded-[4px] border transition-colors ${
                         krFilter === f.id
-                          ? 'bg-[#0F1E36] text-white border-[#0F1E36]'
-                          : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-50'
+                          ? 'bg-[#152238] text-white border-[#3B82F6]/50'
+                          : 'bg-[#0D1321] text-slate-200 border-[#1E293B] hover:bg-[#162033]/75'
                       }`}
                     >
                       {f.label}
@@ -1389,7 +1389,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Method</th>
                       <th className="py-2 px-3">Endpoint / URL</th>
                       <th className="py-2 px-3">Status</th>
@@ -1398,10 +1398,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">PoC / Chain</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {filteredEps.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                        <td colSpan={6} className="py-6 text-center text-slate-400">
                           {eps.length === 0 ? 'No exposed API routes discovered.' : 'No API routes match the current filter.'}
                         </td>
                       </tr>
@@ -1415,45 +1415,45 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         const secNote = asStr(ep.security_note);
                         const curlCmd = asStr(ep.curl_command) || buildCurlFallback(url, method);
                         return (
-                          <tr key={idx} className="hover:bg-slate-50">
+                          <tr key={idx} className="hover:bg-[#162033]/75">
                             <td className="py-2 px-3">
                               <span className={`tabular-tech px-2 py-0.5 text-[10px] font-bold rounded ${krMethodCls(method)}`}>
                                 {method}
                               </span>
                             </td>
-                            <td className="py-2 px-3 tabular-tech text-[#2563EB] break-all">{url}</td>
+                            <td className="py-2 px-3 tabular-tech text-[#38BDF8] break-all">{url}</td>
                             <td className="py-2 px-3">
                               <span className={`tabular-tech px-1.5 py-0.5 text-[11px] font-bold rounded border ${krStatusCls(sc)}`}>
                                 {sc > 0 ? sc : '—'}
                               </span>
                             </td>
-                            <td className="py-2 px-3 tabular-tech text-slate-600">{asNum(ep.content_length ?? ep.length, 0)} B</td>
+                            <td className="py-2 px-3 tabular-tech text-slate-300">{asNum(ep.content_length ?? ep.length, 0)} B</td>
                             <td className="py-2 px-3">
                               <div className="flex flex-wrap items-center gap-1">
                                 <span className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded border ${riskBadgeCls(risk)}`}>
                                   {risk}
                                 </span>
-                                <span dir="auto" className="px-2 py-0.5 text-[10px] font-semibold rounded border bg-slate-50 border-[#E2E8F0] text-[#0F1E36]">
+                                <span dir="auto" className="px-2 py-0.5 text-[10px] font-semibold rounded border bg-[#090D16] border-[#1E293B] text-white">
                                   {catLabel}
                                 </span>
                                 {Boolean(ep.is_swagger_or_doc) && (
-                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-blue-50 text-[#2563EB] border border-blue-200">
+                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-[#152238] text-[#38BDF8] border border-[#3B82F6]/35">
                                     Swagger/Docs
                                   </span>
                                 )}
                                 {Boolean(ep.is_auth_endpoint) && (
-                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-orange-50 text-[#EA580C] border border-orange-200">
+                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-[#F97316]/10 text-[#FB923C] border border-[#F97316]/35">
                                     Auth
                                   </span>
                                 )}
                                 {Boolean(ep.is_actuator) && (
-                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-50 text-[#DC2626] border border-red-200">
+                                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-[#EF4444]/10 text-[#F87171] border border-[#EF4444]/35">
                                     Actuator
                                   </span>
                                 )}
                               </div>
                               {secNote && (
-                                <div dir="auto" className="text-[11px] text-slate-600 mt-1">
+                                <div dir="auto" className="text-[11px] text-slate-300 mt-1">
                                   {secNote}
                                 </div>
                               )}
@@ -1463,7 +1463,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 <button
                                   type="button"
                                   onClick={() => copyText(`kr-${idx}`, curlCmd)}
-                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100 inline-flex items-center gap-1"
+                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033] inline-flex items-center gap-1"
                                   title={curlCmd}
                                 >
                                   <Terminal className="w-3 h-3" />
@@ -1474,21 +1474,21 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('httpx', url)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       HTTPX
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('wapiti', url)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       Wapiti
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('nuclei', url)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded hover:bg-red-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] rounded hover:bg-[#EF4444]/25"
                                     >
                                       Nuclei
                                     </button>
@@ -1543,46 +1543,46 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         return (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Profile</div>
-                <div className="tabular-tech text-sm font-bold uppercase text-[#2563EB] mt-1">{asStr(raw.profile, 'safe')}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Profile</div>
+                <div className="tabular-tech text-sm font-bold uppercase text-[#38BDF8] mt-1">{asStr(raw.profile, 'safe')}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Crawled Pages</div>
-                <div className="tabular-tech text-xl font-bold text-[#0F1E36] mt-0.5">{asNum(raw.crawled_pages, 0)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Crawled Pages</div>
+                <div className="tabular-tech text-xl font-bold text-white mt-0.5">{asNum(raw.crawled_pages, 0)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Findings</div>
-                <div className="tabular-tech text-xl font-bold text-[#DC2626] mt-0.5">{findings.length}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Findings</div>
+                <div className="tabular-tech text-xl font-bold text-[#F87171] mt-0.5">{findings.length}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Anomalies</div>
-                <div className="tabular-tech text-xl font-bold text-amber-700 mt-0.5">{asNum(raw.anomalies_count, anomalies.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Anomalies</div>
+                <div className="tabular-tech text-xl font-bold text-[#FACC15] mt-0.5">{asNum(raw.anomalies_count, anomalies.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Additionals</div>
-                <div className="tabular-tech text-xl font-bold text-[#2563EB] mt-0.5">{asNum(raw.additionals_count, additionals.length)}</div>
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Additionals</div>
+                <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-0.5">{asNum(raw.additionals_count, additionals.length)}</div>
               </div>
-              <div className="enterprise-card p-3">
-                <div className="text-slate-500">Duration</div>
-                <div className="tabular-tech text-sm font-bold text-[#0F1E36] mt-1">
+              <div className="bento-card p-3">
+                <div className="text-slate-400">Duration</div>
+                <div className="tabular-tech text-sm font-bold text-white mt-1">
                   {asNum(raw.execution_duration_seconds, 0).toFixed(1)}s
                 </div>
               </div>
             </div>
 
             {mods.length > 0 && (
-              <div className="enterprise-card p-3 text-xs">
-                <strong className="text-[#0F1E36]">Modules Executed ({mods.length}):</strong>{' '}
-                <span className="tabular-tech text-slate-600">{mods.join(', ')}</span>
+              <div className="bento-card p-3 text-xs">
+                <strong className="text-white">Modules Executed ({mods.length}):</strong>{' '}
+                <span className="tabular-tech text-slate-300">{mods.join(', ')}</span>
               </div>
             )}
 
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                 Wapiti DAST Findings ({findings.length})
               </div>
-              <div className="px-4 py-2 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-[#0D1321] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                 <div className="relative flex-1 min-w-[200px] max-w-sm">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                   <input
@@ -1590,7 +1590,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Filter by vulnerability, URL, parameter, CWE, or OWASP..."
-                    className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1609,8 +1609,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       onClick={() => setWapitiFilter(f.id)}
                       className={`px-2.5 py-1 text-xs font-semibold rounded-[4px] border transition-colors ${
                         wapitiFilter === f.id
-                          ? 'bg-[#0F1E36] text-white border-[#0F1E36]'
-                          : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-50'
+                          ? 'bg-[#152238] text-white border-[#3B82F6]/50'
+                          : 'bg-[#0D1321] text-slate-200 border-[#1E293B] hover:bg-[#162033]/75'
                       }`}
                     >
                       {f.label}
@@ -1621,7 +1621,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Severity</th>
                       <th className="py-2 px-3">Vulnerability</th>
                       <th className="py-2 px-3">URL &amp; Parameter</th>
@@ -1630,10 +1630,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">PoC / Chain</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {filteredFindings.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                        <td colSpan={6} className="py-6 text-center text-slate-400">
                           {findings.length === 0
                             ? asNum(raw.crawled_pages, 0) === 0 ||
                               asStr(raw.diagnosis_status) === 'zero_pages_crawled' ||
@@ -1659,57 +1659,57 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                         const hasClassification = Boolean(cweVal || owaspVal || wpMod || wpWstg.length > 0);
                         const curlCmd = asStr(f.curl_command) || buildCurlFallback(fUrl, fMethod);
                         return (
-                          <tr key={idx} className="hover:bg-slate-50">
+                          <tr key={idx} className="hover:bg-[#162033]/75">
                             <td className="py-2 px-3">
                               <div className="space-y-1">
                                 <SeverityBadge severity={normalizeSev(f.severity)} />
                                 <div className="flex flex-wrap items-center gap-1">
                                   {wpLvl && (
-                                    <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 border border-[#E2E8F0] text-slate-700">
+                                    <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#161F33] border border-[#1E293B] text-slate-200">
                                       {wpLvl}
                                     </span>
                                   )}
-                                  <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 border border-[#E2E8F0] text-slate-700">
+                                  <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#161F33] border border-[#1E293B] text-slate-200">
                                     {fMethod}
                                   </span>
                                 </div>
                               </div>
                             </td>
                             <td className="py-2 px-3">
-                              <div className="font-semibold text-[#0F1E36]">{asStr(f.title || f.name || f.category)}</div>
+                              <div className="font-semibold text-white">{asStr(f.title || f.name || f.category)}</div>
                               {asStr(f.info || f.description) && (
-                                <div dir="auto" className="text-[11px] text-slate-500 line-clamp-2">{asStr(f.info || f.description)}</div>
+                                <div dir="auto" className="text-[11px] text-slate-400 line-clamp-2">{asStr(f.info || f.description)}</div>
                               )}
                             </td>
                             <td className="py-2 px-3 tabular-tech">
-                              <div className="text-[#2563EB] break-all">{fUrl}</div>
+                              <div className="text-[#38BDF8] break-all">{fUrl}</div>
                               {asStr(f.parameter) && (
-                                <div className="text-[10px] text-slate-500">
+                                <div className="text-[10px] text-slate-400">
                                   {fMethod} • param: <strong>{asStr(f.parameter)}</strong>
                                 </div>
                               )}
                             </td>
-                            <td className="py-2 px-3 text-[11px] tabular-tech text-slate-600">
+                            <td className="py-2 px-3 text-[11px] tabular-tech text-slate-300">
                               {hasClassification ? (
                                 <div className="space-y-1">
-                                  {cweVal && <div className="font-semibold text-[#0F1E36]">{cweVal}</div>}
-                                  {owaspVal && <div className="text-slate-500">{owaspVal}</div>}
+                                  {cweVal && <div className="font-semibold text-white">{cweVal}</div>}
+                                  {owaspVal && <div className="text-slate-400">{owaspVal}</div>}
                                   <div className="flex flex-wrap items-center gap-1">
                                     {wpMod && (
-                                      <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-slate-100 border border-[#E2E8F0] text-slate-700">
+                                      <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-[#161F33] border border-[#1E293B] text-slate-200">
                                         {wpMod}
                                       </span>
                                     )}
                                     {wpWstg.slice(0, 3).map((tag) => (
                                       <span
                                         key={tag}
-                                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200"
+                                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#EAB308]/10 text-[#FDE68A] border border-[#EAB308]/35"
                                       >
                                         {tag}
                                       </span>
                                     ))}
                                     {wpWstg.length > 3 && (
-                                      <span className="text-[10px] text-slate-500">+{wpWstg.length - 3}</span>
+                                      <span className="text-[10px] text-slate-400">+{wpWstg.length - 3}</span>
                                     )}
                                   </div>
                                 </div>
@@ -1717,7 +1717,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 <span className="text-slate-400">—</span>
                               )}
                             </td>
-                            <td className="py-2 px-3 text-[11px] text-slate-600 max-w-[240px]">
+                            <td className="py-2 px-3 text-[11px] text-slate-300 max-w-[240px]">
                               {rem ? (
                                 <div dir="auto" className="line-clamp-3" title={rem}>
                                   {rem}
@@ -1731,7 +1731,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 <button
                                   type="button"
                                   onClick={() => copyText(`wp-${idx}`, curlCmd)}
-                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100 inline-flex items-center gap-1"
+                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033] inline-flex items-center gap-1"
                                   title={curlCmd}
                                 >
                                   <Terminal className="w-3 h-3" />
@@ -1742,21 +1742,21 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('httpx', fUrl)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       HTTPX
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('kiterunner', fUrl)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       KR
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('nuclei', fUrl)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-red-200 bg-red-50 text-[#DC2626] rounded hover:bg-red-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#EF4444]/35 bg-[#EF4444]/10 text-[#F87171] rounded hover:bg-[#EF4444]/25"
                                     >
                                       Nuclei
                                     </button>
@@ -1774,22 +1774,22 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             </div>
 
             {anomalies.length > 0 && (
-              <div className="enterprise-card p-3 space-y-2 text-xs">
+              <div className="bento-card p-3 space-y-2 text-xs">
                 <button
                   type="button"
                   onClick={() => setShowAnomalies((s) => !s)}
-                  className="w-full flex items-center justify-between font-bold text-amber-800"
+                  className="w-full flex items-center justify-between font-bold text-[#FDE68A]"
                 >
                   <span>Wapiti Anomalies ({anomalies.length})</span>
                   <span>{showAnomalies ? 'Hide' : 'Show'}</span>
                 </button>
                 {showAnomalies && (
-                  <div className="divide-y divide-[#E2E8F0] border-t border-[#E2E8F0] pt-2">
+                  <div className="divide-y divide-[#1E293B]/75 border-t border-[#1E293B] pt-2">
                     {anomalies.map((a, i) => (
                       <div key={i} className="py-1.5">
-                        <strong className="text-[#0F1E36]">{asStr(a.category || a.name, 'Anomaly')}</strong>:{' '}
-                        <span className="text-slate-600">{asStr(a.info || a.description)}</span>{' '}
-                        {asStr(a.url) && <span className="tabular-tech text-[#2563EB]">({asStr(a.url)})</span>}
+                        <strong className="text-white">{asStr(a.category || a.name, 'Anomaly')}</strong>:{' '}
+                        <span className="text-slate-300">{asStr(a.info || a.description)}</span>{' '}
+                        {asStr(a.url) && <span className="tabular-tech text-[#38BDF8]">({asStr(a.url)})</span>}
                       </div>
                     ))}
                   </div>
@@ -1798,22 +1798,22 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             )}
 
             {additionals.length > 0 && (
-              <div className="enterprise-card p-3 space-y-2 text-xs">
+              <div className="bento-card p-3 space-y-2 text-xs">
                 <button
                   type="button"
                   onClick={() => setShowAdditionals((s) => !s)}
-                  className="w-full flex items-center justify-between font-bold text-[#0F1E36]"
+                  className="w-full flex items-center justify-between font-bold text-white"
                 >
                   <span>Wapiti Additional Observations ({additionals.length})</span>
                   <span>{showAdditionals ? 'Hide' : 'Show'}</span>
                 </button>
                 {showAdditionals && (
-                  <div className="divide-y divide-[#E2E8F0] border-t border-[#E2E8F0] pt-2">
+                  <div className="divide-y divide-[#1E293B]/75 border-t border-[#1E293B] pt-2">
                     {additionals.map((a, i) => (
                       <div key={i} className="py-1.5">
-                        <strong className="text-[#0F1E36]">{asStr(a.category || a.name, 'Additional')}</strong>:{' '}
-                        <span className="text-slate-600">{asStr(a.info || a.description)}</span>{' '}
-                        {asStr(a.url) && <span className="tabular-tech text-[#2563EB]">({asStr(a.url)})</span>}
+                        <strong className="text-white">{asStr(a.category || a.name, 'Additional')}</strong>:{' '}
+                        <span className="text-slate-300">{asStr(a.info || a.description)}</span>{' '}
+                        {asStr(a.url) && <span className="tabular-tech text-[#38BDF8]">({asStr(a.url)})</span>}
                       </div>
                     ))}
                   </div>
@@ -1829,13 +1829,13 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         const lc = asRecord(raw.template_lifecycle);
         const findings = asArray<Record<string, unknown>>(raw.findings);
         const lifecycleItems = [
-          { key: 'selected', label: 'Selected', cls: 'bg-slate-50 text-[#0F1E36] border-[#E2E8F0]' },
-          { key: 'compatible', label: 'Compatible', cls: 'bg-blue-50 text-[#2563EB] border-blue-200' },
-          { key: 'ready', label: 'Ready', cls: 'bg-green-50 text-[#16A34A] border-green-200' },
-          { key: 'dispatched', label: 'Dispatched', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
-          { key: 'executed', label: 'Executed', cls: 'bg-[#0F1E36] text-white border-[#0F1E36]' },
-          { key: 'failed', label: 'Failed', cls: 'bg-red-50 text-[#DC2626] border-red-200' },
-          { key: 'with_findings', label: 'With Findings', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+          { key: 'selected', label: 'Selected', cls: 'bg-[#090D16] text-white border-[#1E293B]' },
+          { key: 'compatible', label: 'Compatible', cls: 'bg-[#152238] text-[#38BDF8] border-[#3B82F6]/35' },
+          { key: 'ready', label: 'Ready', cls: 'bg-[#10B981]/10 text-[#34D399] border-[#10B981]/35' },
+          { key: 'dispatched', label: 'Dispatched', cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/35' },
+          { key: 'executed', label: 'Executed', cls: 'bg-[#152238] text-white border-[#3B82F6]/50' },
+          { key: 'failed', label: 'Failed', cls: 'bg-[#EF4444]/10 text-[#F87171] border-[#EF4444]/35' },
+          { key: 'with_findings', label: 'With Findings', cls: 'bg-[#EAB308]/10 text-[#FDE68A] border-[#EAB308]/35' },
         ];
 
         const getNucSev = (f: Record<string, unknown>) => normalizeSev(f.effective_severity || f.severity);
@@ -1872,10 +1872,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
         return (
           <div className="space-y-4">
             {/* Persistent 7-State Template Lifecycle Strip */}
-            <div className="enterprise-card p-4 space-y-2.5">
+            <div className="bento-card p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-bold text-[#0F1E36]">Nuclei 7-State Template Lifecycle</span>
-                <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-tech text-slate-500">
+                <span className="font-bold text-white">Nuclei 7-State Template Lifecycle</span>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-tech text-slate-400">
                   {asStr(raw.upstream_version) && <span>Catalog: <strong>{asStr(raw.upstream_version)}</strong></span>}
                   {asStr(raw.policy_version) && <span>Policy: <strong>{asStr(raw.policy_version)}</strong></span>}
                   {raw.execution_duration_seconds !== undefined && (
@@ -1894,12 +1894,12 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
             </div>
 
             {/* Nuclei Findings Table with Search, Filters, Matcher Name, Full Enrichment, References & Chaining */}
-            <div className="enterprise-card overflow-hidden">
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-[#E2E8F0] text-xs font-bold text-[#0F1E36]">
+            <div className="bento-card overflow-hidden">
+              <div className="px-4 py-2.5 bg-[#090D16] border-b border-[#1E293B] text-xs font-bold text-white">
                 Nuclei Matched Findings ({findings.length})
               </div>
               {findings.length > 0 && (
-                <div className="px-4 py-2 bg-white border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+                <div className="px-4 py-2 bg-[#0D1321] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
                   <div className="relative flex-1 min-w-[200px] max-w-sm">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute top-2 left-2.5" />
                     <input
@@ -1907,7 +1907,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Filter by title, template ID, CVE, CWE, OWASP, or URL..."
-                      className="w-full pl-8 pr-2.5 py-1 text-xs border border-[#E2E8F0] rounded-[4px] bg-white"
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1929,8 +1929,8 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                           nucleiFilter === fBtn.id
                             ? fBtn.id === 'kev'
                               ? 'bg-[#DC2626] text-white border-[#DC2626]'
-                              : 'bg-[#0F1E36] text-white border-[#0F1E36]'
-                            : 'bg-white text-slate-700 border-[#E2E8F0] hover:bg-slate-50'
+                              : 'bg-[#152238] text-white border-[#3B82F6]/50'
+                            : 'bg-[#0D1321] text-slate-200 border-[#1E293B] hover:bg-[#162033]/75'
                         }`}
                       >
                         {fBtn.label}
@@ -1942,7 +1942,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] text-slate-600">
+                    <tr className="bg-[#090D16] border-b border-[#1E293B] text-[11px] text-slate-300">
                       <th className="py-2 px-3">Severity</th>
                       <th className="py-2 px-3">Template / Matcher</th>
                       <th className="py-2 px-3">Matched At</th>
@@ -1950,10 +1950,10 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                       <th className="py-2 px-3 text-center">PoC / Chain</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
+                  <tbody className="divide-y divide-[#1E293B]/75">
                     {filteredFindings.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500">
+                        <td colSpan={5} className="py-6 text-center text-slate-400">
                           {findings.length === 0
                             ? asNum(lc.executed, 0) === 0 && asNum(lc.selected, 0) > 0
                               ? 'No templates were executed (check readiness or target compatibility in the 7-State Lifecycle above).'
@@ -1979,22 +1979,22 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                           .slice(0, 2);
                         const curlCmd = asStr(f.curl_command) || buildCurlFallback(matchedAt);
                         return (
-                          <tr key={idx} className="hover:bg-slate-50">
+                          <tr key={idx} className="hover:bg-[#162033]/75">
                             <td className="py-2 px-3">
                               <SeverityBadge severity={getNucSev(f)} />
                             </td>
                             <td className="py-2 px-3">
-                              <div className="font-semibold text-[#0F1E36]">{asStr(f.name || f.title || tid)}</div>
+                              <div className="font-semibold text-white">{asStr(f.name || f.title || tid)}</div>
                               <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                <span className="tabular-tech text-[11px] text-slate-500">{tid}</span>
+                                <span className="tabular-tech text-[11px] text-slate-400">{tid}</span>
                                 {matcher && (
-                                  <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  <span className="tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-500/15 text-indigo-300 border border-indigo-400/35">
                                     matcher: {matcher}
                                   </span>
                                 )}
                               </div>
                               {extracted.length > 0 && (
-                                <div className="tabular-tech text-[10px] text-slate-600 mt-1 break-all">
+                                <div className="tabular-tech text-[10px] text-slate-300 mt-1 break-all">
                                   Extracted: {extracted.slice(0, 3).join(', ')}
                                 </div>
                               )}
@@ -2006,7 +2006,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                         href={refUrl}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="text-[#2563EB] hover:underline break-all"
+                                        className="text-[#38BDF8] hover:underline break-all"
                                       >
                                         {refUrl} ↗
                                       </a>
@@ -2015,41 +2015,41 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 </div>
                               )}
                             </td>
-                            <td className="py-2 px-3 tabular-tech text-[#2563EB] break-all">{matchedAt}</td>
+                            <td className="py-2 px-3 tabular-tech text-[#38BDF8] break-all">{matchedAt}</td>
                             <td className="py-2 px-3 tabular-tech text-[11px]">
                               <div className="space-y-1">
                                 <div className="flex flex-wrap items-center gap-1">
-                                  {cveLabel && <span className="font-semibold text-[#0F1E36]">{cveLabel}</span>}
+                                  {cveLabel && <span className="font-semibold text-white">{cveLabel}</span>}
                                   {Boolean(f.is_cisa_kev) && (
-                                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 text-[#DC2626] border border-red-200">
+                                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-[#EF4444]/20 text-[#F87171] border border-[#EF4444]/35">
                                       CISA KEV
                                     </span>
                                   )}
                                   {typeof f.cvss_score === 'number' && (
-                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 border border-[#E2E8F0]">
+                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#161F33] border border-[#1E293B]">
                                       CVSS {f.cvss_score.toFixed(1)}
                                       {asStr(f.cvss_version) ? ` v${asStr(f.cvss_version)}` : ''}
                                     </span>
                                   )}
                                   {Boolean(f.cvss_is_stale) && (
-                                    <span className="px-1 py-0.5 text-[9px] font-semibold rounded bg-amber-100 text-amber-800">
+                                    <span className="px-1 py-0.5 text-[9px] font-semibold rounded bg-[#EAB308]/20 text-[#FDE68A]">
                                       Stale
                                     </span>
                                   )}
                                   {typeof f.epss_score === 'number' && (
-                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-500/15 text-indigo-300 border border-indigo-400/35">
                                       EPSS {(f.epss_score * 100).toFixed(1)}%
                                     </span>
                                   )}
                                   {enrStatus && enrStatus.toUpperCase() !== 'NOT_APPLICABLE' && (
-                                    <span className="px-1.5 py-0.5 text-[9px] font-semibold rounded bg-slate-100 border border-[#E2E8F0] text-slate-600">
+                                    <span className="px-1.5 py-0.5 text-[9px] font-semibold rounded bg-[#161F33] border border-[#1E293B] text-slate-300">
                                       {enrStatus}
                                     </span>
                                   )}
                                 </div>
                                 {(cweLabel || owaspLabel) && (
-                                  <div className="text-[10px] text-slate-500">
-                                    {cweLabel && <span className="font-semibold text-slate-700 mr-1.5">{cweLabel}</span>}
+                                  <div className="text-[10px] text-slate-400">
+                                    {cweLabel && <span className="font-semibold text-slate-200 mr-1.5">{cweLabel}</span>}
                                     {owaspLabel && <span>{owaspLabel}</span>}
                                   </div>
                                 )}
@@ -2063,7 +2063,7 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                 <button
                                   type="button"
                                   onClick={() => copyText(`nuc-${idx}`, curlCmd)}
-                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100 inline-flex items-center gap-1"
+                                  className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033] inline-flex items-center gap-1"
                                   title={curlCmd}
                                 >
                                   <Terminal className="w-3 h-3" />
@@ -2074,21 +2074,21 @@ export const StandaloneToolResultsPanel: React.FC<StandaloneToolResultsPanelProp
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('httpx', matchedAt)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       HTTPX
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('kiterunner', matchedAt)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#E2E8F0] rounded hover:bg-slate-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#1E293B] rounded hover:bg-[#162033]"
                                     >
                                       KR
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onChainToTool('wapiti', matchedAt)}
-                                      className="px-2 py-0.5 text-[10px] font-semibold border border-orange-200 bg-orange-50 text-[#EA580C] rounded hover:bg-orange-100"
+                                      className="px-2 py-0.5 text-[10px] font-semibold border border-[#F97316]/35 bg-[#F97316]/10 text-[#FB923C] rounded hover:bg-[#F97316]/25"
                                     >
                                       Wapiti
                                     </button>

@@ -92,7 +92,27 @@ export interface ScanJobItem {
   isPartial?: boolean;
   nucleiVersion?: string;
   reason?: string;
+  logs?: string[];
+  standaloneResults?: Record<string, unknown>;
   stages: ScanStageItem[];
+}
+
+export interface ToolReadinessItem {
+  id: ToolId;
+  name: string;
+  type: string;
+  dockerImage?: string;
+  imagePresent: boolean;
+  ready: boolean;
+}
+
+export interface ToolsStatusSummary {
+  apiHealthy: boolean;
+  dbHealthy: boolean;
+  dockerAvailable: boolean;
+  readyCount: number;
+  totalCount: number;
+  tools: Record<ToolId, ToolReadinessItem>;
 }
 
 export interface AssetItem {
