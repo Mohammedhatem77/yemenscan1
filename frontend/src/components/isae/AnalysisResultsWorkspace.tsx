@@ -80,14 +80,14 @@ const SEVERITY_ORDER: Record<SeverityLevel, number> = {
 };
 
 const SEVERITY_COLORS: Record<string, string> = {
-  Critical: '#DC2626',
-  High: '#EA580C',
-  Medium: '#D97706',
-  Low: '#2563EB',
+  Critical: '#EF4444',
+  High: '#F97316',
+  Medium: '#EAB308',
+  Low: '#3B82F6',
   Info: '#64748B',
 };
 
-const CATEGORY_COLORS = ['#0F1E36', '#2563EB', '#64748B'];
+const CATEGORY_COLORS = ['#3B82F6', '#06B6D4', '#64748B'];
 
 function normSev(raw?: string | null): SeverityLevel {
   const s = (raw || 'unknown').toLowerCase();
@@ -266,33 +266,33 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
   return (
     <div className="space-y-4">
       {/* Header Card */}
-      <div className="enterprise-card p-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="bento-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
           {onBackToAnalysis && (
             <button
               type="button"
               onClick={onBackToAnalysis}
-              className="p-1.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-slate-50 text-slate-600"
+              className="p-1.5 rounded-lg border border-[#1E293B] bg-[#0D1321] hover:bg-[#162033] text-slate-300 hover:text-white transition-colors"
               aria-label="Back to Security Analysis"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
           )}
-          <h2 className="text-base font-bold text-[#0F1E36]">Analysis Results</h2>
+          <h2 className="text-base font-bold text-white">Analysis Results</h2>
           <ExecutionStatusBadge status={result.status} />
           <ValidationStatusBadge status={result.validation_status} />
           <CoverageStatusBadge status={result.coverage_status} />
         </div>
 
         <div className="flex items-center gap-2">
-          <span className="text-[11px] font-mono text-slate-500">
+          <span className="text-[11px] font-mono text-slate-400">
             {scan?.target || result.scan_id} · {result.model_name}
           </span>
           {result.publishable && onCreateReportFromAnalysis && (
             <button
               type="button"
               onClick={() => onCreateReportFromAnalysis(result.scan_id)}
-              className="px-3 py-1.5 rounded-[4px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5"
+              className="px-3 py-1.5 rounded-lg bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
             >
               <FileBarChart2 className="w-3.5 h-3.5" />
               <span>Generate Report</span>
@@ -302,14 +302,16 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
       </div>
 
       {/* Tabs */}
-      <div className="bg-white border border-[#CBD5E1] rounded-[6px] p-1 flex flex-wrap gap-1">
+      <div className="bg-[#111827] border border-[#1E293B] rounded-xl p-1 flex flex-wrap gap-1">
         {tabs.map((t) => (
           <button
             key={t.id}
             type="button"
             onClick={() => setActiveTab(t.id)}
-            className={`px-3 py-1.5 rounded-[4px] text-xs font-medium transition-colors ${
-              activeTab === t.id ? 'bg-[#0F1E36] text-white' : 'text-slate-600 hover:bg-slate-100'
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              activeTab === t.id
+                ? 'bg-[#152238] text-white border border-[#3B82F6]/45'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#162033]'
             }`}
           >
             {t.label}
@@ -321,46 +323,53 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
       {activeTab === 'overview' && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-            <div className="enterprise-card p-3.5">
-              <div className="text-[11px] text-slate-500">Analyzed Findings</div>
-              <div className="text-xl font-bold text-[#0F1E36] tabular-tech mt-1">
+            <div className="bento-card p-3.5">
+              <div className="text-[11px] text-slate-400">Analyzed Findings</div>
+              <div className="text-xl font-bold text-white tabular-tech mt-1">
                 {result.coverage_metrics?.analyzed_findings_count ?? normalizedFindings.length}
               </div>
             </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-[11px] text-slate-500">Discovered Assets</div>
-              <div className="text-xl font-bold text-[#0F1E36] tabular-tech mt-1">
+            <div className="bento-card p-3.5">
+              <div className="text-[11px] text-slate-400">Discovered Assets</div>
+              <div className="text-xl font-bold text-white tabular-tech mt-1">
                 {result.coverage_metrics?.total_assets_in_scan ?? displayAssets.length}
               </div>
             </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-[11px] text-slate-500">Verified CVSS</div>
-              <div className="text-xl font-bold text-[#2563EB] tabular-tech mt-1">
+            <div className="bento-card p-3.5">
+              <div className="text-[11px] text-slate-400">Verified CVSS</div>
+              <div className="text-xl font-bold text-[#38BDF8] tabular-tech mt-1">
                 {result.coverage_metrics?.findings_with_verified_cvss ?? 0}
               </div>
             </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-[11px] text-slate-500">Validated Claims</div>
-              <div className="text-xl font-bold text-emerald-700 tabular-tech mt-1">{result.claims.length}</div>
+            <div className="bento-card p-3.5">
+              <div className="text-[11px] text-slate-400">Validated Claims</div>
+              <div className="text-xl font-bold text-[#34D399] tabular-tech mt-1">{result.claims.length}</div>
             </div>
-            <div className="enterprise-card p-3.5">
-              <div className="text-[11px] text-slate-500">Sanitized Evidence</div>
-              <div className="text-xl font-bold text-[#0F1E36] tabular-tech mt-1">
+            <div className="bento-card p-3.5">
+              <div className="text-[11px] text-slate-400">Sanitized Evidence</div>
+              <div className="text-xl font-bold text-white tabular-tech mt-1">
                 {result.coverage_metrics?.sanitized_evidence_items ?? result.evidence_excerpts?.length ?? 0}
               </div>
             </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="enterprise-card p-4">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">Severity Distribution</h3>
+            <div className="bento-card p-4">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 mb-3">Severity Distribution</h3>
               <div className="h-52">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={severityChartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                    <XAxis dataKey="name" tick={{ fontSize: 11 }} />
-                    <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
-                    <Tooltip />
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1E293B" />
+                    <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: '#0D1321',
+                        borderColor: '#1E293B',
+                        color: '#F1F5F9',
+                        fontSize: '12px',
+                      }}
+                    />
                     <Bar dataKey="count" radius={[4, 4, 0, 0]}>
                       {severityChartData.map((entry) => (
                         <Cell key={entry.name} fill={SEVERITY_COLORS[entry.name] || '#64748B'} />
@@ -371,11 +380,11 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
               </div>
             </div>
 
-            <div className="enterprise-card p-4">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">Observation Breakdown</h3>
+            <div className="bento-card p-4">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 mb-3">Observation Breakdown</h3>
               <div className="h-52 flex items-center">
                 {categoryChartData.length === 0 ? (
-                  <div className="w-full text-center text-xs text-slate-500">No observations</div>
+                  <div className="w-full text-center text-xs text-slate-400">No observations</div>
                 ) : (
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
@@ -384,7 +393,14 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                           <Cell key={entry.name} fill={CATEGORY_COLORS[idx % CATEGORY_COLORS.length]} />
                         ))}
                       </Pie>
-                      <Tooltip />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: '#0D1321',
+                          borderColor: '#1E293B',
+                          color: '#F1F5F9',
+                          fontSize: '12px',
+                        }}
+                      />
                     </PieChart>
                   </ResponsiveContainer>
                 )}
@@ -393,12 +409,12 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
           </div>
 
           {(result.analysis_limitations.length > 0 || result.uncertainties_summary.length > 0) && (
-            <div className="enterprise-card p-4 space-y-2">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Scope Limitations</h3>
-              <ul className="space-y-1 text-xs text-slate-700">
+            <div className="bento-card p-4 space-y-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">Scope Limitations</h3>
+              <ul className="space-y-1 text-xs text-slate-300">
                 {[...result.analysis_limitations, ...result.uncertainties_summary].map((item, i) => (
                   <li key={i} className="flex items-start gap-2">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <AlertTriangle className="w-3.5 h-3.5 text-[#FACC15] shrink-0 mt-0.5" />
                     <span>{item}</span>
                   </li>
                 ))}
@@ -410,16 +426,16 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
 
       {/* TAB 2: FINDINGS */}
       {activeTab === 'findings' && (
-        <div className="enterprise-card overflow-hidden">
-          <div className="p-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2">
+        <div className="bento-card overflow-hidden">
+          <div className="p-3 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
             <div className="relative w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search title, CVE, CWE, asset..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#2563EB]"
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
               />
             </div>
 
@@ -429,8 +445,10 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                   key={s}
                   type="button"
                   onClick={() => setSeverityFilter(s)}
-                  className={`px-2.5 py-1 rounded-[4px] text-[11px] font-medium capitalize ${
-                    severityFilter === s ? 'bg-[#0F1E36] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold capitalize border transition-colors ${
+                    severityFilter === s
+                      ? 'bg-[#152238] text-white border-[#3B82F6]/45'
+                      : 'bg-[#0D1321] text-slate-400 border-[#1E293B] hover:text-slate-200'
                   }`}
                 >
                   {s}
@@ -442,7 +460,7 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-semibold text-slate-600">
+                <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
                   <th className={rowPad}>Ref</th>
                   <th className={rowPad}>Severity</th>
                   <th className={rowPad}>Title</th>
@@ -451,10 +469,10 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                   <th className={rowPad}>AI Claims</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+              <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                 {filteredFindings.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                    <td colSpan={6} className="py-8 text-center text-slate-400">
                       No matching findings.
                     </td>
                   </tr>
@@ -463,23 +481,23 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                     <tr
                       key={f.id}
                       onClick={() => setSelectedFinding(f)}
-                      className="hover:bg-blue-50/50 cursor-pointer"
+                      className="hover:bg-[#162033]/75 cursor-pointer transition-colors"
                     >
-                      <td className={`${rowPad} font-mono text-[11px] text-slate-500`}>{f.refAlias}</td>
+                      <td className={`${rowPad} font-mono text-[11px] text-slate-400`}>{f.refAlias}</td>
                       <td className={rowPad}>
                         <SeverityBadge severity={f.severity} />
                       </td>
-                      <td className={`${rowPad} font-medium text-[#0F1E36]`}>
+                      <td className={`${rowPad} font-medium text-white`}>
                         <div>{f.title}</div>
-                        <div className="text-[11px] text-slate-500 truncate max-w-md">{f.asset}</div>
+                        <div className="text-[11px] text-[#38BDF8] truncate max-w-md">{f.asset}</div>
                       </td>
-                      <td className={`${rowPad} tabular-tech font-semibold`}>
+                      <td className={`${rowPad} tabular-tech font-semibold text-slate-200`}>
                         {f.cvssScore !== null ? f.cvssScore.toFixed(1) : 'N/A'}
                       </td>
-                      <td className={`${rowPad} font-mono text-[11px]`}>
+                      <td className={`${rowPad} font-mono text-[11px] text-slate-300`}>
                         {[...f.cveIds, ...f.cweIds].slice(0, 2).join(', ') || '—'}
                       </td>
-                      <td className={`${rowPad} tabular-tech`}>{f.relatedClaims.length}</td>
+                      <td className={`${rowPad} tabular-tech text-slate-200`}>{f.relatedClaims.length}</td>
                     </tr>
                   ))
                 )}
@@ -491,11 +509,11 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
 
       {/* TAB 3: ASSETS */}
       {activeTab === 'assets' && (
-        <div className="enterprise-card overflow-hidden">
+        <div className="bento-card overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-semibold text-slate-600">
+                <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
                   <th className={rowPad}>Asset</th>
                   <th className={rowPad}>Type</th>
                   <th className={rowPad}>Target URL</th>
@@ -503,28 +521,28 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                   <th className={rowPad}>Technologies</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
+              <tbody className="divide-y divide-[#1E293B]/75 text-xs">
                 {displayAssets.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-slate-500">
+                    <td colSpan={5} className="py-8 text-center text-slate-400">
                       No discovered assets recorded.
                     </td>
                   </tr>
                 ) : (
                   displayAssets.map((a) => (
-                    <tr key={a.asset_alias} className="hover:bg-slate-50/70">
-                      <td className={`${rowPad} font-mono text-[11px] text-slate-500`}>{a.asset_alias}</td>
+                    <tr key={a.asset_alias} className="hover:bg-[#162033]/75 transition-colors">
+                      <td className={`${rowPad} font-mono text-[11px] text-slate-400`}>{a.asset_alias}</td>
                       <td className={rowPad}>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[11px]">
-                          <Server className="w-3 h-3" />
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0D1321] border border-[#1E293B] text-slate-200 text-[11px]">
+                          <Server className="w-3 h-3 text-[#38BDF8]" />
                           {a.asset_type}
                         </span>
                       </td>
-                      <td className={`${rowPad} font-mono text-[11px] text-[#0F1E36]`}>{a.url}</td>
-                      <td className={`${rowPad} tabular-tech text-slate-600`}>
+                      <td className={`${rowPad} font-mono text-[11px] text-[#38BDF8]`}>{a.url}</td>
+                      <td className={`${rowPad} tabular-tech text-slate-300`}>
                         {a.open_ports.length > 0 ? a.open_ports.join(', ') : '—'}
                       </td>
-                      <td className={`${rowPad} text-slate-700`}>
+                      <td className={`${rowPad} text-slate-300`}>
                         {a.technologies.length > 0 ? a.technologies.join(', ') : '—'}
                       </td>
                     </tr>
@@ -540,24 +558,24 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
       {activeTab === 'evidence' && (
         <div className="grid grid-cols-1 gap-3">
           {(result.evidence_excerpts || []).length === 0 ? (
-            <div className="enterprise-card p-6 text-center text-xs text-slate-500">No sanitized evidence excerpts recorded.</div>
+            <div className="bento-card p-6 text-center text-xs text-slate-400">No sanitized evidence excerpts recorded.</div>
           ) : (
             (result.evidence_excerpts || []).map((ev) => (
-              <div key={ev.evidence_id} className="enterprise-card p-4 space-y-2">
+              <div key={ev.evidence_id} className="bento-card p-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-2 font-mono text-[#0F1E36] font-semibold">
-                    <Database className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <div className="flex items-center gap-2 font-mono text-white font-semibold">
+                    <Database className="w-3.5 h-3.5 text-[#38BDF8]" />
                     <span>{ev.evidence_id}</span>
-                    <span className="text-slate-400">→</span>
+                    <span className="text-slate-500">→</span>
                     <span>{ev.finding_ref}</span>
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">{ev.source_tool}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#0D1321] border border-[#1E293B] text-slate-200">{ev.source_tool}</span>
                   </div>
-                  <div className="flex items-center gap-2 text-slate-500 font-mono">
-                    {ev.truncated && <span className="text-amber-700">Truncated</span>}
+                  <div className="flex items-center gap-2 text-slate-400 font-mono">
+                    {ev.truncated && <span className="text-[#FACC15]">Truncated</span>}
                     <span>SHA-256: {ev.sha256_prefix}...</span>
                   </div>
                 </div>
-                <pre className="bg-slate-900 text-slate-100 rounded-[4px] p-3 text-[11px] overflow-x-auto whitespace-pre-wrap">
+                <pre className="bg-[#090D16] border border-[#1E293B] text-slate-100 rounded-lg p-3 text-[11px] overflow-x-auto whitespace-pre-wrap">
                   {ev.excerpt}
                 </pre>
               </div>
@@ -570,18 +588,18 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
       {activeTab === 'remediation' && (
         <div className="space-y-3">
           {remediationClaims.length === 0 ? (
-            <div className="enterprise-card p-6 text-center text-xs text-slate-500">
+            <div className="bento-card p-6 text-center text-xs text-slate-400">
               No remediation recommendations emitted in this run.
             </div>
           ) : (
             remediationClaims.map((c) => (
-              <div key={c.claim_id} className="enterprise-card p-4 space-y-2.5">
+              <div key={c.claim_id} className="bento-card p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Wrench className="w-4 h-4 text-[#2563EB]" />
-                    <span className="text-xs font-bold text-[#0F1E36]">{c.subject_refs.join(', ')}</span>
+                    <Wrench className="w-4 h-4 text-[#38BDF8]" />
+                    <span className="text-xs font-bold text-white">{c.subject_refs.join(', ')}</span>
                     {c.remediation_priority && (
-                      <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#1E3A8A] text-[11px] font-semibold uppercase">
+                      <span className="px-2 py-0.5 rounded bg-[#3B82F6]/15 border border-[#3B82F6]/35 text-[#60A5FA] text-[11px] font-semibold uppercase">
                         {c.remediation_priority}
                       </span>
                     )}
@@ -589,10 +607,10 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                   <ValidationStatusBadge status={c.claim_validation_status} />
                 </div>
 
-                <p className="text-xs text-slate-800">{c.statement}</p>
+                <p className="text-xs text-slate-200">{c.statement}</p>
 
                 {c.remediation_steps.length > 0 && (
-                  <ol className="list-decimal list-inside space-y-1 text-xs text-slate-700">
+                  <ol className="list-decimal list-inside space-y-1 text-xs text-slate-300">
                     {c.remediation_steps.map((s, idx) => (
                       <li key={idx}>{s}</li>
                     ))}
@@ -600,15 +618,15 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
                 )}
 
                 {c.code_blocks.map((cb, idx) => (
-                  <div key={idx} className="border border-[#E2E8F0] rounded-[4px] overflow-hidden">
-                    <div className="px-3 py-1 bg-slate-100 text-[11px] font-mono text-slate-600 flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1">
-                        <Code2 className="w-3 h-3" />
+                  <div key={idx} className="border border-[#1E293B] rounded-lg overflow-hidden">
+                    <div className="px-3 py-1.5 bg-[#0D1321] text-[11px] font-mono text-slate-400 flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1 text-slate-200">
+                        <Code2 className="w-3 h-3 text-[#38BDF8]" />
                         {cb.language}
                       </span>
                       <span>Advisory snippet only</span>
                     </div>
-                    <pre className="bg-slate-900 text-slate-100 p-3 text-[11px] overflow-x-auto">{cb.snippet}</pre>
+                    <pre className="bg-[#090D16] text-slate-100 p-3 text-[11px] overflow-x-auto">{cb.snippet}</pre>
                   </div>
                 ))}
               </div>
@@ -621,8 +639,8 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
       {activeTab === 'validation' && (
         <div className="space-y-3">
           {result.missing_mandatory_knowledge_ids && result.missing_mandatory_knowledge_ids.length > 0 && (
-            <div className="bg-amber-50 border border-amber-200 rounded-[6px] px-4 py-2.5 text-xs text-amber-950 flex flex-wrap items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <div className="bg-[#EAB308]/10 border border-[#EAB308]/35 rounded-xl px-4 py-2.5 text-xs text-[#FACC15] flex flex-wrap items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#FACC15] shrink-0" />
               <span className="font-semibold">
                 Pending review SKB items excluded ({result.missing_mandatory_knowledge_ids.length}):
               </span>
@@ -631,72 +649,72 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
               </span>
             </div>
           )}
-          <div className="enterprise-card overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#E2E8F0] flex items-center justify-between text-xs">
-            <span className="font-bold text-[#0F1E36] flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-[#2563EB]" />
-              Validation Gates ({gates.length}/15)
-            </span>
-            {result.content_hash && (
-              <span className="font-mono text-[11px] text-slate-500">Hash: {result.content_hash.slice(0, 20)}...</span>
-            )}
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-[#E2E8F0] text-[11px] font-semibold text-slate-600">
-                  <th className={rowPad}>Gate</th>
-                  <th className={rowPad}>Check</th>
-                  <th className={rowPad}>Status</th>
-                  <th className={rowPad}>Detail</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-xs">
-                {gates.map((g) => (
-                  <tr key={g.gate_id} className="hover:bg-slate-50/70">
-                    <td className={`${rowPad} font-mono font-semibold text-[#0F1E36]`}>{g.gate_id}</td>
-                    <td className={`${rowPad} font-medium text-slate-800`}>{g.name}</td>
-                    <td className={rowPad}>
-                      <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
-                          g.status === 'passed'
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : g.status === 'passed_with_warnings'
-                            ? 'bg-amber-50 text-amber-800'
-                            : 'bg-red-50 text-red-700'
-                        }`}
-                      >
-                        <CheckCircle2 className="w-3 h-3" />
-                        {g.status}
-                      </span>
-                    </td>
-                    <td className={`${rowPad} text-slate-600`}>{g.detail}</td>
+          <div className="bento-card overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#1E293B] flex items-center justify-between text-xs">
+              <span className="font-bold text-white flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-[#38BDF8]" />
+                Validation Gates ({gates.length}/15)
+              </span>
+              {result.content_hash && (
+                <span className="font-mono text-[11px] text-slate-400">Hash: {result.content_hash.slice(0, 20)}...</span>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
+                    <th className={rowPad}>Gate</th>
+                    <th className={rowPad}>Check</th>
+                    <th className={rowPad}>Status</th>
+                    <th className={rowPad}>Detail</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-[#1E293B]/75 text-xs">
+                  {gates.map((g) => (
+                    <tr key={g.gate_id} className="hover:bg-[#162033]/75 transition-colors">
+                      <td className={`${rowPad} font-mono font-semibold text-white`}>{g.gate_id}</td>
+                      <td className={`${rowPad} font-medium text-slate-200`}>{g.name}</td>
+                      <td className={rowPad}>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                            g.status === 'passed'
+                              ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35'
+                              : g.status === 'passed_with_warnings'
+                              ? 'bg-[#EAB308]/15 text-[#FACC15] border-[#EAB308]/35'
+                              : 'bg-[#EF4444]/15 text-[#F87171] border-[#EF4444]/35'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          {g.status}
+                        </span>
+                      </td>
+                      <td className={`${rowPad} text-slate-400`}>{g.detail}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
       {/* Finding Detail Slide-Over Drawer (Reference Facts vs AI Analysis) */}
       {selectedFinding && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex justify-end" role="dialog" aria-modal="true">
-          <div className="bg-white w-full max-w-xl h-full overflow-y-auto shadow-xl border-l border-[#CBD5E1] p-5 space-y-5">
-            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#E2E8F0]">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex justify-end" role="dialog" aria-modal="true">
+          <div className="bg-[#0D1321] w-full max-w-xl h-full overflow-y-auto shadow-2xl border-l border-[#1E293B] p-5 space-y-5">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#1E293B]">
               <div className="space-y-1">
                 <div className="flex items-center gap-2">
                   <SeverityBadge severity={selectedFinding.severity} />
-                  <span className="font-mono text-[11px] text-slate-500">{selectedFinding.refAlias}</span>
+                  <span className="font-mono text-[11px] text-slate-400">{selectedFinding.refAlias}</span>
                 </div>
-                <h3 className="text-sm font-bold text-[#0F1E36]">{selectedFinding.title}</h3>
-                <div className="text-[11px] font-mono text-slate-500 break-all">{selectedFinding.asset}</div>
+                <h3 className="text-sm font-bold text-white">{selectedFinding.title}</h3>
+                <div className="text-[11px] font-mono text-[#38BDF8] break-all">{selectedFinding.asset}</div>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedFinding(null)}
-                className="p-1.5 rounded hover:bg-slate-100 text-slate-500"
+                className="p-1.5 rounded-lg hover:bg-[#162033] text-slate-400 hover:text-white"
                 aria-label="Close finding details"
               >
                 <X className="w-4 h-4" />
@@ -705,35 +723,35 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
 
             {/* Section A: Authoritative Reference Facts */}
             <div className="space-y-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-slate-600" />
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#38BDF8]" />
                 Authoritative Reference Facts
               </div>
-              <div className="bg-slate-50 border border-[#E2E8F0] rounded-[6px] p-3 grid grid-cols-2 gap-2 text-xs">
+              <div className="bg-[#111827] border border-[#1E293B] rounded-xl p-3.5 grid grid-cols-2 gap-2 text-xs text-slate-200">
                 <div>
-                  <span className="text-slate-500">CVSS:</span>{' '}
-                  <span className="font-semibold tabular-tech">
+                  <span className="text-slate-400">CVSS:</span>{' '}
+                  <span className="font-semibold tabular-tech text-[#38BDF8]">
                     {selectedFinding.cvssScore !== null ? selectedFinding.cvssScore.toFixed(1) : 'UNAVAILABLE'}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-500">CISA KEV:</span>{' '}
+                  <span className="text-slate-400">CISA KEV:</span>{' '}
                   <span className="font-semibold">{selectedFinding.isCisaKev ? 'Listed' : 'Not Listed'}</span>
                 </div>
                 <div>
-                  <span className="text-slate-500">CVE:</span>{' '}
+                  <span className="text-slate-400">CVE:</span>{' '}
                   <span className="font-mono text-[11px]">{selectedFinding.cveIds.join(', ') || 'N/A'}</span>
                 </div>
                 <div>
-                  <span className="text-slate-500">CWE:</span>{' '}
+                  <span className="text-slate-400">CWE:</span>{' '}
                   <span className="font-mono text-[11px]">{selectedFinding.cweIds.join(', ') || 'N/A'}</span>
                 </div>
                 <div className="col-span-2">
-                  <span className="text-slate-500">OWASP:</span>{' '}
+                  <span className="text-slate-400">OWASP:</span>{' '}
                   <span className="font-mono text-[11px]">{selectedFinding.owaspCategories.join(', ') || 'N/A'}</span>
                 </div>
                 {selectedFinding.cvssVector && (
-                  <div className="col-span-2 font-mono text-[11px] text-slate-600 break-all">
+                  <div className="col-span-2 font-mono text-[11px] text-slate-300 break-all">
                     {selectedFinding.cvssVector}
                   </div>
                 )}
@@ -742,27 +760,27 @@ export const AnalysisResultsWorkspace: React.FC<AnalysisResultsWorkspaceProps> =
 
             {/* Section B: AI Analysis Claims */}
             <div className="space-y-2">
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#2563EB]">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#38BDF8]">
                 AI Analysis (Validated Advisory Claims)
               </div>
               {selectedFinding.relatedClaims.length === 0 ? (
-                <div className="text-xs text-slate-500 border border-[#E2E8F0] rounded-[6px] p-3">
+                <div className="text-xs text-slate-400 bg-[#111827] border border-[#1E293B] rounded-xl p-3">
                   No AI claims bound to this finding.
                 </div>
               ) : (
                 selectedFinding.relatedClaims.map((c) => (
-                  <div key={c.claim_id} className="border border-blue-200 bg-blue-50/30 rounded-[6px] p-3 space-y-2">
+                  <div key={c.claim_id} className="border border-[#3B82F6]/35 bg-[#152238]/60 rounded-xl p-3 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-mono font-semibold text-[#1E3A8A]">{c.claim_type}</span>
+                      <span className="font-mono font-semibold text-[#60A5FA]">{c.claim_type}</span>
                       <ValidationStatusBadge status={c.claim_validation_status} />
                     </div>
-                    <p className="text-xs text-[#0F1E36]">{c.statement}</p>
-                    <div className="flex flex-wrap gap-2 text-[11px] text-slate-500">
+                    <p className="text-xs text-slate-100">{c.statement}</p>
+                    <div className="flex flex-wrap gap-2 text-[11px] text-slate-400">
                       <span>Uncertainty: {c.uncertainty_level}</span>
                       <span>· Verification: {c.verification_requirement}</span>
                     </div>
                     {c.limitations.length > 0 && (
-                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2">
+                      <div className="text-[11px] text-[#FACC15] bg-[#EAB308]/10 border border-[#EAB308]/35 rounded-lg p-2">
                         {c.limitations.join(' ')}
                       </div>
                     )}
