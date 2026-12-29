@@ -699,6 +699,33 @@ class ExecutionManifestStore:
             cls.save(session_dir, manifest)
 
     @classmethod
+    def invalidate_stage_checkpoints(
+        cls,
+        session_dir: str,
+        stage_names: Sequence[str],
+        fencing_token: Optional[int] = None,
+    ) -> None:
+        if not session_dir or not os.path.isdir(session_dir) or not stage_names:
+            return
+        with _interprocess_manifest_lock(session_dir, create_dir=False):
+            manifest = cls.load(session_dir)
+            if fencing_token is not None:
+                cur_tok = int(manifest.get("current_fencing_token") or 0)
+                if int(fencing_token) < cur_tok:
+                    raise OwnershipLostError(
+                        f"Cannot invalidate checkpoints {list(stage_names)}: fencing_token {fencing_token} < {cur_tok}"
+                    )
+            checkpoints = dict(manifest.get("checkpoints") or {})
+            changed = False
+            for st_name in stage_names:
+                if st_name in checkpoints:
+                    checkpoints.pop(st_name, None)
+                    changed = True
+            if changed:
+                manifest["checkpoints"] = checkpoints
+                cls.save(session_dir, manifest)
+
+    @classmethod
     def validate_stage_checkpoint(
         cls,
         session_dir: str,

@@ -641,6 +641,235 @@ def _build_terminal_reason_summary(
     return reason_code, summary, partial_reasons
 
 
+def _is_prior_naabu_spoofed_outage(
+    session_dir: str,
+    *,
+    is_lab: bool = False,
+    has_explicit_ports: bool = False,
+) -> bool:
+    """
+    Detects whether a prior run in `session_dir` suffered a TCP port-spoofing outage
+    (hundreds/thousands of open ports on a host paired with 0 live HTTP/HTTPS services),
+    including legacy pre-fix sessions already saved on disk.
+    """
+    if is_lab or has_explicit_ports or not session_dir or not os.path.isdir(session_dir):
+        return False
+
+    naabu_meta_path = os.path.join(session_dir, "naabu_metadata.json")
+    ports_path = os.path.join(session_dir, "ports.txt")
+    if not (os.path.isfile(naabu_meta_path) or os.path.isfile(ports_path)):
+        return False
+
+    active_urls_txt = os.path.join(session_dir, "active_urls.txt")
+    if os.path.isfile(active_urls_txt):
+        try:
+            with open(active_urls_txt, "r", encoding="utf-8", errors="replace") as auf:
+                if any(line.strip() for line in auf):
+                    return False
+        except Exception:
+            pass
+
+    if os.path.isfile(naabu_meta_path):
+        try:
+            with open(naabu_meta_path, "r", encoding="utf-8") as nmf:
+                nmeta = json.load(nmf)
+            if isinstance(nmeta, dict):
+                if str(nmeta.get("scanned_ports_mode") or "").strip() == "explicit-authorized-ports":
+                    return False
+                if bool(nmeta.get("port_spoofing_detected")):
+                    return True
+        except Exception:
+            pass
+
+    if os.path.isfile(ports_path):
+        try:
+            from core.stage1_discovery import get_naabu_spoofing_threshold, split_host_port_endpoint
+            thresh = get_naabu_spoofing_threshold()
+            counts_by_host: Dict[str, int] = {}
+            with open(ports_path, "r", encoding="utf-8", errors="replace") as pf:
+                for line in pf:
+                    sp = split_host_port_endpoint(line.strip())
+                    if sp is None:
+                        continue
+                    h_key = sp[0]
+                    counts_by_host[h_key] = counts_by_host.get(h_key, 0) + 1
+                    if counts_by_host[h_key] >= thresh:
+                        return True
+        except Exception:
+            pass
+
+    return False
+
+
+def _reconcile_spoofed_ports_with_httpx(
+    session_dir: str,
+    open_ports: List[str],
+    active_urls: List[str],
+    *,
+    is_lab: bool = False,
+    has_explicit_ports: bool = False,
+) -> Tuple[bool, List[str], bool, Dict[str, Any]]:
+    """
+    When Naabu detected per-host TCP port flooding/spoofing, reconciles `open_ports`
+    against Layer-7 HTTP/TLS evidence verified by HTTPX so only genuine responding
+    ports remain in `ports.txt` and `naabu_metadata.json`.
+    Returns `(was_spoofed, reconciled_ports, outage_failed, info)`.
+    """
+    from urllib.parse import urlsplit
+    from core.stage1_discovery import detect_and_filter_spoofed_ports, split_host_port_endpoint
+
+    meta_path = os.path.join(session_dir, "naabu_metadata.json")
+    nmeta: Optional[Dict[str, Any]] = None
+    if session_dir and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as nmf:
+                loaded = json.load(nmf)
+            if isinstance(loaded, dict):
+                nmeta = loaded
+        except Exception:
+            nmeta = None
+
+    spoofed_host_keys: Set[str] = set()
+    unfiltered_count = len(open_ports or [])
+    if isinstance(nmeta, dict) and bool(nmeta.get("port_spoofing_detected")):
+        spoofed_host_keys = {
+            str(it.get("host") or "").strip().strip("[]").lower().rstrip(".")
+            for it in (nmeta.get("spoofed_hosts") or [])
+            if isinstance(it, dict) and it.get("host")
+        }
+        try:
+            unfiltered_count = int(nmeta.get("unfiltered_valid_count") or len(open_ports or []))
+        except (TypeError, ValueError):
+            unfiltered_count = len(open_ports or [])
+    elif (not is_lab) and (not has_explicit_ports) and open_ports:
+        _, det = detect_and_filter_spoofed_ports(
+            list(open_ports),
+            scanned_mode="top-1000",
+            scanned_ports_volume=1000,
+            is_lab=False,
+        )
+        if det.get("port_spoofing_detected"):
+            spoofed_host_keys = {
+                str(it.get("host") or "").strip().strip("[]").lower().rstrip(".")
+                for it in (det.get("spoofed_hosts") or [])
+                if isinstance(it, dict) and it.get("host")
+            }
+            unfiltered_count = int(det.get("unfiltered_valid_count") or len(open_ports))
+
+    if not spoofed_host_keys:
+        return False, list(open_ports or []), False, {}
+
+    verified_l7: Set[Tuple[str, int]] = set()
+    for u in (active_urls or []):
+        try:
+            parsed = urlsplit(str(u).strip())
+        except Exception:
+            continue
+        sch = (parsed.scheme or "").lower()
+        h = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+        if h and sch in ("http", "https"):
+            p = parsed.port or (443 if sch == "https" else 80)
+            verified_l7.add((h, int(p)))
+
+    httpx_raw_candidates = [
+        os.path.join(session_dir, "httpx_raw.jsonl"),
+        os.path.join(session_dir, "raw_evidence", "httpx_raw.jsonl"),
+    ]
+    for hraw_path in httpx_raw_candidates:
+        if not (session_dir and os.path.isfile(hraw_path)):
+            continue
+        try:
+            with open(hraw_path, "r", encoding="utf-8", errors="replace") as hf:
+                for line in hf:
+                    s_line = line.strip()
+                    if not s_line:
+                        continue
+                    try:
+                        data = json.loads(s_line)
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    sc = data.get("status_code")
+                    if not (isinstance(sc, int) and sc > 0):
+                        continue
+                    raw_u = data.get("url")
+                    if raw_u:
+                        try:
+                            pu = urlsplit(str(raw_u).strip())
+                            sch = (pu.scheme or "").lower()
+                            h = (pu.hostname or "").strip("[]").lower().rstrip(".")
+                            if h and sch in ("http", "https"):
+                                p = pu.port or (443 if sch == "https" else 80)
+                                verified_l7.add((h, int(p)))
+                        except Exception:
+                            pass
+                    raw_inp = data.get("input")
+                    if raw_inp:
+                        sp_inp = split_host_port_endpoint(str(raw_inp))
+                        if sp_inp is not None:
+                            verified_l7.add(sp_inp)
+            break
+        except Exception:
+            pass
+
+    reconciled_ports: List[str] = []
+    seen_reconciled: Set[Tuple[str, int]] = set()
+    for ep in (open_ports or []):
+        sp = split_host_port_endpoint(ep)
+        if sp is None:
+            reconciled_ports.append(ep)
+            continue
+        h_key, p_num = sp
+        if h_key not in spoofed_host_keys or (h_key, p_num) in verified_l7:
+            if (h_key, p_num) not in seen_reconciled:
+                seen_reconciled.add((h_key, p_num))
+                reconciled_ports.append(ep)
+
+    if not reconciled_ports and verified_l7:
+        for h_key, p_num in sorted(verified_l7):
+            if h_key in spoofed_host_keys:
+                fmt_h = f"[{h_key}]" if ":" in h_key else h_key
+                reconciled_ports.append(f"{fmt_h}:{p_num}")
+
+    outage_failed = (len(active_urls or []) == 0 and len(reconciled_ports) == 0)
+
+    if session_dir and os.path.isdir(session_dir):
+        ports_path = os.path.join(session_dir, "ports.txt")
+        try:
+            with open(ports_path, "w", encoding="utf-8", newline="\n") as pf:
+                for ep in reconciled_ports:
+                    pf.write(f"{ep}\n")
+        except Exception:
+            pass
+
+        meta_out = dict(nmeta) if isinstance(nmeta, dict) else {"tool": "naabu", "engine": "naabu", "version": "v2.6.1"}
+        meta_out["port_spoofing_detected"] = True
+        meta_out["unfiltered_valid_count"] = unfiltered_count
+        meta_out["valid_count"] = len(reconciled_ports)
+        meta_out["open_endpoint_count"] = len(reconciled_ports)
+        meta_out["unique_port_count"] = len({
+            sp[1] for sp in (split_host_port_endpoint(p) for p in reconciled_ports) if sp is not None
+        })
+        meta_out["httpx_reconciled"] = True
+        if outage_failed:
+            meta_out["status"] = "failed"
+            meta_out["error_code"] = "network_port_spoofing_no_live_services"
+            meta_out["error"] = (
+                "تم رصد مصافحات TCP وهمية (Port Spoofing / اعتراض الشبكة) "
+                "دون أي خدمة حقيقية تستجيب لبروتوكول HTTP/HTTPS."
+            )
+        try:
+            atomic_write_json(meta_path, meta_out, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    return True, reconciled_ports, outage_failed, {
+        "unfiltered_count": unfiltered_count,
+        "spoofed_hosts_count": len(spoofed_host_keys),
+    }
+
+
 def run_full_pipeline(
     domain: str,
     scan_id: str,
@@ -951,15 +1180,22 @@ def run_full_pipeline(
             lease_manager.assert_healthy()
 
         if resume:
+            prior_st = get_status(scan_id) or {}
+            prior_ts = prior_st.get("tool_statuses") if isinstance(prior_st.get("tool_statuses"), dict) else {}
+            assessment_already_done = (
+                str(prior_ts.get("assessment") or "").strip().lower() in ("success", "completed")
+                or any(k in prior_ts for k in ("subfinder", "naabu", "httpx", "kiterunner", "wapiti", "nuclei"))
+            )
+            init_assessment_st = "success" if assessment_already_done else "running"
             print(f"[*] [Resume] Resuming scan for domain '{domain}' (session={scan_id}, profile={scan_profile})...\n", flush=True)
-            ui_stage_statuses["assessment"] = "running"
+            ui_stage_statuses["assessment"] = init_assessment_st
             update_status(
                 scan_id,
                 status="running",
                 stage="resuming",
-                tool="assessment",
+                tool="resuming" if assessment_already_done else "assessment",
                 progress=5,
-                tool_status={"assessment": "running"},
+                tool_status={"assessment": init_assessment_st},
                 log_message=f"▶️ استئناف فحص النطاق '{domain}' من نقطة التوقف مع فحص المخرجات المسبقة...",
                 **_status_kw(),
             )
@@ -1130,9 +1366,9 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
-                tool="assessment",
+                tool="origin_recon",
                 progress=11,
-                tool_status={"assessment": "running"},
+                tool_status={"assessment": "success"},
                 log_message=f"رصد جدار الحماية (WAF/CDN) واستكشاف النطاقات المكشوفة للنطاق: {clean_domain}",
                 **_status_kw(),
             )
@@ -1162,7 +1398,7 @@ def run_full_pipeline(
                 scan_id,
                 status="running",
                 stage="phase1_discovery",
-                tool="assessment",
+                tool="origin_recon",
                 progress=11,
                 tool_status={"assessment": "success"},
                 stage_output_counts={"assessment": 1},
@@ -1203,12 +1439,39 @@ def run_full_pipeline(
             
         _guard_stage_boundary(scan_id, lease_manager, budget_plan, slice_start_mono, "phase1_discovery", "naabu", made_progress)
 
+        force_rerun_naabu_httpx = False
+        if resume and _is_prior_naabu_spoofed_outage(
+            session_dir,
+            is_lab=is_lab,
+            has_explicit_ports=bool(target_ports_str),
+        ):
+            force_rerun_naabu_httpx = True
+            print(
+                "[*] [Resume] Detected prior network port-spoofing outage (high TCP port flood with 0 live web services); "
+                "invalidating stale Naabu/HTTPX checkpoints and re-running discovery.",
+                flush=True,
+            )
+            try:
+                ExecutionManifestStore.invalidate_stage_checkpoints(
+                    session_dir, ["naabu", "httpx"], fencing_token=f_tok
+                )
+            except OwnershipLostError:
+                raise
+            except Exception:
+                pass
+            update_status(
+                scan_id,
+                progress=12,
+                log_message="إعادة فحص المنافذ وخدمات الويب: الفحص السابق تأثر بتزييف منافذ الشبكة (TCP Port Spoofing) مع غياب خدمات الويب.",
+                **_status_kw(),
+            )
+
         # 2. Naabu
         ports_file = os.path.join(session_dir, "ports.txt")
         naabu_meta = os.path.join(session_dir, "naabu_metadata.json")
         naabu_done = False
         open_ports: List[str] = []
-        if resume and os.path.exists(naabu_meta) and os.path.exists(ports_file):
+        if resume and (not force_rerun_naabu_httpx) and os.path.exists(naabu_meta) and os.path.exists(ports_file):
             try:
                 cp_valid = True
                 _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1298,7 +1561,7 @@ def run_full_pipeline(
         httpx_done = False
         active_urls: List[str] = []
         web_targets: List[str] = []
-        if resume and os.path.exists(httpx_meta) and os.path.exists(active_urls_txt):
+        if resume and (not force_rerun_naabu_httpx) and os.path.exists(httpx_meta) and os.path.exists(active_urls_txt):
             try:
                 cp_valid = True
                 _cp_map = ExecutionManifestStore.load(session_dir, scan_id=scan_id).get("checkpoints") or {}
@@ -1362,6 +1625,77 @@ def run_full_pipeline(
             
         if ok_http:
             phase_completed["phase2"] = True
+
+        was_spoofed, open_ports, spoofing_outage_failed, spoof_info = _reconcile_spoofed_ports_with_httpx(
+            session_dir,
+            open_ports,
+            active_urls,
+            is_lab=is_lab,
+            has_explicit_ports=bool(target_ports_str),
+        )
+        if spoofing_outage_failed:
+            print(
+                f"[!] [Port-Spoofing Guard] All {spoof_info.get('unfiltered_count', 0)} TCP port(s) on {domain} were "
+                "unverified middlebox/network SYN-ACK responses with 0 live HTTP/HTTPS services. Failing cleanly for safe resume.",
+                flush=True,
+            )
+            try:
+                ExecutionManifestStore.invalidate_stage_checkpoints(
+                    session_dir, ["naabu", "httpx"], fencing_token=f_tok
+                )
+            except OwnershipLostError:
+                raise
+            except Exception:
+                pass
+            tool_statuses["naabu"] = "failed"
+            tool_statuses["httpx"] = "empty"
+            ui_stage_statuses["scope"] = "skipped"
+            tool_statuses["kiterunner"] = "skipped"
+            tool_statuses["wapiti"] = "skipped"
+            tool_statuses["nuclei"] = "skipped"
+            msg = (
+                f"تعذّر استكمال الفحص بسبب خلل في الشبكة أو اعتراض البوابة الوسيطة (TCP Port Spoofing): "
+                f"استجابت {spoof_info.get('unfiltered_count', 0)} منافذ بمصافحة TCP وهمية دون أي خدمة ويب حقيقية (HTTP/HTTPS). "
+                "تم استبعاد المنافذ الوهمية؛ يرجى التحقق من استقرار الإنترنت ثم الضغط على استئناف الفحص (Resume)."
+            )
+            update_status(
+                scan_id,
+                progress=32,
+                tool_status={**ui_stage_statuses, **tool_statuses},
+                stage_output_counts={"naabu": 0, "httpx": 0},
+                stats_update={"open_ports_count": 0, "live_urls_count": 0},
+                **_status_kw(),
+            )
+            return _publish_terminal_outcome(
+                "failed",
+                True,
+                msg,
+                [],
+                [],
+                extra_fields={"terminal_reason": "network_port_spoofing_detected"},
+                error_text=msg,
+            )
+        elif was_spoofed:
+            tool_statuses["naabu"] = "success" if open_ports else "empty"
+            update_status(
+                scan_id,
+                tool_status={"naabu": tool_statuses["naabu"]},
+                stage_output_counts={"naabu": len(open_ports)},
+                stats_update={"open_ports_count": len(open_ports)},
+                log_message=(
+                    f"تم تنقية المنافذ المفتوحة بعد التحقق البروتوكولي (HTTPX): اعتماد {len(open_ports)} منفذ حقيقي "
+                    f"من أصل {spoof_info.get('unfiltered_count', 0)} استجابة TCP."
+                ),
+                **_status_kw(),
+            )
+            _record_checkpoint_safe(
+                session_dir,
+                "naabu",
+                attempt_context,
+                tool_statuses["naabu"],
+                ["naabu_metadata.json", "ports.txt"],
+                {"count": len(open_ports)},
+            )
 
         # ── Pipeline Zero-Target Guard ────────────────────────────────
         # If no open ports and no live web services were discovered on the target

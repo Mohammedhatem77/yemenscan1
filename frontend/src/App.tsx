@@ -131,6 +131,16 @@ function mapStatusToStages(
   const anyToolProgressed = Boolean(
     subfinderStat || naabuStat || httpxStat || kiterunnerStat || nucleiStat || wapitiStat || currentTool
   );
+  const downstreamStageProgressed = Boolean(
+    subfinderStat ||
+    naabuStat ||
+    httpxStat ||
+    kiterunnerStat ||
+    wapitiStat ||
+    nucleiStat ||
+    normRawStat ||
+    (currentTool && currentTool !== 'assessment' && currentTool !== 'none')
+  );
 
   const subCount =
     stats.subdomains_count ?? (scanAssets ? scanAssets.filter((a) => a.type === 'domain').length : 0);
@@ -155,7 +165,9 @@ function mapStatusToStages(
     const tStat = (toolStatuses[tpl.key] || '').toLowerCase().trim();
     let status: ScanStageItem['status'] = 'Pending';
 
-    if (doneSet.has(tStat)) status = 'Completed';
+    if (tpl.key === 'assessment' && (doneSet.has(tStat) || downstreamStageProgressed || isCompletedCleanly)) {
+      status = 'Completed';
+    } else if (doneSet.has(tStat)) status = 'Completed';
     else if (
       tpl.key === 'normalizer' &&
       partialSet.has(tStat) &&
@@ -270,6 +282,15 @@ function mapStatusToStages(
       outputSummary = 'Stage failed';
     } else if (status === 'Skipped') {
       outputSummary = 'Skipped';
+    } else if (
+      tpl.key === 'naabu' &&
+      status === 'Pending' &&
+      !isCancelledScan &&
+      !isFailedScan &&
+      !isBlockedScan &&
+      currentTool === 'origin_recon'
+    ) {
+      outputSummary = 'Inspecting WAF/CDN & preparing host targets...';
     }
 
     return {

@@ -317,6 +317,107 @@ def run_subfinder(domain: str, session_dir: str, scan_id: str) -> Tuple[bool, Li
 NAABU_PORTS = "80,81,82,443,444,2082,2083,2086,2087,3000,3001,4000,4200,4433,5000,5001,7001,8000,8008,8080,8081,8082,8083,8090,8181,8443,8500,8834,8888,9000,9090,9200,9443,10000"
 ORIGIN_SENSITIVE_PORTS = "21,22,25,80,81,82,110,143,443,444,2082,2083,2086,2087,3000,3001,3306,3389,4000,4200,4433,5000,5001,5432,6379,7001,8000,8008,8080,8081,8082,8083,8090,8181,8443,8500,8834,8888,9000,9090,9200,9443,10000,27017"
 SCANNED_PORTS = [80, 81, 82, 443, 444, 2082, 2083, 2086, 2087, 3000, 3001, 4000, 4200, 4433, 5000, 5001, 7001, 8000, 8008, 8080, 8081, 8082, 8083, 8090, 8181, 8443, 8500, 8834, 8888, 9000, 9090, 9200, 9443, 10000]
+DEFAULT_NAABU_MAX_CREDIBLE_PORTS_PER_HOST = 100
+SPOOFING_FALLBACK_WEB_PORTS = frozenset(SCANNED_PORTS) | frozenset({2052, 2053, 2095, 2096, 8880})
+
+
+def get_naabu_spoofing_threshold() -> int:
+    """Returns the per-host open port threshold above which a broad TCP scan is flagged as spoofed."""
+    raw = (os.getenv("YEMENSCAN_NAABU_MAX_CREDIBLE_PORTS_PER_HOST") or "").strip()
+    if raw:
+        try:
+            return max(50, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_NAABU_MAX_CREDIBLE_PORTS_PER_HOST
+
+
+def split_host_port_endpoint(endpoint: str) -> Optional[Tuple[str, int]]:
+    """Splits a `host:port` or `[ipv6]:port` endpoint into `(normalized_host, port_int)`."""
+    if not endpoint or not isinstance(endpoint, str) or ":" not in endpoint:
+        return None
+    host_part, port_part = endpoint.strip().rsplit(":", 1)
+    host_clean = host_part.strip().strip("[]").lower().rstrip(".")
+    if not host_clean:
+        return None
+    try:
+        port_num = int(port_part)
+    except ValueError:
+        return None
+    if not (1 <= port_num <= 65535):
+        return None
+    return host_clean, port_num
+
+
+def detect_and_filter_spoofed_ports(
+    discovered_ports: List[str],
+    *,
+    scanned_mode: str = "top-1000",
+    scanned_ports_volume: int = 1000,
+    is_lab: bool = False,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """
+    Detects per-host TCP SYN-ACK floods caused by router/ISP/captive-portal interception
+    or firewall tarpits during broad port scans (e.g. 600..1000 ports open on one host).
+    Non-spoofed hosts remain completely untouched; spoofed hosts are trimmed to candidate
+    standard web ports so HTTPX can quickly verify whether any real Layer-7 HTTP/TLS service exists.
+    """
+    total_raw_valid = len(discovered_ports)
+    default_info: Dict[str, Any] = {
+        "port_spoofing_detected": False,
+        "unfiltered_valid_count": total_raw_valid,
+        "spoofed_ports_filtered_count": 0,
+        "spoofed_hosts": [],
+    }
+    if is_lab or scanned_mode == "explicit-authorized-ports" or scanned_ports_volume < 100 or not discovered_ports:
+        return list(discovered_ports), default_info
+
+    base_thresh = get_naabu_spoofing_threshold()
+    effective_thresh = min(base_thresh, max(50, int(scanned_ports_volume * 0.8)))
+
+    counts_by_host: Dict[str, int] = {}
+    host_order: List[str] = []
+    parsed_entries: List[Tuple[str, Optional[str], Optional[int]]] = []
+    for ep in discovered_ports:
+        sp = split_host_port_endpoint(ep)
+        if sp is None:
+            parsed_entries.append((ep, None, None))
+            continue
+        h_key, p_num = sp
+        if h_key not in counts_by_host:
+            counts_by_host[h_key] = 0
+            host_order.append(h_key)
+        counts_by_host[h_key] += 1
+        parsed_entries.append((ep, h_key, p_num))
+
+    spoofed_host_set = {h for h, cnt in counts_by_host.items() if cnt >= effective_thresh}
+    if not spoofed_host_set:
+        return list(discovered_ports), default_info
+
+    kept_counts_by_spoofed_host: Dict[str, int] = {h: 0 for h in spoofed_host_set}
+    filtered_ports: List[str] = []
+    for ep, h_key, p_num in parsed_entries:
+        if h_key is None or h_key not in spoofed_host_set:
+            filtered_ports.append(ep)
+        elif p_num in SPOOFING_FALLBACK_WEB_PORTS:
+            filtered_ports.append(ep)
+            kept_counts_by_spoofed_host[h_key] += 1
+
+    spoofed_hosts_meta = [
+        {
+            "host": h,
+            "raw_open_count": counts_by_host[h],
+            "retained_web_candidates_count": kept_counts_by_spoofed_host[h],
+        }
+        for h in host_order
+        if h in spoofed_host_set
+    ]
+    return filtered_ports, {
+        "port_spoofing_detected": True,
+        "unfiltered_valid_count": total_raw_valid,
+        "spoofed_ports_filtered_count": total_raw_valid - len(filtered_ports),
+        "spoofed_hosts": spoofed_hosts_meta,
+    }
 
 def normalize_target_host(target: str) -> Optional[str]:
     """
@@ -650,9 +751,17 @@ def run_naabu(
     root_domain = valid_targets[0] if valid_targets else ""
     discovered_ports = prioritize_ports(discovered_ports, root_domain)
 
+    scanned_ports_volume = len(scanned_ports_meta) if isinstance(scanned_ports_meta, list) else 1000
+    discovered_ports, spoofing_info = detect_and_filter_spoofed_ports(
+        discovered_ports,
+        scanned_mode=scanned_mode,
+        scanned_ports_volume=scanned_ports_volume,
+        is_lab=is_lab,
+    )
+
     valid_count = len(discovered_ports)
     open_endpoint_count = valid_count
-    unique_ports = {int(p.split(":")[-1]) for p in discovered_ports if ":" in p}
+    unique_ports = {int(p.rsplit(":", 1)[-1]) for p in discovered_ports if ":" in p}
     unique_port_count = len(unique_ports)
 
     # Save final verified ports
@@ -682,7 +791,8 @@ def run_naabu(
         "origin_ports": [],
         "waf_routing_policy": "direct_unmodified",
         "engine": "naabu",
-        "version": "v2.6.1"
+        "version": "v2.6.1",
+        **spoofing_info,
     }
     try:
         with open(meta_file, "w", encoding="utf-8") as f:
@@ -690,13 +800,30 @@ def run_naabu(
     except Exception:
         pass
 
+    if spoofing_info["port_spoofing_detected"]:
+        print(
+            f"[!] [Naabu Port-Spoofing Guard] Detected {spoofing_info['unfiltered_valid_count']} raw TCP SYN-ACK responses "
+            f"across {len(spoofing_info['spoofed_hosts'])} host(s); filtered {spoofing_info['spoofed_ports_filtered_count']} "
+            f"suspected spoofed port(s), retaining {open_endpoint_count} candidate web port(s) for HTTPX verification.",
+            flush=True,
+        )
+
     # Print discovered ports directly to stdout
     for p in discovered_ports:
         print(p, flush=True)
     if discovered_ports:
         print("", flush=True)
 
-    if open_endpoint_count > 0:
+    if spoofing_info["port_spoofing_detected"]:
+        log_msg = (
+            f"تنبيه شبكي (Naabu): تم رصد استجابة TCP مضخمة غير اعتيادية "
+            f"({spoofing_info['unfiltered_valid_count']} منفذاً عبر {len(spoofing_info['spoofed_hosts'])} مضيف — "
+            f"يُشتبه باعتراض الشبكة/الراوتر أو TCP Port Spoofing)؛ تم استبعاد "
+            f"{spoofing_info['spoofed_ports_filtered_count']} منفذاً وهمياً والإبقاء على "
+            f"{open_endpoint_count} منفذ ويب مرشح للتحقق البروتوكولي عبر HTTPX."
+        )
+        tool_res = "success" if open_endpoint_count > 0 else "empty"
+    elif open_endpoint_count > 0:
         log_msg = f"اكتمل فحص المنافذ: تم اكتشاف {open_endpoint_count} نقطة نهاية مفتوحة ({unique_port_count} منفذاً فريداً) بواسطة Naabu."
         tool_res = "success"
     else:
