@@ -26,7 +26,13 @@ from core.nuclei_standalone import (
     run_catalog_nuclei_scan,
     verify_and_stage_template_bundle,
 )
-from core.security import create_access_token, get_password_hash
+from core.security import get_password_hash
+from core.session_store import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    SESSION_COOKIE_NAME,
+    create_session,
+)
 from core.session import get_session_dir, get_status
 from core.tasks import celery_run_standalone_tool
 from database import Base, SessionLocal, engine
@@ -43,8 +49,16 @@ def _sha256_bytes(content: str) -> str:
 
 
 def _headers_for(user: User) -> Dict[str, str]:
-    tok = create_access_token({"sub": user.username, "user_id": user.id, "role": user.role})
-    return {"Authorization": f"Bearer {tok}"}
+    rec = create_session(
+        user_id=int(user.id),
+        username=user.username,
+        role=user.role,
+        auth_version=int(getattr(user, "auth_version", 1) or 1),
+    )
+    return {
+        "Cookie": f"{SESSION_COOKIE_NAME}={rec['session_id']}; {CSRF_COOKIE_NAME}={rec['csrf_token']}",
+        CSRF_HEADER_NAME: rec["csrf_token"],
+    }
 
 
 @pytest.fixture(scope="module")
@@ -470,17 +484,25 @@ def test_04_full_celery_execution_seven_states_and_db_persistence(exec_env: Dict
     assert f0["template_id"] == "exec-test-cve-1"
     assert f0["cve_ids"] == ["CVE-2024-8888"]
     assert f0["cwe_ids"] == ["CWE-94"]
-    assert f0["cvss_score"] == 9.8
+    assert f0["scanner_cvss_score"] == 9.8
+    assert f0["category"] == "CVEs"
+    assert f0["template_path"] == exec_env["rel1"]
     assert f0["references"] == ["https://nvd.nist.gov/vuln/detail/CVE-2024-8888"]
     assert f0["remediation"] == "Patch immediately."
     assert f0["evidence"]
     assert f0["detection_status"] == "confirmed"
+    assert r_data["diagnosis_status"] == "findings_found"
+    assert r_data["severity_counts"]["critical"] == 1
+    assert r_data["execution_duration_seconds"] >= 0
 
     # Findings persisted in PostgreSQL & linked to ScanSessions + VulnerabilityCatalog
     db_sess = exec_env["db"].query(ScanSessions).filter(ScanSessions.scan_id == scan_id).first()
     assert db_sess is not None
     assert db_sess.owner_id == exec_env["user_op"].id
     assert db_sess.status == "completed"
+    assert isinstance(db_sess.stats_summary, dict)
+    assert db_sess.stats_summary.get("repository_version_id") == exec_env["active_vid"]
+    assert db_sess.stats_summary.get("diagnosis_status") == "findings_found"
     db_findings = exec_env["db"].query(VulnerabilityFindings).filter(VulnerabilityFindings.scan_id == scan_id).all()
     assert len(db_findings) == 1
     assert db_findings[0].catalog_entry is not None

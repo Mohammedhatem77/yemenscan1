@@ -139,8 +139,28 @@ def run_standalone_nuclei_task(
         from core.nuclei_standalone import run_catalog_nuclei_scan
         return run_catalog_nuclei_scan(session_dir=session_dir, scan_id=run_id)
 
-    from core.nuclei_standalone import run_standalone_nuclei as _run_legacy_nuclei
+    from core.nuclei_standalone import (
+        StandaloneNucleiExecutionError,
+        _LEGACY_RAISE_ON_ERROR_CTX,
+        _LEGACY_SCAN_ID_CTX,
+        run_standalone_nuclei as _run_legacy_nuclei,
+    )
+    from core.runner import ScanCancelledException, is_scan_cancelled
+
+    if is_scan_cancelled(run_id):
+        return {
+            "tool": "nuclei",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": 0,
+            "findings": [],
+            "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
+        }
+
     backend_status: Dict[str, Any] = {}
+    tok_scan = _LEGACY_SCAN_ID_CTX.set(run_id)
+    tok_err = _LEGACY_RAISE_ON_ERROR_CTX.set(True)
     try:
         findings = _run_legacy_nuclei(
             target_url=target_url,
@@ -150,16 +170,51 @@ def run_standalone_nuclei_task(
             network_mode=network_mode,
             execution_status_out=backend_status,
         )
+    except ScanCancelledException:
+        return {
+            "tool": "nuclei",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": 0,
+            "findings": [],
+            "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
+        }
     except TargetValidationError as ve:
         return {
             "tool": "nuclei",
             "status": _status_from_validation_error(ve),
             "error_code": ve.code,
             "reason": ve.message,
+            "error_message": ve.message,
             "scan_id": run_id,
             "target_url": safe_target,
             "total_findings": 0,
             "findings": [],
+        }
+    except (StandaloneNucleiExecutionError, ValueError) as exc:
+        return {
+            "tool": "nuclei",
+            "status": "failed",
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": 0,
+            "findings": [],
+            "error_message": str(exc),
+        }
+    finally:
+        _LEGACY_SCAN_ID_CTX.reset(tok_scan)
+        _LEGACY_RAISE_ON_ERROR_CTX.reset(tok_err)
+
+    if is_scan_cancelled(run_id):
+        return {
+            "tool": "nuclei",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": safe_target,
+            "total_findings": len(findings),
+            "findings": findings,
+            "error_message": "تم إيقاف الفحص بواسطة المستخدم.",
         }
 
     status_str = backend_status.get("status") or "success"

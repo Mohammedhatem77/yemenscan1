@@ -41,6 +41,7 @@ interface AiAnalysisPageProps {
   authUser?: AuthUser | null;
   assets?: AssetItem[];
   findings?: FindingItem[];
+  initialScanId?: string;
   onNavigateToReports?: (scanId?: string) => void;
 }
 
@@ -60,11 +61,16 @@ export const AiAnalysisPage: React.FC<AiAnalysisPageProps> = ({
   authUser,
   assets = [],
   findings = [],
+  initialScanId,
   onNavigateToReports,
 }) => {
   const { tr } = useLanguage();
   const [section, setSection] = useState<WorkspaceSection>('analysis');
-  const [selectedScanId, setSelectedScanId] = useState<string>(scans[0]?.scanId || '');
+  const [selectedScanId, setSelectedScanId] = useState<string>(initialScanId || scans[0]?.scanId || '');
+
+  useEffect(() => {
+    if (initialScanId) setSelectedScanId(initialScanId);
+  }, [initialScanId]);
 
   const [liveRuns, setLiveRuns] = useState<ISAEAnalysisListItem[]>([]);
   const [activeResult, setActiveResult] = useState<ISAEAnalysisResultResponse | null>(null);

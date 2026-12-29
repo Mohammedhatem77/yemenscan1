@@ -5,6 +5,7 @@ import time
 import subprocess
 import shutil
 import threading
+import time
 import uuid
 import atexit
 from collections import OrderedDict
@@ -521,7 +522,6 @@ def terminate_attempt_processes(scan_id: str, attempt_id: Optional[str] = None) 
             pass
     return killed
 
-
 def cleanup_scan_containers(scan_id: str, attempt_id: Optional[str] = None) -> List[str]:
     """
     Safely stops and removes ONLY temporary host child processes & YemScan containers
@@ -624,9 +624,11 @@ def is_scan_cancelled(scan_id: str) -> bool:
         return scan_id in _CANCELLED_SCANS
 
 
-
 def clear_scan_cancelled(scan_id: str) -> None:
-    """Cleans up cancellation flags, cross-process marker, and process records for a scan session."""
+    """Cleans up cancellation flags (memory, marker file, Redis) and process records for a scan session."""
+    global _CANCEL_REDIS_CLIENT, _CANCEL_REDIS_FAIL_UNTIL
+    if not scan_id:
+        return
     with _LOCK:
         _CANCELLED_SCANS.discard(scan_id)
         _ACTIVE_PROCS.pop(scan_id, None)
@@ -955,6 +957,7 @@ def run_docker_tool(
     extra_hosts: Optional[Dict[str, str]] = None,
     retries: int = 0,
     idle_timeout: Optional[int] = None,
+    combine_stderr_on_success: bool = False,
     network_mode: Optional[str] = None,
     exec_meta: Optional[Dict[str, Any]] = None,
     enforce_timeout: bool = False,
@@ -1081,7 +1084,13 @@ def run_docker_tool(
                 if not matched_extra:
                     translated = translated.replace(container_mount, volume_dir)
                 local_args.append(translated)
-            ok_loc, out_loc = run_local_tool([local_bin] + local_args, cwd=volume_dir, timeout=timeout, scan_id=scan_id)
+            ok_loc, out_loc = run_local_tool(
+                [local_bin] + local_args,
+                cwd=volume_dir,
+                timeout=timeout,
+                scan_id=scan_id,
+                combine_stderr_on_success=combine_stderr_on_success,
+            )
             _record_last_docker_execution(
                 invocation_id,
                 {
@@ -1365,7 +1374,7 @@ def run_docker_tool(
                     },
                     exec_meta=exec_meta,
                 )
-                if "nuclei" in image.lower() and stderr:
+                if (combine_stderr_on_success or "nuclei" in image.lower()) and stderr:
                     combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
                     return True, combined
                 return True, stdout
@@ -1431,11 +1440,30 @@ def run_docker_tool(
             )
             finalized = True
 
-            # Check if volume directory produced valid output files before timeout
+            # Check if volume directory produced real output evidence before timeout
+            # (strictly exclude pre-existing input/manifest files such as nuclei_targets.txt)
+            _ignored_input_files = {
+                "nuclei_targets.txt",
+                "targets.txt",
+                "input.txt",
+                "hosts.txt",
+                "domains.txt",
+                "urls.txt",
+                "status.json",
+                "nuclei_frozen_selection.json",
+                "nuclei_template_manifest.json",
+            }
             has_vol_evidence = False
             try:
                 if volume_dir and os.path.exists(volume_dir):
-                    ev_files = [f for f in os.listdir(volume_dir) if f.endswith((".jsonl", ".txt", ".json")) and os.path.getsize(os.path.join(volume_dir, f)) > 0]
+                    ev_files = [
+                        f for f in os.listdir(volume_dir)
+                        if not f.startswith(".")
+                        and f.lower() not in _ignored_input_files
+                        and f.endswith((".jsonl", ".txt", ".json"))
+                        and os.path.isfile(os.path.join(volume_dir, f))
+                        and os.path.getsize(os.path.join(volume_dir, f)) > 0
+                    ]
                     if ev_files:
                         has_vol_evidence = True
             except Exception:
@@ -1632,7 +1660,8 @@ def run_local_tool(
     cmd: List[str],
     cwd: str,
     timeout: int = 60,
-    scan_id: Optional[str] = None
+    scan_id: Optional[str] = None,
+    combine_stderr_on_success: bool = False,
 ) -> Tuple[bool, str]:
     """Executes a local command line tool with working directory, timeout, and lifecycle cancellation/stall support."""
     check_active_lifecycle(scan_id)
@@ -1672,7 +1701,7 @@ def run_local_tool(
 
         if proc.returncode == 0:
             is_nuclei_cmd = bool(cmd) and os.path.basename(str(cmd[0])).lower().startswith("nuclei")
-            if is_nuclei_cmd and stderr:
+            if (combine_stderr_on_success or is_nuclei_cmd) and stderr:
                 combined = f"{stdout}\n{stderr}".strip() if stdout else stderr
                 return True, combined
             return True, stdout

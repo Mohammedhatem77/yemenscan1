@@ -8,13 +8,31 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { AssetItem, AssetType, ScopeStatus } from '../types/yemscan';
+import { AssetItem, AssetType, ScopeStatus, ToolId } from '../types/yemscan';
 import { ScopeBadge } from '../components/common/Badges';
 import { useLanguage } from '../i18n';
+
+const STANDALONE_TOOL_ASSET_TYPES: Record<ToolId, AssetType[]> = {
+  subfinder: ['domain'],
+  naabu: ['host_port'],
+  httpx: ['web_service'],
+  kiterunner: ['api_endpoint'],
+  origin: ['web_service'],
+  wapiti: ['web_service'],
+  nuclei: ['web_service'],
+};
+
+const ASSET_TAB_META: ReadonlyArray<{ id: AssetType; label: string }> = [
+  { id: 'domain', label: 'Domains & Subdomains' },
+  { id: 'host_port', label: 'Hosts & Ports' },
+  { id: 'web_service', label: 'Web Services' },
+  { id: 'api_endpoint', label: 'API Endpoints' },
+];
 
 interface AssetsPageProps {
   assets: AssetItem[];
   fixedScanId?: string;
+  standaloneTool?: ToolId;
   initialTab?: 'all' | AssetType;
   onOpenScanDetails: (scanId: string) => void;
   onViewRelatedFindings?: (scanId: string) => void;
@@ -24,13 +42,33 @@ interface AssetsPageProps {
 export const AssetsPage: React.FC<AssetsPageProps> = ({
   assets,
   fixedScanId,
+  standaloneTool,
   initialTab,
   onOpenScanDetails,
   onViewRelatedFindings,
   onRefresh,
 }) => {
   const { tr } = useLanguage();
-  const [tab, setTab] = useState<'all' | AssetType>(initialTab || 'all');
+  const scopedAssets = useMemo(
+    () => (fixedScanId ? assets.filter((a) => a.scanId === fixedScanId) : assets),
+    [assets, fixedScanId]
+  );
+
+  const visibleAssetTypes = useMemo<AssetType[]>(() => {
+    if (!standaloneTool) {
+      return ['domain', 'host_port', 'web_service', 'api_endpoint'];
+    }
+    const base = [...(STANDALONE_TOOL_ASSET_TYPES[standaloneTool] || ['web_service'])];
+    scopedAssets.forEach((a) => {
+      if (!base.includes(a.type)) base.push(a.type);
+    });
+    return base;
+  }, [standaloneTool, scopedAssets]);
+
+  const defaultTab: 'all' | AssetType =
+    standaloneTool && visibleAssetTypes.length === 1 ? visibleAssetTypes[0] : 'all';
+
+  const [tab, setTab] = useState<'all' | AssetType>(initialTab || defaultTab);
   const [search, setSearch] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | ScopeStatus>('all');
   const [scanFilter, setScanFilter] = useState('all');
@@ -39,15 +77,20 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const [drawerAsset, setDrawerAsset] = useState<AssetItem | null>(null);
 
   useEffect(() => {
-    if (initialTab) {
+    if (initialTab && (!standaloneTool || initialTab === 'all' || visibleAssetTypes.includes(initialTab))) {
       setTab(initialTab);
     }
-  }, [initialTab]);
+  }, [initialTab, standaloneTool, visibleAssetTypes]);
 
-  const scopedAssets = useMemo(
-    () => (fixedScanId ? assets.filter((a) => a.scanId === fixedScanId) : assets),
-    [assets, fixedScanId]
-  );
+  useEffect(() => {
+    if (standaloneTool) {
+      if (visibleAssetTypes.length === 1) {
+        setTab(visibleAssetTypes[0]);
+      } else if (tab !== 'all' && !visibleAssetTypes.includes(tab)) {
+        setTab('all');
+      }
+    }
+  }, [standaloneTool, fixedScanId, visibleAssetTypes, tab]);
 
   const availableScanIds = useMemo(
     () => Array.from(new Set(scopedAssets.map((a) => a.scanId))),
@@ -79,6 +122,26 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const pagedAssets = filtered.slice((page - 1) * pageSize, page * pageSize);
 
+  const visibleTabs = useMemo(() => {
+    if (!standaloneTool) {
+      return [
+        { id: 'all' as const, label: 'All Assets' },
+        ...ASSET_TAB_META,
+      ];
+    }
+    const matching = ASSET_TAB_META.filter((t) => visibleAssetTypes.includes(t.id));
+    if (matching.length > 1) {
+      return [{ id: 'all' as const, label: 'All Assets' }, ...matching];
+    }
+    return matching;
+  }, [standaloneTool, visibleAssetTypes]);
+
+  const summaryGridClass = standaloneTool
+    ? visibleAssetTypes.length === 1
+      ? 'grid grid-cols-2 gap-3 text-xs'
+      : 'grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs'
+    : 'grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs';
+
   return (
     <div className="space-y-4">
       {!fixedScanId && (
@@ -95,15 +158,21 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         </div>
       )}
 
-      {/* 6 Summary Bento Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 text-xs">
+      {/* Summary Bento Cards (scoped cleanly for standalone tools, full 6 Bento cards globally) */}
+      <div
+        className={
+          standaloneTool
+            ? summaryGridClass
+            : 'grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 text-xs'
+        }
+      >
         <button
           type="button"
           onClick={() => {
-            setTab('all');
+            setTab(standaloneTool && visibleAssetTypes.length === 1 ? visibleAssetTypes[0] : 'all');
             setPage(1);
           }}
-          className={`bento-card p-3.5 text-start transition-colors ${
+          className={`bento-card p-3.5 text-start transition-colors cursor-pointer ${
             tab === 'all' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
           }`}
         >
@@ -114,94 +183,107 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           <div className="text-[10px] text-slate-500 mt-0.5">{tr('Per-scan observations', 'عبر الفحوصات')}</div>
         </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setTab('domain');
-            setPage(1);
-          }}
-          className={`bento-card p-3.5 text-start transition-colors ${
-            tab === 'domain' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
-          }`}
-        >
-          <div className="text-slate-400">{tr('Subdomains', 'النطاقات الفرعية')}</div>
-          <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-1">
-            {scopedAssets.filter((a) => a.type === 'domain').length}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{tr('Domain records', 'سجلات النطاق')}</div>
-        </button>
+        {visibleAssetTypes.includes('domain') && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab('domain');
+              setPage(1);
+            }}
+            className={`bento-card p-3.5 text-start transition-colors cursor-pointer ${
+              tab === 'domain' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
+            }`}
+          >
+            <div className="text-slate-400">{tr('Subdomains', 'النطاقات الفرعية')}</div>
+            <div className="tabular-tech text-xl font-bold text-[#38BDF8] mt-1">
+              {scopedAssets.filter((a) => a.type === 'domain').length}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Domain records', 'سجلات النطاق')}</div>
+          </button>
+        )}
 
-        <div className="bento-card p-3.5">
-          <div className="text-slate-400">{tr('Unique In-Scope Hosts', 'المضيفون ضمن النطاق')}</div>
-          <div className="tabular-tech text-xl font-bold text-[#10B981] mt-1">
-            {uniqueHostsCount}
+        {!standaloneTool && (
+          <div className="bento-card p-3.5">
+            <div className="text-slate-400">{tr('Unique In-Scope Hosts', 'المضيفون ضمن النطاق')}</div>
+            <div className="tabular-tech text-xl font-bold text-[#10B981] mt-1">
+              {uniqueHostsCount}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Excludes 3rd-party', 'بدون الطرف الثالث')}</div>
           </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{tr('Excludes 3rd-party', 'بدون الطرف الثالث')}</div>
-        </div>
+        )}
 
-        <button
-          type="button"
-          onClick={() => {
-            setTab('host_port');
-            setPage(1);
-          }}
-          className={`bento-card p-3.5 text-start transition-colors ${
-            tab === 'host_port' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
-          }`}
-        >
-          <div className="text-slate-400">{tr('Open Ports', 'المنافذ المفتوحة')}</div>
-          <div className="tabular-tech text-xl font-bold text-[#06B6D4] mt-1">
-            {scopedAssets.filter((a) => a.type === 'host_port').length}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{tr('Confirmed ports', 'منافذ مؤكدة')}</div>
-        </button>
+        {visibleAssetTypes.includes('host_port') && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab('host_port');
+              setPage(1);
+            }}
+            className={`bento-card p-3.5 text-start transition-colors cursor-pointer ${
+              tab === 'host_port' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
+            }`}
+          >
+            <div className="text-slate-400">{tr('Open Ports', 'المنافذ المفتوحة')}</div>
+            <div className="tabular-tech text-xl font-bold text-[#06B6D4] mt-1">
+              {scopedAssets.filter((a) => a.type === 'host_port').length}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Confirmed ports', 'منافذ مؤكدة')}</div>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => {
-            setTab('web_service');
-            setPage(1);
-          }}
-          className={`bento-card p-3.5 text-start transition-colors ${
-            tab === 'web_service' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
-          }`}
-        >
-          <div className="text-slate-400">{tr('Web Services', 'خدمات الويب')}</div>
-          <div className="tabular-tech text-xl font-bold text-[#A855F7] mt-1">
-            {scopedAssets.filter((a) => a.type === 'web_service').length}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{tr('Probed HTTP/HTTPS', 'خدمات حية')}</div>
-        </button>
+        {visibleAssetTypes.includes('web_service') && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab('web_service');
+              setPage(1);
+            }}
+            className={`bento-card p-3.5 text-start transition-colors cursor-pointer ${
+              tab === 'web_service' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
+            }`}
+          >
+            <div className="text-slate-400">{tr('Web Services', 'خدمات الويب')}</div>
+            <div className="tabular-tech text-xl font-bold text-[#A855F7] mt-1">
+              {scopedAssets.filter((a) => a.type === 'web_service').length}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Probed HTTP/HTTPS', 'خدمات حية')}</div>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => {
-            setTab('api_endpoint');
-            setPage(1);
-          }}
-          className={`bento-card p-3.5 text-start transition-colors ${
-            tab === 'api_endpoint' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
-          }`}
-        >
-          <div className="text-slate-400">{tr('API Endpoints', 'مسارات API')}</div>
-          <div className="tabular-tech text-xl font-bold text-[#F97316] mt-1">
-            {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{tr('Discovered routes', 'واجهات مكتشفة')}</div>
-        </button>
+        {visibleAssetTypes.includes('api_endpoint') && (
+          <button
+            type="button"
+            onClick={() => {
+              setTab('api_endpoint');
+              setPage(1);
+            }}
+            className={`bento-card p-3.5 text-start transition-colors cursor-pointer ${
+              tab === 'api_endpoint' ? 'border-[#3B82F6]/60 bg-[#152238]/60' : ''
+            }`}
+          >
+            <div className="text-slate-400">{tr('API Endpoints', 'مسارات API')}</div>
+            <div className="tabular-tech text-xl font-bold text-[#F97316] mt-1">
+              {scopedAssets.filter((a) => a.type === 'api_endpoint').length}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Discovered routes', 'واجهات مكتشفة')}</div>
+          </button>
+        )}
       </div>
 
       {/* Type Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] pb-2.5">
-        {(
-          [
-            { id: 'all', label: tr('All Assets', 'جميع الأصول') },
-            { id: 'domain', label: tr('Domains & Subdomains', 'النطاقات الفرعية') },
-            { id: 'host_port', label: tr('Hosts & Ports', 'المضيفون والمنافذ') },
-            { id: 'web_service', label: tr('Web Services', 'خدمات الويب') },
-            { id: 'api_endpoint', label: tr('API Endpoints', 'مسارات API') },
-          ] as const
-        ).map((t) => (
+        {visibleTabs.map((t) => {
+          const localizedLabel =
+            t.id === 'all'
+              ? tr('All Assets', 'جميع الأصول')
+              : t.id === 'domain'
+              ? tr('Domains & Subdomains', 'النطاقات الفرعية')
+              : t.id === 'host_port'
+              ? tr('Hosts & Ports', 'المضيفون والمنافذ')
+              : t.id === 'web_service'
+              ? tr('Web Services', 'خدمات الويب')
+              : tr('API Endpoints', 'مسارات API');
+          return (
           <button
             key={t.id}
             type="button"
@@ -215,9 +297,10 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 : 'bg-[#111827] border-[#1E293B] text-slate-400 hover:text-slate-200'
             }`}
           >
-            {t.label}
+            {localizedLabel}
           </button>
-        ))}
+          );
+        })}
       </div>
 
       {/* Filters & Search */}
@@ -328,9 +411,15 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 {tab === 'web_service' && (
                   <>
                     <th className="py-2.5 px-3.5">URL</th>
-                    <th className="py-2.5 px-3.5">Status Code</th>
-                    <th className="py-2.5 px-3.5">Title</th>
-                    <th className="py-2.5 px-3.5">Technologies</th>
+                    <th className="py-2.5 px-3.5">
+                      {standaloneTool === 'origin'
+                        ? tr('Host IP', 'عنوان IP المضيف')
+                        : standaloneTool === 'wapiti' || standaloneTool === 'nuclei'
+                        ? tr('Scope Status', 'حالة النطاق')
+                        : tr('Status Code', 'رمز الحالة')}
+                    </th>
+                    <th className="py-2.5 px-3.5">{tr('Title', 'العنوان')}</th>
+                    <th className="py-2.5 px-3.5">{tr('Technologies', 'التقنيات')}</th>
                   </>
                 )}
                 {tab === 'api_endpoint' && (
@@ -403,7 +492,13 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                       <>
                         <td className="py-3 px-3.5 tabular-tech text-[#38BDF8]">{a.value}</td>
                         <td className="py-3 px-3.5 tabular-tech text-slate-200">
-                          {a.statusCode ?? 'N/A'}
+                          {standaloneTool === 'origin' ? (
+                            a.hostIp || '—'
+                          ) : standaloneTool === 'wapiti' || standaloneTool === 'nuclei' ? (
+                            <ScopeBadge scopeStatus={a.scopeStatus} />
+                          ) : (
+                            a.statusCode ?? 'N/A'
+                          )}
                         </td>
                         <td className="py-3 px-3.5 text-slate-200">{a.title || 'N/A'}</td>
                         <td className="py-3 px-3.5 tabular-tech text-[11px] text-slate-400">

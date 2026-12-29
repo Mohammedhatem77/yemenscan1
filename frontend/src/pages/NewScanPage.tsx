@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,11 +11,12 @@ import {
   Radar,
   RotateCcw,
   Server,
+  Shield,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import { ScanMode, ToolId } from '../types/yemscan';
-import { validateTargetInput } from '../utils/security';
+import { validateMultiTargetInput, validateTargetInput } from '../utils/security';
 import { fetchTargetPolicy, TargetPolicyInfo } from '../services/yemscanApi';
 import { NucleiTemplateSelection } from '../components/modals/NucleiTemplateSelection';
 import { useLanguage } from '../i18n';
@@ -29,6 +30,9 @@ interface NewScanPageProps {
     selectedTemplateIds: string[],
     options: Record<string, string>
   ) => Promise<void>;
+  initialMode?: ScanMode;
+  initialTool?: ToolId;
+  initialTarget?: string;
 }
 
 const INDEPENDENT_TOOLS: Array<{
@@ -41,9 +45,18 @@ const INDEPENDENT_TOOLS: Array<{
   icon: React.ReactNode;
 }> = [
   {
+    id: 'origin',
+    name: 'Origin Recon',
+    purpose: 'Origin Server IP & WAF/CDN Bypass Audit',
+    inputLabel: 'Root Domain',
+    expectedFormat: 'Authorized external root domain (e.g., example.ye)',
+    inputPlaceholder: 'example.ye',
+    icon: <Shield className="w-4 h-4 text-[#38BDF8]" />,
+  },
+  {
     id: 'subfinder',
     name: 'Subfinder',
-    purpose: 'Passive Subdomain Enumeration',
+    purpose: 'Passive Subdomain Enumeration & DNS Triage',
     inputLabel: 'Root Domain',
     expectedFormat: 'Authorized external root domain (e.g., example.ye)',
     inputPlaceholder: 'example.ye',
@@ -52,47 +65,98 @@ const INDEPENDENT_TOOLS: Array<{
   {
     id: 'naabu',
     name: 'Naabu',
-    purpose: 'Open Port Discovery',
-    inputLabel: 'Host / Domain',
-    expectedFormat: 'Single authorized external host or domain (no wide CIDR / internal LAN)',
+    purpose: 'Open Port & Exposure Risk Discovery',
+    inputLabel: 'Domain / Host / IP',
+    expectedFormat: 'Single authorized external host, domain, or IP (no wide CIDR / internal LAN)',
     inputPlaceholder: 'api.example.ye',
     icon: <Network className="w-4 h-4 text-[#3B82F6]" />,
   },
   {
     id: 'httpx',
     name: 'HTTPX',
-    purpose: 'Web Service & Tech Probing',
-    inputLabel: 'Host / Domain or URL',
-    expectedFormat: 'External hostname or HTTP/HTTPS URL',
-    inputPlaceholder: 'https://example.ye',
+    purpose: 'Live Web Probing, Tech, OWASP Headers & TLS',
+    inputLabel: 'Targets (Single or Multiple — One Per Line)',
+    expectedFormat: 'One or more external hostnames or HTTP/HTTPS URLs (one per line)',
+    inputPlaceholder: 'https://example.ye\nhttps://api.example.ye',
     icon: <Server className="w-4 h-4 text-[#10B981]" />,
   },
   {
     id: 'kiterunner',
     name: 'Kiterunner',
-    purpose: 'API Route Discovery',
-    inputLabel: 'Target URL',
+    purpose: 'API Route, Swagger & Sensitive Endpoint Discovery',
+    inputLabel: 'Target Web URL',
     expectedFormat: 'Valid HTTP/HTTPS web service URL',
     inputPlaceholder: 'https://api.example.ye',
     icon: <Radar className="w-4 h-4 text-[#A855F7]" />,
   },
   {
+    id: 'wapiti',
+    name: 'Wapiti',
+    purpose: 'Profile-Driven DAST Assessment (Safe / Light / Deep)',
+    inputLabel: 'Target URL',
+    expectedFormat: 'Authorized external HTTP/HTTPS web application URL',
+    inputPlaceholder: 'https://example.ye',
+    icon: <Cpu className="w-4 h-4 text-[#F97316]" />,
+  },
+  {
     id: 'nuclei',
     name: 'Nuclei',
-    purpose: 'Template-Based Vulnerability Scan',
+    purpose: 'Catalog-Driven Vulnerability Template Scan',
     inputLabel: 'Target Domain / URL',
     expectedFormat: 'External domain or URL matching selected template protocols',
     inputPlaceholder: 'https://example.ye',
     icon: <ShieldAlert className="w-4 h-4 text-[#EF4444]" />,
   },
+];
+
+const NAABU_PRESETS: Array<{ value: string; label: string }> = [
+  { value: 'default', label: 'Curated 34 High-Value Ports (Default)' },
+  { value: 'top-100', label: 'Top 100 Ports' },
+  { value: 'top-1000', label: 'Top 1000 Ports' },
+  { value: '80,443,8080,8443,8000,8888,3000,5000', label: 'Web Ports Only (80,443,8080,8443...)' },
+  { value: '21,22,25,53,80,110,143,443,465,587,993,995,3306,5432,6379,8080,8443', label: 'Common Services + DBs' },
+  { value: 'custom', label: 'Custom Port List / Range...' },
+];
+
+const WAPITI_PROFILES: Array<{
+  value: 'safe' | 'dast_light' | 'deep';
+  label: string;
+  desc: string;
+}> = [
   {
-    id: 'wapiti',
-    name: 'Wapiti',
-    purpose: 'Web Application DAST Assessment',
-    inputLabel: 'Target URL',
-    expectedFormat: 'Authorized external HTTP/HTTPS web application URL (no WAF bypass)',
-    inputPlaceholder: 'https://example.ye',
-    icon: <Cpu className="w-4 h-4 text-[#F97316]" />,
+    value: 'safe',
+    label: 'Safe (Read-Only — No Forms)',
+    desc: '8 passive modules: headers, CSP, cookies, disclosure, stacktrace, HTTPS redirect & unsecure password',
+  },
+  {
+    value: 'dast_light',
+    label: 'DAST Light (Balanced)',
+    desc: '10 balanced modules: Safe passive suite + CSRF & Open Redirect (enables form crawling)',
+  },
+  {
+    value: 'deep',
+    label: 'Deep Assessment (Full Active)',
+    desc: '18 comprehensive modules: DAST Light + XSS, Permanent XSS, SQL, TimeSQL, File, SSRF, CRLF & LDAP',
+  },
+];
+
+const WAPITI_MODULE_PRESETS: Array<{ label: string; modules: string }> = [
+  { label: 'Profile Default (Use Selected Profile Modules)', modules: '' },
+  {
+    label: 'Safe Passive Suite (Headers / CSP / Cookies / Disclosure)',
+    modules:
+      'http_headers,csp,cookieflags,information_disclosure,stacktrace_disclosure,https_redirect,inconsistent_redirection,unsecure_password',
+  },
+  { label: 'XSS & CSRF (xss, permanentxss, csrf)', modules: 'xss,permanentxss,csrf' },
+  { label: 'SQL Injection (sql, timesql)', modules: 'sql,timesql' },
+  { label: 'Files, SSRF, CRLF & XXE (file, ssrf, crlf, xxe)', modules: 'file,ssrf,crlf,xxe' },
+  {
+    label: 'Redirects, Cookies & Headers (redirect, cookieflags, http_headers, csp)',
+    modules: 'redirect,cookieflags,http_headers,csp',
+  },
+  {
+    label: 'SSL, HTTP Methods, Fingerprint & Backup (ssl, methods, wapp, backup, htaccess)',
+    modules: 'ssl,methods,wapp,backup,htaccess',
   },
 ];
 
@@ -100,20 +164,35 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
   onBack,
   onStartSequential,
   onStartIndependent,
+  initialMode,
+  initialTool,
+  initialTarget,
 }) => {
   const { tr } = useLanguage();
-  const [mode, setMode] = useState<ScanMode>('sequential');
-  const [targetInput, setTargetInput] = useState('');
+  const [mode, setMode] = useState<ScanMode>(initialMode || 'sequential');
+  const [targetInput, setTargetInput] = useState(initialTarget || '');
   const [authorized, setAuthorized] = useState(false);
-  const [selectedTool, setSelectedTool] = useState<ToolId>('subfinder');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [selectedTool, setSelectedTool] = useState<ToolId>(initialTool || 'origin');
+  const [showAdvanced, setShowAdvanced] = useState(true);
   const [selectedTemplates, setSelectedTemplates] = useState<string[]>([]);
   const [nucleiRepoStatus, setNucleiRepoStatus] = useState<'Active' | 'Staging'>('Active');
-  const [portPreset, setPortPreset] = useState('top-100');
-  const [wapitiModules, setWapitiModules] = useState('http_headers,csp,cookieflags');
+  const [nucleiVersionId, setNucleiVersionId] = useState<string>('');
+  const [nucleiUpstreamVersion, setNucleiUpstreamVersion] = useState<string>('');
+  const [nucleiRateLimit, setNucleiRateLimit] = useState<string>('150');
+  const [nucleiConcurrency, setNucleiConcurrency] = useState<string>('25');
+  const [nucleiReadiness, setNucleiReadiness] = useState<{
+    checked: boolean;
+    readyCount: number;
+    evaluatedTarget: string;
+  }>({ checked: false, readyCount: 0, evaluatedTarget: '' });
+  const [portPreset, setPortPreset] = useState('default');
+  const [customPorts, setCustomPorts] = useState('');
+  const [wapitiProfile, setWapitiProfile] = useState<'safe' | 'dast_light' | 'deep'>('safe');
+  const [wapitiModules, setWapitiModules] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
+  const topBannerRef = useRef<HTMLDivElement | null>(null);
   const [targetPolicy, setTargetPolicy] = useState<TargetPolicyInfo>({
     environment: 'production',
     local_lab_enabled: false,
@@ -130,20 +209,39 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (initialMode) setMode(initialMode);
+    if (initialTool) setSelectedTool(initialTool);
+    if (initialTarget !== undefined && initialTarget !== '') {
+      setTargetInput(initialTarget);
+      setErrorMsg(null);
+    }
+  }, [initialMode, initialTool, initialTarget]);
+
+  const showErrorTop = (msg: string) => {
+    setErrorMsg(msg);
+    window.setTimeout(() => {
+      topBannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 30);
+  };
+
   const validation = validateTargetInput(targetInput, undefined, undefined, {
     localLabEnabled: targetPolicy.local_lab_enabled,
     registeredLabTargets: targetPolicy.registered_lab_targets,
   });
+  const multiValidation = validateMultiTargetInput(targetInput);
 
   // Spec p.7: Retain target only if valid for new mode; reset incompatible settings with notice
   const handleModeSwitch = (nextMode: ScanMode) => {
     if (nextMode === mode) return;
     setMode(nextMode);
     setErrorMsg(null);
-    setShowAdvanced(false);
+    setShowAdvanced(true);
     setSelectedTemplates([]);
-    setPortPreset('top-100');
-    setWapitiModules('http_headers,csp,cookieflags');
+    setPortPreset('default');
+    setCustomPorts('');
+    setWapitiProfile('safe');
+    setWapitiModules('');
     if (targetInput.trim() && !validation.valid) {
       setTargetInput('');
       setModeNotice('Incompatible target input was cleared when switching scan mode.');
@@ -155,7 +253,7 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
   const handleToolChange = (nextTool: ToolId) => {
     if (nextTool === selectedTool) return;
     setSelectedTool(nextTool);
-    setShowAdvanced(false);
+    setShowAdvanced(true);
     setErrorMsg(null);
     if (nextTool !== 'nuclei' && selectedTemplates.length > 0) {
       setSelectedTemplates([]);
@@ -164,9 +262,12 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
   };
 
   const handleResetToolSettings = () => {
-    setPortPreset('top-100');
-    setWapitiModules('http_headers,csp,cookieflags');
-    setShowAdvanced(false);
+    setPortPreset('default');
+    setCustomPorts('');
+    setWapitiProfile('safe');
+    setWapitiModules('');
+    setNucleiRateLimit('150');
+    setNucleiConcurrency('25');
     setErrorMsg(null);
     setModeNotice('Tool settings reset to approved defaults.');
   };
@@ -211,55 +312,98 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
 
   const handleSubmitIndependent = async () => {
     if (submitting) return;
-    if (!validation.valid || !validation.normalizedHost) {
-      setErrorMsg(
+    if (selectedTool === 'httpx') {
+      if (!multiValidation.valid) {
+        showErrorTop(
+          multiValidation.errorCode === 'SSRF_BLOCKED'
+            ? `Scope Rejected (SSRF Guard): Internal or loopback address blocked (${multiValidation.invalidItems.join(', ')}).`
+            : multiValidation.errorCode === 'EMPTY'
+            ? 'Invalid Input: Please enter one or more valid domains/URLs (one per line).'
+            : `Invalid Input: One or more targets are malformed (${multiValidation.invalidItems.join(', ')}).`
+        );
+        return;
+      }
+    } else if (!validation.valid) {
+      showErrorTop(
         validation.errorCode === 'SSRF_BLOCKED'
-          ? 'Scope Rejected: Internal or loopback addresses are not permitted.'
+          ? 'Scope Rejected (SSRF Guard): Internal, loopback, metadata, or userinfo-spoofed addresses are blocked.'
           : 'Invalid Input: Target must match the selected tool input format.'
       );
       return;
     }
+
     if (selectedTool === 'nuclei') {
       if (nucleiRepoStatus === 'Staging') {
-        setErrorMsg(
+        showErrorTop(
           'Staging Only: The active Nuclei repository version is in Staging preview and cannot be executed.'
         );
         return;
       }
       if (selectedTemplates.length === 0) {
-        setErrorMsg('Validation Failed: Select at least one eligible Nuclei template.');
+        showErrorTop('Validation Failed: Complete Step 1 and select at least one Nuclei template.');
+        return;
+      }
+      if (
+        !nucleiReadiness.checked ||
+        nucleiReadiness.readyCount <= 0 ||
+        nucleiReadiness.evaluatedTarget !== targetInput.trim()
+      ) {
+        showErrorTop(
+          'Readiness Required: Complete Step 3 (Preview & Readiness) and verify at least 1 Ready template for this target before starting.'
+        );
         return;
       }
     }
-    if (!authorized) {
-      setErrorMsg('Authorization confirmation is mandatory before starting an independent scan.');
+    if (selectedTool === 'naabu' && portPreset === 'custom' && !customPorts.trim()) {
+      showErrorTop('Validation Failed: Enter custom ports (e.g., 80,443,8080 or 1-1024) or choose a preset.');
       return;
     }
+    if (!authorized) {
+      showErrorTop('Authorization confirmation is mandatory before starting an independent scan.');
+      return;
+    }
+
     setSubmitting(true);
     setErrorMsg(null);
     try {
       let normalizedValue: string;
-      if (validation.isLabTarget && validation.normalizedTarget) {
+      if (selectedTool === 'httpx') {
+        normalizedValue =
+          validation.isLabTarget && validation.normalizedTarget
+            ? validation.normalizedTarget
+            : multiValidation.targets.join('\n');
+      } else if (validation.isLabTarget && validation.normalizedTarget) {
         if (selectedTool === 'naabu') {
           normalizedValue = validation.normalizedTarget.replace(/^https?:\/\//i, '').split('/')[0];
         } else {
           normalizedValue = validation.normalizedTarget;
         }
+      } else if (selectedTool === 'kiterunner' || selectedTool === 'wapiti') {
+        normalizedValue = /^https?:\/\//i.test(targetInput.trim())
+          ? targetInput.trim()
+          : `https://${validation.normalizedHost}`;
+      } else if (selectedTool === 'nuclei') {
+        normalizedValue = /^https?:\/\//i.test(targetInput.trim())
+          ? targetInput.trim()
+          : validation.normalizedHost || targetInput.trim();
       } else {
-        normalizedValue =
-          selectedTool === 'httpx' || selectedTool === 'kiterunner' || selectedTool === 'wapiti'
-            ? targetInput.trim().startsWith('http')
-              ? targetInput.trim()
-              : `https://${validation.normalizedHost}`
-            : validation.normalizedHost || targetInput.trim();
+        normalizedValue = validation.normalizedHost || targetInput.trim();
       }
+
+      const resolvedPorts = portPreset === 'custom' ? customPorts.trim() : portPreset;
       await onStartIndependent(selectedTool, normalizedValue, selectedTemplates, {
-        portPreset,
-        wapitiModules,
+        portPreset: resolvedPorts,
+        ports: resolvedPorts,
+        wapitiProfile,
+        wapitiModules: wapitiModules.trim(),
+        ...(nucleiVersionId ? { nucleiVersionId } : {}),
+        ...(nucleiUpstreamVersion ? { nucleiUpstreamVersion } : {}),
+        nucleiRateLimit: String(Math.min(300, Math.max(1, parseInt(nucleiRateLimit, 10) || 150))),
+        nucleiConcurrency: String(Math.min(50, Math.max(1, parseInt(nucleiConcurrency, 10) || 25))),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Scheduling Failed';
-      setErrorMsg(
+      showErrorTop(
         msg === 'Failed to fetch'
           ? 'Tool Unavailable: Unable to reach the backend independent tool runner.'
           : msg
@@ -274,7 +418,7 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
   const hasSupportedAdvanced = selectedTool === 'naabu' || selectedTool === 'wapiti';
 
   return (
-    <div className="space-y-4">
+    <div ref={topBannerRef} className="space-y-4">
       {/* Mode Selector Header (Spec p.7: Sequential Scanning vs Independent Scanning) */}
       <div className="bento-card p-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -328,7 +472,7 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
       {errorMsg && (
         <div className="p-3 rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/35 text-red-200 text-xs font-medium flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 text-[#EF4444] shrink-0" />
-          <span>{errorMsg}</span>
+          <span dir="auto">{errorMsg}</span>
         </div>
       )}
 
@@ -518,8 +662,8 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
       {/* ================================================================== */}
       {mode === 'independent' && (
         <div className="space-y-4">
-          {/* Select Tool: 6 Official Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {/* Select Tool: All 7 Official Independent Tools (Dark Bento Grid) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {INDEPENDENT_TOOLS.map((tool) => {
               const active = selectedTool === tool.id;
               return (
@@ -549,12 +693,12 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
             })}
           </div>
 
-          {/* Tool-Specific Target & Basic/Advanced Settings (Spec pp.8–10: No free CLI commands or arbitrary YAML) */}
+          {/* Tool-Specific Target & Basic/Advanced Settings */}
           <div className="bento-card p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  {currentToolMeta.name} — Target &amp; Basic Settings
+                  {currentToolMeta.name} — {tr('Configuration', 'إعدادات الأداة')}
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">{currentToolMeta.expectedFormat}</p>
               </div>
@@ -566,7 +710,7 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
                     onClick={() => setShowAdvanced((s) => !s)}
                     className="px-2.5 py-1 text-xs font-semibold text-[#38BDF8] bg-[#0D1321] border border-[#1E293B] rounded-md hover:text-white"
                   >
-                    {showAdvanced ? 'Basic Settings Only' : 'Advanced Settings'}
+                    {showAdvanced ? 'Hide Tool Options' : 'Show Tool Options'}
                   </button>
                 )}
                 <button
@@ -581,142 +725,382 @@ export const NewScanPage: React.FC<NewScanPageProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                {currentToolMeta.inputLabel}
-              </label>
-              <input
-                type="text"
-                value={targetInput}
-                onChange={(e) => {
-                  setTargetInput(e.target.value);
-                  setErrorMsg(null);
-                }}
-                placeholder={currentToolMeta.inputPlaceholder}
-                className="tabular-tech w-full px-3.5 py-2.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
-              />
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-300">
+                  {currentToolMeta.inputLabel}
+                </label>
+                {selectedTool === 'httpx' && targetInput.trim() && (
+                  <span
+                    className={`tabular-tech text-[11px] px-2 py-0.5 rounded border font-semibold ${
+                      multiValidation.valid
+                        ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35'
+                        : 'bg-[#EF4444]/15 text-[#F87171] border-[#EF4444]/35'
+                    }`}
+                  >
+                    {multiValidation.valid
+                      ? `${multiValidation.targets.length} valid target(s)`
+                      : `${multiValidation.invalidItems.length} invalid target(s)`}
+                  </span>
+                )}
+              </div>
+              {selectedTool === 'httpx' ? (
+                <textarea
+                  rows={4}
+                  value={targetInput}
+                  onChange={(e) => {
+                    setTargetInput(e.target.value);
+                    setErrorMsg(null);
+                  }}
+                  placeholder={currentToolMeta.inputPlaceholder}
+                  className="tabular-tech w-full px-3.5 py-2.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
+                />
+              ) : (
+                <input
+                  type="text"
+                  value={targetInput}
+                  onChange={(e) => {
+                    setTargetInput(e.target.value);
+                    setErrorMsg(null);
+                  }}
+                  placeholder={currentToolMeta.inputPlaceholder}
+                  className="tabular-tech w-full px-3.5 py-2.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
+                />
+              )}
             </div>
 
             {showAdvanced && selectedTool === 'naabu' && (
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Authorized Port Preset (Server-Enforced Safe Bounds)
-                </label>
-                <select
-                  value={portPreset}
-                  onChange={(e) => setPortPreset(e.target.value)}
-                  className="px-3 py-2 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
-                >
-                  <option value="top-100">Top 100 Ports (Default)</option>
-                  <option value="top-1000">Top 1000 Ports</option>
-                </select>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Authorized Port Preset{' '}
+                    <span className="font-normal text-slate-400">(Select preset or Custom)</span>
+                  </label>
+                  <select
+                    value={portPreset}
+                    onChange={(e) => setPortPreset(e.target.value)}
+                    className="w-full sm:w-auto px-3 py-2 text-xs font-medium bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
+                  >
+                    {NAABU_PRESETS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {portPreset === 'custom' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Custom Ports / Ranges
+                    </label>
+                    <input
+                      type="text"
+                      value={customPorts}
+                      onChange={(e) => setCustomPorts(e.target.value)}
+                      placeholder="e.g., 80,443,8080,8443 or 1-1000"
+                      className="tabular-tech w-full px-3.5 py-2 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
-            {showAdvanced && selectedTool === 'wapiti' && (
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Approved DAST Assessment Modules (No Active Exploitation / No WAF Bypass)
-                </label>
-                <select
-                  value={wapitiModules}
-                  onChange={(e) => setWapitiModules(e.target.value)}
-                  className="tabular-tech px-3 py-2 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
-                >
-                  <option value="http_headers,csp,cookieflags">
-                    http_headers,csp,cookieflags (Passive Web Posture)
-                  </option>
-                  <option value="http_headers,csp,cookieflags,xss,sql">
-                    http_headers,csp,cookieflags,xss,sql (Standard DAST Allowlist)
-                  </option>
-                </select>
-              </div>
-            )}
+            {showAdvanced && selectedTool === 'wapiti' && (() => {
+              const matchedPreset = WAPITI_MODULE_PRESETS.find((p) => p.modules === wapitiModules.trim());
+              const presetSelectValue = matchedPreset ? matchedPreset.modules : '__custom__';
+              const handleWapitiPresetChange = (val: string) => {
+                if (val === '__custom__') return;
+                setWapitiModules(val);
+                const low = val.toLowerCase();
+                const isActiveAttackPreset =
+                  low.includes('xss') ||
+                  low.includes('sql') ||
+                  low.includes('file') ||
+                  low.includes('ssrf') ||
+                  low.includes('xxe');
+                if (isActiveAttackPreset && wapitiProfile === 'safe') {
+                  setWapitiProfile('dast_light');
+                }
+              };
+              return (
+                <div className="space-y-3.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      Wapiti Scan Profile
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {WAPITI_PROFILES.map((prof) => (
+                        <button
+                          key={prof.value}
+                          type="button"
+                          onClick={() => setWapitiProfile(prof.value)}
+                          className={`p-3 text-left rounded-lg border text-xs transition-all ${
+                            wapitiProfile === prof.value
+                              ? 'border-[#3B82F6]/65 bg-[#152238] shadow-[inset_0_0_16px_rgba(59,130,246,0.12)]'
+                              : 'border-[#1E293B] bg-[#0D1321] hover:border-[#2A3A54]'
+                          }`}
+                        >
+                          <div className="font-bold text-white">{prof.label}</div>
+                          <div className="text-[11px] text-slate-400 mt-1">{prof.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        Wapiti 3.3.2 Module Preset{' '}
+                        <span className="font-normal text-slate-400">(7 official suites or Custom)</span>
+                      </label>
+                      <select
+                        value={presetSelectValue}
+                        onChange={(e) => handleWapitiPresetChange(e.target.value)}
+                        className="w-full sm:w-auto px-3 py-2 text-xs font-medium bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
+                      >
+                        {WAPITI_MODULE_PRESETS.map((mp) => (
+                          <option key={mp.label} value={mp.modules}>
+                            {mp.label}
+                          </option>
+                        ))}
+                        {!matchedPreset && <option value="__custom__">Custom Modules Override</option>}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        Wapiti 3.3.2 Official Modules (Optional Manual Override)
+                      </label>
+                      <input
+                        type="text"
+                        value={wapitiModules}
+                        onChange={(e) => setWapitiModules(e.target.value)}
+                        placeholder="Leave empty for Profile Default (or enter any of the 38 official Wapiti 3.3.2 modules, e.g., sql,timesql)"
+                        className="tabular-tech w-full px-3.5 py-2 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
-          {/* Nuclei Template Selection Sub-Screen (Spec p.11) */}
+          {/* Nuclei Speed Controls + Guided 3-Step Template Selection */}
           {selectedTool === 'nuclei' && (
-            <NucleiTemplateSelection
-              selectedIds={selectedTemplates}
-              onChangeSelected={setSelectedTemplates}
-              onRepoStatusResolved={setNucleiRepoStatus}
-            />
+            <>
+              <div className="bento-card p-4 space-y-3">
+                <div className="text-xs font-bold text-white">
+                  Nuclei Execution Speed Controls
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="block font-semibold text-slate-300 mb-1.5">
+                      Rate Limit (Requests / Second)
+                    </label>
+                    <select
+                      value={nucleiRateLimit}
+                      onChange={(e) => setNucleiRateLimit(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-medium bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
+                    >
+                      <option value="50">50 req/s — Gentle (Low Server Load)</option>
+                      <option value="100">100 req/s — Moderate</option>
+                      <option value="150">150 req/s — Balanced (Default)</option>
+                      <option value="250">250 req/s — Fast</option>
+                      <option value="300">300 req/s — Maximum Allowed</option>
+                    </select>
+                    <div className="text-[11px] text-slate-400 mt-1">
+                      Maximum HTTP requests sent per second to the target (1–300).
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-300 mb-1.5">
+                      Parallel Templates (Concurrency)
+                    </label>
+                    <select
+                      value={nucleiConcurrency}
+                      onChange={(e) => setNucleiConcurrency(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-medium bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
+                    >
+                      <option value="5">5 parallel templates — Very Gentle</option>
+                      <option value="10">10 parallel templates — Gentle</option>
+                      <option value="25">25 parallel templates — Balanced (Default)</option>
+                      <option value="40">40 parallel templates — Fast</option>
+                      <option value="50">50 parallel templates — Maximum Allowed</option>
+                    </select>
+                    <div className="text-[11px] text-slate-400 mt-1">
+                      Templates executed simultaneously by the scanner (not table rows per page).
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <NucleiTemplateSelection
+                selectedIds={selectedTemplates}
+                onChangeSelected={setSelectedTemplates}
+                targetInput={targetInput}
+                onVersionResolved={(vid, upVer) => {
+                  setNucleiVersionId(vid);
+                  setNucleiUpstreamVersion(upVer);
+                }}
+                onRepoStatusResolved={setNucleiRepoStatus}
+                onReadinessChange={setNucleiReadiness}
+              />
+            </>
           )}
 
-          {/* Review & Authorization (Spec p.8 & p.10: Single tool only, no automatic chaining) */}
-          <div className="bento-card p-4 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1E293B]">
-              <div className="flex items-center gap-2 text-xs font-bold text-white">
-                <ShieldCheck className="w-4 h-4 text-[#10B981]" />
-                <span>Review &amp; Authorization</span>
-              </div>
-              <span className="text-[11px] font-mono text-slate-400">
-                Single-tool isolated execution • No automatic chaining
-              </span>
-            </div>
+          {/* Review & Authorization (Single tool only, no automatic chaining) */}
+          {(() => {
+            const isNuclei = selectedTool === 'nuclei';
+            const nucleiTargetReady = isNuclei && validation.valid && Boolean(targetInput.trim());
+            const nucleiTemplatesReady = isNuclei && selectedTemplates.length > 0;
+            const nucleiPreviewVerified =
+              isNuclei &&
+              nucleiReadiness.checked &&
+              nucleiReadiness.readyCount > 0 &&
+              nucleiReadiness.evaluatedTarget === targetInput.trim();
+            const nucleiStagingBlocked = isNuclei && nucleiRepoStatus === 'Staging';
+            const nucleiGateBlocked =
+              isNuclei &&
+              (!nucleiTargetReady ||
+                !nucleiTemplatesReady ||
+                !nucleiPreviewVerified ||
+                nucleiStagingBlocked ||
+                !authorized);
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-              <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
-                <div className="text-slate-400 text-[11px]">Selected Tool</div>
-                <div className="font-semibold text-white mt-0.5">{currentToolMeta.name}</div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
-                <div className="text-slate-400 text-[11px]">Normalized Target</div>
-                <div className="tabular-tech font-semibold text-[#38BDF8] mt-0.5 truncate">
-                  {validation.valid && validation.normalizedHost ? validation.normalizedHost : 'Pending valid input'}
+            let nucleiBlockHint = '';
+            if (isNuclei) {
+              if (nucleiStagingBlocked) {
+                nucleiBlockHint = 'Execution disabled while repository is in Staging Only state.';
+              } else if (!nucleiTargetReady) {
+                nucleiBlockHint = 'Enter a valid authorized target domain/URL above.';
+              } else if (!nucleiTemplatesReady) {
+                nucleiBlockHint = 'Step 1 required: Select at least one Nuclei template.';
+              } else if (!nucleiPreviewVerified) {
+                nucleiBlockHint =
+                  nucleiReadiness.checked && nucleiReadiness.readyCount === 0
+                    ? 'Step 3 found 0 ready templates — adjust your selection before launching.'
+                    : 'Step 3 required: Complete Preview & Readiness evaluation to enable scanning.';
+              } else if (!authorized) {
+                nucleiBlockHint = 'Confirm target authorization checkbox to launch the scan.';
+              }
+            }
+
+            return (
+              <div className="bento-card p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#1E293B]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <ShieldCheck className="w-4 h-4 text-[#10B981]" />
+                    <span>Review &amp; Authorization ({currentToolMeta.name} Only — No Chained Tools)</span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    Single-tool isolated execution • No automatic chaining
+                  </span>
                 </div>
-              </div>
-              <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
-                <div className="text-slate-400 text-[11px]">Configuration</div>
-                <div className="tabular-tech text-slate-200 mt-0.5 truncate">
-                  {selectedTool === 'nuclei'
-                    ? `${selectedTemplates.length} template(s) • Repo ${nucleiRepoStatus}`
-                    : selectedTool === 'naabu'
-                    ? `Ports: ${portPreset}`
-                    : selectedTool === 'wapiti'
-                    ? `Modules: ${wapitiModules}`
-                    : 'Server-approved defaults'}
-                </div>
-              </div>
-            </div>
 
-            <label className="flex items-center gap-2.5 text-xs font-medium text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={authorized}
-                onChange={(e) => setAuthorized(e.target.checked)}
-                className="accent-[#3B82F6] w-4 h-4 rounded"
-              />
-              <span>I confirm that I am authorized to scan this target</span>
-            </label>
-
-            <div className="flex justify-end gap-2.5 pt-1 border-t border-[#1E293B]">
-              <button
-                type="button"
-                onClick={onBack}
-                className="px-4 py-2 text-xs font-semibold text-slate-300 bg-[#0D1321] border border-[#1E293B] rounded-lg hover:bg-[#162033] hover:text-white"
-              >
-                Back / Change Tool
-              </button>
-              <button
-                type="button"
-                disabled={submitting || (selectedTool === 'nuclei' && nucleiRepoStatus === 'Staging')}
-                title={
-                  selectedTool === 'nuclei' && nucleiRepoStatus === 'Staging'
-                    ? 'Execution disabled while repository is in Staging Only state'
-                    : undefined
-                }
-                onClick={() => void handleSubmitIndependent()}
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 rounded-lg flex items-center gap-1.5 shadow-[0_0_18px_rgba(59,130,246,0.3)] transition-all"
-              >
-                {submitting ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                {isNuclei ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-[11px]">
+                    {[
+                      { ok: nucleiTargetReady, label: 'Target Valid' },
+                      { ok: nucleiTemplatesReady, label: `Step 1: Templates (${selectedTemplates.length})` },
+                      {
+                        ok: nucleiPreviewVerified,
+                        label: nucleiPreviewVerified
+                          ? `Step 3: Verified (${nucleiReadiness.readyCount} Ready)`
+                          : 'Step 3: Readiness Pending',
+                      },
+                      { ok: authorized, label: 'Authorization Confirmed' },
+                    ].map((chk) => (
+                      <div
+                        key={chk.label}
+                        className={`px-2.5 py-2 rounded-lg border flex items-center gap-1.5 font-semibold ${
+                          chk.ok
+                            ? 'bg-[#10B981]/10 border-[#10B981]/35 text-[#34D399]'
+                            : 'bg-[#0D1321] border-[#1E293B] text-slate-400'
+                        }`}
+                      >
+                        <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${chk.ok ? 'text-[#34D399]' : 'text-slate-500'}`} />
+                        <span>{chk.label}</span>
+                      </div>
+                    ))}
+                  </div>
                 ) : (
-                  <Play className="w-3.5 h-3.5" />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                    <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
+                      <div className="text-slate-400 text-[11px]">Selected Tool</div>
+                      <div className="font-semibold text-white mt-0.5">{currentToolMeta.name}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
+                      <div className="text-slate-400 text-[11px]">Normalized Target</div>
+                      <div className="tabular-tech font-semibold text-[#38BDF8] mt-0.5 truncate">
+                        {selectedTool === 'httpx'
+                          ? multiValidation.valid
+                            ? `${multiValidation.targets.length} target(s)`
+                            : 'Pending valid input'
+                          : validation.valid && validation.normalizedHost
+                          ? validation.normalizedHost
+                          : 'Pending valid input'}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-[#0D1321] border border-[#1E293B]">
+                      <div className="text-slate-400 text-[11px]">Configuration</div>
+                      <div className="tabular-tech text-slate-200 mt-0.5 truncate">
+                        {selectedTool === 'naabu'
+                          ? `Ports: ${portPreset === 'custom' ? customPorts || 'custom' : portPreset}`
+                          : selectedTool === 'wapiti'
+                          ? `Profile: ${wapitiProfile.toUpperCase()}${wapitiModules.trim() ? ` • ${wapitiModules.trim()}` : ''}`
+                          : 'Server-approved defaults'}
+                      </div>
+                    </div>
+                  </div>
                 )}
-                <span>{submitting ? 'Submitting...' : 'Start Independent Scan'}</span>
-              </button>
-            </div>
-          </div>
+
+                <label className="flex items-center gap-2.5 text-xs font-medium text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={authorized}
+                    onChange={(e) => setAuthorized(e.target.checked)}
+                    className="accent-[#3B82F6] w-4 h-4 rounded"
+                  />
+                  <span>
+                    {tr(
+                      'I confirm that I am authorized to scan this target',
+                      'أقرّ بأنني أملك تصريحًا رسميًا لفحص هذا الهدف'
+                    )}
+                  </span>
+                </label>
+
+                {nucleiBlockHint && (
+                  <div className="p-2.5 rounded-lg bg-[#EAB308]/10 border border-[#EAB308]/35 text-[#FDE68A] text-xs flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-[#EAB308] shrink-0" />
+                    <span>{nucleiBlockHint}</span>
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2.5 pt-1 border-t border-[#1E293B]">
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="px-4 py-2 text-xs font-semibold text-slate-300 bg-[#0D1321] border border-[#1E293B] rounded-lg hover:bg-[#162033] hover:text-white"
+                  >
+                    {tr('Back / Change Tool', 'رجوع / تغيير الأداة')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting || nucleiGateBlocked}
+                    onClick={() => void handleSubmitIndependent()}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] disabled:opacity-50 disabled:cursor-not-allowed rounded-lg flex items-center gap-1.5 shadow-[0_0_18px_rgba(59,130,246,0.3)] transition-all"
+                  >
+                    {submitting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {submitting
+                        ? tr('Submitting...', 'جاري الإطلاق...')
+                        : tr('Start Independent Scan', 'بدء الفحص المستقل')}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

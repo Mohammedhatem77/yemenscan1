@@ -2333,7 +2333,31 @@ def validate_standalone_target(
     lab_cfg = get_lab_environment_config()
 
     def _validate_single(raw_item: str) -> str:
-        item_s = str(raw_item).strip()
+        item_s = str(raw_item).strip(" ")
+        if not item_s:
+            raise TargetValidationError(
+                "الهدف المطلوب فحصه غير صالح أو فارغ.",
+                status_code=400,
+                code=TargetErrorCode.INVALID_TARGET_FORMAT,
+                stage="parsing",
+            )
+        if len(item_s) > 2048:
+            raise TargetValidationError(
+                f"هدف {t_clean} طويل جداً (الحد الأقصى 2048 حرفاً).",
+                status_code=400,
+                code=TargetErrorCode.INVALID_TARGET_FORMAT,
+                stage="parsing",
+            )
+        if "\\" in item_s or any(ord(ch) < 32 or ord(ch) == 127 for ch in item_s):
+            raise TargetValidationError(
+                f"هدف {t_clean} غير صالح أمنياً: لا يُسمح بالمحارف الخاصة (\\) أو محارف التحكم.",
+                status_code=400,
+                code=TargetErrorCode.INVALID_TARGET_FORMAT,
+                stage="parsing",
+            )
+        if "://" in item_s:
+            sch_part, rest_part = item_s.split("://", 1)
+            item_s = f"{sch_part.lower()}://{rest_part}"
         decision = evaluate_target_policy(
             raw_input=item_s,
             check_dns=False,
@@ -2386,12 +2410,30 @@ def validate_standalone_target(
         return item_s
 
     if t_clean == "httpx":
+        max_httpx_targets = 100
+        if not isinstance(target, (list, str)):
+            raise TargetValidationError(
+                "أهداف HTTPX يجب أن تكون نصاً أو قائمة من النطاقات أو الروابط.",
+                status_code=400,
+                code=TargetErrorCode.INVALID_TARGET_FORMAT,
+            )
         targets_list = target if isinstance(target, list) else [target]
         clean_list: List[str] = []
+        seen_items: Set[str] = set()
         for item in targets_list:
             if not item or not str(item).strip():
                 continue
-            clean_list.append(_validate_single(str(item)))
+            validated_item = _validate_single(str(item))
+            dedup_key = validated_item.lower().rstrip("/")
+            if dedup_key not in seen_items:
+                seen_items.add(dedup_key)
+                clean_list.append(validated_item)
+                if len(clean_list) > max_httpx_targets:
+                    raise TargetValidationError(
+                        f"تجاوزت قائمة أهداف HTTPX الحد الأقصى المسموح ({max_httpx_targets} هدفاً في الفحص الواحد).",
+                        status_code=400,
+                        code=TargetErrorCode.INVALID_TARGET_FORMAT,
+                    )
         if not clean_list:
             raise TargetValidationError(
                 "قائمة أهداف HTTPX فارغة أو غير صالحة.",

@@ -330,6 +330,9 @@ def migrate_schema() -> bool:
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS source_provenance JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS legacy_audit_snapshot JSONB;",
             "ALTER TABLE vulnerability_catalog ADD COLUMN IF NOT EXISTS last_enriched_at TIMESTAMP WITH TIME ZONE;",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_vector TYPE VARCHAR(255);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN cvss_source TYPE VARCHAR(120);",
+            "ALTER TABLE vulnerability_catalog ALTER COLUMN enrichment_source TYPE VARCHAR(160);",
             # CWEDefinition Reference Table Extensions (zero default CVSS)
             """CREATE TABLE IF NOT EXISTS cwe_definitions (
                 cwe_id VARCHAR(20) PRIMARY KEY,
@@ -516,7 +519,8 @@ def migrate_schema() -> bool:
         with engine.begin() as conn:
             for idx, stmt in enumerate(pg_migrations, start=1):
                 try:
-                    conn.execute(text(stmt))
+                    with conn.begin_nested():
+                        conn.execute(text(stmt))
                 except Exception as ex:
                     raise RuntimeError(
                         f"PostgreSQL migration failed at statement #{idx}: "

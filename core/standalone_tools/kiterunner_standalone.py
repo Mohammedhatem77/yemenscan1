@@ -13,12 +13,15 @@ negative canary probing) without importing any sequential pipeline modules
 from __future__ import annotations
 
 from collections import Counter
+import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import secrets
 import shutil
+import socket
 import ssl
 from typing import Any, Dict, List, Optional, Set, Tuple
 import urllib.error
@@ -67,6 +70,200 @@ _CHALLENGE_BODY_MARKERS = (
     "attention required!",
 )
 
+_RISK_RANK: Dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+}
+
+_SWAGGER_DOC_TOKENS = (
+    "/swagger",
+    "/openapi",
+    "/api-docs",
+    "/v2/api-docs",
+    "/v3/api-docs",
+    "/redoc",
+    "/graphiql",
+    "/playground",
+    "/api/docs",
+    "/docs/api",
+)
+
+_ACTUATOR_OPS_TOKENS = (
+    "/actuator",
+    "/metrics",
+    "/prometheus",
+    "/heapdump",
+    "/threaddump",
+    "/jolokia",
+    "/hystrix",
+    "/debug",
+    "/pprof",
+    "/trace",
+    "/phpinfo",
+    "/server-status",
+    "/server-info",
+)
+
+_AUTH_ENDPOINT_TOKENS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/auth",
+    "/oauth",
+    "/token",
+    "/jwt",
+    "/session",
+    "/register",
+    "/signup",
+    "/password",
+    "/reset-password",
+    "/forgot-password",
+    "/sso",
+    "/saml",
+    "/users",
+    "/account",
+)
+
+def _has_path_segment(path_lower: str, segment: str) -> bool:
+    """Matches an exact path segment (e.g. 'me' in '/users/me') without substring false positives like '/metrics' or '/media'."""
+    if not path_lower:
+        return False
+    return segment in (seg for seg in path_lower.split("/") if seg)
+
+_CRITICAL_EXPOSURE_TOKENS = (
+    "/.env",
+    "/.git",
+    "/actuator/env",
+    "/actuator/heapdump",
+    "/actuator/shutdown",
+    "/actuator/gateway",
+    "/debug/pprof",
+    "/phpinfo",
+    "/console",
+    "/backup",
+    "/dump",
+    "/credentials",
+    "/config.json",
+    "/secrets",
+)
+
+_ADMIN_INTERNAL_TOKENS = (
+    "/admin",
+    "/internal",
+    "/private",
+    "/management",
+    "/manager",
+    "/superuser",
+    "/wp-json/wp/v2/users",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents negative canary requests from following redirects to internal/metadata IPs (SSRF guard)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def classify_api_endpoint(
+    path: str,
+    method: str = "GET",
+    status_code: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Classifies a discovered API route into security categories, DB persistence flags
+    (`is_swagger_or_doc`, `is_auth_endpoint`, `is_actuator`), and risk level.
+    """
+    p_low = str(path or "").strip().lower()
+    m_up = str(method or "GET").strip().upper()
+    sc = status_code if isinstance(status_code, int) else 0
+
+    is_swagger_or_doc = (
+        any(tok in p_low for tok in _SWAGGER_DOC_TOKENS)
+        or p_low.rstrip("/") == "/docs"
+    )
+    is_actuator = any(tok in p_low for tok in _ACTUATOR_OPS_TOKENS)
+    is_auth_endpoint = (
+        any(tok in p_low for tok in _AUTH_ENDPOINT_TOKENS)
+        or _has_path_segment(p_low, "me")
+    )
+    is_critical_path = any(tok in p_low for tok in _CRITICAL_EXPOSURE_TOKENS)
+    is_admin_path = any(tok in p_low for tok in _ADMIN_INTERNAL_TOKENS)
+    is_graphql = "/graphql" in p_low or "/graphiql" in p_low
+    is_mutating = m_up in ("POST", "PUT", "DELETE", "PATCH")
+    is_protected = sc in (401, 403)
+
+    if is_critical_path and not is_protected:
+        category = "secrets_debug"
+        category_label = "تسريب / تصحيح حرج"
+        risk_level = "critical"
+        security_note = "مسار حساس جداً (بيئة/تصحيح/نسخ احتياطي) — تحقق فوراً من عدم كشف أسرار أو بيانات داخلية"
+    elif is_swagger_or_doc:
+        category = "swagger_docs"
+        category_label = "توثيق API (Swagger/OpenAPI)"
+        risk_level = "high" if not is_protected else "medium"
+        security_note = "توثيق API مكشوف — يكشف خريطة المسارات والمعاملات للمهاجمين ويفضّل تقييده في الإنتاج"
+    elif is_actuator:
+        category = "actuator_ops"
+        category_label = "تشغيل ومراقبة (Actuator/Metrics)"
+        risk_level = "high" if not is_protected else "medium"
+        security_note = "نقطة مراقبة/Actuator — قد تكشف متغيرات البيئة أو الذاكرة أو المقاييس الداخلية"
+    elif is_graphql:
+        category = "graphql"
+        category_label = "واجهة GraphQL"
+        risk_level = "high" if not is_protected else "medium"
+        security_note = "واجهة GraphQL — تحقق من تعطيل Introspection وتطبيق صلاحيات الحقول"
+    elif is_admin_path:
+        category = "admin_internal"
+        category_label = "إدارة / داخلي"
+        risk_level = "high" if not is_protected else "medium"
+        security_note = "مسار إداري أو داخلي — يجب عزله عن الوصول العام وتشديد المصادقة عليه"
+    elif is_auth_endpoint:
+        category = "auth_accounts"
+        category_label = "مصادقة وحسابات (Auth)"
+        risk_level = "medium"
+        security_note = "نقطة مصادقة/حسابات — تحقق من الحماية ضد التخمين (Rate Limiting) واختبارات التفويض"
+    elif is_mutating and (200 <= sc < 300):
+        category = "api_mutation"
+        category_label = f"تعديل بيانات ({m_up})"
+        risk_level = "high"
+        security_note = f"مسار يقبل طلب {m_up} باستجابة {sc} — تحقق من فرض المصادقة وCSRF وBOLA"
+    elif any(tok in p_low for tok in ("/api", "/v1", "/v2", "/v3", "/rest", "/rpc", "/wp-json", "/upload", "/export", "/webhook")):
+        category = "api_data"
+        category_label = "واجهة بيانات API"
+        risk_level = "medium" if (200 <= sc < 300 or sc >= 500) else "low"
+        security_note = (
+            "خطأ خادم 5xx على مسار API — قد يكشف تفاصيل داخلية أو خطأ معالجة"
+            if sc >= 500
+            else ("مسار API محمي بمصادقة — مؤكد الوجود" if is_protected else "نقطة API برمجية — راجع الصلاحيات والتحقق من المدخلات")
+        )
+    elif any(tok in p_low for tok in ("/health", "/ping", "/status", "/version", "/robots.txt", "/sitemap")):
+        category = "health_general"
+        category_label = "صحة / عام"
+        risk_level = "low"
+        security_note = "مسار تشغيلي/معلوماتي عام — تأكد أنه لا يسرب إصدارات أو بيانات داخلية حساسة"
+    else:
+        category = "api_route"
+        category_label = "مسار API"
+        risk_level = "medium" if sc >= 500 else "low"
+        security_note = (
+            "خطأ خادم 5xx — يوصى بفحص السبب وعدم كشف Stack Trace"
+            if sc >= 500
+            else ("مسار موجود ومحمي برمز 401/403" if is_protected else "مسار مكتشف عبر Kiterunner — راجع الصلاحيات والتعرض")
+        )
+
+    return {
+        "is_swagger_or_doc": is_swagger_or_doc,
+        "is_auth_endpoint": is_auth_endpoint,
+        "is_actuator": is_actuator,
+        "category": category,
+        "category_label": category_label,
+        "risk_level": risk_level,
+        "security_note": security_note,
+    }
+
 
 def normalize_kiterunner_input(
     raw_url: str,
@@ -78,8 +275,12 @@ def normalize_kiterunner_input(
     """
     if not raw_url or not isinstance(raw_url, str):
         return None
-    clean = raw_url.strip()
-    if not clean:
+    clean = raw_url.strip(" ")
+    if (
+        not clean
+        or clean.startswith("-")
+        or any(ch.isspace() or ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
         return None
     if "://" not in clean:
         clean = f"https://{clean}"
@@ -87,6 +288,8 @@ def normalize_kiterunner_input(
         parsed = urlsplit(clean)
         scheme = (parsed.scheme or "").lower()
         if scheme not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
             return None
         host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
@@ -115,8 +318,8 @@ def normalize_endpoint_url(
     """
     if not raw_url or not isinstance(raw_url, str):
         return None
-    clean = raw_url.strip()
-    if not clean:
+    clean = raw_url.strip(" ")
+    if not clean or any(ch == "\\" or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
         return None
     if "://" not in clean:
         clean = f"https://{clean}"
@@ -124,6 +327,8 @@ def normalize_endpoint_url(
         parsed = urlsplit(clean)
         scheme = (parsed.scheme or "").lower()
         if scheme not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
             return None
         host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
@@ -272,11 +477,15 @@ def _check_origin_negative_canary_baseline(
             },
         )
         ctx = ssl._create_unverified_context()
+        opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
         sc: Optional[int] = None
         body_bytes = b""
         hdr_len: Optional[int] = None
         try:
-            with urllib.request.urlopen(req, timeout=3, context=ctx) as resp:
+            with opener.open(req, timeout=3) as resp:
                 sc = getattr(resp, "status", None) or resp.getcode()
                 body_bytes = resp.read(32768) or b""
                 cl_hdr = resp.headers.get("Content-Length") if resp.headers else None
@@ -328,17 +537,53 @@ def _check_origin_negative_canary_baseline(
     return result
 
 
+def _resolve_host_dns_bounded(host: str, timeout: float = 2.0) -> Tuple[bool, List[str]]:
+    """
+    Fast, bounded DNS resolution helper (IPv4 + IPv6) used for diagnostic clarity
+    when Kiterunner returns 0 raw events (distinguishing NXDOMAIN from a protected target).
+    Never raises.
+    """
+    clean_h = str(host or "").strip().strip("[]").rstrip(".")
+    if not clean_h:
+        return False, []
+    try:
+        ip_obj = ipaddress.ip_address(clean_h)
+        return True, [str(ip_obj)]
+    except ValueError:
+        pass
+
+    def _lookup() -> List[str]:
+        infos = socket.getaddrinfo(clean_h, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        ips: List[str] = []
+        for entry in infos:
+            ip_s = str(entry[4][0]).strip()
+            if ip_s and ip_s not in ips:
+                ips.append(ip_s)
+        return ips
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_lookup)
+    try:
+        ips = future.result(timeout=timeout)
+        return bool(ips), ips
+    except Exception:
+        return False, []
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def filter_spurious_api_endpoints(
     valid_endpoints: List[Dict[str, Any]],
-    confirmed_canary_origins: Optional[Dict[Tuple[str, int], str]] = None,
+    confirmed_canary_origins: Optional[Dict[Tuple[str, int], Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Dict[str, Any]]:
     """
     Heuristically purifies Kiterunner API candidate endpoints by removing:
     1. Root paths (`/` or empty).
-    2. Exact-length SPA fallback wildcard clusters (>= 8).
+    2. Exact-length SPA fallback / WAF (403/503) / Rate-Limit (429) uniform clusters (>= 8).
     3. Dynamic-token Anti-Bot / Soft-404 fuzzy length clusters (>= 8).
-    4. Mass generic 301/308 redirects (>= 5).
-    5. Canary-confirmed spurious origin/status buckets.
+    4. Mass generic 301/302/307/308 redirects (>= 5).
+    5. Canary-confirmed spurious origin/status buckets (length-band aware so genuine
+       distinct-size API routes like `/api/v1/health` are preserved).
     """
     if not valid_endpoints:
         return (
@@ -348,16 +593,21 @@ def filter_spurious_api_endpoints(
                 "initial_count": 0,
                 "root_path_filtered": 0,
                 "wildcard_filtered": 0,
+                "waf_block_filtered": 0,
+                "rate_limit_filtered": 0,
                 "fuzzy_wildcard_filtered": 0,
                 "canary_filtered": 0,
                 "redirect_filtered": 0,
                 "kept_count": 0,
+                "diagnosis_category": "no_hits",
             },
         )
 
     root_filtered = 0
     redirect_filtered = 0
     wildcard_filtered = 0
+    waf_block_filtered = 0
+    rate_limit_filtered = 0
     fuzzy_wildcard_filtered = 0
     canary_filtered = 0
     non_root_candidates: List[Dict[str, Any]] = []
@@ -378,10 +628,13 @@ def filter_spurious_api_endpoints(
             "initial_count": len(valid_endpoints),
             "root_path_filtered": root_filtered,
             "wildcard_filtered": 0,
+            "waf_block_filtered": 0,
+            "rate_limit_filtered": 0,
             "fuzzy_wildcard_filtered": 0,
             "canary_filtered": 0,
             "redirect_filtered": 0,
             "kept_count": 0,
+            "diagnosis_category": "root_only",
         }
 
     origin_groups: Dict[str, List[Dict[str, Any]]] = {}
@@ -391,6 +644,8 @@ def filter_spurious_api_endpoints(
 
     final_kept: List[Dict[str, Any]] = []
     spa_detected = False
+    waf_block_detected = False
+    rate_limit_detected = False
     challenge_detected = False
     redirect_detected = False
     canary_map = confirmed_canary_origins or {}
@@ -401,36 +656,82 @@ def filter_spurious_api_endpoints(
         mass_redirect: Set[Any] = set()
         fuzzy_drop_indices: Set[int] = set()
 
+        if total_for_orig >= 5:
+            redirect_counts = Counter(e.get("status_code") for e in eps)
+            mass_redirect = {
+                sc for sc, count in redirect_counts.items()
+                if sc in (301, 302, 307, 308) and count >= 5
+            }
+
         if total_for_orig >= 8:
             cluster_counts = Counter((e.get("content_length"), e.get("status_code")) for e in eps)
             exact_wildcard_keys = {k for k, count in cluster_counts.items() if count >= 8}
-
-            redirect_counts = Counter(e.get("status_code") for e in eps)
-            mass_redirect = {
-                sc for sc, count in redirect_counts.items() if sc in (301, 308) and count >= 5
-            }
-
             fuzzy_drop_indices, _ = _find_fuzzy_cluster_indices(eps)
 
         for idx, e in enumerate(eps):
             sc = e.get("status_code")
-            k = (e.get("content_length"), sc)
-            canary_reason = canary_map.get((orig, sc))
+            clen = e.get("content_length")
+            k = (clen, sc)
+            canary_entry = canary_map.get((orig, sc))
 
-            if canary_reason:
+            canary_matched = False
+            canary_reason = ""
+            if canary_entry:
+                if isinstance(canary_entry, dict):
+                    canary_reason = str(canary_entry.get("reason") or "wildcard")
+                    canary_len = canary_entry.get("body_length")
+                else:
+                    canary_reason = str(canary_entry)
+                    canary_len = None
+
+                if (
+                    isinstance(canary_len, int)
+                    and not isinstance(canary_len, bool)
+                    and canary_len >= 0
+                    and isinstance(clen, int)
+                    and not isinstance(clen, bool)
+                ):
+                    tol = max(400, int(0.08 * canary_len))
+                    lo = max(0, canary_len - tol)
+                    hi = canary_len + tol
+                    if lo <= clen <= hi:
+                        canary_matched = True
+                else:
+                    canary_matched = True
+
+            if sc == 429:
+                # HTTP 429 (Too Many Requests) is always a rate-limiter rejection,
+                # never a confirmed API endpoint — drop even if body length jitters by a few bytes.
+                wildcard_filtered += 1
+                rate_limit_filtered += 1
+                rate_limit_detected = True
+            elif canary_matched:
                 wildcard_filtered += 1
                 canary_filtered += 1
                 if canary_reason == "challenge":
                     challenge_detected = True
+                    if sc in (403, 406, 503):
+                        waf_block_filtered += 1
+                elif sc in (403, 406, 503):
+                    waf_block_filtered += 1
+                    waf_block_detected = True
                 else:
                     spa_detected = True
             elif k in exact_wildcard_keys:
                 wildcard_filtered += 1
-                spa_detected = True
+                if sc in (403, 406, 503):
+                    waf_block_filtered += 1
+                    waf_block_detected = True
+                else:
+                    spa_detected = True
             elif idx in fuzzy_drop_indices:
                 wildcard_filtered += 1
                 fuzzy_wildcard_filtered += 1
-                challenge_detected = True
+                if sc in (403, 406, 503):
+                    waf_block_filtered += 1
+                    challenge_detected = True
+                else:
+                    challenge_detected = True
             elif sc in mass_redirect:
                 redirect_filtered += 1
                 redirect_detected = True
@@ -438,40 +739,63 @@ def filter_spurious_api_endpoints(
                 final_kept.append(e)
 
     diagnostic_reason = ""
+    diagnosis_category = "endpoints_found" if final_kept else "no_hits"
     if not final_kept:
-        if challenge_detected:
+        if rate_limit_detected:
+            diagnosis_category = "rate_limited"
+            diagnostic_reason = (
+                "رُصد تقييد معدل الطلبات (Rate Limiting - HTTP 429) من السيرفر؛ تمت تصفية "
+                "الاستجابات المتكررة (429) لتجنب الإيجابيات الكاذبة. يُنصح بتقليل سرعة الفحص "
+                "أو استثناء عنوان الفاحص عند اختبار هذا الهدف."
+            )
+        elif challenge_detected:
+            diagnosis_category = "anti_bot"
             diagnostic_reason = (
                 "الموقع محمي ببوابة تحدي مضادة للبوتات (Anti-Bot / JS Challenge) أو صفحة حظر "
                 "ديناميكية تعيد استجابات متقاربة الطول للمسارات العشوائية؛ تم تصفية الاستجابات "
                 "الوهمية لتجنب الإيجابيات الكاذبة."
             )
+        elif waf_block_detected:
+            diagnosis_category = "waf_blocked"
+            diagnostic_reason = (
+                "الموقع محمي بجدار حماية تطبيقات الويب (WAF / CloudFront / Cloudflare) وأعاد "
+                "استجابات حظر متطابقة (403/503) لجميع المسارات؛ تمت تصفية الاستجابات المحجوبة "
+                "لمنع الإيجابيات الكاذبة."
+            )
         elif spa_detected or wildcard_filtered > 0:
+            diagnosis_category = "spa_fallback"
             diagnostic_reason = (
                 "الموقع يعتمد معمارية Single Page Application (SPA / Serverless)؛ تم الكشف "
                 "الاستباقي عن آلية (SPA Fallback) وتصفية كافة الاستجابات الوهمية المتطابقة مع "
                 "صفحة الواجهة. تم التأكد من عدم وجود أي واجهات API مكشوفة."
             )
         elif redirect_detected or redirect_filtered > 0:
+            diagnosis_category = "redirects_only"
             diagnostic_reason = (
-                "تم فحص النطاقات وتصفية عمليات إعادة التوجيه العامة (308/301 Redirects) "
+                "تم فحص النطاقات وتصفية عمليات إعادة التوجيه العامة (301/302/307/308 Redirects) "
                 "لعدم احتوائها على مسارات برمجية."
             )
         elif root_filtered > 0:
+            diagnosis_category = "root_only"
             diagnostic_reason = (
                 "تم فحص النطاقات وتصفية استجابات لوحة الاستضافة الافتراضية "
                 "(cPanel Default Landing Pages) على مسار الجذر /. لا توجد مسارات APIs برمجية مكشوفة."
             )
         else:
+            diagnosis_category = "no_hits"
             diagnostic_reason = "لم يتم العثور على أي واجهات API معلنة أو مكشوفة."
 
     stats = {
         "initial_count": len(valid_endpoints),
         "root_path_filtered": root_filtered,
         "wildcard_filtered": wildcard_filtered,
+        "waf_block_filtered": waf_block_filtered,
+        "rate_limit_filtered": rate_limit_filtered,
         "fuzzy_wildcard_filtered": fuzzy_wildcard_filtered,
         "canary_filtered": canary_filtered,
         "redirect_filtered": redirect_filtered,
         "kept_count": len(final_kept),
+        "diagnosis_category": diagnosis_category,
     }
 
     return final_kept, diagnostic_reason, stats
@@ -620,6 +944,7 @@ def parse_kiterunner_output(
             else:
                 origin_str = f"{scheme}://{host_fmt}:{port}"
 
+            intel = classify_api_endpoint(clean_path, method=method, status_code=sc_int)
             valid_endpoints.append({
                 "url": norm_url,
                 "origin": origin_str,
@@ -628,6 +953,13 @@ def parse_kiterunner_output(
                 "status_code": sc_int,
                 "content_length": content_length,
                 "length": content_length,
+                "is_swagger_or_doc": intel["is_swagger_or_doc"],
+                "is_auth_endpoint": intel["is_auth_endpoint"],
+                "is_actuator": intel["is_actuator"],
+                "category": intel["category"],
+                "category_label": intel["category_label"],
+                "risk_level": intel["risk_level"],
+                "security_note": intel["security_note"],
                 "source": "kiterunner",
             })
 
@@ -636,8 +968,21 @@ def parse_kiterunner_output(
             status_code_counts[sc_str] = status_code_counts.get(sc_str, 0) + 1
 
     valid_count = len(valid_endpoints)
-    assert raw_event_count == parsed_event_count + invalid_event_count
-    assert response_record_count == valid_count + invalid_response_count + duplicate_count
+    if raw_event_count != parsed_event_count + invalid_event_count:
+        logger.warning(
+            "[Standalone Kiterunner] Event accounting mismatch: raw=%d parsed=%d invalid=%d",
+            raw_event_count,
+            parsed_event_count,
+            invalid_event_count,
+        )
+    if response_record_count != valid_count + invalid_response_count + duplicate_count:
+        logger.warning(
+            "[Standalone Kiterunner] Response accounting mismatch: total=%d valid=%d invalid=%d dup=%d",
+            response_record_count,
+            valid_count,
+            invalid_response_count,
+            duplicate_count,
+        )
 
     return {
         "valid_endpoints": valid_endpoints,
@@ -672,6 +1017,9 @@ def run_standalone_kiterunner(
 
     clean_target_url, origin_tuple = norm_res
     primary_host = origin_tuple[1]
+    is_safe_target, unsafe_reason = is_safe_host_or_ip(primary_host)
+    if not is_safe_target:
+        raise ValueError(f"الرابط المستهدف غير مسموح به أمنياً: {unsafe_reason}")
     valid_input_origins: Set[Tuple[str, str, int]] = {origin_tuple}
 
     run_id, work_dir = resolve_standalone_work_dir(
@@ -730,35 +1078,91 @@ def run_standalone_kiterunner(
     )
 
     if scan_id and is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+        logger.info("[Standalone Kiterunner] Scan %s cancelled before start.", scan_id)
+        update_standalone_status(
+            scan_id,
+            "kiterunner",
+            status="stopped",
+            progress=100,
+            is_completed=True,
+            tool_status={"kiterunner": "stopped"},
+            log_message="تم إيقاف فحص مسارات الـ APIs المستقل (Kiterunner) قبل التنفيذ بناءً على طلب المستخدم.",
+        )
+        return {
+            "tool": "kiterunner",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": clean_target_url,
+            "total_api_endpoints": 0,
+            "api_endpoints": [],
+            "diagnostic_reason": "تم إيقاف الفحص بناءً على طلب المستخدم.",
+            "diagnosis_status": "stopped",
+            "filter_diagnosis_category": "stopped",
+            "summary": "تم إيقاف فحص Kiterunner قبل التنفيذ.",
+            "raw_event_count": 0,
+            "duplicate_count": 0,
+            "filter_stats": {},
+            "wordlist": os.path.basename(wordlist_param),
+        }
 
     args = [
         "scan",
         "/data/kiterunner_input.txt",
         "-w", wordlist_param,
-        "-x", "10",
-        "-j", "20",
+        "-x", "5",
+        "-j", "5",
         "--max-redirects", "0",
         "-d", "1",
         "--quarantine-threshold", "10",
         "--disable-precheck",
         "--fail-status-codes", "404",
+        "--progress=false",
         "-t", "3s",
         "-o", "json",
         "-q",
     ]
 
-    success, output = run_docker_tool(
-        image=KITERUNNER_DOCKER_IMAGE,
-        args=args,
-        volume_dir=work_dir,
-        timeout=300,
-        scan_id=scan_id,
-        retries=1,
-    )
+    cancelled_mid_run = False
+    try:
+        success, output = run_docker_tool(
+            image=KITERUNNER_DOCKER_IMAGE,
+            args=args,
+            volume_dir=work_dir,
+            timeout=300,
+            scan_id=scan_id,
+            retries=0,
+        )
+    except ScanCancelledException:
+        cancelled_mid_run = True
+        success, output = False, ""
 
-    if scan_id and is_scan_cancelled(scan_id):
-        raise ScanCancelledException(f"Scan {scan_id} cancelled.")
+    if cancelled_mid_run or (scan_id and is_scan_cancelled(scan_id)):
+        logger.info("[Standalone Kiterunner] Scan %s cancelled during execution.", scan_id)
+        update_standalone_status(
+            scan_id,
+            "kiterunner",
+            status="stopped",
+            progress=100,
+            is_completed=True,
+            tool_status={"kiterunner": "stopped"},
+            log_message="تم إيقاف فحص مسارات الـ APIs المستقل (Kiterunner) أثناء التنفيذ.",
+        )
+        return {
+            "tool": "kiterunner",
+            "status": "stopped",
+            "scan_id": run_id,
+            "target_url": clean_target_url,
+            "total_api_endpoints": 0,
+            "api_endpoints": [],
+            "diagnostic_reason": "تم إيقاف الفحص أثناء التنفيذ بناءً على طلب المستخدم.",
+            "diagnosis_status": "stopped",
+            "filter_diagnosis_category": "stopped",
+            "summary": "تم إيقاف فحص Kiterunner أثناء التنفيذ.",
+            "raw_event_count": 0,
+            "duplicate_count": 0,
+            "filter_stats": {},
+            "wordlist": os.path.basename(wordlist_param),
+        }
 
     if not success:
         err_msg = (output or "Kiterunner execution failed.").strip()
@@ -809,7 +1213,10 @@ def run_standalone_kiterunner(
         update_standalone_status(
             scan_id,
             "kiterunner",
+            status="failed",
             progress=85,
+            has_error=True,
+            error=err_msg,
             log_message=f"فشل تشغيل Kiterunner المستقل: {err_msg}",
             tool_status={"kiterunner": "failed"},
             stats_update={"api_endpoints_count": 0},
@@ -821,10 +1228,16 @@ def run_standalone_kiterunner(
             "target_url": clean_target_url,
             "total_api_endpoints": 0,
             "api_endpoints": [],
-            "diagnostic_reason": None,
+            "diagnostic_reason": err_msg,
+            "diagnosis_status": "failed",
+            "filter_diagnosis_category": "failed",
+            "summary": f"فشل تنفيذ فحص Kiterunner: {err_msg}",
             "raw_event_count": 0,
+            "duplicate_count": 0,
             "filter_stats": {},
+            "wordlist": os.path.basename(wordlist_param),
             "error": err_msg,
+            "error_message": err_msg,
         }
 
     raw_content = output or ""
@@ -862,21 +1275,100 @@ def run_standalone_kiterunner(
                     bounds[sc] = (min_l, max_l)
 
         if by_orig_codes:
-            confirmed_canary_map: Dict[Tuple[str, int], str] = {}
+            confirmed_canary_map: Dict[Tuple[str, int], Dict[str, Any]] = {}
             for orig, (sc_set, bounds) in by_orig_codes.items():
                 canary_res = _check_origin_negative_canary_baseline(orig, sc_set, bounds)
                 if canary_res.get("confirmed_spurious"):
                     reason_tag = "challenge" if canary_res.get("is_challenge") else "wildcard"
+                    canary_len = canary_res.get("body_length")
                     for m_sc in canary_res.get("matched_status_codes") or sc_set:
-                        confirmed_canary_map[(orig, m_sc)] = reason_tag
+                        confirmed_canary_map[(orig, m_sc)] = {
+                            "reason": reason_tag,
+                            "body_length": canary_len if isinstance(canary_len, int) else None,
+                        }
             if confirmed_canary_map:
                 filtered_endpoints, diagnostic_reason, filter_stats = filter_spurious_api_endpoints(
                     valid_endpoints,
                     confirmed_canary_origins=confirmed_canary_map,
                 )
 
+    dns_resolved: Optional[bool] = None
+    resolved_ips: List[str] = []
+    if parsed["raw_event_count"] == 0 and not filtered_endpoints:
+        dns_resolved, resolved_ips = _resolve_host_dns_bounded(primary_host, timeout=2.0)
+        if not dns_resolved:
+            filter_stats["diagnosis_category"] = "dns_unresolved"
+            diagnostic_reason = (
+                f"تعذر حل اسم النطاق '{primary_host}' عبر DNS (NXDOMAIN أو غير قابل للوصول)؛ "
+                "تحقق من صحة الرابط أو توفر الخدمة قبل إعادة الفحص."
+            )
+    else:
+        dns_resolved = True
+
+    # Ensure every kept endpoint carries API sensitivity classification (supports direct calls/mocks)
+    for ep in filtered_endpoints:
+        if "risk_level" not in ep or "is_swagger_or_doc" not in ep:
+            ep.update(
+                classify_api_endpoint(
+                    ep.get("path") or "",
+                    method=ep.get("method") or "GET",
+                    status_code=ep.get("status_code"),
+                )
+            )
+
     filtered_endpoints = prioritize_dict_records(filtered_endpoints, primary_host, key="url")
+    filtered_endpoints.sort(
+        key=lambda ep: (
+            _RISK_RANK.get(str(ep.get("risk_level") or "low"), 9),
+            0 if 200 <= int(ep.get("status_code") or 0) < 300 else (
+                1 if int(ep.get("status_code") or 0) >= 500 else (
+                    2 if int(ep.get("status_code") or 0) in (401, 403) else 3
+                )
+            ),
+            str(ep.get("path") or ""),
+            str(ep.get("method") or ""),
+        )
+    )
     candidate_count = len(filtered_endpoints)
+
+    kept_methods: Dict[str, int] = {}
+    kept_status_codes: Dict[str, int] = {}
+    for ep in filtered_endpoints:
+        m_val = str(ep.get("method") or "GET").upper()
+        kept_methods[m_val] = kept_methods.get(m_val, 0) + 1
+        sc_val = ep.get("status_code")
+        if sc_val is not None:
+            kept_status_codes[str(sc_val)] = kept_status_codes.get(str(sc_val), 0) + 1
+
+    sensitive_endpoints_count = sum(
+        1 for ep in filtered_endpoints if ep.get("risk_level") in ("critical", "high")
+    )
+    swagger_count = sum(1 for ep in filtered_endpoints if ep.get("is_swagger_or_doc"))
+    auth_count = sum(1 for ep in filtered_endpoints if ep.get("is_auth_endpoint"))
+    actuator_count = sum(1 for ep in filtered_endpoints if ep.get("is_actuator"))
+    protected_401_403_count = sum(
+        1 for ep in filtered_endpoints if int(ep.get("status_code") or 0) in (401, 403)
+    )
+    diagnosis_status = "endpoints_found" if candidate_count > 0 else "no_endpoints_found"
+    filter_diagnosis_category = str(
+        filter_stats.get("diagnosis_category")
+        or ("endpoints_found" if candidate_count > 0 else "no_hits")
+    )
+    if candidate_count > 0:
+        sens_part = (
+            f" منها {sensitive_endpoints_count} مساراً حساساً/عالي الخطورة"
+            if sensitive_endpoints_count > 0
+            else ""
+        )
+        summary_text = (
+            f"اكتمل فحص Kiterunner للهدف {clean_target_url} بقاموس {os.path.basename(wordlist_param)}: "
+            f"تم كشف {candidate_count} مسار API مرشح{sens_part} (من أصل {parsed['raw_event_count']} حدث خام)."
+        )
+    else:
+        summary_text = diagnostic_reason or (
+            f"اكتمل فحص Kiterunner للهدف {clean_target_url} بقاموس {os.path.basename(wordlist_param)} "
+            f"ولم تُكتشف مسارات APIs مكشوفة (0 مسارات)."
+        )
 
     with open(api_endpoints_json, "w", encoding="utf-8") as jf:
         json.dump(filtered_endpoints, jf, ensure_ascii=False, indent=2)
@@ -948,6 +1440,20 @@ def run_standalone_kiterunner(
         "total_api_endpoints": candidate_count,
         "api_endpoints": filtered_endpoints,
         "diagnostic_reason": diagnostic_reason,
+        "diagnosis_status": diagnosis_status,
+        "filter_diagnosis_category": filter_diagnosis_category,
+        "summary": summary_text,
         "raw_event_count": parsed["raw_event_count"],
+        "duplicate_count": parsed["duplicate_count"],
         "filter_stats": filter_stats,
+        "dns_resolved": dns_resolved,
+        "resolved_ips": resolved_ips,
+        "methods": kept_methods,
+        "status_code_counts": kept_status_codes,
+        "sensitive_endpoints_count": sensitive_endpoints_count,
+        "swagger_count": swagger_count,
+        "auth_count": auth_count,
+        "actuator_count": actuator_count,
+        "protected_401_403_count": protected_401_403_count,
+        "wordlist": os.path.basename(wordlist_param),
     }

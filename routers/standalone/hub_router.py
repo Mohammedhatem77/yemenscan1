@@ -9,8 +9,9 @@ Shared Standalone Security Tools Hub API Router:
 
 import json
 import os
+import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -47,13 +48,24 @@ def run_standalone_nuclei_endpoint(
         clean_target = validate_standalone_target("nuclei", req.target_url)
     except TargetValidationError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
+
+    from core.nuclei_standalone import sanitize_legacy_nuclei_options
+    try:
+        clean_sev, clean_cat, clean_tags = sanitize_legacy_nuclei_options(
+            severity=req.severity,
+            category=req.category,
+            tags=req.tags,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
     opts = {}
-    if req.severity:
-        opts["severity"] = req.severity
-    if req.category:
-        opts["category"] = req.category
-    if req.tags:
-        opts["tags"] = req.tags
+    if clean_sev:
+        opts["severity"] = clean_sev
+    if clean_cat:
+        opts["category"] = clean_cat
+    if clean_tags:
+        opts["tags"] = clean_tags
     try:
         return dispatch_standalone_tool(
             "nuclei",

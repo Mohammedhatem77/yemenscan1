@@ -1783,10 +1783,13 @@ def get_all_scans(
             # Task 04.6 execution metadata kept); DB aggregates only when they belong to the displayed attempt.
             stats = view["stats"]
             if view["aggregates_ok"]:
+                ac_for_stats = asset_counts.get(s.scan_id, {"live_urls_count": 0, "api_endpoints_count": 0})
+                if is_standalone_scan and inferred_tool in ("subfinder", "naabu", "kiterunner"):
+                    ac_for_stats = {**ac_for_stats, "live_urls_count": 0}
                 stats = _fill_missing_stats(
                     stats,
                     vuln_counts.get(s.scan_id, {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "_total": 0}),
-                    asset_counts.get(s.scan_id, {"live_urls_count": 0, "api_endpoints_count": 0}),
+                    ac_for_stats,
                 )
 
             scans_list.append({
@@ -1845,6 +1848,11 @@ def get_all_scans(
                     "stats": view["stats"],
                 })
                 scans_list.append(entry)
+
+    scans_list.sort(
+        key=lambda item: str(item.get("created_at") or "").replace(" ", "T"),
+        reverse=True,
+    )
 
     return {
         "status": "success",

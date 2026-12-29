@@ -11,13 +11,14 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { FindingItem, SeverityLevel } from '../types/yemscan';
+import { FindingItem, SeverityLevel, ToolId } from '../types/yemscan';
 import { SeverityBadge } from '../components/common/Badges';
 import { useLanguage } from '../i18n';
 
 interface FindingsPageProps {
   findings: FindingItem[];
   fixedScanId?: string;
+  standaloneTool?: ToolId;
   initialToolFilter?: string;
   onOpenScanDetails: (scanId: string) => void;
   onViewAsset?: (scanId: string) => void;
@@ -27,12 +28,17 @@ interface FindingsPageProps {
 export const FindingsPage: React.FC<FindingsPageProps> = ({
   findings,
   fixedScanId,
+  standaloneTool,
   initialToolFilter,
   onOpenScanDetails,
   onViewAsset,
   onRefresh,
 }) => {
   const { tr } = useLanguage();
+  const isWapitiStandalone = standaloneTool === 'wapiti';
+  const isOriginStandalone = standaloneTool === 'origin';
+  const isDastOrOrigin = isWapitiStandalone || isOriginStandalone;
+  const [kevOnly, setKevOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [sevFilter, setSevFilter] = useState<'all' | SeverityLevel>('all');
   const [toolFilter, setToolFilter] = useState(initialToolFilter || 'all');
@@ -61,6 +67,19 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
     [scopedFindings]
   );
 
+  const hasAnyCve = useMemo(
+    () => scopedFindings.some((f) => Boolean(f.cveId || (f.cveIds && f.cveIds.length > 0))),
+    [scopedFindings]
+  );
+
+  const hasAnyCweOrOwasp = useMemo(
+    () =>
+      scopedFindings.some((f) =>
+        Boolean(f.cweId || f.cweIds?.length || f.owaspCategory || f.owasp2025Categories?.length)
+      ),
+    [scopedFindings]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return scopedFindings.filter((f) => {
@@ -68,19 +87,28 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
       if (toolFilter !== 'all' && !f.sources.some((s) => s.toLowerCase() === toolFilter)) {
         return false;
       }
+      if (kevOnly && f.isCisaKev !== true) return false;
       if (statusFilter !== 'all' && f.detectionStatus !== statusFilter) return false;
       if (!fixedScanId && scanFilter !== 'all' && f.scanId !== scanFilter) return false;
       if (
         q &&
         !f.title.toLowerCase().includes(q) &&
         !f.asset.toLowerCase().includes(q) &&
-        !(f.cveId && f.cveId.toLowerCase().includes(q))
+        !(f.cveId && f.cveId.toLowerCase().includes(q)) &&
+        !(f.cveIds && f.cveIds.some((c) => c.toLowerCase().includes(q))) &&
+        !(f.cweId && f.cweId.toLowerCase().includes(q)) &&
+        !(f.owaspCategory && f.owaspCategory.toLowerCase().includes(q)) &&
+        !(f.parameter && f.parameter.toLowerCase().includes(q)) &&
+        !(f.wapitiModule && f.wapitiModule.toLowerCase().includes(q)) &&
+        !(f.wapitiWstg && f.wapitiWstg.some((w) => w.toLowerCase().includes(q))) &&
+        !(f.matcherName && f.matcherName.toLowerCase().includes(q)) &&
+        !(f.templateId && f.templateId.toLowerCase().includes(q))
       ) {
         return false;
       }
       return true;
     });
-  }, [scopedFindings, sevFilter, toolFilter, statusFilter, fixedScanId, scanFilter, search]);
+  }, [scopedFindings, sevFilter, toolFilter, kevOnly, statusFilter, fixedScanId, scanFilter, search]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const pagedFindings = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -158,7 +186,13 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
               setSearch(e.target.value);
               setPage(1);
             }}
-            placeholder="Search by title, asset, or CVE reference..."
+            placeholder={
+              isWapitiStandalone
+                ? tr('Search by title, asset, CWE, OWASP, WSTG, or param...', 'ابحث بالعنوان، الأصل، CWE، OWASP، WSTG، أو المعامل...')
+                : isOriginStandalone
+                ? tr('Search by title, IP, CWE, or OWASP...', 'ابحث بالعنوان، IP، CWE، أو OWASP...')
+                : tr('Search by title, asset, or CVE reference...', 'ابحث بالعنوان، الأصل، أو مرجع CVE...')
+            }
             className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-[#3B82F6]"
           />
         </div>
@@ -179,33 +213,51 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
           <option value="info">Info</option>
           <option value="unknown">Unknown</option>
         </select>
+        {!isDastOrOrigin && !standaloneTool && (
+          <select
+            value={toolFilter}
+            onChange={(e) => {
+              setToolFilter(e.target.value);
+              setPage(1);
+            }}
+            className="px-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200"
+          >
+            <option value="all">Tool: All</option>
+            <option value="nuclei">Nuclei</option>
+            <option value="wapiti">Wapiti</option>
+          </select>
+        )}
 
-        <select
-          value={toolFilter}
-          onChange={(e) => {
-            setToolFilter(e.target.value);
-            setPage(1);
-          }}
-          className="px-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200"
-        >
-          <option value="all">Tool: All</option>
-          <option value="nuclei">Nuclei</option>
-          <option value="wapiti">Wapiti</option>
-        </select>
+        {!isDastOrOrigin && (
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={kevOnly}
+              onChange={(e) => {
+                setKevOnly(e.target.checked);
+                setPage(1);
+              }}
+              className="rounded border-slate-600 bg-[#111827]"
+            />
+            <span className="font-semibold text-[#F87171]">CISA KEV Only</span>
+          </label>
+        )}
 
-        <select
-          value={statusFilter}
-          onChange={(e) => {
-            setStatusFilter(e.target.value);
-            setPage(1);
-          }}
-          className="px-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200"
-        >
-          <option value="all">Detection Status: All</option>
-          <option value="Verified">Verified</option>
-          <option value="Observed">Observed</option>
-          <option value="Unverified">Unverified</option>
-        </select>
+        {!standaloneTool && (
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
+            className="px-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200"
+          >
+            <option value="all">Detection Status: All</option>
+            <option value="Verified">Verified</option>
+            <option value="Observed">Observed</option>
+            <option value="Unverified">Unverified</option>
+          </select>
+        )}
 
         {!fixedScanId && (
           <select
@@ -231,6 +283,7 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
             setSearch('');
             setSevFilter('all');
             setToolFilter('all');
+            setKevOnly(false);
             setStatusFilter('all');
             setScanFilter('all');
             setPage(1);
@@ -253,27 +306,61 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
         )}
       </div>
 
-      {/* Findings Table (Spec p.16: No Mark Fixed / Resolve / Assign / Exploit; missing CVE shows 'Not Available') */}
+      {/* Context Banner when findings have no CVE (explains Enrichment behavior transparently) */}
+      {!isDastOrOrigin && scopedFindings.length > 0 && !hasAnyCve && (
+        <div className="p-3 rounded-xl bg-[#152238]/75 border border-[#3B82F6]/35 text-xs text-slate-200 flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5" />
+          <div>
+            <strong className="text-white">
+              {hasAnyCweOrOwasp
+                ? tr('Security Enrichment Active (CWE / OWASP Mapped):', 'الإثراء الأمني مفعّل (مصنّف عبر CWE / OWASP):')
+                : tr('Non-CVE Findings:', 'نتائج غير مرتبطة بـ CVE:')}
+            </strong>{' '}
+            {tr(
+              'These findings do not carry CVE identifiers (e.g., configuration or security-header checks). NVD CVSS, FIRST EPSS, and CISA KEV metrics apply exclusively to CVE-backed vulnerabilities.',
+              'لا تحمل هذه النتائج معرّفات CVE (مثل فحوصات الإعدادات أو ترويسات الأمان). تنطبق مقاييس NVD CVSS وFIRST EPSS وCISA KEV حصرياً على الثغرات المرتبطة بـ CVE.'
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Findings Table (Spec p.16: No Mark Fixed / Resolve / Assign / Exploit) */}
       <div className="bento-card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-medium text-slate-400">
-                <th className="py-2.5 px-3.5 text-start">{tr('Title', 'عنوان الثغرة')}</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Severity', 'الخطورة')}</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Asset', 'الأصل المستهدف')}</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Tool / Sources', 'الأداة / المصدر')}</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Detection Status', 'حالة الرصد')}</th>
-                <th className="py-2.5 px-3.5 text-start">CVE</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Scan ID', 'معرّف الفحص')}</th>
-                <th className="py-2.5 px-3.5 text-start">{tr('Detected At', 'وقت الاكتشاف')}</th>
-                <th className="py-2.5 px-3.5 text-center">{tr('Actions', 'الإجراءات')}</th>
+                <th className="py-2.5 px-3.5 min-w-[240px] text-start">{tr('Title', 'عنوان الثغرة')}</th>
+                <th className="py-2.5 px-3.5 whitespace-nowrap text-start">{tr('Severity', 'الخطورة')}</th>
+                <th className="py-2.5 px-3.5 min-w-[160px] text-start">{tr('Asset', 'الأصل المستهدف')}</th>
+                <th className="py-2.5 px-3.5 whitespace-nowrap text-start">{tr('Tool / Sources', 'الأداة / المصدر')}</th>
+                <th className="py-2.5 px-3.5 whitespace-nowrap text-start">{tr('Detection Status', 'حالة الرصد')}</th>
+                {isDastOrOrigin ? (
+                  <>
+                    <th className="py-2.5 px-3.5 min-w-[190px] text-start">
+                      {isWapitiStandalone ? 'CWE / OWASP / WSTG' : 'CWE / OWASP'}
+                    </th>
+                    <th className="py-2.5 px-3.5 min-w-[140px] whitespace-nowrap text-start">
+                      {isWapitiStandalone ? tr('Method / Param', 'الطريقة / المعامل') : tr('Evidence', 'الدليل')}
+                    </th>
+                  </>
+                ) : (
+                  <>
+                    <th className="py-2.5 px-3.5 min-w-[135px] whitespace-nowrap text-start">CVE / KEV</th>
+                    <th className="py-2.5 px-3.5 min-w-[190px] whitespace-nowrap text-start">CVSS / EPSS</th>
+                  </>
+                )}
+                {!fixedScanId && (
+                  <th className="py-2.5 px-3.5 min-w-[160px] whitespace-nowrap text-start">{tr('Scan ID', 'معرّف الفحص')}</th>
+                )}
+                <th className="py-2.5 px-3.5 whitespace-nowrap text-start">{tr('Detected At', 'وقت الاكتشاف')}</th>
+                <th className="py-2.5 px-3.5 text-center whitespace-nowrap">{tr('Actions', 'الإجراءات')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E293B]/75 text-xs">
               {pagedFindings.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-9 text-center text-slate-400">
+                  <td colSpan={fixedScanId ? 9 : 10} className="py-9 text-center text-slate-400">
                     {scopedFindings.length === 0 ? (
                       <div className="space-y-1">
                         <div>No Findings recorded in current execution coverage.</div>
@@ -299,24 +386,188 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                     }}
                     className="hover:bg-[#162033]/75 cursor-pointer transition-colors"
                   >
-                    <td className="py-3 px-3.5 font-semibold text-white">{f.title}</td>
-                    <td className="py-3 px-3.5">
+                    <td className="py-3 px-3.5 min-w-[240px] font-semibold text-white">
+                      <div>{f.title}</div>
+                      {f.matcherName && (
+                        <div className="mt-1">
+                          <span className="inline-block whitespace-nowrap tabular-tech px-1.5 py-0.5 text-[10px] font-semibold rounded bg-indigo-500/15 text-indigo-300 border border-indigo-400/30">
+                            matcher: {f.matcherName}
+                          </span>
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-3.5 whitespace-nowrap">
                       <SeverityBadge severity={f.severity} />
                     </td>
-                    <td className="py-3 px-3.5 tabular-tech text-[#38BDF8] max-w-[220px] truncate">
+                    <td className="py-3 px-3.5 min-w-[160px] tabular-tech text-[#38BDF8] break-all">
                       {f.asset}
                     </td>
-                    <td className="py-3 px-3.5 tabular-tech text-slate-300">
+                    <td className="py-3 px-3.5 whitespace-nowrap tabular-tech text-slate-300">
                       {f.sources.join(', ')}
                     </td>
-                    <td className="py-3 px-3.5 text-slate-200">{f.detectionStatus}</td>
-                    <td className="py-3 px-3.5 tabular-tech text-slate-300">
-                      {f.cveId || 'Not Available'}
-                    </td>
-                    <td className="py-3 px-3.5 tabular-tech text-slate-400">{f.scanId}</td>
-                    <td className="py-3 px-3.5 tabular-tech text-slate-400">{f.detectedAt}</td>
+                    <td className="py-3 px-3.5 whitespace-nowrap text-slate-200">{f.detectionStatus}</td>
+                    {isDastOrOrigin ? (
+                      <>
+                        <td className="py-3 px-3.5 tabular-tech">
+                          <div className="space-y-1">
+                            {f.cweId && <div className="font-semibold text-white">{f.cweId}</div>}
+                            {(f.owasp2025Categories?.[0] || f.owaspCategory) && (
+                              <div className="text-[11px] text-slate-400">
+                                {f.owasp2025Categories?.[0] || f.owaspCategory}
+                              </div>
+                            )}
+                            {(f.wapitiModule || (f.wapitiWstg && f.wapitiWstg.length > 0)) && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {f.wapitiModule && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-[#090D16] border border-[#1E293B] text-slate-200">
+                                    {f.wapitiModule}
+                                  </span>
+                                )}
+                                {(f.wapitiWstg || []).slice(0, 2).map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-400/30"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                                {(f.wapitiWstg?.length || 0) > 2 && (
+                                  <span className="text-[10px] text-slate-400">
+                                    +{(f.wapitiWstg?.length || 0) - 2}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {!f.cweId &&
+                              !f.owasp2025Categories?.[0] &&
+                              !f.owaspCategory &&
+                              !f.wapitiModule &&
+                              !(f.wapitiWstg && f.wapitiWstg.length > 0) && (
+                                <span className="text-slate-500">—</span>
+                              )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3.5 tabular-tech">
+                          {isWapitiStandalone ? (
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase rounded bg-[#090D16] border border-[#1E293B] text-slate-200">
+                                  {(f.httpMethod || 'GET').toUpperCase()}
+                                </span>
+                                {f.wapitiLevel !== undefined && (
+                                  <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#3B82F6]/15 text-[#60A5FA] border border-[#3B82F6]/35">
+                                    L{f.wapitiLevel}
+                                  </span>
+                                )}
+                              </div>
+                              {f.parameter ? (
+                                <div className="text-[11px] text-slate-300">
+                                  param: <strong className="text-white">{f.parameter}</strong>
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-500">Header / Page-level</div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-300 break-all">
+                              {f.evidenceRef || '—'}
+                            </span>
+                          )}
+                        </td>
+                      </>
+                    ) : (() => {
+                      const primaryCve = f.cveId || (f.cveIds && f.cveIds[0]);
+                      const primaryCwe = f.cweId || (f.cweIds && f.cweIds[0]);
+                      const primaryOwasp = f.owasp2025Categories?.[0] || f.owaspCategory;
+                      return (
+                        <>
+                          <td className="py-3 px-3.5 min-w-[135px] tabular-tech whitespace-nowrap">
+                            {primaryCve ? (
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="font-semibold text-white">{primaryCve}</span>
+                                {f.isCisaKev === true && (
+                                  <span className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-500/20 text-[#F87171] border border-red-500/40">
+                                    KEV
+                                  </span>
+                                )}
+                                {f.isCisaKev === undefined && f.kevStatus === 'PENDING' && (
+                                  <span className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-400/30">
+                                    KEV Pending
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <div
+                                className="space-y-1"
+                                title="No CVE identifier assigned to this finding (non-CVE configuration or application issue)."
+                              >
+                                <div className="text-[11px] font-medium text-slate-400 whitespace-nowrap">No CVE</div>
+                                {primaryCwe && (
+                                  <div>
+                                    <span className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#3B82F6]/15 text-[#60A5FA] border border-[#3B82F6]/35">
+                                      {primaryCwe}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3.5 min-w-[190px] tabular-tech">
+                            {f.cvssScore !== undefined || f.epssScore !== undefined ? (
+                              <div className="space-y-0.5 whitespace-nowrap">
+                                <div>
+                                  {f.cvssScore !== undefined ? (
+                                    <span className="font-semibold text-[#38BDF8]">
+                                      {f.cvssScore.toFixed(1)}
+                                      {f.cvssVersion ? ` (v${f.cvssVersion})` : ''}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">—</span>
+                                  )}
+                                  {f.cvssIsStale && (
+                                    <span className="ml-1 inline-block px-1 py-0.5 text-[9px] rounded bg-amber-500/20 text-amber-300">
+                                      Stale
+                                    </span>
+                                  )}
+                                </div>
+                                {f.epssScore !== undefined && (
+                                  <div className="text-[10px] text-slate-400">
+                                    EPSS {(f.epssScore * 100).toFixed(1)}%
+                                  </div>
+                                )}
+                              </div>
+                            ) : primaryCve ? (
+                              <span
+                                className="inline-block whitespace-nowrap px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-400/30"
+                                title="CVE detected — run Refresh Enrichment to fetch authoritative NVD CVSS & FIRST EPSS scores."
+                              >
+                                Pending NVD
+                              </span>
+                            ) : (
+                              <div
+                                className="space-y-1"
+                                title="NVD CVSS and FIRST EPSS metrics apply only to CVE-backed vulnerabilities."
+                              >
+                                <div className="text-[11px] text-slate-400 whitespace-nowrap">N/A (No CVE)</div>
+                                {primaryOwasp && (
+                                  <div className="text-[10px] text-slate-400 leading-snug">
+                                    {primaryOwasp}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </>
+                      );
+                    })()}
+                    {!fixedScanId && (
+                      <td className="py-3 px-3.5 tabular-tech text-slate-400 max-w-[180px] truncate" title={f.scanId}>
+                        {f.scanId}
+                      </td>
+                    )}
+                    <td className="py-3 px-3.5 tabular-tech text-slate-400 whitespace-nowrap">{f.detectedAt}</td>
                     <td
-                      className="py-3 px-3.5 text-center"
+                      className="py-3 px-3.5 text-center whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
@@ -325,7 +576,7 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                           setDrawerFinding(f);
                           setDrawerTab('overview');
                         }}
-                        className="px-2.5 py-1 text-[11px] font-semibold text-slate-200 bg-[#0D1321] border border-[#1E293B] rounded-md hover:border-[#3B82F6]/50 hover:text-white inline-flex items-center gap-1"
+                        className="px-2.5 py-1 text-[11px] font-semibold text-slate-200 bg-[#0D1321] border border-[#1E293B] rounded-md hover:border-[#3B82F6]/50 hover:text-white inline-flex items-center gap-1 whitespace-nowrap"
                       >
                         <Eye className="w-3 h-3 text-[#38BDF8]" />
                         <span>View Finding</span>
@@ -435,6 +686,25 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                       <span className="text-slate-400">Detection Status:</span>{' '}
                       <strong className="text-white">{drawerFinding.detectionStatus}</strong>
                     </div>
+                    {drawerFinding.httpMethod && (
+                      <div>
+                        <span className="text-slate-400">HTTP Method:</span>{' '}
+                        <span className="tabular-tech text-white">{drawerFinding.httpMethod.toUpperCase()}</span>
+                        {drawerFinding.wapitiLevel !== undefined ? ` (Level ${drawerFinding.wapitiLevel})` : ''}
+                      </div>
+                    )}
+                    {drawerFinding.parameter && (
+                      <div>
+                        <span className="text-slate-400">Parameter:</span>{' '}
+                        <span className="tabular-tech text-white">{drawerFinding.parameter}</span>
+                      </div>
+                    )}
+                    {drawerFinding.matcherName && (
+                      <div>
+                        <span className="text-slate-400">Matcher:</span>{' '}
+                        <span className="tabular-tech text-indigo-300">{drawerFinding.matcherName}</span>
+                      </div>
+                    )}
                     <div>
                       <span className="text-slate-400">Detected At:</span>{' '}
                       <span className="tabular-tech">{drawerFinding.detectedAt}</span>
@@ -459,6 +729,12 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                       {drawerFinding.templateId || 'Not Available'}
                     </span>
                   </div>
+                  {drawerFinding.matcherName && (
+                    <div>
+                      <span className="text-slate-400">Matcher Name:</span>{' '}
+                      <span className="tabular-tech text-indigo-300">{drawerFinding.matcherName}</span>
+                    </div>
+                  )}
                   <div>
                     <span className="text-slate-400 block mb-1">Evidence Reference:</span>
                     <div className="p-2.5 rounded-lg bg-[#090D16] border border-[#1E293B] tabular-tech break-all text-slate-200">
@@ -468,16 +744,20 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                 </div>
               )}
 
-              {drawerTab === 'refs' && (
+              {drawerTab === 'refs' && (() => {
+                const drawerHasCve = Boolean(drawerFinding.cveId || drawerFinding.cveIds?.length);
+                return (
                 <div className="space-y-2.5 p-3.5 bg-[#111827] border border-[#1E293B] rounded-xl text-slate-300">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">CVE(s):</span>
-                    <span className="tabular-tech font-semibold text-white text-right">
-                      {drawerFinding.cveIds?.length
-                        ? drawerFinding.cveIds.join(', ')
-                        : drawerFinding.cveId || 'Not Available'}
-                    </span>
-                  </div>
+                  {(!isDastOrOrigin || drawerHasCve) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">CVE(s):</span>
+                      <span className="tabular-tech font-semibold text-white text-right">
+                        {drawerFinding.cveIds?.length
+                          ? drawerFinding.cveIds.join(', ')
+                          : drawerFinding.cveId || 'None (Non-CVE — CWE/OWASP Mapped)'}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-400">CWE(s):</span>
                     <span className="tabular-tech text-slate-200 text-right">
@@ -486,7 +766,7 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                         : drawerFinding.cweId || 'Not Available'}
                     </span>
                     {drawerFinding.cweStatus && (
-                      <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-700">
+                      <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#090D16] border border-[#1E293B] text-slate-300">
                         {drawerFinding.cweStatus}
                       </span>
                     )}
@@ -499,6 +779,18 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                         : drawerFinding.owaspCategory || 'Not Available'}
                     </span>
                   </div>
+                  {drawerFinding.wapitiModule && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Wapiti Module:</span>
+                      <span className="tabular-tech uppercase text-white text-right">{drawerFinding.wapitiModule}</span>
+                    </div>
+                  )}
+                  {drawerFinding.wapitiWstg?.length ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">OWASP WSTG / OSHP:</span>
+                      <span className="tabular-tech text-amber-300 text-right">{drawerFinding.wapitiWstg.join(', ')}</span>
+                    </div>
+                  ) : null}
                   {drawerFinding.owasp2021Categories?.length ? (
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-slate-400">OWASP Top 10 (2021):</span>
@@ -515,16 +807,20 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                       </span>
                     </div>
                   ) : null}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">CVSS:</span>
-                    <span className="tabular-tech font-semibold text-[#38BDF8] text-right">
-                      {drawerFinding.cvssScore !== undefined
-                        ? `${drawerFinding.cvssScore.toFixed(1)}${
-                            drawerFinding.cvssVersion ? ` v${drawerFinding.cvssVersion}` : ''
-                          }${drawerFinding.cvssSource ? ` (${drawerFinding.cvssSource})` : ''}`
-                        : drawerFinding.cvssStatus || 'Not Available'}
-                    </span>
-                  </div>
+                  {(!isDastOrOrigin || drawerFinding.cvssScore !== undefined) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">CVSS:</span>
+                      <span className="tabular-tech font-semibold text-[#38BDF8] text-right">
+                        {drawerFinding.cvssScore !== undefined
+                          ? `${drawerFinding.cvssScore.toFixed(1)}${
+                              drawerFinding.cvssVersion ? ` v${drawerFinding.cvssVersion}` : ''
+                            }${drawerFinding.cvssSource ? ` (${drawerFinding.cvssSource})` : ''}`
+                          : drawerHasCve
+                          ? drawerFinding.cvssStatus || 'Pending NVD Lookup'
+                          : 'N/A (CVE-backed only)'}
+                      </span>
+                    </div>
+                  )}
                   {drawerFinding.cvssVector && (
                     <div>
                       <span className="text-slate-400 block mb-1">CVSS Vector:</span>
@@ -545,23 +841,27 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                       )}
                     </div>
                   )}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">CISA KEV:</span>
-                    {drawerFinding.isCisaKev === true ? (
-                      <span className="font-bold text-[#F87171] text-right">
-                        Listed (Known Exploited)
-                        {drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
-                        {drawerFinding.kevDueDate ? ` — Due (BOD 22-01): ${drawerFinding.kevDueDate}` : ''}
-                        {drawerFinding.kevRansomwareUse ? ` — Ransomware: ${drawerFinding.kevRansomwareUse}` : ''}
-                      </span>
-                    ) : drawerFinding.isCisaKev === false ? (
-                      <span className="font-semibold text-[#16A34A]">Not Listed (Verified)</span>
-                    ) : drawerFinding.cveId && drawerFinding.kevStatus === 'PENDING' ? (
-                      <span className="font-semibold text-amber-700">Pending Verification (Sync Required)</span>
-                    ) : (
-                      <span className="text-slate-300">{drawerFinding.kevStatus || 'Not Applicable'}</span>
-                    )}
-                  </div>
+                  {(!isDastOrOrigin || drawerFinding.isCisaKev) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">CISA KEV:</span>
+                      {drawerFinding.isCisaKev === true ? (
+                        <span className="font-bold text-[#F87171] text-right">
+                          Listed (Known Exploited)
+                          {drawerFinding.kevDateAdded ? ` — Added ${drawerFinding.kevDateAdded}` : ''}
+                          {drawerFinding.kevDueDate ? ` — Due (BOD 22-01): ${drawerFinding.kevDueDate}` : ''}
+                          {drawerFinding.kevRansomwareUse ? ` — Ransomware: ${drawerFinding.kevRansomwareUse}` : ''}
+                        </span>
+                      ) : drawerHasCve && drawerFinding.isCisaKev === false ? (
+                        <span className="font-semibold text-[#34D399]">Not Listed (Verified)</span>
+                      ) : drawerHasCve && drawerFinding.kevStatus === 'PENDING' ? (
+                        <span className="font-semibold text-amber-300">Pending Verification (Sync Required)</span>
+                      ) : drawerHasCve ? (
+                        <span className="text-slate-300">{drawerFinding.kevStatus || 'Not Listed'}</span>
+                      ) : (
+                        <span className="text-slate-400">N/A (CVE-backed only)</span>
+                      )}
+                    </div>
+                  )}
                   {drawerFinding.cweReviewNotes && drawerFinding.cweReviewNotes.length > 0 && (
                     <div className="p-2.5 rounded-lg bg-[#152238]/80 border border-[#3B82F6]/30 text-slate-300 space-y-1">
                       <div className="font-bold text-[#38BDF8]">CWE Mapping Review Notes:</div>
@@ -570,19 +870,28 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                       ))}
                     </div>
                   )}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">EPSS:</span>
-                    <span className="tabular-tech text-slate-200">
-                      {drawerFinding.epssScore !== undefined
-                        ? `${(drawerFinding.epssScore * 100).toFixed(2)}%${
-                            drawerFinding.epssPercentile !== undefined
-                              ? ` (P${(drawerFinding.epssPercentile * 100).toFixed(1)})`
-                              : ''
-                          }`
-                        : drawerFinding.epssStatus || 'Not Available'}
-                    </span>
-                  </div>
-
+                  {(!isDastOrOrigin || drawerFinding.epssScore !== undefined) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">EPSS:</span>
+                      <span className="tabular-tech text-slate-200 text-right">
+                        {drawerFinding.epssScore !== undefined
+                          ? `${(drawerFinding.epssScore * 100).toFixed(2)}%${
+                              drawerFinding.epssPercentile !== undefined
+                                ? ` (P${(drawerFinding.epssPercentile * 100).toFixed(1)})`
+                                : ''
+                            }${drawerFinding.epssDate ? ` — ${drawerFinding.epssDate}` : ''}`
+                          : drawerHasCve
+                          ? drawerFinding.epssStatus || 'Pending EPSS Lookup'
+                          : 'N/A (CVE-backed only)'}
+                      </span>
+                    </div>
+                  )}
+                  {drawerFinding.enrichmentStatus && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Enrichment Status:</span>
+                      <span className="tabular-tech text-slate-200 text-right">{drawerFinding.enrichmentStatus}</span>
+                    </div>
+                  )}
                   {drawerFinding.cveId && /^CVE-\d{4}-\d+$/i.test(drawerFinding.cveId) && (
                     <div className="pt-2 border-t border-[#1E293B]">
                       <a
@@ -599,7 +908,8 @@ export const FindingsPage: React.FC<FindingsPageProps> = ({
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {drawerTab === 'remediation' && (
                 <div className="p-3.5 bg-[#10B981]/10 border border-[#10B981]/30 rounded-xl space-y-2">

@@ -2,13 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
+  Cpu,
   Download,
   Eye,
+  FileBarChart2,
   FileCode2,
   FileJson,
   Info,
@@ -28,8 +31,10 @@ import {
   FindingItem,
   ReportItem,
   ScanJobItem,
+  ToolId,
 } from '../types/yemscan';
 import { ScanStatusBadge } from '../components/common/Badges';
+import { StandaloneToolResultsPanel } from '../components/standalone/StandaloneToolResultsPanel';
 import { ConfirmModal } from '../components/modals/ConfirmModal';
 import { exportRawScanJson } from '../services/yemscanApi';
 import { useLanguage } from '../i18n';
@@ -43,12 +48,14 @@ interface ScanDetailsPageProps {
   artifacts: ArtifactItem[];
   analyses: AiAnalysisItem[];
   reports: ReportItem[];
+  standaloneResults?: Record<string, unknown> | null;
+  onChainToTool?: (tool: ToolId, target: string) => void;
   onBackToScans: () => void;
   onRefresh: () => void;
   onCancelScan: (scanId: string) => Promise<void> | void;
   onResumeScan?: (scanId: string) => Promise<void> | void;
-  onNavigateToAi: () => void;
-  onNavigateToReports: () => void;
+  onNavigateToAi: (scanId?: string) => void;
+  onNavigateToReports: (scanId?: string) => void;
 }
 
 export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
@@ -58,6 +65,8 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   artifacts,
   analyses,
   reports,
+  standaloneResults,
+  onChainToTool,
   onBackToScans,
   onRefresh,
   onCancelScan,
@@ -81,7 +90,6 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   const [cancelling, setCancelling] = useState(false);
   const stageTimelineRef = useRef<HTMLDivElement | null>(null);
   const [exportingJson, setExportingJson] = useState(false);
-  const [showRawStandaloneJson, setShowRawStandaloneJson] = useState(false);
   const [copiedConsole, setCopiedConsole] = useState(false);
 
   useEffect(() => {
@@ -125,7 +133,22 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
     [scanArtifacts]
   );
 
+  const isIndependent = scan.mode === 'independent';
   const isSequential = scan.mode === 'sequential';
+  const showFindingsTab =
+    !isIndependent ||
+    scan.tool === 'wapiti' ||
+    scan.tool === 'nuclei' ||
+    scanFindings.length > 0;
+
+  useEffect(() => {
+    if (tab === 'findings' && !showFindingsTab) {
+      setTab('overview');
+    } else if (isIndependent && (tab === 'ai' || tab === 'reports')) {
+      setTab('overview');
+    }
+  }, [tab, showFindingsTab, isIndependent, scan.scanId]);
+
   const displayAssetsCount = scanAssets.length > 0 ? scanAssets.length : scan.assetsCount;
   const displayFindingsCount = scanFindings.length > 0 ? scanFindings.length : scan.findingsCount;
   const completedStagesCount = scan.stages.filter((s) => s.status === 'Completed').length;
@@ -256,7 +279,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
               try {
                 await exportRawScanJson(
                   scan.scanId,
-                  scan.standaloneResults || {
+                  standaloneResults || scan.standaloneResults || {
                     scan_id: scan.scanId,
                     target: scan.target,
                     mode: scan.mode,
@@ -310,35 +333,70 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
         </div>
       </div>
 
-      {/* 6 Sub-Tabs Scoped to This Scan ID (Spec p.13) */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-[#1E293B] pb-2.5">
-        {(
-          [
-            { id: 'overview', label: tr('Overview', 'نظرة عامة') },
-            { id: 'assets', label: `${tr('Assets', 'الأصول')} (${scanAssets.length})` },
-            { id: 'findings', label: `${tr('Findings', 'الثغرات')} (${scanFindings.length})` },
-            { id: 'artifacts', label: `${tr('Artifacts', 'المخرجات')} (${scanArtifacts.length})` },
-            { id: 'ai', label: tr('Security Analysis', 'التحليل الأمني') },
-            { id: 'reports', label: tr('Reports', 'التقارير') },
-          ] as const
-        ).map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => {
-              if (t.id === 'assets') openAssetsFiltered('all');
-              else if (t.id === 'findings') openFindingsFiltered('all');
-              else setTab(t.id);
-            }}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
-              tab === t.id
-                ? 'bg-[#152238] text-white border-[#3B82F6]/45'
-                : 'bg-[#111827] border-[#1E293B] text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      {/* Sub-Tabs Scoped to This Scan ID (Dark Bento + Independent AI/Reports restricted to Nuclei & Wapiti) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E293B] pb-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(isIndependent
+            ? ([
+                { id: 'overview', label: tr('Overview', 'نظرة عامة') },
+                { id: 'assets', label: `${tr('Assets', 'الأصول')} (${scanAssets.length})` },
+                ...(showFindingsTab
+                  ? [{ id: 'findings' as const, label: `${tr('Findings', 'الثغرات')} (${scanFindings.length})` }]
+                  : []),
+                { id: 'artifacts', label: `${tr('Artifacts', 'المخرجات')} (${scanArtifacts.length})` },
+              ] as const)
+            : ([
+                { id: 'overview', label: tr('Overview', 'نظرة عامة') },
+                { id: 'assets', label: `${tr('Assets', 'الأصول')} (${scanAssets.length})` },
+                { id: 'findings', label: `${tr('Findings', 'الثغرات')} (${scanFindings.length})` },
+                { id: 'artifacts', label: `${tr('Artifacts', 'المخرجات')} (${scanArtifacts.length})` },
+                { id: 'ai', label: `${tr('Security Analysis', 'التحليل الأمني')} (${scanAnalyses.length})` },
+                { id: 'reports', label: `${tr('Reports', 'التقارير')} (${scanReports.length})` },
+              ] as const)
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                if (t.id === 'assets') openAssetsFiltered('all');
+                else if (t.id === 'findings') openFindingsFiltered('all');
+                else setTab(t.id);
+              }}
+              className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                tab === t.id
+                  ? 'bg-[#152238] text-white border-[#3B82F6]/45'
+                  : 'bg-[#111827] border-[#1E293B] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {isIndependent && (scan.tool === 'nuclei' || scan.tool === 'wapiti') && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onNavigateToAi(scan.scanId)}
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#3B82F6]/45 bg-[#152238] text-[#38BDF8] hover:text-white inline-flex items-center gap-1.5 transition-colors"
+              title="Open AI Analysis Center pre-selected to this scan"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>{tr('AI Analysis', 'التحليل الذكي')}</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateToReports(scan.scanId)}
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#1E293B] bg-[#0D1321] text-slate-200 hover:border-[#3B82F6]/45 hover:text-white inline-flex items-center gap-1.5 transition-colors"
+              title="Open Reports Center pre-selected to this scan"
+            >
+              <FileBarChart2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>{tr('Reports', 'التقارير')}</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ================================================================== */}
@@ -461,15 +519,27 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             </button>
           </div>
 
-          <div ref={stageTimelineRef} className="p-3 rounded-lg bg-[#0D1321] border border-[#1E293B] text-[11px] text-slate-400 flex items-center gap-2">
-            <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-            <span>
-              Zero findings does not certify scan completion or absence of vulnerabilities on the target; review stage statuses and execution coverage below.
-            </span>
-          </div>
+          {/* Rich Standalone Tool Diagnostics & Outputs (All 7 Independent Tools) */}
+          {scan.mode === 'independent' && scan.tool && (
+            <StandaloneToolResultsPanel
+              scan={scan}
+              rawResults={standaloneResults || scan.standaloneResults || null}
+              onChainToTool={onChainToTool}
+              onRefreshScan={onRefresh}
+            />
+          )}
+
+          {!isIndependent && (
+            <div className="p-3 rounded-lg bg-[#0D1321] border border-[#1E293B] text-[11px] text-slate-400 flex items-center gap-2">
+              <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+              <span>
+                Zero findings does not certify scan completion or absence of vulnerabilities on the target; review stage statuses and execution coverage below.
+              </span>
+            </div>
+          )}
 
           {/* Stage Timeline (Spec p.13: Actual stages only; single tool stage for Independent) */}
-          <div className="bento-card p-4 space-y-3">
+          <div ref={stageTimelineRef} className="bento-card p-4 space-y-3">
             <h3 className="text-sm font-bold text-white">Stage Timeline</h3>
             {scan.stages.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400 bg-[#0D1321] border border-[#1E293B] rounded-lg">
@@ -557,12 +627,25 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                               </span>
                             )}
                           </div>
-                          <div>
-                            <span className="text-slate-400">Safe Summary:</span> {st.outputSummary}
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-slate-400">Safe Summary:</span>
+                            <span dir="auto">{st.outputSummary}</span>
                           </div>
                           {st.reason && (
                             <div className="text-[#FACC15]">
                               Stop / Skip Reason: {st.reason}
+                            </div>
+                          )}
+                          {stageTarget && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={stageTarget.onOpen}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#38BDF8] bg-[#152238] border border-[#3B82F6]/40 rounded-md hover:text-white"
+                              >
+                                <span>{stageTarget.label}</span>
+                                <ArrowUpRight className="w-3 h-3" />
+                              </button>
                             </div>
                           )}
                           <div className="pt-1">
@@ -586,91 +669,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             )}
           </div>
 
-          {/* Standalone Tool Structured Output Viewer (Item 5) */}
-          {scan.mode === 'independent' && (
-            <div className="bento-card p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <FileCode2 className="w-4 h-4 text-[#38BDF8]" />
-                  <h3 className="text-sm font-bold text-white">
-                    {tr('Standalone Tool Output', 'مخرجات الأداة المستقلة')} ({(scan.tool || 'tool').toUpperCase()})
-                  </h3>
-                </div>
-                {scan.standaloneResults && (
-                  <button
-                    type="button"
-                    onClick={() => setShowRawStandaloneJson((v) => !v)}
-                    className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-[#0D1321] border border-[#1E293B] text-[#38BDF8] hover:text-white transition-colors"
-                  >
-                    {showRawStandaloneJson
-                      ? tr('Show Structured View', 'عرض الجدول المنظم')
-                      : tr('Inspect Raw JSON', 'عرض JSON الخام')}
-                  </button>
-                )}
-              </div>
-
-              {showRawStandaloneJson && scan.standaloneResults ? (
-                <pre
-                  dir="ltr"
-                  className="p-3.5 rounded-xl bg-[#070B13] border border-[#182235] text-emerald-300 font-tech text-xs max-h-80 overflow-auto leading-relaxed"
-                >
-                  {JSON.stringify(scan.standaloneResults, null, 2)}
-                </pre>
-              ) : scanAssets.length > 0 ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-start border-collapse text-xs">
-                    <thead>
-                      <tr className="bg-[#0D1321] border-b border-[#1E293B] text-[11px] text-slate-400">
-                        <th className="py-2 px-3 text-start">{tr('Type', 'النوع')}</th>
-                        <th className="py-2 px-3 text-start">{tr('Discovered Value', 'القيمة المكتشفة')}</th>
-                        <th className="py-2 px-3 text-start">{tr('HTTP / Port', 'الحالة / المنفذ')}</th>
-                        <th className="py-2 px-3 text-start">{tr('Technologies / Title', 'التقنيات / العنوان')}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#1E293B]/75">
-                      {scanAssets.slice(0, 25).map((a) => (
-                        <tr key={a.id} className="hover:bg-[#162033]/60">
-                          <td className="py-2 px-3 tabular-tech text-slate-300">{a.type}</td>
-                          <td className="py-2 px-3 tabular-tech font-medium text-[#38BDF8] break-all">
-                            {a.value}
-                          </td>
-                          <td className="py-2 px-3 tabular-tech text-slate-200">
-                            {a.statusCode ?? a.port ?? '—'}
-                          </td>
-                          <td className="py-2 px-3 text-slate-300">
-                            {a.technologies?.length
-                              ? a.technologies.join(', ')
-                              : a.title || a.scopeReason}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : scanFindings.length > 0 ? (
-                <div className="text-xs text-slate-300">
-                  {tr(
-                    `${scanFindings.length} security finding(s) extracted. Open the Findings tab above for full CVSS/CVE details.`,
-                    `تم استخلاص ${scanFindings.length} نتيجة أمنية. افتح تبويب الثغرات أعلاه لعرض التفاصيل الكاملة.`
-                  )}
-                </div>
-              ) : (
-                <div className="p-4 rounded-lg bg-[#0D1321] border border-[#1E293B] text-xs text-slate-400">
-                  {canCancel
-                    ? tr(
-                        'Tool container is currently executing in the background worker...',
-                        'حاوية الأداة قيد التنفيذ حاليًا في عامل الخلفية...'
-                      )
-                    : tr(
-                        'No structured records returned for this run. Check execution console logs below.',
-                        'لم تُرجع هذه العملية سجلات إضافية؛ راجع سجل التنفيذ أدناه.'
-                      )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Live Execution Console / Logs Panel (Item 5) */}
+          {/* Live Execution Console / Logs Panel */}
           <div className="bento-card overflow-hidden">
             <div className="px-4 py-2.5 bg-[#0D1321] border-b border-[#1E293B] flex items-center justify-between">
               <div className="flex items-center gap-2 text-xs font-bold text-white">
@@ -726,6 +725,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
         <AssetsPage
           assets={scanAssets}
           fixedScanId={scan.scanId}
+          standaloneTool={isIndependent ? scan.tool : undefined}
           initialTab={assetInitialTab}
           onOpenScanDetails={() => {}}
           onViewRelatedFindings={() => setTab('findings')}
@@ -737,6 +737,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
         <FindingsPage
           findings={scanFindings}
           fixedScanId={scan.scanId}
+          standaloneTool={isIndependent ? scan.tool : undefined}
           initialToolFilter={findingInitialTool}
           onOpenScanDetails={() => {}}
           onViewAsset={() => setTab('assets')}
@@ -909,7 +910,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <h3 className="text-sm font-bold text-white">Scan Security Analysis</h3>
             <button
               type="button"
-              onClick={onNavigateToAi}
+              onClick={() => onNavigateToAi(scan.scanId)}
               className="px-3.5 py-1.5 font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] rounded-lg transition-colors"
             >
               Open Security Analysis Workspace
@@ -939,7 +940,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
             <h3 className="text-sm font-bold text-white">Scan Reports</h3>
             <button
               type="button"
-              onClick={onNavigateToReports}
+              onClick={() => onNavigateToReports(scan.scanId)}
               className="px-3.5 py-1.5 font-semibold text-white bg-[#3B82F6] hover:bg-[#2563EB] rounded-lg transition-colors"
             >
               Open Reports Center
