@@ -329,6 +329,8 @@ def save_discovered_assets(
                     "has_redirect": bool(item.get("has_redirect", False)),
                     "redirect_type": item.get("redirect_type"),
                     "redirect_url": item.get("redirect_url"),
+                    "location": item.get("location"),
+                    "final_url": item.get("final_url"),
                     "scope_badge": item.get("scope_badge"),
                 }
                 # Filter out None values

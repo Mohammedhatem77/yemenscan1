@@ -1799,9 +1799,17 @@ def run_full_pipeline(
                     "nuclei_findings.json",
                     require_evidence_complete=True,
                 )
+                wapiti_origins_dir = os.path.join(session_dir, "wapiti_origins")
+                wapiti_origin_cp_exists = (
+                    os.path.isdir(wapiti_origins_dir)
+                    and any(fn.startswith("origin_") and fn.endswith(".json") for fn in os.listdir(wapiti_origins_dir))
+                )
                 # Preserve honest partial Kiterunner while Phase 3 is in progress so batch checkpoints stay stable;
                 # allow retry once Phase 3 is completely finished with no active batch checkpoints.
-                phase3_already_started = (nuclei_batch_cp_exists or wapiti_cp_complete) and not nuclei_cp_complete
+                phase3_already_started = (
+                    (nuclei_batch_cp_exists or wapiti_cp_complete or wapiti_origin_cp_exists)
+                    and not nuclei_cp_complete
+                )
                 if cp_kr_ok:
                     resumed_done, resumed_ok, resumed_eps, resumed_st = _try_resume_kiterunner_stage(
                         session_dir,

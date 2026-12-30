@@ -3785,7 +3785,9 @@ def run_wapiti_dast(
 
     completed_origins_count = 0
     resumed_origins_count = 0
+    resumed_batch_logged = False
     origin_checkpoints: List[Dict[str, Any]] = []
+    attack_time_capped_by_origin: List[Dict[str, Any]] = []
     interrupted_at_origin: Optional[str] = None
     headless_guard_totals: Dict[str, Any] = {
         "blocked_out_of_scope_requests": 0,
@@ -3948,6 +3950,7 @@ def run_wapiti_dast(
             "completed_origins_count": completed_origins_count,
             "resumed_origins_count": resumed_origins_count,
             "origin_checkpoints": list(origin_checkpoints),
+            "attack_time_capped_origins": list(attack_time_capped_by_origin),
             "interrupted_at_origin": interrupted_at_origin,
             "failed_targets": failed_targets,
             "max_origins_cap": _max_origins,
@@ -4060,6 +4063,14 @@ def run_wapiti_dast(
                         adaptive_throttled = adaptive_throttled or bool(saved.get("adaptive_throttled"))
                         _wapiti_tasks = int(saved.get("final_wapiti_tasks") or _wapiti_tasks)
                         total_raw_count += int(saved.get("raw_count") or 0)
+                        saved_capped_mods = list(saved.get("attack_time_capped_modules") or [])
+                        saved_crawl_capped = bool(saved.get("crawl_time_capped"))
+                        if saved_capped_mods or saved_crawl_capped:
+                            attack_time_capped_by_origin.append({
+                                "origin": target_orig,
+                                "crawl_time_capped": saved_crawl_capped,
+                                "attack_time_capped_modules": saved_capped_mods,
+                            })
                         completed_origins_count += 1
                         resumed_origins_count += 1
                         targets_executed_count += 1
@@ -4070,11 +4081,21 @@ def run_wapiti_dast(
                             "config_fingerprint": cfg_fp,
                             "resumed": True,
                             "bundle": os.path.basename(bundle_path),
+                            "crawl_time_capped": saved_crawl_capped,
+                            "attack_time_capped_modules": saved_capped_mods,
                         })
                         report_lifecycle_progress(
                             scan_id, stage="phase3_vulnerabilities", tool="wapiti",
                             work_done=targets_executed_count, work_total=len(targets_to_audit),
                         )
+                        try:
+                            update_status(
+                                scan_id,
+                                stage_output_counts={"wapiti": len(wapiti_findings)},
+                                stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
+                            )
+                        except Exception:
+                            pass
                         print(f"[+] [Resume] Restored completed Wapiti results for origin {idx}/{len(targets_to_audit)}: {target_orig}.", flush=True)
                         _persist_progress("running")
                         continue
@@ -4084,6 +4105,27 @@ def run_wapiti_dast(
                     print(f"[!] [Resume] Could not restore Wapiti checkpoint for {target_orig}; re-scanning ({restore_exc}).", flush=True)
 
             interrupted_at_origin = target_orig
+            if resumed_origins_count > 0 and not resumed_batch_logged:
+                resumed_batch_logged = True
+                try:
+                    update_status(
+                        scan_id,
+                        stage_output_counts={"wapiti": len(wapiti_findings)},
+                        stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
+                        log_message=f"استرجاع نتائج Wapiti المحفوظة مسبقاً لـ {resumed_origins_count}/{len(targets_to_audit)} أصل ({len(wapiti_findings)} نتيجة أولية).",
+                    )
+                except Exception:
+                    pass
+            if not is_transport_only:
+                try:
+                    update_status(
+                        scan_id,
+                        stage_output_counts={"wapiti": len(wapiti_findings)},
+                        stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
+                        log_message=f"بدء فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig}...",
+                    )
+                except Exception:
+                    pass
             print(f"[*] Wapiti DAST [{profile.upper()}]: scanning target {idx}/{len(targets_to_audit)}: {target_orig} (tasks={_wapiti_tasks})...", flush=True)
 
             raw_filename = f"wapiti_raw_{idx}.json"
@@ -4345,6 +4387,16 @@ def run_wapiti_dast(
                 wap_docker_kwargs["network_mode"] = wap_network_mode
 
             success, output = run_docker_tool(**wap_docker_kwargs)
+            capped_modules = sorted(
+                set(re.findall(r"Max attack time was reached for module ([a-zA-Z0-9_]+)", output or ""))
+            )
+            crawl_time_capped = "Max scan time was reached" in (output or "")
+            if capped_modules or crawl_time_capped:
+                attack_time_capped_by_origin.append({
+                    "origin": target_orig,
+                    "crawl_time_capped": crawl_time_capped,
+                    "attack_time_capped_modules": capped_modules,
+                })
             if wapiti_headless_enabled and output:
                 guard_match = re.search(
                     r"Headless safety guard blocked (\d+) out-of-scope request\(s\) and (\d+) disallowed method\(s\)",
@@ -4482,6 +4534,8 @@ def run_wapiti_dast(
                     "adaptive_throttled": adaptive_throttled,
                     "final_wapiti_tasks": _wapiti_tasks,
                     "raw_count": counts.get("raw_count", 0) if os.path.exists(raw_output_path) else 0,
+                    "crawl_time_capped": crawl_time_capped,
+                    "attack_time_capped_modules": capped_modules,
                 }, ensure_ascii=False)
             origin_checkpoints.append({
                 "origin": target_orig,
@@ -4489,6 +4543,8 @@ def run_wapiti_dast(
                 "config_fingerprint": cfg_fp,
                 "resumed": False,
                 "bundle": os.path.basename(bundle_path) if success else None,
+                "crawl_time_capped": crawl_time_capped,
+                "attack_time_capped_modules": capped_modules,
             })
 
             try:
@@ -4496,6 +4552,8 @@ def run_wapiti_dast(
                 update_status(
                     scan_id,
                     progress=prog,
+                    stage_output_counts={"wapiti": len(wapiti_findings)},
+                    stats_update={"wapiti_preliminary_findings_count": len(wapiti_findings)},
                     log_message=f"اكتمل فحص Wapiti للأصل {idx}/{len(targets_to_audit)}: {target_orig} ({len(wapiti_findings)} نتيجة تراكمية).",
                 )
             except Exception:

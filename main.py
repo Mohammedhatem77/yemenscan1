@@ -6,7 +6,7 @@ import uuid
 from typing import Optional, List, Dict, Any, Set, Final
 from urllib.parse import urlparse, urlsplit
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Query, Depends
-from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse
+from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -67,7 +67,7 @@ from core.target_validator import (
     validate_target_domain,
 )
 from core.target_prioritizer import prioritize_hosts, prioritize_ports, prioritize_urls, prioritize_dict_records
-from core.scope_classifier import build_scope_badge
+from core.scope_classifier import build_scope_badge, classify_scope
 from core.tasks import (
     dispatch_scan_pipeline,
     dispatch_stage1,
@@ -2003,10 +2003,83 @@ def get_scan_status(
     except Exception:
         pass
 
+    # Attach sequential-only stage diagnostics (reasons, coverage, per-asset breakdown, evidence, artifact counts)
+    try:
+        is_indep_id = str(scan_id or "").startswith(("standalone_", "indep_", "tool_"))
+        is_indep_type = str(status.get("session_type") or status.get("mode") or "").lower() in ("standalone", "independent")
+        if not is_indep_id and not is_indep_type:
+            from core.sequential_stage_diagnostics import build_sequential_stage_diagnostics
+            status["stage_diagnostics"] = build_sequential_stage_diagnostics(get_session_dir(scan_id), status)
+    except Exception:
+        pass
+
     return {
         "status": "success",
         "data": status
     }
+
+
+@app.get("/api/scans/{scan_id}/artifacts", tags=["1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)"])
+def list_sequential_scan_artifacts_endpoint(
+    scan_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_authenticated_user),
+):
+    """Lists allowlisted sequential stage artifacts (raw outputs, manifests, metadata) for an owned scan."""
+    if str(scan_id or "").startswith(("standalone_", "indep_", "tool_")):
+        raise HTTPException(status_code=400, detail="هذه الواجهة مخصصة لمخرجات الفحص المتسلسل فقط.")
+    authorize_scan_access(db, scan_id, current_user)
+    from core.sequential_stage_diagnostics import list_sequential_scan_artifacts
+    items = list_sequential_scan_artifacts(get_session_dir(scan_id), scan_id)
+    return {"status": "success", "scan_id": scan_id, "artifacts": items}
+
+
+@app.get("/api/scans/{scan_id}/artifacts/{artifact_id}/preview", tags=["1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)"])
+def preview_sequential_artifact_endpoint(
+    scan_id: str,
+    artifact_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_authenticated_user),
+):
+    """Returns a bounded (64 KB) secret-redacted preview of an allowlisted sequential stage artifact."""
+    if str(scan_id or "").startswith(("standalone_", "indep_", "tool_")):
+        raise HTTPException(status_code=400, detail="هذه الواجهة مخصصة لمخرجات الفحص المتسلسل فقط.")
+    authorize_scan_access(db, scan_id, current_user)
+    from core.sequential_stage_diagnostics import read_sequential_artifact_preview
+    try:
+        preview = read_sequential_artifact_preview(get_session_dir(scan_id), artifact_id)
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(status_code=404, detail="الدليل المطلوب غير متوفر لهذه الجلسة.")
+    return {"status": "success", **preview}
+
+
+@app.get("/api/scans/{scan_id}/artifacts/{artifact_id}/download", tags=["1. خط الفحص المتسلسل ومراحله (Sequential Pipeline & Stages)"])
+def download_sequential_artifact_endpoint(
+    scan_id: str,
+    artifact_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_authenticated_user),
+):
+    """Streams an allowlisted sequential stage artifact with secret/path redaction."""
+    if str(scan_id or "").startswith(("standalone_", "indep_", "tool_")):
+        raise HTTPException(status_code=400, detail="هذه الواجهة مخصصة لمخرجات الفحص المتسلسل فقط.")
+    authorize_scan_access(db, scan_id, current_user)
+    from core.sequential_stage_diagnostics import stream_sequential_artifact_download
+    try:
+        download_name, media_type, chunk_iter = stream_sequential_artifact_download(
+            get_session_dir(scan_id), scan_id, artifact_id
+        )
+    except (ValueError, FileNotFoundError):
+        raise HTTPException(status_code=404, detail="الدليل المطلوب غير متوفر للتنزيل.")
+    safe_dl_name = _safe_export_filename(download_name)
+    return StreamingResponse(
+        chunk_iter,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 @app.get("/api/scans/{scan_id}/results", tags=["2. نتائج واستخراج الأصول والثغرات (Findings & Assets)"])
 @app.get("/api/scan/{scan_id}/results", include_in_schema=False)
@@ -2066,9 +2139,14 @@ def get_scan_results(
                         
         stat = get_status(active_scan_id) if active_scan_id else {}
         target_domain = (stat or {}).get("target_domain", "")
+        results = _filter_historical_tls_port_http_leaks(results)
+        if target_domain:
+            results = [_reclassify_external_redirect_record(r, target_domain) for r in results]
         results = prioritize_dict_records(results, target_domain, key="url")
 
-        in_scope_count = sum(1 for r in results if not r.get("is_third_party"))
+        in_scope_count = sum(
+            1 for r in results if str(r.get("scope_tag") or "in_scope_full") == "in_scope_full"
+        )
         third_party_count = len(results) - in_scope_count
 
         return {
@@ -2689,6 +2767,104 @@ def get_vulnerabilities(
         "triage_suppressed_items": triage_suppressed_items,
     }
 
+def _filter_historical_tls_port_http_leaks(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Removes plain-HTTP-to-TLS-port noise (`http://host:443` / `http://host:8443`)
+    such as Apache `400` or Vercel `308 -> https://` protocol upgrade shims when an
+    HTTPS endpoint is confirmed on that same (host, port).
+    """
+    if not records:
+        return []
+    https_endpoints = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        raw_u = str(rec.get("url") or "").strip()
+        if not raw_u.lower().startswith("https://"):
+            continue
+        try:
+            p = urlsplit(raw_u)
+            h = (p.hostname or "").lower().rstrip(".")
+            port = p.port or 443
+            if h:
+                https_endpoints.add((h, port))
+        except Exception:
+            continue
+
+    cleaned: List[Dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        raw_u = str(rec.get("url") or "").strip()
+        if raw_u.lower().startswith("http://"):
+            try:
+                p = urlsplit(raw_u)
+                h = (p.hostname or "").lower().rstrip(".")
+                port = p.port or 80
+                if port in (443, 8443) and (h, port) in https_endpoints:
+                    sc = rec.get("status_code")
+                    is_400_no_tls = (sc == 400) and not isinstance(rec.get("tls"), dict)
+                    redir_dest = str(
+                        rec.get("redirect_url") or rec.get("final_url") or rec.get("location") or ""
+                    ).strip().lower()
+                    is_https_upgrade = (
+                        bool(rec.get("has_redirect"))
+                        or redir_dest.startswith("https://")
+                        or (isinstance(sc, int) and sc in (301, 302, 303, 307, 308))
+                    )
+                    if is_400_no_tls or is_https_upgrade:
+                        continue
+            except Exception:
+                pass
+        cleaned.append(rec)
+    return cleaned
+
+
+def _reclassify_external_redirect_record(
+    rec: Dict[str, Any], target_domain: str
+) -> Dict[str, Any]:
+    """
+    Ensures records whose `final_url`, `location`, or `redirect_url` resolves outside
+    `target_domain` carry `external_redirect` scope classification even on older sessions.
+    """
+    if not isinstance(rec, dict) or not target_domain:
+        return rec
+    cur_tag = str(rec.get("scope_tag") or "").strip().lower()
+    if cur_tag in ("external_redirect", "third_party_passive"):
+        return rec
+    url_str = str(rec.get("url") or "").strip()
+    dest = rec.get("final_url") or rec.get("location") or rec.get("redirect_url")
+    if not url_str or not dest:
+        return rec
+    dest_str = str(dest).strip()
+    if not dest_str.lower().startswith(("http://", "https://")):
+        return rec
+    host = urlsplit(url_str).hostname or str(rec.get("host") or "").split(":")[0]
+    fresh = classify_scope(
+        url=url_str,
+        host=host,
+        root_domain=target_domain,
+        cname_list=rec.get("cname") if isinstance(rec.get("cname"), list) else None,
+        asn_info=rec.get("asn") if isinstance(rec.get("asn"), dict) else None,
+        cdn_name=rec.get("cdn_name"),
+        status_code=rec.get("status_code"),
+        location=rec.get("location") or rec.get("redirect_url"),
+        tls_info=rec.get("tls") if isinstance(rec.get("tls"), dict) else None,
+        final_url=rec.get("final_url"),
+    )
+    if fresh.get("scope_tag") == "external_redirect":
+        updated = dict(rec)
+        updated.update({
+            "scope_tag": fresh["scope_tag"],
+            "has_redirect": fresh["has_redirect"],
+            "redirect_type": fresh["redirect_type"],
+            "redirect_url": fresh["redirect_url"],
+            "scope_badge": fresh["scope_badge"],
+        })
+        return updated
+    return rec
+
+
 @app.get("/api/scans/{scan_id}/discovery", tags=["2. نتائج واستخراج الأصول والثغرات (Findings & Assets)"])
 @app.get("/api/scan/{scan_id}/discovery", include_in_schema=False)
 def get_discovery_results(
@@ -2696,45 +2872,64 @@ def get_discovery_results(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_authenticated_user),
 ):
-    """Phase 1 results: Subdomains and Open Ports queried directly from Assets table (owner only)."""
+    """Phase 1 results: Complete Subdomains (subdomains.txt) and Open Ports (ports.txt), falling back to DB Assets (owner only)."""
     authorize_scan_access(db, scan_id, current_user)
-    subdomains = []
-    ports = []
+    subdomains: List[str] = []
+    ports: List[str] = []
 
-    try:
-        assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
-        if assets:
-            sub_set = set()
-            port_set = set()
-            for a in assets:
-                if a.url:
-                    host = extract_normalized_host(a.url)
+    session_dir = get_session_dir(scan_id)
+    has_session_dir = os.path.exists(session_dir)
+    sub_file = os.path.join(session_dir, "subdomains.txt")
+    ports_file = os.path.join(session_dir, "ports.txt")
+    read_subs_from_disk = has_session_dir and os.path.isfile(sub_file)
+    read_ports_from_disk = has_session_dir and os.path.isfile(ports_file)
+
+    if read_subs_from_disk:
+        try:
+            with open(sub_file, "r", encoding="utf-8", errors="replace") as f:
+                subdomains = [line.strip() for line in f if line.strip()]
+        except Exception as e:
+            print(f"[!] Warning reading subdomains.txt: {e}", flush=True)
+            read_subs_from_disk = False
+
+    if read_ports_from_disk:
+        try:
+            with open(ports_file, "r", encoding="utf-8", errors="replace") as f:
+                ports = [line.strip() for line in f if line.strip()]
+        except Exception as e:
+            print(f"[!] Warning reading ports.txt: {e}", flush=True)
+            read_ports_from_disk = False
+
+    assets: List[Assets] = []
+    if not read_subs_from_disk or not read_ports_from_disk:
+        try:
+            assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
+            if assets:
+                sub_set: Set[str] = set()
+                port_set: Set[str] = set()
+                for a in assets:
+                    host = extract_normalized_host(a.url) if a.url else ""
                     if host:
                         sub_set.add(host)
-                if a.open_ports:
-                    for p in str(a.open_ports).split(","):
-                        p_clean = p.strip()
-                        if p_clean:
-                            port_set.add(p_clean)
-            subdomains = sorted(list(sub_set))
-            ports = sorted(list(port_set))
-    except Exception as e:
-        print(f"[!] Warning: DB query error in get_discovery_results: {e}", flush=True)
+                    if a.open_ports:
+                        for p in str(a.open_ports).split(","):
+                            p_clean = p.strip()
+                            if not p_clean:
+                                continue
+                            if ":" not in p_clean and p_clean.isdigit() and host:
+                                fmt_h = f"[{host}]" if ":" in host else host
+                                port_set.add(f"{fmt_h}:{p_clean}")
+                            else:
+                                port_set.add(p_clean)
+                if not read_subs_from_disk:
+                    subdomains = sorted(sub_set)
+                if not read_ports_from_disk:
+                    ports = sorted(port_set)
+        except Exception as e:
+            print(f"[!] Warning: DB query error in get_discovery_results: {e}", flush=True)
 
-    if not subdomains and not ports:
-        session_dir = get_session_dir(scan_id)
-        if not os.path.exists(session_dir):
-            raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
-
-        sub_file = os.path.join(session_dir, "subdomains.txt")
-        if os.path.exists(sub_file):
-            with open(sub_file, "r", encoding="utf-8") as f:
-                subdomains = [line.strip() for line in f if line.strip()]
-
-        ports_file = os.path.join(session_dir, "ports.txt")
-        if os.path.exists(ports_file):
-            with open(ports_file, "r", encoding="utf-8") as f:
-                ports = [line.strip() for line in f if line.strip()]
+    if not has_session_dir and not assets and not subdomains and not ports:
+        raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
 
     stat = get_status(scan_id) if scan_id else {}
     target_domain = (stat or {}).get("target_domain", "")
@@ -2757,29 +2952,91 @@ def get_endpoints_results(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_authenticated_user),
 ):
-    """Phase 2 results: Active Web URLs, Tech Stack, and Discovered API Routes from Assets (owner only)."""
+    """Phase 2 results: Active Web URLs, Scope Classifications, Tech Stack, and Discovered API Routes (owner only)."""
     authorize_scan_access(db, scan_id, current_user)
-    active_urls = []
-    api_endpoints = []
+    active_urls: List[Dict[str, Any]] = []
+    api_endpoints: List[Dict[str, Any]] = []
 
-    try:
-        assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
-        if assets:
-            for a in assets:
+    session_dir = get_session_dir(scan_id)
+    has_session_dir = os.path.exists(session_dir)
+    urls_file = os.path.join(session_dir, "active_urls.json")
+    api_file = os.path.join(session_dir, "api_endpoints.json")
+    read_urls_from_disk = has_session_dir and os.path.isfile(urls_file)
+    read_apis_from_disk = has_session_dir and os.path.isfile(api_file)
+
+    if read_urls_from_disk:
+        try:
+            with open(urls_file, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.strip():
+                        try:
+                            rec = json.loads(line.strip())
+                            if isinstance(rec, dict):
+                                if "scope_badge" not in rec:
+                                    rec["scope_badge"] = build_scope_badge(
+                                        scope_tag=rec.get("scope_tag"),
+                                        is_third_party=bool(rec.get("is_third_party", False)),
+                                        provider=rec.get("provider"),
+                                        redirect_url=rec.get("redirect_url"),
+                                        hosting_type=rec.get("hosting_type"),
+                                    )
+                                active_urls.append(rec)
+                        except Exception:
+                            pass
+        except Exception as e:
+            print(f"[!] Warning reading active_urls.json: {e}", flush=True)
+            read_urls_from_disk = False
+
+    if read_apis_from_disk:
+        try:
+            with open(api_file, "r", encoding="utf-8", errors="replace") as f:
+                raw_eps = json.load(f)
+                if isinstance(raw_eps, list):
+                    api_endpoints = [
+                        ep for ep in raw_eps
+                        if isinstance(ep, dict) and ep.get("classification") != "Rejected"
+                    ]
+        except Exception as e:
+            print(f"[!] Warning reading api_endpoints.json: {e}", flush=True)
+            read_apis_from_disk = False
+
+    db_assets: List[Assets] = []
+    if not read_urls_from_disk or not read_apis_from_disk:
+        try:
+            db_assets = db.query(Assets).filter(Assets.scan_id == scan_id).all()
+            for a in db_assets:
                 ts = a.tech_stack or {}
-                if a.is_api:
+                is_api_row = bool(
+                    a.is_api
+                    or getattr(a, "asset_type", "") in ("api_endpoint", "api_candidate_uncertain")
+                    or ts.get("classification") in ("Confirmed", "Uncertain")
+                )
+                if is_api_row:
+                    if read_apis_from_disk:
+                        continue
+                    cls_val = ts.get("classification")
+                    if cls_val == "Rejected":
+                        continue
+                    if not cls_val:
+                        cls_val = "Confirmed" if a.is_api else "Uncertain"
                     api_endpoints.append({
                         "url": a.url,
+                        "origin": ts.get("origin"),
                         "method": ts.get("method"),
                         "status_code": ts.get("status_code", 200),
                         "path": ts.get("path", urlparse(a.url).path),
                         "content_type": ts.get("content_type", "application/json"),
                         "content_length": ts.get("content_length", 0),
+                        "classification": cls_val,
+                        "confidence": ts.get("confidence"),
+                        "classification_reason": ts.get("classification_reason"),
                         "is_swagger_or_doc": ts.get("is_swagger_or_doc", False),
                         "is_auth_endpoint": ts.get("is_auth_endpoint", False),
                         "is_actuator": ts.get("is_actuator", False),
                     })
                 else:
+                    if read_urls_from_disk:
+                        continue
                     scope_tag = ts.get("scope_tag", "in_scope_full")
                     is_tp = bool(ts.get("is_third_party", False))
                     provider = ts.get("provider", "Self-Hosted (Local / On-Premise)")
@@ -2790,7 +3047,8 @@ def get_endpoints_results(
                         scope_tag=scope_tag,
                         is_third_party=is_tp,
                         provider=provider,
-                        redirect_url=redirect_url
+                        redirect_url=redirect_url,
+                        hosting_type=hosting_type,
                     )
 
                     active_urls.append({
@@ -2801,56 +3059,34 @@ def get_endpoints_results(
                         "tech": ts.get("tech", []),
                         "content_length": ts.get("content_length", 0),
                         "host": urlparse(a.url).netloc,
+                        "cname": ts.get("cname", []),
+                        "asn": ts.get("asn", {}),
+                        "location": ts.get("location"),
+                        "final_url": ts.get("final_url"),
                         "scope_tag": scope_tag,
                         "is_third_party": is_tp,
                         "provider": provider,
                         "hosting_type": hosting_type,
                         "has_redirect": has_redirect,
                         "redirect_url": redirect_url,
-                        "scope_badge": scope_badge
+                        "scope_badge": scope_badge,
                     })
-    except Exception as e:
-        print(f"[!] Warning: DB query error in get_endpoints_results: {e}", flush=True)
+        except Exception as e:
+            print(f"[!] Warning: DB query error in get_endpoints_results: {e}", flush=True)
 
-    if not active_urls and not api_endpoints:
-        session_dir = get_session_dir(scan_id)
-        if not os.path.exists(session_dir):
-            raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
-
-        urls_file = os.path.join(session_dir, "active_urls.json")
-        if os.path.exists(urls_file):
-            with open(urls_file, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if line.strip():
-                        try:
-                            rec = json.loads(line.strip())
-                            if "scope_badge" not in rec:
-                                rec["scope_badge"] = build_scope_badge(
-                                    scope_tag=rec.get("scope_tag"),
-                                    is_third_party=bool(rec.get("is_third_party", False)),
-                                    provider=rec.get("provider"),
-                                    redirect_url=rec.get("redirect_url")
-                                )
-                            active_urls.append(rec)
-                        except Exception:
-                            pass
-
-        api_file = os.path.join(session_dir, "api_endpoints.json")
-        if os.path.exists(api_file):
-            with open(api_file, "r", encoding="utf-8") as f:
-                try:
-                    api_endpoints = json.load(f)
-                except Exception:
-                    pass
+    if not has_session_dir and not db_assets and not active_urls and not api_endpoints:
+        raise HTTPException(status_code=404, detail="جلسة الفحص غير موجودة.")
 
     stat = get_status(scan_id) if scan_id else {}
     target_domain = (stat or {}).get("target_domain", "")
+    active_urls = _filter_historical_tls_port_http_leaks(active_urls)
+    if target_domain:
+        active_urls = [_reclassify_external_redirect_record(u, target_domain) for u in active_urls]
     active_urls = prioritize_dict_records(active_urls, target_domain, key="url")
     api_endpoints = prioritize_dict_records(api_endpoints, target_domain, key="url")
 
     diagnostic_reason = ""
-    session_dir = get_session_dir(scan_id)
-    if os.path.exists(session_dir):
+    if has_session_dir:
         meta_file = os.path.join(session_dir, "kiterunner_metadata.json")
         if os.path.exists(meta_file):
             try:
@@ -2859,7 +3095,9 @@ def get_endpoints_results(
             except Exception:
                 pass
 
-    in_scope_count = sum(1 for u in active_urls if not u.get("is_third_party"))
+    in_scope_count = sum(
+        1 for u in active_urls if str(u.get("scope_tag") or "in_scope_full") == "in_scope_full"
+    )
     third_party_count = len(active_urls) - in_scope_count
 
     return {

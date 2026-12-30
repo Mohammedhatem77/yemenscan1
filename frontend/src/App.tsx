@@ -29,6 +29,7 @@ import {
   fetchBackendNucleiScanStatus,
   fetchBackendScanStatus,
   fetchCurrentUser,
+  fetchSequentialScanArtifacts,
   fetchStandaloneToolResults,
   fetchStandaloneToolStatus,
   fetchToolsReadiness,
@@ -258,6 +259,8 @@ function mapStatusToStages(
       outputCount = explicitCount;
     }
 
+    const diag = data.stage_diagnostics?.[tpl.key];
+
     let outputSummary = 'Pending';
     if (tpl.key === 'wapiti' && (status === 'Completed' || status === 'Partial') && !unificationDone) {
       outputSummary =
@@ -267,7 +270,17 @@ function mapStatusToStages(
     } else if (status === 'Completed') {
       outputSummary = tStat === 'empty' ? 'Completed (0 outputs)' : completedSummary;
     } else if (status === 'Partial') {
-      outputSummary = 'Partially completed';
+      if (
+        typeof diag?.coverage?.targetsResponded === 'number' &&
+        typeof diag?.coverage?.targetsTotal === 'number' &&
+        diag.coverage.targetsTotal > 0
+      ) {
+        outputSummary = `Partially completed (${diag.coverage.targetsResponded}/${diag.coverage.targetsTotal} assets • ${outputCount} output(s))`;
+      } else if (diag?.reasons && diag.reasons.length > 0) {
+        outputSummary = `Partially completed — ${diag.reasons[0]}`;
+      } else {
+        outputSummary = 'Partially completed';
+      }
     } else if (status === 'Not Applicable') {
       outputSummary = 'Not applicable for target';
     } else if (status === 'Timed Out') {
@@ -295,16 +308,28 @@ function mapStatusToStages(
 
     return {
       id: tpl.id,
+      stageKey: tpl.key,
       name: tpl.name,
       tool: tpl.tool,
       status,
-      attemptCount: status === 'Pending' ? 0 : 1,
+      startedAt: diag?.startedAt || undefined,
+      finishedAt: diag?.finishedAt || undefined,
+      durationSec: typeof diag?.durationSec === 'number' ? diag.durationSec : undefined,
+      attemptCount:
+        typeof diag?.attemptCount === 'number'
+          ? diag.attemptCount
+          : status === 'Pending'
+          ? 0
+          : 1,
       outputSummary,
       outputCount,
       reason:
-        (status === 'Failed' || status === 'Blocked') && data.error_message
+        diag?.reasons && diag.reasons.length > 0
+          ? diag.reasons[0]
+          : (status === 'Failed' || status === 'Blocked') && data.error_message
           ? String(data.error_message)
           : undefined,
+      diagnostics: diag,
     };
   });
 }
@@ -764,12 +789,16 @@ export function App() {
           );
 
           if (isTerminal) {
-            const [realAssets, realFindings] = await Promise.all([
+            const [realAssets, realFindings, seqArtifacts] = await Promise.all([
               fetchBackendAssets(rs.scanId, rs.target).catch(() => []),
               fetchBackendFindings(rs.scanId).catch(() => []),
+              fetchSequentialScanArtifacts(rs.scanId).catch(() => []),
             ]);
             setAssets((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...realAssets]);
             setFindings((prev) => [...prev.filter((f) => f.scanId !== rs.scanId), ...realFindings]);
+            if (seqArtifacts.length > 0) {
+              setArtifacts((prev) => [...prev.filter((a) => a.scanId !== rs.scanId), ...seqArtifacts]);
+            }
             setScans((prev) =>
               prev.map((item) =>
                 item.scanId === rs.scanId
@@ -813,9 +842,17 @@ export function App() {
           : s
       );
       setScans(normalizedScans);
-      const completedSeq = normalizedScans
-        .filter((s) => s.mode === 'sequential' && (s.status === 'Completed' || s.status === 'Partially Completed'))
-        .slice(0, 5);
+      const allTerminalSeq = normalizedScans
+        .filter(
+          (s) =>
+            s.mode === 'sequential' &&
+            (s.status === 'Completed' ||
+              s.status === 'Partially Completed' ||
+              s.status === 'Cancelled' ||
+              s.status === 'Failed')
+        )
+        .slice(0, 50);
+      const recentDiagSeqSet = new Set(allTerminalSeq.slice(0, 5).map((s) => s.scanId));
       const completedIndep = loadedScans
         .filter((s) => s.mode === 'independent' && s.tool && (s.status === 'Completed' || s.status === 'Partially Completed'))
         .slice(0, 5);
@@ -825,13 +862,41 @@ export function App() {
       const allArtifacts: ArtifactItem[] = [];
       const scanUpdates = new Map<string, Partial<ScanJobItem>>();
 
-      if (completedSeq.length > 0) {
-        const [assetBatches, findingBatches] = await Promise.all([
-          Promise.all(completedSeq.map((s) => fetchBackendAssets(s.scanId, s.target).catch(() => []))),
-          Promise.all(completedSeq.map((s) => fetchBackendFindings(s.scanId).catch(() => []))),
-        ]);
-        allAssets.push(...assetBatches.flat());
-        allFindings.push(...findingBatches.flat());
+      if (allTerminalSeq.length > 0) {
+        for (let i = 0; i < allTerminalSeq.length; i += 6) {
+          const batch = allTerminalSeq.slice(i, i + 6);
+          const seqPayloads = await Promise.all(
+            batch.map(async (s) => {
+              const includeHeavyDiag = recentDiagSeqSet.has(s.scanId);
+              const [scanAssets, scanFindings, scanSeqArtifacts, statusData] = await Promise.all([
+                fetchBackendAssets(s.scanId, s.target).catch(() => []),
+                fetchBackendFindings(s.scanId).catch(() => []),
+                includeHeavyDiag
+                  ? fetchSequentialScanArtifacts(s.scanId).catch(() => [])
+                  : Promise.resolve([] as ArtifactItem[]),
+                includeHeavyDiag
+                  ? fetchBackendScanStatus(s.scanId).catch(() => null)
+                  : Promise.resolve(null),
+              ]);
+              return { s, scanAssets, scanFindings, scanSeqArtifacts, statusData };
+            })
+          );
+          for (const { s, scanAssets, scanFindings, scanSeqArtifacts, statusData } of seqPayloads) {
+            allAssets.push(...scanAssets);
+            allFindings.push(...scanFindings);
+            allArtifacts.push(...scanSeqArtifacts);
+            const patch: Partial<ScanJobItem> = {};
+            if (scanAssets.length > 0) {
+              patch.assetsCount = scanAssets.length;
+            }
+            if (statusData) {
+              patch.stages = mapStatusToStages(statusData, scanAssets, scanFindings);
+            }
+            if (Object.keys(patch).length > 0) {
+              scanUpdates.set(s.scanId, patch);
+            }
+          }
+        }
       }
 
       if (completedIndep.length > 0) {
@@ -1079,10 +1144,11 @@ export function App() {
       return;
     }
 
-    const [statusData, realAssets, realFindings] = await Promise.all([
+    const [statusData, realAssets, realFindings, seqArtifacts] = await Promise.all([
       fetchBackendScanStatus(targetScan.scanId),
       fetchBackendAssets(targetScan.scanId, targetScan.target).catch(() => []),
       fetchBackendFindings(targetScan.scanId).catch(() => []),
+      fetchSequentialScanArtifacts(targetScan.scanId).catch(() => []),
     ]);
     const nextStatus = mapBackendScanStatus(statusData.status, Boolean(statusData.is_completed), Boolean(statusData.has_error));
     const statsAssetsCount =
@@ -1092,6 +1158,7 @@ export function App() {
       (statusData.stats?.api_endpoints_count ?? 0);
     setAssets((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...realAssets]);
     setFindings((prev) => [...prev.filter((f) => f.scanId !== targetScan.scanId), ...realFindings]);
+    setArtifacts((prev) => [...prev.filter((a) => a.scanId !== targetScan.scanId), ...seqArtifacts]);
     setScans((prev) =>
       prev.map((s) =>
         s.scanId === targetScan.scanId

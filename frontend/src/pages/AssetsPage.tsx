@@ -106,6 +106,28 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     return hosts.size;
   }, [scopedAssets]);
 
+  const nonInScopeTotal = useMemo(
+    () =>
+      scopedAssets.filter(
+        (a) => a.scopeStatus === 'third_party_passive' || a.scopeStatus === 'external_redirect'
+      ).length,
+    [scopedAssets]
+  );
+
+  const scopeCounts = useMemo(() => {
+    const base = scopedAssets.filter((a) => {
+      if (tab !== 'all' && a.type !== tab) return false;
+      if (!fixedScanId && scanFilter !== 'all' && a.scanId !== scanFilter) return false;
+      return true;
+    });
+    return {
+      all: base.length,
+      in_scope_full: base.filter((a) => a.scopeStatus === 'in_scope_full').length,
+      third_party_passive: base.filter((a) => a.scopeStatus === 'third_party_passive').length,
+      external_redirect: base.filter((a) => a.scopeStatus === 'external_redirect').length,
+    };
+  }, [scopedAssets, tab, fixedScanId, scanFilter]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return scopedAssets.filter((a) => {
@@ -208,7 +230,14 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             <div className="tabular-tech text-xl font-bold text-[#10B981] mt-1">
               {uniqueHostsCount}
             </div>
-            <div className="text-[10px] text-slate-500 mt-0.5">{tr('Excludes 3rd-party', 'بدون الطرف الثالث')}</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              {nonInScopeTotal > 0
+                ? tr(
+                    `Excludes ${nonInScopeTotal} 3rd-party / redirect obs.`,
+                    `يستثني ${nonInScopeTotal} طرف ثالث / تحويل خارجي`
+                  )
+                : tr('Excludes 3rd-party', 'بدون الطرف الثالث')}
+            </div>
           </div>
         )}
 
@@ -327,10 +356,38 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           }}
           className="px-3 py-1.5 text-xs bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200 focus:outline-none focus:border-[#3B82F6]"
         >
-          <option value="all">Scope Status: All</option>
-          <option value="in_scope_full">in_scope_full</option>
-          <option value="third_party_passive">third_party_passive</option>
-          <option value="external_redirect">external_redirect</option>
+          {standaloneTool ? (
+            <>
+              <option value="all">Scope Status: All</option>
+              <option value="in_scope_full">in_scope_full</option>
+              <option value="third_party_passive">third_party_passive</option>
+              <option value="external_redirect">external_redirect</option>
+            </>
+          ) : (
+            <>
+              <option value="all">
+                {tr(`Scope Status: All (${scopeCounts.all})`, `حالة النطاق: الكل (${scopeCounts.all})`)}
+              </option>
+              <option value="in_scope_full">
+                {tr(
+                  `In-Scope Authorized (${scopeCounts.in_scope_full})`,
+                  `ضمن النطاق المصرح (${scopeCounts.in_scope_full})`
+                )}
+              </option>
+              <option value="third_party_passive">
+                {tr(
+                  `Third-Party Passive (${scopeCounts.third_party_passive})`,
+                  `طرف ثالث سلبي — رصد فقط (${scopeCounts.third_party_passive})`
+                )}
+              </option>
+              <option value="external_redirect">
+                {tr(
+                  `External Redirect (${scopeCounts.external_redirect})`,
+                  `تحويل خارجي — خارج النطاق (${scopeCounts.external_redirect})`
+                )}
+              </option>
+            </>
+          )}
         </select>
 
         {!fixedScanId && (
@@ -406,6 +463,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                     <th className="py-2.5 px-3.5">Port</th>
                     <th className="py-2.5 px-3.5">Protocol</th>
                     <th className="py-2.5 px-3.5">Service</th>
+                    {!standaloneTool && <th className="py-2.5 px-3.5">{tr('Scope Status', 'حالة النطاق')}</th>}
                   </>
                 )}
                 {tab === 'web_service' && (
@@ -418,6 +476,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                         ? tr('Scope Status', 'حالة النطاق')
                         : tr('Status Code', 'رمز الحالة')}
                     </th>
+                    {!standaloneTool && <th className="py-2.5 px-3.5">{tr('Scope Status', 'حالة النطاق')}</th>}
                     <th className="py-2.5 px-3.5">{tr('Title', 'العنوان')}</th>
                     <th className="py-2.5 px-3.5">{tr('Technologies', 'التقنيات')}</th>
                   </>
@@ -428,6 +487,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                     <th className="py-2.5 px-3.5">Method</th>
                     <th className="py-2.5 px-3.5">Status Code</th>
                     <th className="py-2.5 px-3.5">Content Length</th>
+                    {!standaloneTool && <th className="py-2.5 px-3.5">{tr('Verification', 'التحقق')}</th>}
                   </>
                 )}
                 <th className="py-2.5 px-3.5 text-center">Actions</th>
@@ -436,8 +496,20 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             <tbody className="divide-y divide-[#1E293B]/75 text-xs">
               {pagedAssets.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-9 text-center text-slate-400">
-                    {scopedAssets.length === 0 ? 'No Assets discovered yet.' : 'No Matches.'}
+                  <td colSpan={7} className="py-9 text-center text-slate-400 px-4">
+                    {scopedAssets.length === 0
+                      ? 'No Assets discovered yet.'
+                      : !standaloneTool && scopeFilter === 'third_party_passive' && !search.trim()
+                      ? tr(
+                          'No Third-Party Passive SaaS assets were detected in this view — all discovered assets belong directly to the authorized target scope.',
+                          'لم يُرصد أي أصل لطرف ثالث سلبي (SaaS خارجي) في هذه النتائج — جميع الأصول المكتشفة تابعة مباشرة لنطاق الهدف المصرح.'
+                        )
+                      : !standaloneTool && scopeFilter === 'external_redirect' && !search.trim()
+                      ? tr(
+                          'No External Redirect assets outside the target root domain were detected in this view.',
+                          'لم تُرصد أي تحويلات خارجية نحو نطاقات أجنبية خارج النطاق الجذري للهدف في هذه النتائج.'
+                        )
+                      : 'No Matches.'}
                   </td>
                 </tr>
               ) : (
@@ -486,6 +558,11 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                           {a.protocol || 'N/A'}
                         </td>
                         <td className="py-3 px-3.5 text-slate-300">{a.service || 'N/A'}</td>
+                        {!standaloneTool && (
+                          <td className="py-3 px-3.5">
+                            <ScopeBadge scopeStatus={a.scopeStatus} />
+                          </td>
+                        )}
                       </>
                     )}
                     {tab === 'web_service' && (
@@ -500,6 +577,18 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                             a.statusCode ?? 'N/A'
                           )}
                         </td>
+                        {!standaloneTool && (
+                          <td className="py-3 px-3.5">
+                            <div className="space-y-1">
+                              <ScopeBadge scopeStatus={a.scopeStatus} />
+                              {a.scopeStatus !== 'in_scope_full' && (a.redirectUrl || a.provider) && (
+                                <div className="text-[10.5px] text-slate-400 truncate max-w-[220px]" dir="ltr">
+                                  {a.redirectUrl ? `-> ${a.redirectUrl}` : a.provider}
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        )}
                         <td className="py-3 px-3.5 text-slate-200">{a.title || 'N/A'}</td>
                         <td className="py-3 px-3.5 tabular-tech text-[11px] text-slate-400">
                           {a.technologies && a.technologies.length > 0
@@ -520,6 +609,21 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                         <td className="py-3 px-3.5 tabular-tech text-slate-400">
                           {a.contentLength ?? 'N/A'}
                         </td>
+                        {!standaloneTool && (
+                          <td className="py-3 px-3.5">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 text-[10.5px] font-semibold rounded border ${
+                                a.apiClassification === 'Confirmed'
+                                  ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/35'
+                                  : 'bg-[#EAB308]/15 text-[#FACC15] border-[#EAB308]/35'
+                              }`}
+                            >
+                              {a.apiClassification === 'Confirmed'
+                                ? tr('Confirmed', 'مؤكد')
+                                : tr('Uncertain', 'غير مؤكد')}
+                            </span>
+                          </td>
+                        )}
                       </>
                     )}
                     <td className="py-3 px-3.5 text-center">
@@ -607,6 +711,53 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                   <span className="text-slate-400 block mb-0.5">Scope Reason:</span>
                   <span className="text-slate-200">{drawerAsset.scopeReason}</span>
                 </div>
+                {drawerAsset.provider && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">Hosting / Provider:</span>
+                    <span className="text-slate-200 text-end">{drawerAsset.provider}</span>
+                  </div>
+                )}
+                {drawerAsset.cname && drawerAsset.cname.length > 0 && (
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">External CNAME:</span>
+                    <span dir="ltr" className="tabular-tech text-[#38BDF8] break-all">
+                      {drawerAsset.cname.join(', ')}
+                    </span>
+                  </div>
+                )}
+                {drawerAsset.redirectUrl && (
+                  <div>
+                    <span className="text-slate-400 block mb-0.5">Redirect Destination:</span>
+                    <span dir="ltr" className="tabular-tech text-slate-200 break-all">
+                      {drawerAsset.redirectUrl}
+                    </span>
+                  </div>
+                )}
+                {drawerAsset.apiClassification && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">API Verification:</span>
+                    <span className="text-slate-200 text-end">
+                      {drawerAsset.apiClassification}
+                      {drawerAsset.apiReason ? ` (${drawerAsset.apiReason})` : ''}
+                    </span>
+                  </div>
+                )}
+                {!standaloneTool && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">Active Scanning Policy:</span>
+                    <span
+                      className={
+                        drawerAsset.scopeStatus === 'in_scope_full'
+                          ? 'text-[#34D399] font-medium text-end'
+                          : 'text-[#FACC15] font-medium text-end'
+                      }
+                    >
+                      {drawerAsset.scopeStatus === 'in_scope_full'
+                        ? tr('Authorized for Active Probing', 'مصرح بالفحص النشط')
+                        : tr('Passive Inventory Only (Zero-Touch)', 'جرد سلبي فقط — مستثنى من الفحص النشط')}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Discovered Stage:</span>
                   <span className="text-[#38BDF8] font-medium">{drawerAsset.discoveredStage}</span>

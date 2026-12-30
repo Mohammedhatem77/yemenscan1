@@ -1,13 +1,18 @@
 import {
   AdminLogRecord,
   AdminUserRecord,
+  ArtifactItem,
   AssetItem,
   AuthUser,
   FindingItem,
   NucleiPreviewResponseDto,
   NucleiTemplateItem,
   ScanJobItem,
+  ScopeStatus,
   SeverityLevel,
+  StageAssetBreakdownItem,
+  StageCoverageMetrics,
+  StageDiagnostics,
   ToolId,
   UserRole,
   ToolReadinessItem,
@@ -319,8 +324,10 @@ export interface BackendScanStatusData {
   current_stage: string;
   current_tool: string;
   progress_percentage: number;
+  created_at?: string;
   tool_statuses?: Record<string, string>;
   stage_output_counts?: Record<string, number>;
+  stage_diagnostics?: Record<string, StageDiagnostics>;
   stats?: {
     subdomains_count?: number;
     open_ports_count?: number;
@@ -447,13 +454,183 @@ export async function runBackendIndependentTool(
   return payload as Record<string, unknown>;
 }
 
+function normalizeStageDiagnosticsMap(
+  raw: unknown
+): Record<string, StageDiagnostics> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, StageDiagnostics> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (!v || typeof v !== 'object') continue;
+    const item = v as Record<string, unknown>;
+    const rawCov =
+      item.coverage && typeof item.coverage === 'object'
+        ? (item.coverage as Record<string, unknown>)
+        : undefined;
+    const coverage: StageCoverageMetrics | undefined = rawCov
+      ? {
+          plannedRequests:
+            typeof rawCov.planned_requests === 'number'
+              ? rawCov.planned_requests
+              : typeof rawCov.plannedRequests === 'number'
+              ? rawCov.plannedRequests
+              : undefined,
+          executedRequests:
+            typeof rawCov.executed_requests === 'number'
+              ? rawCov.executed_requests
+              : typeof rawCov.executedRequests === 'number'
+              ? rawCov.executedRequests
+              : undefined,
+          skippedRequests:
+            typeof rawCov.skipped_requests === 'number'
+              ? rawCov.skipped_requests
+              : typeof rawCov.skippedRequests === 'number'
+              ? rawCov.skippedRequests
+              : undefined,
+          failedRequests:
+            typeof rawCov.failed_requests === 'number'
+              ? rawCov.failed_requests
+              : typeof rawCov.failedRequests === 'number'
+              ? rawCov.failedRequests
+              : undefined,
+          coveragePct:
+            typeof rawCov.coverage_pct === 'number' || rawCov.coverage_pct === null
+              ? (rawCov.coverage_pct as number | null)
+              : typeof rawCov.coveragePct === 'number' || rawCov.coveragePct === null
+              ? (rawCov.coveragePct as number | null)
+              : undefined,
+          targetsTotal:
+            typeof rawCov.targets_total === 'number'
+              ? rawCov.targets_total
+              : typeof rawCov.targetsTotal === 'number'
+              ? rawCov.targetsTotal
+              : undefined,
+          targetsResponded:
+            typeof rawCov.targets_responded === 'number'
+              ? rawCov.targets_responded
+              : typeof rawCov.targetsResponded === 'number'
+              ? rawCov.targetsResponded
+              : undefined,
+          confirmed: typeof rawCov.confirmed === 'number' ? rawCov.confirmed : undefined,
+          uncertain: typeof rawCov.uncertain === 'number' ? rawCov.uncertain : undefined,
+          rejected: typeof rawCov.rejected === 'number' ? rawCov.rejected : undefined,
+          uniquePorts:
+            typeof rawCov.unique_ports === 'number'
+              ? rawCov.unique_ports
+              : typeof rawCov.uniquePorts === 'number'
+              ? rawCov.uniquePorts
+              : undefined,
+          uniqueHosts:
+            typeof rawCov.unique_hosts === 'number'
+              ? rawCov.unique_hosts
+              : typeof rawCov.uniqueHosts === 'number'
+              ? rawCov.uniqueHosts
+              : undefined,
+          findingsCount:
+            typeof rawCov.findings_count === 'number'
+              ? rawCov.findings_count
+              : typeof rawCov.findingsCount === 'number'
+              ? rawCov.findingsCount
+              : undefined,
+          anomaliesCount:
+            typeof rawCov.anomalies_count === 'number'
+              ? rawCov.anomalies_count
+              : typeof rawCov.anomaliesCount === 'number'
+              ? rawCov.anomaliesCount
+              : undefined,
+        }
+      : undefined;
+
+    const rawBd = Array.isArray(item.asset_breakdown)
+      ? item.asset_breakdown
+      : Array.isArray(item.assetBreakdown)
+      ? item.assetBreakdown
+      : [];
+    const assetBreakdown: StageAssetBreakdownItem[] = rawBd
+      .filter((ab): ab is Record<string, unknown> => Boolean(ab && typeof ab === 'object'))
+      .map((ab) => ({
+        origin: String(ab.origin || ''),
+        status: String(ab.status || ''),
+        detail: String(ab.detail || ''),
+        keptCount:
+          typeof ab.kept_count === 'number'
+            ? ab.kept_count
+            : typeof ab.keptCount === 'number'
+            ? ab.keptCount
+            : undefined,
+        rejectedCount:
+          typeof ab.rejected_count === 'number'
+            ? ab.rejected_count
+            : typeof ab.rejectedCount === 'number'
+            ? ab.rejectedCount
+            : undefined,
+        findingsCount:
+          typeof ab.findings_count === 'number'
+            ? ab.findings_count
+            : typeof ab.findingsCount === 'number'
+            ? ab.findingsCount
+            : undefined,
+      }));
+
+    const rawReasons = Array.isArray(item.reasons) ? item.reasons.map(String) : undefined;
+    const rawEv = Array.isArray(item.evidence_items)
+      ? item.evidence_items.map(String)
+      : Array.isArray(item.evidenceItems)
+      ? item.evidenceItems.map(String)
+      : undefined;
+
+    out[k] = {
+      stageKey: typeof item.stage_key === 'string' ? item.stage_key : typeof item.stageKey === 'string' ? item.stageKey : k,
+      attemptCount:
+        typeof item.attempt_count === 'number'
+          ? item.attempt_count
+          : typeof item.attemptCount === 'number'
+          ? item.attemptCount
+          : undefined,
+      startedAt:
+        typeof item.started_at === 'string'
+          ? item.started_at
+          : typeof item.startedAt === 'string'
+          ? item.startedAt
+          : undefined,
+      finishedAt:
+        typeof item.finished_at === 'string'
+          ? item.finished_at
+          : typeof item.finishedAt === 'string'
+          ? item.finishedAt
+          : undefined,
+      durationSec:
+        typeof item.duration_sec === 'number'
+          ? item.duration_sec
+          : typeof item.durationSec === 'number'
+          ? item.durationSec
+          : undefined,
+      reasons: rawReasons,
+      coverage,
+      assetBreakdown,
+      evidenceItems: rawEv,
+      artifactsCount:
+        typeof item.artifacts_count === 'number'
+          ? item.artifacts_count
+          : typeof item.artifactsCount === 'number'
+          ? item.artifactsCount
+          : undefined,
+    };
+  }
+  return out;
+}
+
 export async function fetchBackendScanStatus(scanId: string): Promise<BackendScanStatusData> {
   const res = await apiFetch(`/api/scans/${encodeURIComponent(scanId)}/status`);
   const payload = await res.json().catch(() => ({}));
   if (!res.ok || !payload.data) {
     throw new Error(payload.detail || `HTTP ${res.status}`);
   }
-  return payload.data as BackendScanStatusData;
+  const dto = payload.data as BackendScanStatusData;
+  if (dto && typeof dto === 'object' && dto.stage_diagnostics) {
+    dto.stage_diagnostics = normalizeStageDiagnosticsMap(dto.stage_diagnostics);
+  }
+  return dto;
 }
 
 async function fetchWithAuthRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -467,6 +644,70 @@ export async function stopBackendScan(scanId: string): Promise<void> {
     const payload = await res.json().catch(() => ({}));
     throw new Error(payload.detail || `HTTP ${res.status}`);
   }
+}
+
+export async function fetchSequentialScanArtifacts(scanId: string): Promise<ArtifactItem[]> {
+  const res = await fetchWithAuthRetry(`/api/scans/${encodeURIComponent(scanId)}/artifacts`);
+  if (!res.ok) return [];
+  const payload = await res.json().catch(() => ({}));
+  const list = Array.isArray(payload.artifacts) ? payload.artifacts : [];
+  return list.map((raw: Record<string, unknown>) => ({
+    id: String(raw.id || ''),
+    scanId: String(raw.scanId || scanId),
+    stageKey: raw.stageKey ? String(raw.stageKey) : undefined,
+    artifactType: (raw.artifactType as ArtifactItem['artifactType']) || 'Raw Output',
+    toolStage: String(raw.toolStage || 'Normalizer'),
+    fileFormat: (raw.fileFormat as ArtifactItem['fileFormat']) || 'JSON',
+    fileName: raw.fileName ? String(raw.fileName) : undefined,
+    description: raw.description ? String(raw.description) : undefined,
+    size: String(raw.size || '0 B'),
+    createdAt: String(raw.createdAt || ''),
+    attempt: Number(raw.attempt || 1),
+    contentHash: String(raw.contentHash || 'N/A'),
+    protectionStatus:
+      (raw.protectionStatus as ArtifactItem['protectionStatus']) || 'Redacted Copy',
+    isSequentialBackend: true,
+  }));
+}
+
+export async function fetchSequentialArtifactPreview(
+  scanId: string,
+  artifactId: string
+): Promise<{ previewText: string; truncated: boolean; sizeBytes: number }> {
+  const res = await fetchWithAuthRetry(
+    `/api/scans/${encodeURIComponent(scanId)}/artifacts/${encodeURIComponent(artifactId)}/preview`
+  );
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  return {
+    previewText: String(payload.preview_text || ''),
+    truncated: Boolean(payload.truncated),
+    sizeBytes: Number(payload.size_bytes || 0),
+  };
+}
+
+export async function downloadSequentialArtifact(
+  scanId: string,
+  artifactId: string,
+  fileName?: string
+): Promise<void> {
+  const res = await fetchWithAuthRetry(
+    `/api/scans/${encodeURIComponent(scanId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+    { method: 'GET' }
+  );
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({}));
+    throw new Error(typeof payload.detail === 'string' ? payload.detail : `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName || `${scanId}-${artifactId}.txt`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 function normalizeSeverity(raw: unknown): SeverityLevel {
@@ -789,13 +1030,69 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
     apiFetch(`/api/scans/${encodeURIComponent(scanId)}/results`).catch(() => null),
   ]);
 
-  if (discRes && discRes.ok) {
-    const disc = await discRes.json().catch(() => ({}));
+  const disc = discRes && discRes.ok ? await discRes.json().catch(() => ({})) : null;
+  const ep = epRes && epRes.ok ? await epRes.json().catch(() => ({})) : null;
+  const fallbackPayload =
+    resFallback && resFallback.ok ? await resFallback.json().catch(() => ({})) : null;
+
+  const activeUrls: Array<Record<string, unknown>> = ep
+    ? Array.isArray(ep.live_web_services)
+      ? ep.live_web_services
+      : Array.isArray(ep.active_urls)
+      ? ep.active_urls
+      : []
+    : [];
+  const fallbackList: Array<Record<string, unknown>> =
+    fallbackPayload && Array.isArray(fallbackPayload.data) ? fallbackPayload.data : [];
+
+  const hostScopeMap = new Map<
+    string,
+    { scopeStatus: ScopeStatus; provider?: string; cname?: string[]; redirectUrl?: string }
+  >();
+  const scopePriority = (st: ScopeStatus): number =>
+    st === 'in_scope_full' ? 3 : st === 'third_party_passive' ? 2 : 1;
+
+  const registerHostScope = (rec: Record<string, unknown>) => {
+    const val = String(rec.url || rec.input || '').trim();
+    if (!val) return;
+    let hostname = '';
+    try {
+      hostname = new URL(val).hostname.toLowerCase().replace(/\.$/, '');
+    } catch {
+      hostname = '';
+    }
+    if (!hostname) return;
+    const scopeStatus = resolveScopeStatus(rec);
+    const provider = rec.provider ? String(rec.provider) : undefined;
+    const cname = Array.isArray(rec.cname) ? rec.cname.map(String).filter(Boolean) : undefined;
+    const redirectUrl =
+      rec.redirect_url || rec.location || rec.final_url
+        ? String(rec.redirect_url || rec.location || rec.final_url)
+        : undefined;
+    const prev = hostScopeMap.get(hostname);
+    if (!prev || scopePriority(scopeStatus) > scopePriority(prev.scopeStatus)) {
+      hostScopeMap.set(hostname, { scopeStatus, provider, cname, redirectUrl });
+    }
+  };
+  activeUrls.forEach(registerHostScope);
+  fallbackList.forEach(registerHostScope);
+
+  if (disc) {
     const subdomains: unknown[] = Array.isArray(disc.subdomains) ? disc.subdomains : [];
     subdomains.forEach((sub, idx) => {
-      const val = String(sub);
+      const val = String(sub).trim();
       if (!val || seenKeys.has(`domain:${val}`)) return;
       seenKeys.add(`domain:${val}`);
+      const hostInfo = hostScopeMap.get(val.toLowerCase().replace(/\.$/, ''));
+      const scopeStatus: ScopeStatus = hostInfo?.scopeStatus || 'in_scope_full';
+      const scopeReason =
+        scopeStatus === 'third_party_passive'
+          ? `Third-Party SaaS subdomain (${hostInfo?.provider || 'External Vendor'}) — Passive inventory only (Zero-Touch)`
+          : scopeStatus === 'external_redirect'
+          ? `Subdomain redirecting outside target scope -> ${hostInfo?.redirectUrl || 'External Domain'} — Passive inventory only`
+          : hostInfo
+          ? `Authorized target subdomain (${hostInfo.provider || 'Active web service'})`
+          : 'Authorized target subdomain (passive DNS discovery — no HTTP/HTTPS service)';
       items.push({
         id: `ast-${scanId}-dom-${idx}`,
         scanId,
@@ -803,19 +1100,31 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
         type: 'domain',
         value: val,
         parentSource: target,
-        scopeStatus: 'in_scope_full',
-        scopeReason: 'Subdomain within authorized root scope',
+        scopeStatus,
+        scopeReason,
         discoveredStage: 'Subfinder',
         discoveredAt: now,
+        provider: hostInfo?.provider,
+        cname: hostInfo?.cname,
+        redirectUrl: hostInfo?.redirectUrl,
+        dastAllowed: scopeStatus === 'in_scope_full',
       });
     });
 
     const ports: unknown[] = Array.isArray(disc.open_ports) ? disc.open_ports : [];
     ports.forEach((port, idx) => {
-      const val = String(port);
+      const val = String(port).trim();
       if (!val || seenKeys.has(`port:${val}`)) return;
       seenKeys.add(`port:${val}`);
       const parsed = parseHostPort(val, target);
+      const hostInfo = hostScopeMap.get((parsed.hostIp || '').toLowerCase().replace(/\.$/, ''));
+      const scopeStatus: ScopeStatus = hostInfo?.scopeStatus || 'in_scope_full';
+      const scopeReason =
+        scopeStatus === 'third_party_passive'
+          ? `Open port on Third-Party SaaS host (${hostInfo?.provider || 'External Vendor'}) — Excluded from active probing`
+          : scopeStatus === 'external_redirect'
+          ? `Open port on external-redirect host -> ${hostInfo?.redirectUrl || 'External Domain'} — Passive only`
+          : 'Open port on authorized host (Naabu)';
       items.push({
         id: `ast-${scanId}-prt-${idx}`,
         scanId,
@@ -825,62 +1134,82 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
         hostIp: parsed.hostIp,
         port: parsed.port,
         protocol: parsed.protocol,
-        scopeStatus: 'in_scope_full',
-        scopeReason: 'Open port on authorized host',
+        scopeStatus,
+        scopeReason,
         discoveredStage: 'Naabu',
         discoveredAt: now,
+        provider: hostInfo?.provider,
+        dastAllowed: scopeStatus === 'in_scope_full',
       });
     });
   }
 
-  if (epRes && epRes.ok) {
-    const ep = await epRes.json().catch(() => ({}));
-    const activeUrls: Array<Record<string, unknown>> = Array.isArray(ep.live_web_services)
-      ? ep.live_web_services
-      : Array.isArray(ep.active_urls)
-      ? ep.active_urls
-      : [];
-    activeUrls.forEach((rec, idx) => {
-      const val = String(rec.url || target);
-      if (!val || seenKeys.has(`web:${val}`)) return;
-      seenKeys.add(`web:${val}`);
-      const scopeStatus = resolveScopeStatus(rec);
-      items.push({
-        id: `ast-${scanId}-web-${idx}`,
-        scanId,
-        target,
-        type: 'web_service',
-        value: val,
-        scopeStatus,
-        scopeReason:
-          scopeStatus === 'third_party_passive'
-            ? String(rec.provider || 'Third-party provider')
-            : scopeStatus === 'external_redirect'
-            ? String(rec.redirect_url || 'External redirect')
-            : 'Primary target origin',
-        discoveredStage: 'HTTPX',
-        discoveredAt: now,
-        statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
-        title: rec.title ? String(rec.title) : undefined,
-        technologies: Array.isArray(rec.tech) ? rec.tech.map(String) : undefined,
-        contentLength: typeof rec.content_length === 'number' ? rec.content_length : undefined,
-      });
+  const pushWebServiceRecord = (rec: Record<string, unknown>, idx: number, idPrefix: string) => {
+    const val = String(rec.url || rec.input || target).trim();
+    if (!val || seenKeys.has(`web:${val}`)) return;
+    seenKeys.add(`web:${val}`);
+    const scopeStatus = resolveScopeStatus(rec);
+    const provider = rec.provider ? String(rec.provider) : undefined;
+    const hostingType = rec.hosting_type ? String(rec.hosting_type) : undefined;
+    const cname = Array.isArray(rec.cname) ? rec.cname.map(String).filter(Boolean) : undefined;
+    const redirectUrl =
+      rec.redirect_url || rec.location || rec.final_url
+        ? String(rec.redirect_url || rec.location || rec.final_url)
+        : undefined;
+    const scopeReason =
+      scopeStatus === 'third_party_passive'
+        ? `Third-Party SaaS (${provider || 'External Vendor'}${cname && cname.length > 0 ? ` • CNAME: ${cname[0]}` : ''}) — Excluded from active DAST (Zero-Touch)`
+        : scopeStatus === 'external_redirect'
+        ? `External Redirect -> ${redirectUrl || 'External Domain'} — Excluded from active DAST (Zero-Touch)`
+        : `${provider || 'Authorized Target Origin'} — Eligible for active scanning`;
+    items.push({
+      id: `ast-${scanId}-${idPrefix}-${idx}`,
+      scanId,
+      target,
+      type: 'web_service',
+      value: val,
+      scopeStatus,
+      scopeReason,
+      discoveredStage: 'HTTPX',
+      discoveredAt: now,
+      statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
+      title: rec.title ? String(rec.title) : undefined,
+      technologies: Array.isArray(rec.tech) ? rec.tech.map(String) : undefined,
+      contentLength: typeof rec.content_length === 'number' ? rec.content_length : undefined,
+      provider,
+      hostingType,
+      cname,
+      redirectUrl,
+      dastAllowed: scopeStatus === 'in_scope_full',
     });
+  };
+
+  if (ep) {
+    activeUrls.forEach((rec, idx) => pushWebServiceRecord(rec, idx, 'web'));
 
     const apiEps: Array<Record<string, unknown>> = Array.isArray(ep.api_endpoints) ? ep.api_endpoints : [];
     apiEps.forEach((rec, idx) => {
-      const val = String(rec.url || rec.path || target);
-      if (!val || seenKeys.has(`api:${val}`)) return;
-      seenKeys.add(`api:${val}`);
+      if (rec.classification === 'Rejected') return;
+      const val = String(rec.url || rec.path || target).trim();
+      const methodUp = String(rec.method || 'GET').toUpperCase();
+      const dedupKey = `api:${methodUp}:${val}`;
+      if (!val || seenKeys.has(dedupKey)) return;
+      seenKeys.add(dedupKey);
+      const apiClassification: 'Confirmed' | 'Uncertain' =
+        rec.classification === 'Uncertain' ? 'Uncertain' : 'Confirmed';
+      const apiReason = rec.classification_reason ? String(rec.classification_reason) : undefined;
       items.push({
         id: `ast-${scanId}-api-${idx}`,
         scanId,
         target,
         type: 'api_endpoint',
         value: val,
-        method: rec.method ? String(rec.method) : undefined,
+        method: methodUp,
         scopeStatus: 'in_scope_full',
-        scopeReason: 'Discovered API route',
+        scopeReason:
+          apiClassification === 'Uncertain'
+            ? `Uncertain API candidate (${apiReason || 'unverified'}) — In-scope`
+            : 'Confirmed in-scope API endpoint',
         discoveredStage: 'Kiterunner',
         discoveredAt: now,
         statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
@@ -890,40 +1219,14 @@ export async function fetchBackendAssets(scanId: string, target: string): Promis
             : typeof rec.length === 'number'
             ? rec.length
             : undefined,
+        dastAllowed: true,
+        apiClassification,
+        apiReason,
       });
     });
   }
 
-  if (resFallback && resFallback.ok) {
-    const payload = await resFallback.json().catch(() => ({}));
-    const list: Array<Record<string, unknown>> = Array.isArray(payload.data) ? payload.data : [];
-    list.forEach((rec, idx) => {
-      const val = String(rec.url || rec.input || target);
-      if (!val || seenKeys.has(`web:${val}`)) return;
-      seenKeys.add(`web:${val}`);
-      const scopeStatus = resolveScopeStatus(rec);
-      items.push({
-        id: `ast-${scanId}-fb-${idx}`,
-        scanId,
-        target,
-        type: 'web_service',
-        value: val,
-        scopeStatus,
-        scopeReason:
-          scopeStatus === 'third_party_passive'
-            ? String(rec.provider || 'Third-party provider')
-            : scopeStatus === 'external_redirect'
-            ? String(rec.redirect_url || 'External redirect')
-            : 'Primary target origin',
-        discoveredStage: 'HTTPX',
-        discoveredAt: now,
-        statusCode: typeof rec.status_code === 'number' ? rec.status_code : undefined,
-        title: rec.title ? String(rec.title) : undefined,
-        technologies: Array.isArray(rec.tech) ? rec.tech.map(String) : undefined,
-        contentLength: typeof rec.content_length === 'number' ? rec.content_length : undefined,
-      });
-    });
-  }
+  fallbackList.forEach((rec, idx) => pushWebServiceRecord(rec, idx, 'fb'));
 
   return items;
 }

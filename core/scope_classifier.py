@@ -296,7 +296,8 @@ def classify_scope(
     status_code: Optional[int] = None,
     location: Optional[str] = None,
     origin_ip: Optional[str] = None,
-    tls_info: Optional[Dict[str, Any]] = None
+    tls_info: Optional[Dict[str, Any]] = None,
+    final_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Intelligently classifies an asset into Self-Hosted vs Third-Party SaaS / CDN / PaaS,
@@ -333,6 +334,15 @@ def classify_scope(
                     redirect_type = "external"
         else:
             redirect_type = "internal"
+
+    if redirect_type != "external" and final_url:
+        raw_fin = str(final_url).strip()
+        if raw_fin.startswith(("http://", "https://")):
+            fin_host = urlsplit(raw_fin).hostname or ""
+            if fin_host and not is_domain_matching_root(fin_host, clean_root):
+                has_redirect = True
+                redirect_type = "external"
+                target_redirect_url = raw_fin
 
     # -------------------------------------------------------------------------
     # 2. Policy-Aware Hosting & Third-Party SaaS Classification

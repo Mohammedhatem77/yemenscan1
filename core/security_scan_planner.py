@@ -3,7 +3,7 @@ import re
 import json
 import hashlib
 from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATRIX_PATH = os.path.join(BASE_DIR, "scan_capability_matrix.json")
@@ -155,6 +155,34 @@ def _dedup_host_scheme_origin(url_str: str) -> str:
         return ""
 
 
+def _is_plain_http_on_tls_port_400(rec: Dict[str, Any]) -> bool:
+    """Detects HTTPX plain-HTTP-to-TLS-port 400 error records so they never poison live_keys."""
+    try:
+        sc_int = int(rec.get("status_code") or 0)
+    except (TypeError, ValueError):
+        sc_int = 0
+    if sc_int != 400 or isinstance(rec.get("tls"), dict):
+        return False
+    scheme = str(rec.get("scheme") or "").lower().strip()
+    port = rec.get("port")
+    if not scheme or port is None:
+        raw_u = str(rec.get("url") or "").strip()
+        if raw_u:
+            try:
+                pu = urlparse(raw_u)
+                if not scheme:
+                    scheme = (pu.scheme or "").lower()
+                if port is None:
+                    port = pu.port or (443 if scheme == "https" else 80)
+            except Exception:
+                pass
+    try:
+        port_int = int(port) if port is not None else 0
+    except (TypeError, ValueError):
+        port_int = 0
+    return scheme == "http" and port_int in (443, 8443)
+
+
 def classify_canonical_vs_redirect_targets(
     origins: List[str],
     active_records: Optional[List[Dict[str, Any]]] = None,
@@ -219,6 +247,7 @@ def classify_canonical_vs_redirect_targets(
                         edges.append(d_orig)
 
     live_canonical: List[str] = []
+    live_key_sources: Set[str] = set()
     pure_redirects: List[Tuple[str, str]] = []
     redirect_destinations: Dict[str, str] = {}
 
@@ -229,11 +258,16 @@ def classify_canonical_vs_redirect_targets(
             # No HTTPX record restricting it -> treat conservatively as live
             if orig not in live_canonical:
                 live_canonical.append(orig)
+                live_key_sources.add(orig)
             continue
 
         has_live_non_redirect = False
+        is_protocol_mismatch_400 = False
         best_dest = ""
         for rec in matched_recs:
+            if _is_plain_http_on_tls_port_400(rec):
+                is_protocol_mismatch_400 = True
+                continue
             sc = rec.get("status_code")
             try:
                 sc_int = int(sc) if sc is not None else 0
@@ -257,9 +291,13 @@ def classify_canonical_vs_redirect_targets(
                 or (bool(rec.get("has_redirect")) and not (200 <= sc_int < 300))
             )
             dest_raw = str(rec.get("location") or rec.get("redirect_url") or rec.get("final_url") or "").strip()
-            dest_orig = _dedup_host_scheme_origin(dest_raw) if dest_raw else ""
+            resolved_dest_abs = urljoin(orig.rstrip("/") + "/", dest_raw) if dest_raw else ""
+            dest_norm_orig = _normalize_origin_key(resolved_dest_abs) if resolved_dest_abs else ""
+            dest_orig = _dedup_host_scheme_origin(resolved_dest_abs) if resolved_dest_abs else ""
 
-            if not is_redir:
+            # Same-origin internal application path redirects (e.g. https://portal -> https://portal/ords/...)
+            # are live canonical endpoints on that origin, NOT external/protocol redirect shims.
+            if not is_redir or (dest_norm_orig and dest_norm_orig == key):
                 has_live_non_redirect = True
             elif is_redir and dest_orig and not best_dest:
                 best_dest = dest_orig
@@ -267,12 +305,16 @@ def classify_canonical_vs_redirect_targets(
         if has_live_non_redirect:
             if orig not in live_canonical:
                 live_canonical.append(orig)
+                live_key_sources.add(orig)
+        elif is_protocol_mismatch_400:
+            # Exclude plain HTTP-on-TLS-port 400 error origins so they never poison live_keys
+            pure_redirects.append((orig, _dedup_host_scheme_origin(orig)))
         else:
             pure_redirects.append((orig, best_dest))
             if best_dest:
                 redirect_destinations[orig] = best_dest
 
-    live_keys: Set[str] = {_dedup_host_scheme_origin(o) for o in live_canonical}
+    live_keys: Set[str] = {_dedup_host_scheme_origin(o) for o in live_key_sources}
 
     def _resolve_multihop_dest(start_orig: str, direct_dest: str, max_hops: int = 6) -> str:
         """Follows redirect edges transitively (cycle-safe), preferring any reachable live origin."""
@@ -418,7 +460,7 @@ def deduplicate_mirror_origins(
             o_port = p.port or (443 if o_scheme == "https" else 80)
         except Exception:
             continue
-        if o_scheme != "http" or not o_host:
+        if o_scheme != "http" or not o_host or o_port in (443, 8443):
             continue
         recs = records_by_key.get(_normalize_origin_key(o), [])
         for rec in recs:

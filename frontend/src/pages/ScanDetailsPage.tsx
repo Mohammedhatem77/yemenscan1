@@ -36,7 +36,11 @@ import {
 import { ScanStatusBadge } from '../components/common/Badges';
 import { StandaloneToolResultsPanel } from '../components/standalone/StandaloneToolResultsPanel';
 import { ConfirmModal } from '../components/modals/ConfirmModal';
-import { exportRawScanJson } from '../services/yemscanApi';
+import {
+  downloadSequentialArtifact,
+  exportRawScanJson,
+  fetchSequentialArtifactPreview,
+} from '../services/yemscanApi';
 import { useLanguage } from '../i18n';
 import { AssetsPage } from './AssetsPage';
 import { FindingsPage } from './FindingsPage';
@@ -82,6 +86,12 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
   const [findingInitialTool, setFindingInitialTool] = useState<string>('all');
   const [expandedStageId, setExpandedStageId] = useState<string | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
+  const [previewTextContent, setPreviewTextContent] = useState<string>('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewTruncated, setPreviewTruncated] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+  const [downloadingArtifactId, setDownloadingArtifactId] = useState<string | null>(null);
   const [metadataArtifact, setMetadataArtifact] = useState<ArtifactItem | null>(null);
   const [artifactTypeFilter, setArtifactTypeFilter] = useState('all');
   const [artifactStageFilter, setArtifactStageFilter] = useState('all');
@@ -97,7 +107,38 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
     setAssetInitialTab('all');
     setFindingInitialTool('all');
     setExpandedStageId(null);
+    setPreviewArtifact(null);
+    setPreviewTextContent('');
+    setPreviewTruncated(false);
+    setPreviewError(null);
   }, [scan.scanId]);
+
+  const openArtifactPreview = (art: ArtifactItem) => {
+    setPreviewArtifact(art);
+    setCopiedPreview(false);
+    if (art.isSequentialBackend) {
+      setPreviewLoading(true);
+      setPreviewError(null);
+      setPreviewTextContent('');
+      setPreviewTruncated(false);
+      void fetchSequentialArtifactPreview(art.scanId, art.id)
+        .then((res) => {
+          setPreviewTextContent(res.previewText || 'No supported preview available.');
+          setPreviewTruncated(res.truncated);
+        })
+        .catch((err) => {
+          setPreviewError(err instanceof Error ? err.message : 'Failed to load artifact preview.');
+        })
+        .finally(() => {
+          setPreviewLoading(false);
+        });
+    } else {
+      setPreviewLoading(false);
+      setPreviewError(null);
+      setPreviewTruncated(false);
+      setPreviewTextContent(art.previewText || 'No supported preview available.');
+    }
+  };
 
   const scanAssets = useMemo(
     () => assets.filter((a) => a.scanId === scan.scanId),
@@ -598,7 +639,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                       </div>
 
                       {isExpanded && (
-                        <div className="px-3.5 py-3 bg-[#090D16] border-t border-[#1E293B] text-xs space-y-1.5 text-slate-300">
+                        <div className="px-3.5 py-3 bg-[#090D16] border-t border-[#1E293B] text-xs space-y-2.5 text-slate-300">
                           <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-400">
                             <span>
                               Attempt Count:{' '}
@@ -627,16 +668,111 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                               </span>
                             )}
                           </div>
+
                           <div className="flex flex-wrap items-baseline gap-1.5">
-                            <span className="text-slate-400">Safe Summary:</span>
+                            <span className="text-slate-400">Summary:</span>
                             <span dir="auto">{st.outputSummary}</span>
                           </div>
-                          {st.reason && (
-                            <div className="text-[#FACC15]">
-                              Stop / Skip Reason: {st.reason}
+
+                          {isSequential && st.diagnostics?.coverage && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              {typeof st.diagnostics.coverage.executedRequests === 'number' &&
+                                typeof st.diagnostics.coverage.plannedRequests === 'number' &&
+                                st.diagnostics.coverage.plannedRequests > 0 && (
+                                  <span className="tabular-tech px-2 py-0.5 rounded bg-[#0D1321] border border-[#1E293B] text-slate-200">
+                                    Requests: {st.diagnostics.coverage.executedRequests.toLocaleString()} /{' '}
+                                    {st.diagnostics.coverage.plannedRequests.toLocaleString()}
+                                    {typeof st.diagnostics.coverage.coveragePct === 'number'
+                                      ? ` (${st.diagnostics.coverage.coveragePct}%)`
+                                      : ''}
+                                  </span>
+                                )}
+                              {typeof st.diagnostics.coverage.targetsResponded === 'number' &&
+                                typeof st.diagnostics.coverage.targetsTotal === 'number' &&
+                                st.diagnostics.coverage.targetsTotal > 0 && (
+                                  <span className="tabular-tech px-2 py-0.5 rounded bg-[#0D1321] border border-[#1E293B] text-slate-200">
+                                    Assets Responded: {st.diagnostics.coverage.targetsResponded} /{' '}
+                                    {st.diagnostics.coverage.targetsTotal}
+                                  </span>
+                                )}
+                              {typeof st.diagnostics.coverage.confirmed === 'number' && (
+                                <span className="tabular-tech px-2 py-0.5 rounded bg-[#0D1321] border border-[#1E293B] text-[#38BDF8]">
+                                  Confirmed: {st.diagnostics.coverage.confirmed} | Uncertain:{' '}
+                                  {st.diagnostics.coverage.uncertain ?? 0} | Rejected:{' '}
+                                  {st.diagnostics.coverage.rejected ?? 0}
+                                </span>
+                              )}
                             </div>
                           )}
-                          {stageTarget && (
+
+                          {isSequential &&
+                          st.diagnostics?.reasons &&
+                          st.diagnostics.reasons.length > 0 ? (
+                            <div className="p-2.5 rounded-lg bg-[#EAB308]/10 border border-[#EAB308]/30 space-y-1">
+                              <div className="text-[11px] font-semibold text-[#FACC15]">
+                                {st.status === 'Partial' || st.status === 'Timed Out'
+                                  ? 'Incomplete Coverage Causes:'
+                                  : 'Execution Stop / Diagnostic Causes:'}
+                              </div>
+                              <ul className="list-disc list-inside space-y-0.5 text-[11px] text-amber-100/90">
+                                {st.diagnostics.reasons.map((rsn, rIdx) => (
+                                  <li key={rIdx} dir="auto">
+                                    {rsn}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : (
+                            st.reason && (
+                              <div className="text-[#FACC15]" dir="auto">
+                                Stop / Skip Reason: {st.reason}
+                              </div>
+                            )
+                          )}
+
+                          {isSequential &&
+                            st.diagnostics?.assetBreakdown &&
+                            st.diagnostics.assetBreakdown.length > 0 && (
+                              <div className="border border-[#1E293B] rounded-lg overflow-hidden">
+                                <div className="px-2.5 py-1.5 bg-[#0D1321] border-b border-[#1E293B] text-[11px] font-semibold text-slate-300">
+                                  Target Asset Execution Status ({st.diagnostics.assetBreakdown.length})
+                                </div>
+                                <div className="max-h-44 overflow-y-auto divide-y divide-[#1E293B]/60">
+                                  {st.diagnostics.assetBreakdown.map((ab, abIdx) => (
+                                    <div
+                                      key={abIdx}
+                                      className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-[#070B13]"
+                                    >
+                                      <span dir="ltr" className="tabular-tech text-[#38BDF8] font-medium">
+                                        {ab.origin}
+                                      </span>
+                                      <span dir="auto" className="text-slate-300">
+                                        {ab.detail}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                          {isSequential &&
+                            st.diagnostics?.evidenceItems &&
+                            st.diagnostics.evidenceItems.length > 0 && (
+                              <div className="p-2.5 rounded-lg bg-[#070B13] border border-[#1E293B] space-y-1">
+                                <div className="text-[11px] font-semibold text-slate-400">
+                                  Verified Execution Evidence:
+                                </div>
+                                <div dir="ltr" className="font-tech text-[11px] text-emerald-300/90 space-y-0.5">
+                                  {st.diagnostics.evidenceItems.map((ev, eIdx) => (
+                                    <div key={eIdx} className="break-all">
+                                      • {ev}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                          {!isSequential && stageTarget && (
                             <div className="pt-1">
                               <button
                                 type="button"
@@ -648,16 +784,21 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                               </button>
                             </div>
                           )}
+
                           <div className="pt-1">
                             <button
                               type="button"
                               onClick={() => {
-                                setArtifactStageFilter('all');
+                                setArtifactStageFilter(st.tool);
                                 setTab('artifacts');
                               }}
                               className="text-[11px] font-semibold text-[#38BDF8] hover:text-white"
                             >
-                              View Stage Artifacts →
+                              View Stage Artifacts (
+                              {scanArtifacts.filter((a) => a.toolStage === st.tool).length ||
+                                st.diagnostics?.artifactsCount ||
+                                0}
+                              ) →
                             </button>
                           </div>
                         </div>
@@ -768,6 +909,9 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                 className="px-2.5 py-1.5 bg-[#090D16] border border-[#1E293B] rounded-lg text-slate-200"
               >
                 <option value="all">Stage / Tool: All</option>
+                {artifactStageFilter !== 'all' && !artifactStages.includes(artifactStageFilter) && (
+                  <option value={artifactStageFilter}>{artifactStageFilter}</option>
+                )}
                 {artifactStages.map((stg) => (
                   <option key={stg} value={stg}>
                     {stg}
@@ -866,7 +1010,7 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                             <button
                               type="button"
                               disabled={art.protectionStatus === 'Unavailable'}
-                              onClick={() => setPreviewArtifact(art)}
+                              onClick={() => openArtifactPreview(art)}
                               className="p-1.5 bg-[#0D1321] border border-[#1E293B] rounded text-[#38BDF8] hover:border-[#3B82F6]/50 disabled:opacity-40"
                               title="Safe Preview"
                             >
@@ -874,17 +1018,33 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
                             </button>
                             <button
                               type="button"
-                              disabled={art.protectionStatus === 'Unavailable'}
+                              disabled={
+                                art.protectionStatus === 'Unavailable' ||
+                                downloadingArtifactId === art.id
+                              }
                               onClick={() => {
-                                const blob = new Blob([art.previewText || '{}'], {
-                                  type: 'application/json',
-                                });
-                                const url = URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                a.download = `${art.scanId}-${art.toolStage.toLowerCase()}.${art.fileFormat.toLowerCase()}`;
-                                a.click();
-                                URL.revokeObjectURL(url);
+                                if (art.isSequentialBackend) {
+                                  setDownloadingArtifactId(art.id);
+                                  void downloadSequentialArtifact(
+                                    art.scanId,
+                                    art.id,
+                                    art.fileName
+                                      ? `${art.scanId}-${art.fileName}`
+                                      : `${art.scanId}-${art.toolStage.toLowerCase()}.${art.fileFormat.toLowerCase()}`
+                                  ).finally(() => {
+                                    setDownloadingArtifactId(null);
+                                  });
+                                } else {
+                                  const blob = new Blob([art.previewText || '{}'], {
+                                    type: 'application/json',
+                                  });
+                                  const url = URL.createObjectURL(blob);
+                                  const a = document.createElement('a');
+                                  a.href = url;
+                                  a.download = `${art.scanId}-${art.toolStage.toLowerCase()}.${art.fileFormat.toLowerCase()}`;
+                                  a.click();
+                                  URL.revokeObjectURL(url);
+                                }
                               }}
                               className="p-1.5 bg-[#0D1321] border border-[#1E293B] rounded text-slate-200 hover:border-[#3B82F6]/50 disabled:opacity-40"
                               title="Authenticated Download"
@@ -1015,26 +1175,56 @@ export const ScanDetailsPage: React.FC<ScanDetailsPageProps> = ({
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-2xl bg-[#111827] border border-[#1E293B] rounded-xl overflow-hidden shadow-2xl"
+            className="w-full max-w-3xl bg-[#111827] border border-[#1E293B] rounded-xl overflow-hidden shadow-2xl"
           >
-            <div className="px-4 py-3 bg-[#0D1321] border-b border-[#1E293B] flex items-center justify-between">
+            <div className="px-4 py-3 bg-[#0D1321] border-b border-[#1E293B] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-white">
                 <FileCode2 className="w-4 h-4 text-[#38BDF8]" />
                 <span>
-                  {previewArtifact.artifactType} — {previewArtifact.toolStage} (
-                  {previewArtifact.protectionStatus})
+                  {previewArtifact.artifactType} — {previewArtifact.toolStage}
+                  {previewArtifact.fileName ? ` (${previewArtifact.fileName})` : ''} [
+                  {previewArtifact.protectionStatus}]
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewArtifact(null)}
-                className="text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                {previewTextContent && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(previewTextContent);
+                      setCopiedPreview(true);
+                      window.setTimeout(() => setCopiedPreview(false), 2000);
+                    }}
+                    className="px-2 py-1 rounded bg-[#111827] border border-[#1E293B] text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1"
+                  >
+                    {copiedPreview ? (
+                      <Check className="w-3 h-3 text-[#34D399]" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedPreview ? 'Copied' : 'Copy'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewArtifact(null)}
+                  className="text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
+            {previewTruncated && (
+              <div className="px-4 py-2 bg-[#EAB308]/10 border-b border-[#EAB308]/30 text-[11px] text-[#FACC15]">
+                Preview is capped at 64 KB ({previewArtifact.size} total). Use Download for the full sanitized evidence file.
+              </div>
+            )}
             <pre className="p-4 bg-[#090D16] text-emerald-300 tabular-tech text-xs max-h-96 overflow-auto leading-relaxed">
-              {previewArtifact.previewText || 'No supported preview available.'}
+              {previewLoading
+                ? 'Loading sanitized artifact preview...'
+                : previewError
+                ? `Preview error: ${previewError}`
+                : previewTextContent || 'No supported preview available.'}
             </pre>
           </div>
         </div>

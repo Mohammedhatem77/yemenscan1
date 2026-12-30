@@ -63,10 +63,50 @@ export interface AuthUser {
   updatedAt?: string;
 }
 
+export interface StageAssetBreakdownItem {
+  origin: string;
+  status: string;
+  detail: string;
+  keptCount?: number;
+  rejectedCount?: number;
+  findingsCount?: number;
+}
+
+export interface StageCoverageMetrics {
+  plannedRequests?: number;
+  executedRequests?: number;
+  skippedRequests?: number;
+  failedRequests?: number;
+  coveragePct?: number | null;
+  targetsTotal?: number;
+  targetsResponded?: number;
+  confirmed?: number;
+  uncertain?: number;
+  rejected?: number;
+  uniquePorts?: number;
+  uniqueHosts?: number;
+  findingsCount?: number;
+  anomaliesCount?: number;
+}
+
+export interface StageDiagnostics {
+  stageKey?: string;
+  attemptCount?: number;
+  startedAt?: string;
+  finishedAt?: string;
+  durationSec?: number;
+  reasons?: string[];
+  coverage?: StageCoverageMetrics;
+  assetBreakdown?: StageAssetBreakdownItem[];
+  evidenceItems?: string[];
+  artifactsCount?: number;
+}
+
 export interface ScanStageItem {
   id: string;
   name: string;
   tool: string;
+  stageKey?: string;
   status: ScanStageStatus;
   startedAt?: string;
   finishedAt?: string;
@@ -75,6 +115,7 @@ export interface ScanStageItem {
   outputSummary: string;
   outputCount: number;
   reason?: string;
+  diagnostics?: StageDiagnostics;
 }
 
 export interface ScanJobItem {
@@ -135,6 +176,13 @@ export interface AssetItem {
   technologies?: string[];
   method?: string;
   contentLength?: number;
+  provider?: string;
+  hostingType?: string;
+  cname?: string[];
+  redirectUrl?: string;
+  dastAllowed?: boolean;
+  apiClassification?: 'Confirmed' | 'Uncertain';
+  apiReason?: string;
 }
 
 export interface FindingItem {
@@ -201,6 +249,7 @@ export interface FindingItem {
 export interface ArtifactItem {
   id: string;
   scanId: string;
+  stageKey?: string;
   artifactType:
     | 'Raw Output'
     | 'Selection Manifest'
@@ -209,12 +258,16 @@ export interface ArtifactItem {
     | 'Supporting Evidence';
   toolStage: string;
   fileFormat: 'JSON' | 'JSONL' | 'TXT' | 'LOG';
+  fileName?: string;
+  description?: string;
   size: string;
   createdAt: string;
   attempt: number;
   contentHash: string;
   protectionStatus: 'Server-Side (Encryption Pending)' | 'Redacted Copy' | 'Unavailable';
   previewText?: string;
+  isSequentialBackend?: boolean;
+  truncatedPreview?: boolean;
 }
 
 export interface CoverageDisclosure {
